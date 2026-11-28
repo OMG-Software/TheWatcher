@@ -844,15 +844,21 @@ int64_t SqliteStore::create_group(const std::string& name)
 
 std::optional<int64_t> SqliteStore::create_group_if_absent(const std::string& name)
 {
+    // One statement answers for itself (no sqlite3_changes / last_insert_rowid,
+    // which are per connection and could belong to another thread's write):
+    // a row is the new id, no row means the name already exists (groups.name is UNIQUE).
     Stmt st;
-    check(sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO groups(name) VALUES(?);", -1, &st.s, nullptr), db_,
-          "prepare create_group_if_absent");
+    check(sqlite3_prepare_v2(db_, "INSERT INTO groups(name) VALUES(?) ON CONFLICT(name) DO NOTHING RETURNING group_id;",
+                             -1, &st.s, nullptr),
+          db_, "prepare create_group_if_absent");
     check(sqlite3_bind_text(st.s, 1, name.c_str(), -1, SQLITE_TRANSIENT), db_, "bind create_group_if_absent");
-    check(sqlite3_step(st.s), db_, "step create_group_if_absent");
-    // OR IGNORE changes no row when the name exists: that is the "already there" answer.
-    if (sqlite3_changes(db_) == 0)
+    if (!next_row(st.s, db_, "step create_group_if_absent"))
         return std::nullopt;
-    return sqlite3_last_insert_rowid(db_);
+    const int64_t group_id = sqlite3_column_int64(st.s, 0);
+    // Step to completion so the insert is committed and the statement is finished.
+    if (next_row(st.s, db_, "finish create_group_if_absent"))
+        throw std::runtime_error("create_group_if_absent returned more than one row");
+    return group_id;
 }
 
 std::vector<int64_t> SqliteStore::get_agent_groups(const std::string& agent_id)
@@ -1303,6 +1309,8 @@ std::vector<AlertRecord> SqliteStore::query_alerts(const AlertQuery& query)
             sql += ",?";
         sql += ")";
     }
+    if (query.before)
+        sql += " AND (a.created_at,a.alert_id) < (?,?)";
     sql += " ORDER BY a.created_at DESC,a.alert_id DESC";
     // SQLite needs a LIMIT before OFFSET; -1 means unlimited.
     if (query.limit > 0 || query.offset > 0)
@@ -1316,6 +1324,11 @@ std::vector<AlertRecord> SqliteStore::query_alerts(const AlertQuery& query)
         sqlite3_bind_int64(st.s, bind++, query.visible_to_user_id);
     for (const auto id : query.alert_ids)
         sqlite3_bind_int64(st.s, bind++, id);
+    if (query.before)
+    {
+        sqlite3_bind_int64(st.s, bind++, query.before->created_at);
+        sqlite3_bind_int64(st.s, bind++, query.before->alert_id);
+    }
     if (query.limit > 0 || query.offset > 0)
     {
         sqlite3_bind_int64(st.s, bind++, query.limit > 0 ? query.limit : -1);

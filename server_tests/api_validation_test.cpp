@@ -1462,3 +1462,161 @@ SCENARIO("A failing delete keeps the agent's ZAP key, and a failing login is a g
         }
     }
 }
+
+SCENARIO("Only the application/json media type counts as JSON")
+{
+    GIVEN("an admin session and an alert")
+    {
+        ApiFixture fx;
+        fx.store->upsert_agent(approved_agent("a1"));
+        REQUIRE(login_as_default_admin(fx.client));
+        const auto alert = add_alert(*fx.store, "a1", 100);
+        const auto body = json{
+            {"alert_ids",
+             {alert}}
+        }.dump();
+
+        WHEN("the Content-Type only contains application/json or has a different subtype")
+        {
+            THEN("it is 415")
+            {
+                for (const char* bad : {"application/jsonp", "application/json-patch+json", "text/plain",
+                                        "text/application/json", "xapplication/json"})
+                {
+                    INFO("content type: " << bad);
+                    REQUIRE(fx.client.Post("/api/alerts/bulk-ack", body, bad)->status == 415);
+                }
+                REQUIRE(fx.store->get_alert(alert)->acknowledged_at == 0);
+            }
+        }
+
+        WHEN("the media type is application/json in any case, with or without parameters")
+        {
+            THEN("it is accepted")
+            {
+                for (const char* good : {"application/json", "Application/JSON", "application/json; charset=utf-8",
+                                         "application/json;charset=UTF-8"})
+                {
+                    INFO("content type: " << good);
+                    REQUIRE(fx.client.Post("/api/alerts/bulk-ack", body, good)->status == 200);
+                }
+            }
+        }
+    }
+}
+
+SCENARIO("Alert listings page by a keyset cursor that is stable while the list changes")
+{
+    GIVEN("five alerts and an admin session")
+    {
+        ApiFixture fx;
+        fx.store->upsert_agent(approved_agent("a1"));
+        std::vector<int64_t> ids;
+        for (int i = 1; i <= 5; ++i)
+            ids.push_back(add_alert(*fx.store, "a1", i * 100));
+        REQUIRE(login_as_default_admin(fx.client));
+        const auto cursor = [&](int index) {
+            return "before_created_at=" + std::to_string((index + 1) * 100) +
+                   "&before_alert_id=" + std::to_string(ids[static_cast<std::size_t>(index)]);
+        };
+
+        WHEN("a page is requested after the third oldest alert")
+        {
+            auto res = fx.client.Get("/api/alerts?limit=1&" + cursor(2));
+
+            THEN("the next older alert comes back")
+            {
+                REQUIRE(res->status == 200);
+                const auto page = json::parse(res->body);
+                REQUIRE(page.size() == 1);
+                REQUIRE(page[0]["alert_id"] == ids[1]);
+            }
+        }
+
+        WHEN("the alert at the cursor is acknowledged before the next page is read")
+        {
+            fx.store->acknowledge_alert(ids[2], "someone", 1000);
+            auto res = fx.client.Get("/api/alerts/unacknowledged?" + cursor(2));
+
+            THEN("the older alerts still follow without a skip or repeat")
+            {
+                REQUIRE(res->status == 200);
+                const auto page = json::parse(res->body);
+                REQUIRE(page.size() == 2);
+                REQUIRE(page[0]["alert_id"] == ids[1]);
+                REQUIRE(page[1]["alert_id"] == ids[0]);
+            }
+        }
+
+        WHEN("a newer alert arrives before the next page is read")
+        {
+            add_alert(*fx.store, "a1", 900);
+            auto res = fx.client.Get("/api/alerts?" + cursor(2));
+
+            THEN("the page holds the same older alerts")
+            {
+                const auto page = json::parse(res->body);
+                REQUIRE(page.size() == 2);
+                REQUIRE(page[0]["alert_id"] == ids[1]);
+            }
+        }
+
+        WHEN("alerts share a created_at")
+        {
+            const auto tie_a = add_alert(*fx.store, "a1", 700);
+            const auto tie_b = add_alert(*fx.store, "a1", 700);
+            auto res = fx.client.Get("/api/alerts?before_created_at=700&before_alert_id=" + std::to_string(tie_b));
+
+            THEN("the alert id breaks the tie")
+            {
+                const auto page = json::parse(res->body);
+                REQUIRE(page.size() == 6);
+                REQUIRE(page[0]["alert_id"] == tie_a);
+            }
+        }
+
+        WHEN("the cursor is incomplete, malformed or combined with offset")
+        {
+            THEN("each is a 400")
+            {
+                for (const char* bad :
+                     {"before_created_at=100", "before_alert_id=1", "before_created_at=100&before_alert_id=0",
+                      "before_created_at=-1&before_alert_id=1", "before_created_at=abc&before_alert_id=1",
+                      "before_created_at=100&before_alert_id=1x",
+                      "before_created_at=99999999999999999999&before_alert_id=1",
+                      "before_created_at=&before_alert_id=1", "before_created_at=100&before_alert_id=1&offset=0"})
+                {
+                    INFO("query: " << bad);
+                    REQUIRE(fx.client.Get(std::string("/api/alerts?") + bad)->status == 400);
+                    REQUIRE(fx.client.Get(std::string("/api/alerts/unacknowledged?") + bad)->status == 400);
+                }
+            }
+
+            THEN("a created_at beyond int32 is accepted")
+            {
+                REQUIRE(fx.client.Get("/api/alerts?before_created_at=1790000000000&before_alert_id=1")->status == 200);
+            }
+        }
+    }
+}
+
+SCENARIO("parse_non_negative_int64 accepts plain decimal digits that fit int64")
+{
+    using thewatcher::server::validation::parse_non_negative_int64;
+
+    GIVEN("well formed and malformed values")
+    {
+        THEN("only plain non-negative decimals parse")
+        {
+            REQUIRE(parse_non_negative_int64("0") == 0);
+            REQUIRE(parse_non_negative_int64("1790000000000") == 1790000000000);
+            REQUIRE(parse_non_negative_int64("9223372036854775807") == INT64_MAX);
+            for (const char* bad :
+                 {"", "-1", "+1", " 1", "1 ", "1x", "0x1", "1.5", "9223372036854775808", "99999999999999999999"})
+            {
+                INFO("input: " << bad);
+                REQUIRE_FALSE(parse_non_negative_int64(bad).has_value());
+            }
+        }
+    }
+}

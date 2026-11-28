@@ -115,6 +115,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- The dashboard pages alerts with a keyset cursor (`before_created_at`,
+  `before_alert_id`) instead of `offset`, so alerts that arrive, are
+  acknowledged or are archived between requests no longer repeat or skip rows.
+  `GET /api/alerts` and `/api/alerts/unacknowledged` accept the cursor (both
+  values or neither; not with `offset`); `offset` still works for other clients.
+- Bulk acknowledge and archive from the dashboard send ids in batches of 1000,
+  so "Select all" on more than 1000 alerts no longer fails with 400. A failing
+  batch stops the rest; earlier batches stay applied.
+- `SqliteStore::create_group_if_absent` is one `INSERT ... ON CONFLICT DO
+  NOTHING RETURNING` statement, no longer reading the connection-wide
+  `sqlite3_changes` and `sqlite3_last_insert_rowid`, which another thread's write
+  could change (a wrong 409 or a wrong `group_id`).
+- `Content-Type` is matched by its media type: `application/json` in any case,
+  with optional parameters. `application/jsonp`, `application/json-patch+json`
+  and `text/application/json` were accepted by a substring match and are now 415.
+- `docs/api.md` said two simultaneous requests for one new group name both
+  succeed; one succeeds and the other gets 409.
+
 - A query `limit` larger than the route maximum now clamps however large it is
   (`limit=2147483648` was 400); zero and malformed values stay 400.
 - `POST /api/groups` decides its `409` with one atomic insert instead of a list

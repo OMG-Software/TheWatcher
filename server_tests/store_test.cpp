@@ -4,8 +4,13 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <optional>
+#include <thread>
+#include <vector>
 
 #include <sqlite3.h>
 
@@ -3383,6 +3388,96 @@ SCENARIO("A read error while scanning views rolls the agent delete back")
                 }
                 REQUIRE(store.get_agent("gone").has_value());
                 REQUIRE(store.list_silences().size() == 1);
+            }
+        }
+    }
+}
+
+SCENARIO("query_alerts returns only alerts strictly after a (created_at, alert_id) cursor")
+{
+    GIVEN("alerts with a shared created_at")
+    {
+        SqliteStore store(":memory:");
+        store.upsert_agent(make_agent("a"));
+        const auto old_alert = add_alert(store, "a", 100);
+        const auto tie_a = add_alert(store, "a", 200);
+        const auto tie_b = add_alert(store, "a", 200);
+        const auto new_alert = add_alert(store, "a", 300);
+
+        WHEN("the cursor is the second of the tied alerts")
+        {
+            AlertQuery query;
+            query.before = AlertCursor{200, tie_b};
+            const auto rows = store.query_alerts(query);
+
+            THEN("the tied lower id and the older alert follow, newest first")
+            {
+                REQUIRE(rows.size() == 2);
+                REQUIRE(rows[0].alert_id == tie_a);
+                REQUIRE(rows[1].alert_id == old_alert);
+            }
+        }
+
+        WHEN("the cursor is combined with a limit")
+        {
+            AlertQuery query;
+            query.before = AlertCursor{300, new_alert};
+            query.limit = 1;
+            const auto rows = store.query_alerts(query);
+
+            THEN("the limit applies after the cursor")
+            {
+                REQUIRE(rows.size() == 1);
+                REQUIRE(rows[0].alert_id == tie_b);
+            }
+        }
+    }
+}
+
+SCENARIO("SqliteStore::create_group_if_absent answers correctly under concurrent writers")
+{
+    GIVEN("one store shared by several threads and a group that already exists")
+    {
+        thewatcher::test::ScopedTempDir dir("group-race");
+        SqliteStore store((dir.path() / "race.db").string());
+        REQUIRE(store.create_group_if_absent("existing").has_value());
+        constexpr int threads = 4;
+        constexpr int iterations = 300;
+        std::vector<std::vector<std::pair<std::string, std::optional<int64_t>>>> created(threads);
+        std::atomic<int> retry_wrong{0};
+
+        WHEN("each thread creates its own groups and retries the existing name")
+        {
+            std::vector<std::thread> workers;
+            for (int t = 0; t < threads; ++t)
+            {
+                workers.emplace_back([&, t] {
+                    for (int i = 0; i < iterations; ++i)
+                    {
+                        const auto name = "g-" + std::to_string(t) + "-" + std::to_string(i);
+                        created[static_cast<std::size_t>(t)].emplace_back(name, store.create_group_if_absent(name));
+                        if (store.create_group_if_absent("existing").has_value())
+                            ++retry_wrong;
+                    }
+                });
+            }
+            for (auto& worker : workers)
+                worker.join();
+
+            THEN("every new group got its own id and every retry was refused")
+            {
+                REQUIRE(retry_wrong == 0);
+                std::map<int64_t, std::string> names;
+                for (const auto& group : store.list_groups())
+                    names[group.group_id] = group.name;
+                for (const auto& per_thread : created)
+                {
+                    for (const auto& [name, id] : per_thread)
+                    {
+                        REQUIRE(id.has_value());
+                        REQUIRE(names.at(*id) == name);
+                    }
+                }
             }
         }
     }

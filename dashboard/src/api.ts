@@ -77,17 +77,24 @@ export async function createUser(username: string, password: string, role: UserR
   await jsonPost<{ user_id: number }>('/api/users', { username, password, role, group_ids: groupIds });
 }
 
-// The server returns at most this many alerts per request, so a longer list
-// is read page by page (limit/offset) until a short page ends it.
+// The server returns at most this many alerts per request, so a longer list is
+// read page by page. The list is newest first (created_at, then alert_id,
+// both descending). Each page after the first continues after the last alert of
+// the previous one (before_created_at/before_alert_id) instead of using an
+// offset: an offset shifts when alerts arrive, are acknowledged or are archived
+// between two requests, which repeats or skips alerts. A short page ends the walk.
 const ALERT_PAGE_SIZE = 1000;
 
 async function fetchAllAlertPages(path: string, params: string[] = []): Promise<AlertRecord[]> {
   const alerts: AlertRecord[] = [];
-  for (let offset = 0; ; offset += ALERT_PAGE_SIZE) {
-    const query = [...params, `limit=${ALERT_PAGE_SIZE}`, `offset=${offset}`].join('&');
+  let cursor: string[] = [];
+  for (;;) {
+    const query = [...params, `limit=${ALERT_PAGE_SIZE}`, ...cursor].join('&');
     const page = await fetchJson<AlertRecord[]>(`${path}?${query}`);
     alerts.push(...page);
     if (page.length < ALERT_PAGE_SIZE) return alerts;
+    const last = page[page.length - 1];
+    cursor = [`before_created_at=${last.created_at}`, `before_alert_id=${last.alert_id}`];
   }
 }
 
@@ -168,8 +175,21 @@ export async function acknowledgeAlert(alertId: number, note = ''): Promise<void
   await jsonPost<{ ok: boolean }>(`/api/alerts/${alertId}/ack`, { note });
 }
 
+// The server rejects a bulk request with more ids than this with 400 (its
+// validation::limits::max_ids_per_request in server/api_validation.hpp).
+const BULK_ALERT_BATCH_SIZE = 1000;
+
+// Sends ids in sequential batches of at most BULK_ALERT_BATCH_SIZE. The first
+// failing batch throws and stops the rest; batches already sent stay applied
+// (the page refreshes after an action, so it shows what was done).
+async function postInBatches(path: string, alertIds: number[], extra: Record<string, unknown> = {}): Promise<void> {
+  for (let start = 0; start < alertIds.length; start += BULK_ALERT_BATCH_SIZE) {
+    await jsonPost<{ ok: boolean }>(path, { alert_ids: alertIds.slice(start, start + BULK_ALERT_BATCH_SIZE), ...extra });
+  }
+}
+
 export async function bulkAcknowledgeAlerts(alertIds: number[], note = ''): Promise<void> {
-  await jsonPost<{ ok: boolean }>('/api/alerts/bulk-ack', { alert_ids: alertIds, note });
+  await postInBatches('/api/alerts/bulk-ack', alertIds, { note });
 }
 
 export async function archiveAlert(alertId: number): Promise<void> {
@@ -177,7 +197,7 @@ export async function archiveAlert(alertId: number): Promise<void> {
 }
 
 export async function bulkArchiveAlerts(alertIds: number[]): Promise<void> {
-  await jsonPost<{ ok: boolean }>('/api/alerts/bulk-archive', { alert_ids: alertIds });
+  await postInBatches('/api/alerts/bulk-archive', alertIds);
 }
 
 export async function fetchMetricHistory(agentId: string, limit = 20): Promise<MetricsSnapshot[]> {

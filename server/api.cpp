@@ -482,12 +482,24 @@ namespace
     }
 
     // Reject bodies where Content-Type is present but is not application/json (L-3).
+    // Only the media type counts (the part before the first ';', trimmed and
+    // compared case-insensitively per RFC 9110), so parameters such as
+    // "; charset=utf-8" are fine but "application/jsonp" is not.
     bool is_json_content_type(const httplib::Request& req)
     {
         const auto ct = req.get_header_value("Content-Type");
         if (ct.empty())
             return true; // tolerate missing header for backward compatibility
-        return ct.find("application/json") != std::string::npos;
+        const auto end = ct.find(';');
+        std::string media_type = ct.substr(0, end);
+        const auto first = media_type.find_first_not_of(" 	");
+        if (first == std::string::npos)
+            return false;
+        media_type = media_type.substr(first, media_type.find_last_not_of(" 	") - first + 1);
+        std::transform(media_type.begin(), media_type.end(), media_type.begin(), [](unsigned char c) {
+            return static_cast<char>(std::tolower(c));
+        });
+        return media_type == "application/json";
     }
 
     bool is_unsafe_method(const std::string& method)
@@ -1511,7 +1523,8 @@ void ApiServer::setup_routes()
     });
 
     // GET /api/alerts and /api/alerts/unacknowledged. Filtering, group
-    // visibility and paging happen in one store query (?limit=, ?offset=).
+    // visibility and paging happen in one store query (?limit=, then either
+    // ?offset= or the keyset cursor ?before_created_at=&before_alert_id=).
     auto list_alerts_handler = [this](bool unacknowledged_only) {
         return [this, unacknowledged_only](const httplib::Request& req, httplib::Response& res) {
             auto session = require_role(req, res, "viewer");
@@ -1524,6 +1537,34 @@ void ApiServer::setup_routes()
             if (!query_limit(req, res, "limit", validation::limits::default_page_size,
                              validation::limits::max_page_size, query.limit))
                 return;
+            const bool has_before_time = req.has_param("before_created_at");
+            const bool has_before_id = req.has_param("before_alert_id");
+            if (has_before_time != has_before_id)
+            {
+                send_error(res, 400, "before_created_at and before_alert_id must be given together");
+                return;
+            }
+            if (has_before_time)
+            {
+                if (req.has_param("offset"))
+                {
+                    send_error(res, 400, "offset cannot be combined with before_created_at and before_alert_id");
+                    return;
+                }
+                const auto created_at = validation::parse_non_negative_int64(req.get_param_value("before_created_at"));
+                const auto alert_id = validation::parse_id(req.get_param_value("before_alert_id"));
+                if (!created_at)
+                {
+                    send_error(res, 400, "before_created_at must be a non-negative integer");
+                    return;
+                }
+                if (!alert_id)
+                {
+                    send_error(res, 400, "before_alert_id must be a positive integer");
+                    return;
+                }
+                query.before = AlertCursor{*created_at, *alert_id};
+            }
             if (req.has_param("offset"))
             {
                 const auto offset =

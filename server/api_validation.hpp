@@ -84,6 +84,25 @@ inline std::optional<int64_t> parse_id(std::string_view text)
     return value;
 }
 
+// Parses a non-negative decimal integer that fits int64 (plain digits only):
+// a millisecond timestamp such as an alert cursor's created_at, which does not
+// fit parse_int's int. Returns nullopt for anything else.
+inline std::optional<int64_t> parse_non_negative_int64(std::string_view text)
+{
+    if (text.empty() || text.size() > 19)
+        return std::nullopt;
+    for (const char c : text)
+    {
+        if (c < '0' || c > '9')
+            return std::nullopt;
+    }
+    int64_t value = 0;
+    const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || ptr != text.data() + text.size())
+        return std::nullopt;
+    return value;
+}
+
 // Parses an optionally signed decimal integer in [min, max], for query
 // parameters such as ?limit=. Returns nullopt when it is not a number or is
 // out of range (callers answer 400 rather than silently clamping bad input).

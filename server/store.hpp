@@ -119,6 +119,14 @@ struct AlertRecord
     std::string runbook_markdown;
 };
 
+// Keyset cursor into the newest-first alert list (ORDER BY created_at DESC,
+// alert_id DESC): the position of the last alert a client has already seen.
+struct AlertCursor
+{
+    int64_t created_at = 0;
+    int64_t alert_id = 0;
+};
+
 // Filter for Store::query_alerts. Filtering, group visibility and paging are
 // done in the database so a request costs one query however many alerts exist.
 struct AlertQuery
@@ -129,6 +137,11 @@ struct AlertQuery
     std::vector<int64_t> alert_ids;   // non-empty: only these ids (unknown ids simply do not match)
     int limit = 0;                    // <= 0: no limit
     int64_t offset = 0;
+    // Only alerts strictly after this point in the list order, i.e.
+    // (created_at, alert_id) < (before->created_at, before->alert_id). Unlike
+    // offset it stays correct when alerts are added, acknowledged or archived
+    // between two requests.
+    std::optional<AlertCursor> before;
 };
 
 struct MaintenanceWindowRecord

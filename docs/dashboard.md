@@ -205,7 +205,13 @@ is a soft delete on the server. The
 Monitoring alert dot is green unless the host has an unacknowledged alert, in
 which case it is red. Monitoring alert notifications and Alert rows show the
 known hostname as primary text and the agent id as smaller secondary text.
-Alert rows can display the agent's markdown runbook.
+Alert rows can display the agent's markdown runbook. The dashboard reads
+alerts 1000 at a time, each page continuing after the last alert of the previous
+one with the keyset cursor (`before_created_at`, `before_alert_id`), so alerts
+that arrive or are acknowledged while it loads cannot be repeated or skipped.
+Bulk acknowledge and archive send the selected ids in sequential batches of at
+most 1000 (the server's limit); if a later batch fails, the earlier batches stay
+applied and the list refreshes to show them.
 The Runbook action opens a modal that renders the agent markdown as headings,
 paragraphs, lists, code blocks, and safe links.
 

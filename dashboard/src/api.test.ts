@@ -182,16 +182,16 @@ describe('GIVEN agent management API actions', () => {
     await fetchAlerts(false);
     await fetchAlerts(true);
 
-    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/alerts?limit=1000&offset=0', { credentials: 'include' });
-    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/alerts?limit=1000&offset=0', { credentials: 'include' });
-    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/alerts?include_archived=1&limit=1000&offset=0', {
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/alerts?limit=1000', { credentials: 'include' });
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/alerts?limit=1000', { credentials: 'include' });
+    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/alerts?include_archived=1&limit=1000', {
       credentials: 'include',
     });
   });
 
   it('WHEN more alerts exist than one page holds THEN every page is fetched until a short page', async () => {
     const page = (first: number, count: number) =>
-      Array.from({ length: count }, (_, index) => ({ alert_id: first + index }));
+      Array.from({ length: count }, (_, index) => ({ alert_id: first + index, created_at: 5000 - (first + index) }));
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce({ ok: true, json: async () => page(1, 1000) })
@@ -202,14 +202,19 @@ describe('GIVEN agent management API actions', () => {
     const alerts = await fetchAlerts();
 
     expect(alerts).toHaveLength(2005);
-    expect(alerts[2004]).toEqual({ alert_id: 2005 });
+    expect(alerts[2004]).toEqual({ alert_id: 2005, created_at: 2995 });
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/alerts?limit=1000&offset=1000', { credentials: 'include' });
-    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/alerts?limit=1000&offset=2000', { credentials: 'include' });
+    // Each page continues after the last alert of the previous one; no offsets.
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/alerts?limit=1000&before_created_at=4000&before_alert_id=1000', {
+      credentials: 'include',
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/alerts?limit=1000&before_created_at=3000&before_alert_id=2000', {
+      credentials: 'include',
+    });
   });
 
   it('WHEN unacknowledged alerts exceed one page THEN the next page is requested too', async () => {
-    const full = Array.from({ length: 1000 }, (_, index) => ({ alert_id: index + 1 }));
+    const full = Array.from({ length: 1000 }, (_, index) => ({ alert_id: 1000 - index, created_at: 9000 - index }));
     const fetchMock = vi
       .fn()
       .mockResolvedValueOnce({ ok: true, json: async () => full })
@@ -219,12 +224,50 @@ describe('GIVEN agent management API actions', () => {
     const alerts = await fetchUnacknowledgedAlerts();
 
     expect(alerts).toHaveLength(1000);
-    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/alerts/unacknowledged?limit=1000&offset=0', {
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/alerts/unacknowledged?limit=1000', {
       credentials: 'include',
     });
-    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/alerts/unacknowledged?limit=1000&offset=1000', {
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/alerts/unacknowledged?limit=1000&before_created_at=8001&before_alert_id=1', {
       credentials: 'include',
     });
+  });
+
+  it('WHEN more than 1000 ids are acknowledged or archived THEN they are sent in sequential batches of 1000', async () => {
+    const ids = Array.from({ length: 2500 }, (_, index) => index + 1);
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true }) });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await bulkAcknowledgeAlerts(ids, 'note');
+    await bulkArchiveAlerts(ids);
+
+    const sizes = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).alert_ids.length);
+    expect(sizes).toEqual([1000, 1000, 500, 1000, 1000, 500]);
+    expect(fetchMock.mock.calls.slice(0, 3).map(([url]) => url)).toEqual(Array(3).fill('/api/alerts/bulk-ack'));
+    expect(fetchMock.mock.calls.slice(3).map(([url]) => url)).toEqual(Array(3).fill('/api/alerts/bulk-archive'));
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body).alert_ids[0]).toBe(1001);
+    expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toEqual({ alert_ids: ids.slice(2000), note: 'note' });
+  });
+
+  it('WHEN no ids are given THEN no bulk request is sent', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+
+    await bulkAcknowledgeAlerts([]);
+    await bulkArchiveAlerts([]);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('WHEN a later batch fails THEN the error is thrown and no further batch is sent', async () => {
+    const ids = Array.from({ length: 2500 }, (_, index) => index + 1);
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ok: true }) })
+      .mockResolvedValueOnce({ ok: false, status: 500, json: async () => ({ error: 'boom' }) });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(bulkArchiveAlerts(ids)).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
   it('WHEN users and groups are created THEN admin payloads are sent to the backend', async () => {
@@ -435,7 +478,7 @@ describe('GIVEN read-only fetch endpoints', () => {
     expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/metrics', { credentials: 'include' });
     expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/groups', { credentials: 'include' });
     expect(fetchMock).toHaveBeenNthCalledWith(5, '/api/users', { credentials: 'include' });
-    expect(fetchMock).toHaveBeenNthCalledWith(6, '/api/alerts/unacknowledged?limit=1000&offset=0', {
+    expect(fetchMock).toHaveBeenNthCalledWith(6, '/api/alerts/unacknowledged?limit=1000', {
       credentials: 'include',
     });
   });

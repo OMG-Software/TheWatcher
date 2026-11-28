@@ -1354,6 +1354,9 @@ std::vector<AlertRecord> PostgresStore::query_alerts(const AlertQuery& query)
         ids += "}";
         sql += " AND a.alert_id = ANY(" + placeholder(ids) + "::bigint[])";
     }
+    if (query.before)
+        sql += " AND (a.created_at,a.alert_id) < (" + placeholder(s(query.before->created_at)) + "::bigint," +
+               placeholder(s(query.before->alert_id)) + "::bigint)";
     sql += " ORDER BY a.created_at DESC,a.alert_id DESC";
     if (query.limit > 0)
         sql += " LIMIT " + placeholder(s(query.limit)) + "::bigint";

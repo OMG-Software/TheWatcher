@@ -56,8 +56,8 @@ Every failure uses one shape: `{"error": "<message>"}` with one of:
 | 401 | No valid session, or wrong credentials. |
 | 403 | Signed in but not allowed (role, group scope, cross-origin request). |
 | 404 | The id in the path, or the agent or group id named in the body, does not exist. |
-| 409 | The request conflicts with existing data (duplicate user or group name, public key already bound to another agent). A duplicate username that two requests create at the same moment is also 409: the database constraint decides, not a prior lookup. Group creation is idempotent in the store, so two simultaneous requests for one new group name both succeed with the same `group_id`. |
-| 415 | `Content-Type` is not JSON. |
+| 409 | The request conflicts with existing data (duplicate user or group name, public key already bound to another agent). A duplicate username that two requests create at the same moment is also 409: the database constraint decides, not a prior lookup. Two simultaneous requests for one new group name behave the same way: one succeeds and the other gets 409. |
+| 415 | `Content-Type` is not JSON: its media type (the part before any `;`, ignoring surrounding spaces and case) is not exactly `application/json`. `application/json; charset=utf-8` is accepted; `application/jsonp`, `application/json-patch+json` and `text/plain` are not. |
 | 429 | Login throttled. |
 | 500 | Server fault, such as a database error. The message is always `internal error`; the cause is in the server log. Input the client got wrong is never a 500, and a database failure is never reported as a 400. |
 
@@ -96,13 +96,25 @@ and it has no upper bound other than the integer range.
 | --- | --- | --- | --- |
 | `GET /api/alerts`, `GET /api/alerts/unacknowledged` | `limit` | 1000 | 1000 |
 | `GET /api/alerts`, `GET /api/alerts/unacknowledged` | `offset` | 0 | none (0 or more) |
+| `GET /api/alerts`, `GET /api/alerts/unacknowledged` | `before_created_at` and `before_alert_id` | none | see below |
 | `GET /api/metrics/:id` | `limit` | 100 | 1000 |
 | `GET /api/agents/:id/history` | `limit` | 100 | 200 |
 | `GET /api/agents/:id/log-matches` | `limit` | 200 | 1000 |
 | `GET /api/uptime/:id` | `days` | 7 | 90 |
 
-Alerts are newest first. Filtering by the caller's groups, `limit` and `offset`
-run inside the database, so a request costs one query however many alerts exist.
+Alerts are newest first (`created_at`, then `alert_id`, both descending).
+Filtering by the caller's groups, `limit`, `offset` and the cursor run inside
+the database, so a request costs one query however many alerts exist.
+
+To read a list longer than one page, pass the cursor
+`before_created_at=<ms>&before_alert_id=<id>` taken from the last alert of the
+previous page. The response holds only alerts strictly after that point in the
+list order. Give both parameters or neither, each as a plain decimal:
+`before_created_at` is 0 or more and fits a 64-bit integer, `before_alert_id` is
+greater than 0. Only one of the two, a malformed value, or a cursor together with
+`offset` is `400`. `offset` paging can repeat or skip alerts when alerts arrive,
+are acknowledged or are archived between two requests; the cursor cannot. The
+dashboard pages with the cursor.
 
 ## Session
 
@@ -166,11 +178,11 @@ under Roles. `404` is returned when the agent does not exist.
 
 | Route | Role | Request | Response and errors |
 | --- | --- | --- | --- |
-| `GET /api/alerts` | viewer | `?include_archived=1`, `?limit=`, `?offset=` | Array of alerts the caller can see: `{alert_id, agent_id, indicator, old_status, new_status, message, created_at, acknowledged_by, acknowledged_at, deleted_at, note, escalated_at, runbook_url, runbook_markdown}`. |
-| `GET /api/alerts/unacknowledged` | viewer | `?limit=`, `?offset=` | Same shape, active and unacknowledged only. |
+| `GET /api/alerts` | viewer | `?include_archived=1`, `?limit=`, `?offset=` or the cursor `?before_created_at=&before_alert_id=` | Array of alerts the caller can see: `{alert_id, agent_id, indicator, old_status, new_status, message, created_at, acknowledged_by, acknowledged_at, deleted_at, note, escalated_at, runbook_url, runbook_markdown}`. |
+| `GET /api/alerts/unacknowledged` | viewer | `?limit=`, `?offset=` or the cursor `?before_created_at=&before_alert_id=` | Same shape, active and unacknowledged only. |
 | `POST /api/alerts/:id/ack` | operator | optional `{note}` | `{ok}`. `404` unknown or archived alert, `403` alert's agent is outside the caller's groups. |
-| `POST /api/alerts/bulk-ack` | operator | `{alert_ids, note?}` | `{ok, count}`. Ids that do not exist, are archived or are outside the caller's groups are skipped and not counted. `400` for a non-integer id, over 1000 ids or a `note` that is not a string. |
-| `POST /api/alerts/bulk-archive` | operator | `{alert_ids}` | `{ok, count}`, with the same rules. |
+| `POST /api/alerts/bulk-ack` | operator | `{alert_ids, note?}` | `{ok, count}`. Ids that do not exist, are archived or are outside the caller's groups are skipped and not counted. `400` for a non-integer id, over 1000 ids or a `note` that is not a string. The dashboard splits a larger selection into sequential batches of 1000; if a later batch fails, the earlier batches stay applied. |
+| `POST /api/alerts/bulk-archive` | operator | `{alert_ids}` | `{ok, count}`, with the same rules. The dashboard batches by 1000 ids as for bulk-ack, and earlier batches stay applied if a later one fails. |
 | `DELETE /api/alerts/:id` | operator | none | `{ok}`; archives (soft-deletes) the alert. `404`, `403` as for ack. |
 
 ## Maintenance windows and silences
