@@ -66,7 +66,7 @@ public:
     // addressed later by `key` (any label the test likes). `password_hash` is only
     // needed by a test that verifies the user's current password. Returns the user id.
     int64_t add_user(const std::string& key, const std::string& role, const std::vector<int64_t>& groups = {},
-                     const std::string& password_hash = "not-a-real-hash")
+                     const std::string& password_hash = "not-a-real-hash") // NOSONAR - placeholder, not a credential
     {
         const auto user_id = store->create_user(key, password_hash, role);
         store->set_user_groups(user_id, groups);

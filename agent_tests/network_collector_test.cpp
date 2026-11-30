@@ -232,19 +232,20 @@ SCENARIO("Link-layer and IP addresses are formatted for display")
     {
         THEN("a global IPv4 address is preferred over IPv6 and link-local addresses")
         {
-            const std::vector<std::string> addresses = {"fe80::1", "2001:db8::5", "192.0.2.10"};
+            const std::vector<std::string> addresses = {"fe80::1", "2001:db8::5",
+                                                        "192.0.2.10"}; // NOSONAR - test address
             REQUIRE(detail::choose_primary_address(addresses) == "192.0.2.10");
         }
 
         THEN("a global IPv6 address is preferred over a link-local one when there is no IPv4")
         {
-            const std::vector<std::string> addresses = {"fe80::1", "2001:db8::5"};
+            const std::vector<std::string> addresses = {"fe80::1", "2001:db8::5"}; // NOSONAR - test address
             REQUIRE(detail::choose_primary_address(addresses) == "2001:db8::5");
         }
 
         THEN("a link-local address is used when it is all there is")
         {
-            const std::vector<std::string> addresses = {"fe80::1", "169.254.3.4"};
+            const std::vector<std::string> addresses = {"fe80::1", "169.254.3.4"}; // NOSONAR - test address
             REQUIRE(detail::choose_primary_address(addresses) == "169.254.3.4");
         }
 

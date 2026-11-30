@@ -313,7 +313,9 @@ fs::path ServerConfig::default_path()
     // Fail closed: guessing a folder (an environment variable or a fixed
     // C:\ProgramData) could point somewhere other users can write, and this
     // file holds the CURVE secret key. The caller can pass --config instead.
-    if (FAILED(SHGetFolderPathA(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, buf)) || buf[0] == '\0')
+    const HRESULT folder =
+        SHGetFolderPathA(nullptr, CSIDL_COMMON_APPDATA, nullptr, 0, buf); // NOSONAR - dir checked in server/main.cpp
+    if (FAILED(folder) || buf[0] == '\0')
         throw std::runtime_error("Cannot determine the common application data folder; pass --config <path>");
     return fs::path(buf) / "TheWatcher" / "TheWatcherServer.conf";
 #elif defined(__FreeBSD__) || defined(__OpenBSD__) || defined(__NetBSD__) || defined(__DragonFly__)
