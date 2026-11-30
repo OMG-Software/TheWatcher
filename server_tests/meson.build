@@ -147,7 +147,9 @@ api_validation_test = executable(
   include_directories: root_inc,
   dependencies: [server_dep, common_dep, catch2_dep, http_dep, cppzmq_dep, sqlite_dep, platform_deps],
 )
-test('api_validation', api_validation_test, is_parallel: false)
+# Like the other suites that log in through the HTTP API, it runs real Argon2 hashes: the
+# default 30 s is too little once the sanitizer CI job slows everything down.
+test('api_validation', api_validation_test, is_parallel: false, timeout: 120)
 
 api_authorization_test = executable(
   'api_authorization_test',
