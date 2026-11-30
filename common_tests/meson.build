@@ -45,6 +45,7 @@ text_safety_test = executable(
   dependencies: [common_dep, catch2_dep, json_dep, platform_deps],
 )
 test('text_safety', text_safety_test)
+
 windows_service_test = executable(
   'windows_service_test',
   ['windows_service_test.cpp'],
@@ -76,3 +77,11 @@ stop_relay_test = executable(
   dependencies: [common_dep, catch2_dep, platform_deps],
 )
 test('stop_relay', stop_relay_test)
+
+version_test = executable(
+  'version_test',
+  ['version_test.cpp'],
+  include_directories: root_inc,
+  dependencies: [catch2_dep, platform_deps],
+)
+test('version', version_test)
