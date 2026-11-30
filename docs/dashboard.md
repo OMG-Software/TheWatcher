@@ -36,10 +36,10 @@ dashboard/src/main.tsx          entry point: mounts <App/>
 dashboard/src/App.tsx           app shell: session gate, top bar, summary cards, page routing
 dashboard/src/pages/            one file per page (Monitoring, Views, Agents, Alerts,
                                 Silences, Maintenance, Users, Runbooks, Settings, Login)
-dashboard/src/components/       shared components and modals (ActionButton, StatusDot,
+dashboard/src/components/       shared components and modals (Modal, ActionButton, StatusDot,
                                 AgentConfigModal, AcknowledgeModal, RunbookModal, ...)
 dashboard/src/hooks/            usePolling, useDashboardData, useRunAction, useSession, useActiveView
-dashboard/src/testing/          fake REST server for UI tests
+dashboard/src/testing/          fake REST server and native-dialog model for UI tests
 dashboard/src/permissions.ts    role helpers: isGlobal, canOperate, canManageUsers, canManageGroups
 dashboard/src/api.ts            REST client
 dashboard/src/models.ts         API row types
@@ -219,6 +219,14 @@ hidden-tab pause (fake timers), Settings after a failed load and forms after a
 failed save. These dev dependencies install without install scripts
 (`npm ci --ignore-scripts`, as CI does).
 
+jsdom has no `showModal()`, `close()` or close requests, so `src/test-setup.ts`
+installs a small model of them from `src/testing/dialog.ts`. It treats an Escape
+keydown that nothing cancelled as a close request for the topmost modal dialog,
+checked after the keydown has been dispatched, as a browser does.
+`clickBackdrop()` and `dragOntoBackdrop()` press on the backdrop the way a
+browser reports it: on the dialog element, outside its box. The model does not
+make the page inert, so Tab behaviour is not tested in jsdom.
+
 ## Views
 
 ### Monitoring
@@ -248,9 +256,38 @@ The top counters are:
 Healthy | Warning | Degraded | Critical | Maintenance | Offline
 ```
 
-Status priority is red, amber, yellow, grey, then green. A host with no data is
-shown as yellow in the derived Status column while its missing component dots
-are grey. Maintenance turns all component dots blue.
+Component dots show the status the server's status engine last recorded for
+each indicator (`cpu`, `memory`, `disk:<mount>`, `network:<interface>`,
+`process:<name>`), delivered as `indicator_status` on `GET /api/agents`. The
+dashboard does not classify the latest sample itself, so a dot turns red only
+when alerting has confirmed it (after the configured consecutive readings). The
+value and detail text still come from the latest metrics sample. Which disks,
+interfaces and processes belong to a component follows the agent's collector
+config. A component with nothing monitored, or an indicator the server has not
+evaluated yet, is grey and is ignored when the host status is worked out, so it
+cannot hold a healthy host in Warning. Disk, Network and Proc are grey on a host
+with no monitored disks, interfaces or process watches. The host Status is the
+worst of the other component statuses (red, amber, yellow, green). Maintenance
+turns all component dots blue and the host status blue. An offline host is grey
+and labelled Offline in the row, matching the Offline counter. A connected host
+with no evaluated indicator at all is grey ("No Data") and counts as Warning.
+Against a server that does not send `indicator_status`, component dots are grey.
+
+Each component dot is keyboard focusable and carries its status in words (for
+example "CPU: Critical, 96%"), which also opens as a tooltip on focus. Rows
+expand with the toggle button next to the server name (`aria-expanded`). An
+expanded row loads its metric history and log matches; the three most recently
+opened rows then reload every 5 seconds (and pause while the tab is hidden), so
+expanding many rows cannot flood the API. Older rows keep their last data and have
+a Refresh button. A failed reload keeps the last data and shows the error. A
+response that arrives after a row is closed is ignored, and closing the row
+aborts its in-flight history and log requests (`fetchMetricHistory` and
+`fetchLogMatches` take an optional `signal` that `usePolling` supplies).
+Clicking or pressing a key on a component dot never expands or collapses the row.
+
+A `#view-<id>` filter is dropped, with its hash, once the views have loaded and
+the id is not among them (deleted, or not visible to the user). If the views
+fail to load, all agents are shown with a notice, and the filter is kept.
 
 The server identity cell shows the hostname and primary non-loopback IP address
 when the agent reports one. The Heartbeat dot is the final component dot. It is
@@ -295,9 +332,13 @@ Agent Management handles approved agents:
   interfaces, and goes red when an interface had 10 or more errors/drops in the
   last sample interval (the agent reports the change per interval, not totals);
 - process watches use exact executable names plus an expected process count;
-- the Maintenance button enters maintenance with the fixed reason
-  `operator request` and no expiry; for a reason or an end time use the
-  Maintenance page. The button reads Resume while the agent is in maintenance;
+- the Maintenance button opens a dialog with an optional reason (sent exactly as
+  typed, empty if left blank) and enters maintenance with no expiry; for an end time use
+  the Maintenance page. The button reads Resume while the agent is in
+  maintenance, and Resume needs no confirmation;
+- Delete asks for confirmation in a dialog that names the agent; nothing is sent
+  until it is confirmed. The same applies to deleting a user, a view or a
+  maintenance window, and to bulk-archiving alerts (the dialog states the count);
 - approved agents can restart collectors or request status (there is no
   Disconnect button);
 - Restart, Status, Maintenance, Configure and Delete are enabled only for
@@ -321,9 +362,18 @@ which case it is red. Monitoring alert notifications and Alert rows show the
 known hostname as primary text and the agent id as smaller secondary text.
 Alert rows can display the agent's markdown runbook.
 The Runbook action opens a modal that renders the agent markdown as headings,
-paragraphs, lists, code blocks, and safe links. When a runbook link matched the
-alert (see Runbooks), a "Runbook link" opens it in a new tab; only `http` and
-`https` URLs are rendered as links.
+paragraphs, bullet and numbered lists, code blocks, inline `code`, bold, italic,
+line breaks and safe links (http, https, mailto; URLs may contain parentheses).
+Raw HTML is shown as text, never injected.
+When a runbook link matched the alert (see Runbooks), a "Runbook link" opens it in a new tab; that link is only shown for `http` and `https` URLs.
+
+Bulk selection only counts alerts that are on screen: changing a filter drops
+hidden alerts from the selection itself (clearing the filter does not bring them
+back), and the bulk buttons show and act on the
+visible selection. The agent filter also lists agents that only have archived
+alerts once Show archived is on. The server returns at most 1000 alerts per
+list; when a list reaches that size the page says it is truncated (it does not
+page yet).
 
 ### Users & Groups
 
@@ -444,9 +494,13 @@ local time zone.
 ### Settings
 
 Visible to global operators and admins only. Edits the webhook URL, offline
-threshold (seconds), escalation timeout (seconds), metrics retention (days) and
+threshold (seconds), escalation timeout (seconds), the retention periods in days
+(metrics 1 to 365; status history, alerts and log matches 1 to 3650) and
 the scheduled digest report (enabled, daily or weekly schedule, day of week,
-report webhook URL). Save Settings persists them; Send Report Now sends the
+report webhook URL). The status history, alerts and log matches retention fields
+are enabled only when the server reports them (servers with the retention
+lifecycle, #174); until the server supports them they are shown disabled and are
+never sent. Save Settings persists them; Send Report Now sends the
 report immediately. The form tracks only the fields the user changed and shows
 every other field from the latest server copy, so a reload (or a change another
 administrator made) is never overridden by values the user did not touch. The
@@ -461,7 +515,8 @@ The dashboard consumes:
 | `POST /api/login` | Create a session for a local SQLite user. |
 | `POST /api/logout` | Delete the current session. |
 | `GET /api/session` | Return the current authenticated session. |
-| `GET /api/agents` | Approved agent identity, connection, maintenance, settings, groups, and timestamps. |
+| `GET /api/agents` | Approved agent identity, connection, maintenance, settings, groups, timestamps, and `indicator_status` (the status engine's latest status per indicator, the newest row per indicator however long ago it changed, read for all agents in
+one query). |
 | `GET /api/pending-enrollments` | Pending enrollment records for global operators and admins. |
 | `GET /api/metrics` | Latest metrics snapshot per agent. |
 | `GET /api/groups` | List groups. |
@@ -577,3 +632,46 @@ When server API fields change:
    `dashboard/src/components/` if rendering or controls change.
 4. Add/update Vitest coverage.
 5. Run `npm.cmd run build` and `npm.cmd test`.
+
+## Accessibility
+
+- Every dialog, the Configure modal included, is the shared `Modal`
+  (`components/Modal.tsx`): a native `<dialog>` opened with `showModal()` and
+  named by its title. The browser puts it in the top layer, draws the
+  `::backdrop` and makes the rest of the page inert, so Tab cannot reach the page
+  behind it (it can reach the browser's own controls, which is intended). No
+  `div` backdrop with a click handler and no `role="dialog"` remain (Sonar
+  S6848). Escape, a backdrop click and the close button close it. The Configure
+  modal ignores backdrop clicks (`closeOnBackdrop={false}`), so a stray click
+  keeps unsaved edits. While a request runs (`dismissible={false}`) none of
+  them work.
+- `Modal` is controlled: the page renders it to open it and stops rendering it
+  to close it. Each way of closing only calls `onClose`, and the dialog stays
+  open until the page removes it. If the browser closes it anyway (a second
+  Escape with no click in between cannot be cancelled), it opens again. A
+  backdrop click counts only when both the press and the release land outside
+  the dialog's box, so dragging a text selection out of it does not close it.
+- `ConfirmDialog` is the shared confirmation; use it for any destructive action.
+  It names the target, closes only when the action succeeded and shows the
+  failure otherwise. With `reasonLabel` it also collects an optional reason.
+- `InfoTip` is the accessible help tooltip (focusable button, toggles on click,
+  Escape closes, linked with `aria-describedby`). Number fields use it for
+  their help text.
+- Icon-only buttons have an accessible name; action buttons keep their label
+  while busy; the active tab has `aria-current="page"`; focus is always visible
+  (`:focus-visible`).
+- Time is read through `useNow` (state, refreshed every 5 seconds like the
+  dashboard poll, so an expiry shows within one poll), never during render.
+- A dialog remembers the element that had focus before it opened (read in its
+  first render) and returns focus there. It focuses the control marked
+  `data-autofocus`, else the first control after the header. Use
+  `data-autofocus`, not React's `autoFocus` (Sonar S9379). Escape closes an
+  open info tip before it closes the dialog around it.
+- A control inside a dialog that handles Escape itself must call
+  `preventDefault()` on the keydown, not only `stopPropagation()`. The browser
+  turns any Escape keydown that was not cancelled into a close request for the
+  dialog.
+- The dialog styles are `.modal-panel` (the box, plus `::backdrop`) and
+  variants such as `.runbook-modal` and `.config-modal`. `.modal-panel` undoes
+  the browser's own dialog box (padding, colour, max size) and keeps 24px clear
+  around the dialog.

@@ -335,6 +335,12 @@ public:
         return inner_->latest_status_per_indicator(agent_id);
     }
 
+    std::vector<IndicatorStatusRow> latest_indicator_status_all() override
+    {
+        const auto lock = lock_for_call(__func__);
+        return inner_->latest_indicator_status_all();
+    }
+
     std::optional<StatusHistoryRow> latest_status_for_indicator(const std::string& agent_id,
                                                                 const std::string& indicator) override
     {

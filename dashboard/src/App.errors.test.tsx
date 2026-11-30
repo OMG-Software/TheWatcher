@@ -2,6 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { RunbooksPage } from './pages/RunbooksPage';
+import { clickBackdrop } from './testing/dialog';
 import { FakeApi, deferred, fail, ok, type FakeReply } from './testing/fakeApi';
 
 async function openDashboard(api: FakeApi) {
@@ -102,7 +103,7 @@ describe('GIVEN a dialog whose request is still running', () => {
 
     expect(within(ackModal()).getByRole('button', { name: 'Cancel' })).toBeDisabled();
     fireEvent.click(within(ackModal()).getByRole('button', { name: 'Cancel' }));
-    fireEvent.click(ackModal().parentElement as HTMLElement); // the backdrop
+    clickBackdrop(ackModal());
     expect(screen.getByRole('heading', { name: 'Acknowledge alert' })).toBeInTheDocument();
 
     reply.resolve(fail(409, 'alert already archived'));
@@ -289,13 +290,15 @@ describe('GIVEN a view whose save is still running', () => {
     fireEvent.click((await screen.findAllByRole('button', { name: 'Edit' }))[0]);
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Delete' })); // starts a newer action
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete view' })); // confirming starts a newer action
 
     await waitFor(() => expect(api.count('DELETE /api/views/2')).toBe(1));
-    expect(screen.getByRole('button', { name: 'Cancel' })).toBeDisabled();
+    const rowCancel = within(screen.getByRole('table')).getByRole('button', { name: 'Cancel', hidden: true });
+    expect(rowCancel).toBeDisabled();
     save.resolve(ok());
     removal.resolve(ok());
-    await waitFor(() => expect(screen.queryByRole('button', { name: 'Cancel' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Cancel', hidden: true })).toBeNull());
   });
 });
 

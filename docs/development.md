@@ -89,6 +89,12 @@ npm.cmd test      # Vitest + jsdom + React Testing Library UI tests; see docs/da
   source tree) in the `lint` suite. Run it locally with
   `python3 scripts/check_raii_locks.py .`. It is a textual check: it blanks
   comments and string literals, then matches the calls by name.
+- Save every source file as UTF-8. `vite build` rejects any other encoding,
+  and `dashboard/src/sourceEncoding.test.ts` fails the unit tests when a file
+  under `dashboard/src` is not valid UTF-8. It checks every file whatever its
+  extension and skips only binary assets (images, fonts, media); add a new
+  binary type to its `binaryAsset` list. On Windows, PowerShell 5.1's
+  `Set-Content` writes the ANSI code page unless you pass `-Encoding utf8`.
 - Keep top-level C++ namespace as `thewatcher`.
 - Prefer structured types in `common/metrics.hpp`, `common/protocol.hpp`, and
   `common/commands.hpp` over ad hoc strings.
