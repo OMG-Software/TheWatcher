@@ -136,7 +136,7 @@ install_packages_debian() {
 # Fedora has it in its main repositories. On RHEL itself the repository is only
 # reachable through subscription-manager, so that case warns instead.
 enable_rhel_build_repo() {
-    if [ "$DISTRO_ID" = "fedora" ]; then
+    if [[ "$DISTRO_ID" == "fedora" ]]; then
         return 0
     fi
     if ! $SUDO dnf install -y dnf-plugins-core; then
