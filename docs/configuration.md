@@ -49,6 +49,9 @@ Options:
 | `SERVER_PUBLIC_KEY` | generated | Server CURVE public key. Approved enrollment responses include this key and its fingerprint so agents can learn and pin it. |
 | `SERVER_SECRET_KEY` | generated | Server CURVE secret key. Keep this private. |
 | `ENROLLMENT_TOKEN` | empty | Optional pre-shared token. When set, every enrollment request must carry a matching token (`ENROLLMENT_TOKEN` in the agent config), so arbitrary hosts cannot create pending-agent records. Leave empty for tokenless first-run enrollment. |
+| `LOG_LEVEL` | `info` | Minimum level written to the log file: `trace`, `debug`, `info`, `notice`, `warning`, `error`, `critical` or `off` (case-insensitive). The console stays at `info` unless this is set higher. Overridden by `--log-level`. An invalid value stops startup. |
+| `LOG_MAX_SIZE_MB` | `10` | Size at which the log file is rotated. `0` disables rotation. |
+| `LOG_MAX_FILES` | `5` | Rotated backups kept (`<log>.1` newest to `<log>.N`). `0` keeps none: the file is emptied at the size limit. |
 | `TRUSTED_PROXIES` | empty | Comma-separated list of reverse-proxy addresses or CIDR ranges (for example `127.0.0.1,10.0.0.0/8,::1`) whose `X-Real-IP` / `X-Forwarded-For` headers the API trusts when attributing login attempts for throttling. Entries are parsed strictly; invalid entries are skipped with a warning. Empty (the default) trusts no proxy, so those headers are ignored and the TCP peer address is used. For a request from a trusted proxy, a single `X-Real-IP` value wins (your proxy must set or overwrite it, for example nginx `proxy_set_header X-Real-IP $remote_addr;`); otherwise all `X-Forwarded-For` lines are joined and read right to left, and the first address that is not itself a trusted proxy is the client. A trusted range only matches peers of its own address family. A forwarded header that is present but empty, contains an empty entry, or is not a valid IP address is counted in a separate `unknown-client` bucket, never against the proxy address, so one malformed request cannot lock out other users. Omitted from the saved file when empty. |
 
 If `server_public_key` is empty, the server does not enable CURVE on the data
@@ -275,6 +278,9 @@ Options:
 | `COLLECTION_INTERVAL` | `30` | Seconds between periodic metrics submissions; valid values are 1 through 3600. The server can update this through the dashboard. |
 | `HEARTBEAT_INTERVAL` | `5` | Seconds between heartbeat frames. The server can update this through the dashboard; valid values are 1 through 60. |
 | `PROCESS_LIMIT` | `25` | Number of top processes collected by the process collector; valid values are 1 through 1000. The server can update this through the dashboard. |
+| `LOG_LEVEL` | `info` | Minimum level written to the log file: `trace`, `debug`, `info`, `notice`, `warning`, `error`, `critical` or `off` (case-insensitive). The console stays at `info` unless this is set higher. Overridden by `--log-level`. An invalid value stops startup. |
+| `LOG_MAX_SIZE_MB` | `10` | Size at which the log file is rotated. `0` disables rotation. |
+| `LOG_MAX_FILES` | `5` | Rotated backups kept (`<log>.1` newest to `<log>.N`). `0` keeps none: the file is emptied at the size limit. |
 
 The agent refuses to start when `COLLECTION_INTERVAL`, `HEARTBEAT_INTERVAL` or
 `PROCESS_LIMIT` is not an integer or is outside its range, with a message such
@@ -324,6 +330,7 @@ Agent command-line options override loaded config values for that process:
 --enrollment <tcp-endpoint>
 --server-key <40-character-z85-key>
 --insecure
+--log-level <level>
 --service
 --service-name <name>
 --install-service
@@ -362,6 +369,7 @@ fails enrollment unless the agent runs with `--insecure` / `ALLOW_INSECURE=1`.
 
 ```text
 --config <path>
+--log-level <level>
 --service
 --service-name <name>
 --install-service
@@ -370,7 +378,16 @@ fails enrollment unless the agent runs with `--insecure` / `ALLOW_INSECURE=1`.
 --help
 ```
 
-`--genkey` prints a new CURVE keypair and exits.
+`--genkey` prints a new CURVE keypair and exits. `--log-level` sets the log
+file level for this process and wins over `LOG_LEVEL` in the config.
+
+### Exit status
+
+The server exits `0` after a clean stop (Ctrl+C, SIGTERM or a service stop)
+and `1` after a startup failure (bad config, a port that cannot be bound, a
+bad `--log-level`) or when the server worker fails while running. Restart
+policies such as systemd `Restart=on-failure` and Windows service recovery
+therefore act on real failures.
 
 ## Runtime Settings Flow
 

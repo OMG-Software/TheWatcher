@@ -130,6 +130,10 @@ working document for audit, design review, and regression testing.
   changes and session revocation) are written as `AUDIT` lines at NOTICE with
   the acting user, client address and target. Client-supplied values are
   sanitised so they cannot forge log lines. See `docs/logging.md`.
+- Log files are appended to and rotated by size (`LOG_MAX_SIZE_MB`,
+  `LOG_MAX_FILES`), so a restart or crash does not erase earlier evidence and
+  the default `INFO` level cannot fill the disk. Residual risk: an operator
+  who sets `LOG_LEVEL=trace` with rotation off can still exhaust disk space.
 
 ### Information Disclosure
 

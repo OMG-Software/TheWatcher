@@ -5,6 +5,7 @@
 #include "common/agent_limits.hpp"
 #include "common/zmq_limits.hpp"
 #include "common/zmq_liveness.hpp"
+#include "common/zmq_retry.hpp"
 #include "enrollment.hpp"
 
 #include <algorithm>
@@ -262,9 +263,13 @@ bool Agent::connected() const noexcept
 void Agent::drain_monitor_events()
 {
     zmq::message_t event, address;
-    while (monitor_.recv(event, zmq::recv_flags::dontwait))
+    while (thewatcher::zmqutil::retry_on_eintr([&] {
+        return monitor_.recv(event, zmq::recv_flags::dontwait);
+    }))
     {
-        (void)monitor_.recv(address, zmq::recv_flags::none); // endpoint frame
+        (void)thewatcher::zmqutil::retry_on_eintr([&] {
+            return monitor_.recv(address, zmq::recv_flags::none); // endpoint frame
+        });
         if (event.size() < sizeof(uint16_t))
             continue;
         uint16_t id = 0;
@@ -295,9 +300,14 @@ bool Agent::send_one(const Outbox::Bytes& payload)
 {
     try
     {
-        if (!dealer_.send(zmq::message_t{}, zmq::send_flags::sndmore | zmq::send_flags::dontwait))
+        // EINTR is repeated, not treated as a socket that rejects the frame (#185).
+        if (!thewatcher::zmqutil::retry_on_eintr([&] {
+                return dealer_.send(zmq::message_t{}, zmq::send_flags::sndmore | zmq::send_flags::dontwait);
+            }))
             return false;
-        dealer_.send(zmq::message_t(payload.data(), payload.size()), zmq::send_flags::none);
+        thewatcher::zmqutil::retry_on_eintr([&] {
+            return dealer_.send(zmq::message_t(payload.data(), payload.size()), zmq::send_flags::none);
+        });
         LOGF_TRACE("Sent frame encoded_size=%zu", payload.size());
     }
     catch (const zmq::error_t& e)
@@ -334,7 +344,9 @@ void Agent::io_loop(std::stop_token st)
             {static_cast<void*>(dealer_),  0, static_cast<short>(blocked ? ZMQ_POLLIN | ZMQ_POLLOUT : ZMQ_POLLIN), 0},
             {static_cast<void*>(monitor_), 0, ZMQ_POLLIN,                                                          0},
         };
-        zmq::poll(items, monitor_active_ ? 2 : 1, kIoSlice);
+        thewatcher::zmqutil::retry_on_eintr([&] {
+            return zmq::poll(items, monitor_active_ ? 2 : 1, kIoSlice);
+        });
 
         if (monitor_active_ && (items[1].revents & ZMQ_POLLIN))
             drain_monitor_events();
@@ -342,9 +354,13 @@ void Agent::io_loop(std::stop_token st)
         if (items[0].revents & ZMQ_POLLIN)
         {
             zmq::message_t delim, payload;
-            if (!dealer_.recv(delim, zmq::recv_flags::dontwait))
+            if (!thewatcher::zmqutil::retry_on_eintr([&] {
+                    return dealer_.recv(delim, zmq::recv_flags::dontwait);
+                }))
                 continue;
-            if (!dealer_.recv(payload, zmq::recv_flags::none))
+            if (!thewatcher::zmqutil::retry_on_eintr([&] {
+                    return dealer_.recv(payload, zmq::recv_flags::none);
+                }))
             {
                 LOG_WARNING("Agent failed to receive a complete server frame");
                 continue;
@@ -628,7 +644,9 @@ void Agent::flush_for(std::chrono::milliseconds grace)
     while (!flush_outbox() && std::chrono::steady_clock::now() < deadline)
     {
         zmq::pollitem_t item{static_cast<void*>(dealer_), 0, ZMQ_POLLOUT, 0};
-        zmq::poll(&item, 1, std::chrono::milliseconds{20});
+        thewatcher::zmqutil::retry_on_eintr([&] {
+            return zmq::poll(&item, 1, std::chrono::milliseconds{20});
+        });
     }
 }
 

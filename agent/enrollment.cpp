@@ -4,6 +4,7 @@
 #include "common/crypto.hpp"
 #include "common/protocol.hpp"
 #include "common/zmq_limits.hpp"
+#include "common/zmq_retry.hpp"
 #include "config.hpp"
 
 #include <chrono>
@@ -149,9 +150,15 @@ namespace
         while (!stop_flag.load())
         {
             zmq::pollitem_t item{static_cast<void*>(socket), 0, ZMQ_POLLIN, 0};
-            zmq::poll(&item, 1, kStopCheckSlice);
+            // A signal landing on this thread interrupts the poll (EINTR, #185);
+            // that is not a failure, so the slice is simply waited again.
+            thewatcher::zmqutil::retry_on_eintr([&] {
+                return zmq::poll(&item, 1, kStopCheckSlice);
+            });
             if (item.revents & ZMQ_POLLIN)
-                return socket.recv(message, zmq::recv_flags::dontwait);
+                return thewatcher::zmqutil::retry_on_eintr([&] {
+                    return socket.recv(message, zmq::recv_flags::dontwait);
+                });
             if (std::chrono::steady_clock::now() >= deadline)
                 break;
         }
