@@ -4243,9 +4243,9 @@ SCENARIO("SqliteStore::create_group_if_absent answers correctly under concurrent
                 }
             }
         }
-#endif // THEWATCHER_STORE_TEST_POSTGRES
     }
 }
+#endif // THEWATCHER_STORE_TEST_POSTGRES
 
 SCENARIO("get_runbook_candidates lists every match best first and only uses built-in kinds")
 {

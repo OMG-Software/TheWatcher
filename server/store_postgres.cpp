@@ -570,26 +570,26 @@ void PostgresStore::init_schema()
 
 // Sessions now hold the SHA-256 of their token, so rows written by older
 // versions (raw tokens) can never match a lookup again. They are deleted once.
-// The marker insert and the delete share one transaction: the marker's
-// presence means "rows are hashed", so a later start never deletes again, and
-// a failure between the two statements rolls both back. Two servers starting
-// together are serialised by the marker's primary key: the second insert waits
-// for the first commit, then inserts nothing and deletes nothing.
+// Runs inside the constructor's migration transaction, which holds the
+// migration advisory lock: it must not open or commit a transaction of its own,
+// because a nested COMMIT would end the outer transaction and release that lock
+// before bootstrap_defaults() ran, letting two starting nodes both create the
+// default admin. The marker insert and the delete are therefore atomic with the
+// rest of the migration: the marker's presence means "rows are hashed", so a
+// later start never deletes again, and a failure rolls everything back.
 void PostgresStore::migrate_session_tokens()
 {
-    postgres::Transaction tx(conn_);
     const char* params[] = {session_tokens_hashed_setting};
     Res marker(conn_.exec_params("INSERT INTO server_settings(key,value) VALUES($1,'1') ON CONFLICT DO NOTHING;", 1,
                                  nullptr, params, nullptr, nullptr, 0));
     check_res(marker.r, "migrate_session_tokens marker");
     const char* inserted = PQcmdTuples(marker.r);
     if (inserted == nullptr || std::atoi(inserted) == 0)
-        return; // already migrated: nothing was written, the guard rolls back
+        return; // already migrated: nothing was written
     Res del(conn_.exec("DELETE FROM sessions;"));
     check_res(del.r, "migrate_session_tokens delete");
     const char* affected = PQcmdTuples(del.r);
     const int cleared = affected != nullptr ? std::atoi(affected) : 0;
-    tx.commit();
     if (cleared > 0)
         LOGF_NOTICE("Session tokens are now stored hashed: cleared %d session(s), users sign in again once", cleared);
 }
@@ -1658,7 +1658,17 @@ int PostgresStore::disable_user_and_revoke_sessions(int64_t user_id, const UserS
 {
     const auto p_uid = s(user_id);
     const char* params[] = {p_uid.c_str()};
-    t check_res(upd.r, "disable_user_and_revoke_sessions update");
+    // Same order as disable_user (advisory lock, scope check, guarded UPDATE of the users row), then the
+    // sessions rows: the same two-statement order as the password reset, for the same reason. The built-in
+    // admin and the last enabled global admin are refused exactly as in disable_user.
+    UserAdminTransaction tx(conn_);
+    if (const auto verdict = account_scope_verdict(conn_, user_id, scope); verdict != 1)
+        return verdict;
+    const auto sql =
+        std::string("UPDATE users SET disabled=TRUE WHERE user_id=$1::bigint AND built_in=FALSE AND NOT ") +
+        WOULD_REMOVE_LAST_ADMIN + ";";
+    Res upd(conn_.exec_params(sql.c_str(), 1, nullptr, params, nullptr, nullptr, 0));
+    check_res(upd.r, "disable_user_and_revoke_sessions update");
     auto affected = affected_rows(upd.r);
     if (affected > 0)
     {

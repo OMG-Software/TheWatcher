@@ -152,7 +152,7 @@ AgentRecord make_agent(const std::string& id)
 // Runs a query that returns one value and returns it as text.
 std::string query_scalar(const std::string& sql)
 {
-    postgres::Connection conn(test::postgres_schema.dsn());
+    postgres::Connection conn(test::postgres_test_dsn());
     PGresult* res = PQexec(conn, sql.c_str());
     std::string value;
     if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
@@ -314,6 +314,8 @@ SCENARIO("[postgres] Several nodes starting at once migrate the schema exactly o
     {
         std::atomic<bool> go{false};
         std::atomic<int> failures{0};
+        std::mutex error_mutex;
+        std::string first_error; // why a node failed, so a red run says more than a count
         std::vector<std::thread> nodes;
 
         WHEN("each node opens a store on the same schema at the same moment")
@@ -327,9 +329,12 @@ SCENARIO("[postgres] Several nodes starting at once migrate the schema exactly o
                     {
                         PostgresStore store(schema.dsn());
                     }
-                    catch (...)
+                    catch (const std::exception& e)
                     {
                         ++failures;
+                        const std::scoped_lock lock(error_mutex);
+                        if (first_error.empty())
+                            first_error = e.what();
                     }
                 });
             }
@@ -339,6 +344,7 @@ SCENARIO("[postgres] Several nodes starting at once migrate the schema exactly o
 
             THEN("no node fails and there is exactly one default admin and one Admins group")
             {
+                INFO("first node error: " << first_error);
                 CHECK(failures == 0);
                 CHECK(query_scalar("SELECT count(*) FROM " + schema.name() + ".users WHERE username='thewatcher'") ==
                       "1");
@@ -1705,13 +1711,13 @@ SCENARIO("[postgres] Store statements run at READ COMMITTED whatever the connect
     // DATABASE can make a stricter level the default for every connection.
     GIVEN("a connection whose default isolation level was changed to REPEATABLE READ after it opened")
     {
-        PgSideConnection side(schema.dsn());
-        side.run("SET default_transaction_isolation = 'repeatable read'");
+        postgres::Connection conn(schema.dsn());
+        REQUIRE(postgres::run_command(conn.get(), "SET default_transaction_isolation = 'repeatable read'"));
 
         WHEN("a store transaction is opened on it")
         {
-            postgres::Transaction tx(side.conn);
-            const auto level = isolation_level(side.conn);
+            postgres::Transaction tx(conn);
+            const auto level = isolation_level(conn);
 
             THEN("the transaction runs at READ COMMITTED")
             {
@@ -1984,10 +1990,15 @@ SCENARIO("[postgres] A pending agent is approved with its groups, rejected only 
 
             AND_WHEN("its Configure fields and groups are saved together")
             {
-                auto edited = *store.get_agent("pg-approve-agent");
-                edited.collection_interval = 77;
-                edited.runbook_markdown = "steps";
-                store.save_agent_config(edited, std::vector<int64_t>{});
+                const auto current = *store.get_agent("pg-approve-agent");
+                AgentConfigUpdate update;
+                update.collection_interval = 77;
+                update.heartbeat_interval = current.heartbeat_interval;
+                update.process_limit = current.process_limit;
+                update.collector_config = current.collector_config;
+                update.runbook_markdown = "steps";
+                update.group_ids = std::vector<int64_t>{};
+                REQUIRE(store.save_agent_configuration("pg-approve-agent", update));
 
                 THEN("both are stored")
                 {
