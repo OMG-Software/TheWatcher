@@ -256,49 +256,59 @@ void Server::run(StartupSignal* startup)
         dispatch_commands(router);
         if (std::chrono::steady_clock::now() >= next_offline_scan)
         {
-            const auto now = now_ms();
-            if (offline_alerts_->detection_enabled())
-            {
-                // #46: the cutoff is per agent (dashboard setting, heartbeat
-                // interval). Raising marks silent agents offline first.
-                offline_alerts_->raise_for_offline_agents(now);
-                expire_routes();
-            }
-
-            // Escalate unacknowledged alerts older than the configurable timeout.
-            const auto escalation_seconds_str = store_->get_setting("escalation_timeout_seconds", "3600");
-            const auto escalation_seconds = std::stoi(escalation_seconds_str);
-            if (escalation_seconds > 0)
-            {
-                const auto esc_cutoff = now - (static_cast<int64_t>(escalation_seconds) * 1000LL);
-                store_->escalate_old_alerts(esc_cutoff, now);
-            }
-
-            run_periodic_maintenance(now);
-
-            // Evict dispatched commands that never received an ACK (M-8).
-            constexpr int64_t command_ttl_ms = 5LL * 60LL * 1000LL;
-            for (auto it = dispatched_commands_.begin(); it != dispatched_commands_.end();)
-            {
-                if (now - it->second.dispatched_at_ms > command_ttl_ms)
-                {
-                    LOGF_DEBUG("Evicting stale dispatched command id=%s", it->first.c_str());
-                    it = dispatched_commands_.erase(it);
-                }
-                else
-                {
-                    ++it;
-                }
-            }
-
-            // A bad report setting or a failing webhook must not stop the loop.
+            // A store failure (for example PostgreSQL restarting) must not end run():
+            // log it and let the next tick retry; every write below is derived from
+            // stored state, so repeating it is safe.
             try
             {
-                maybe_send_report(now);
+                const auto now = now_ms();
+                if (offline_alerts_->detection_enabled())
+                {
+                    // #46: the cutoff is per agent (dashboard setting, heartbeat
+                    // interval). Raising marks silent agents offline first.
+                    offline_alerts_->raise_for_offline_agents(now);
+                    expire_routes();
+                }
+
+                // Escalate unacknowledged alerts older than the configurable timeout.
+                const auto escalation_seconds_str = store_->get_setting("escalation_timeout_seconds", "3600");
+                const auto escalation_seconds = std::stoi(escalation_seconds_str);
+                if (escalation_seconds > 0)
+                {
+                    const auto esc_cutoff = now - (static_cast<int64_t>(escalation_seconds) * 1000LL);
+                    store_->escalate_old_alerts(esc_cutoff, now);
+                }
+
+                run_periodic_maintenance(now);
+
+                // Evict dispatched commands that never received an ACK (M-8).
+                constexpr int64_t command_ttl_ms = 5LL * 60LL * 1000LL;
+                for (auto it = dispatched_commands_.begin(); it != dispatched_commands_.end();)
+                {
+                    if (now - it->second.dispatched_at_ms > command_ttl_ms)
+                    {
+                        LOGF_DEBUG("Evicting stale dispatched command id=%s", it->first.c_str());
+                        it = dispatched_commands_.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+
+                // A bad report setting or a failing webhook must not stop the loop.
+                try
+                {
+                    maybe_send_report(now);
+                }
+                catch (const std::exception& e)
+                {
+                    LOGF_ERROR("Scheduled report failed: %s", e.what());
+                }
             }
             catch (const std::exception& e)
             {
-                LOGF_ERROR("Scheduled report failed: %s", e.what());
+                LOGF_ERROR("Periodic scan failed, retrying next tick: %s", e.what());
             }
 
             next_offline_scan = std::chrono::steady_clock::now() + std::chrono::seconds{1};
