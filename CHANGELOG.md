@@ -18,6 +18,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `package curl-minimal conflicts with curl`: those images ship `curl-minimal`,
   so asking `dnf` for `curl` cannot succeed. It now requests `curl` only when no
   `curl` is installed.
+- `packaging/windows/TheWatcher.iss` did not compile with Inno Setup
+  (`Unknown preprocessor directive`): a continuation line that started with the
+  Pascal character literal `#13#10` was read by the preprocessor as a directive.
+  Nothing compiled the installer in CI, so it went unnoticed. The line is
+  reworked, a test rejects any line that starts with an unknown `#` directive,
+  and the release workflow compiles both installers in a one-minute check
+  before it starts the Windows build.
+- Release downloads (nfpm, wrap archives) retry on every error, including
+  GitHub's non-standard `618 jwt:expired` answer that `curl --retry` ignores.
 
 ### Changed
 

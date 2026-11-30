@@ -35,7 +35,9 @@ trap 'rm -rf "${work}"' EXIT
 
 url="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_${asset}.tar.gz"
 # HTTPS only, including after redirects (GitHub redirects downloads to its CDN).
-curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
+# --retry-all-errors: the CDN sometimes answers with a non-standard status
+# (618, "jwt:expired") that plain --retry does not retry; the next try works.
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors --retry-delay 2 \
     --output "${work}/nfpm.tar.gz" "${url}"
 
 # Verify before extracting anything from the archive.

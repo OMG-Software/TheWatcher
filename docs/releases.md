@@ -122,8 +122,10 @@ and on pull requests that touch the release machinery. Only `main` publishes.
    [nfpm](https://nfpm.goreleaser.com), then installs the packages into a clean
    container of the same distro and checks that both binaries report the
    project version. `aarch64` jobs run natively on Arm runners.
-4. **windows** builds and tests with `meson-build.cmd`, stages the MSVC runtime
-   DLLs and builds one Inno Setup installer per component from
+4. **installers** compiles both installer scripts against stand-in files in
+   about a minute, so a script error fails fast. **windows** waits for it, then
+   builds and tests with `meson-build.cmd`, stages the MSVC runtime DLLs and
+   builds one Inno Setup installer per component from
    `packaging/windows/TheWatcher.iss` (selected with `THEWATCHER_COMPONENT`).
 5. **freebsd** builds and tests in a FreeBSD 14 VM with `meson-build-bsd.sh`
    and creates the `.pkg` files with `pkg create`.

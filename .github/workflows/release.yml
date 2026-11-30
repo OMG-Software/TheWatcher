@@ -178,10 +178,55 @@ jobs:
           path: builddir-release/meson-logs/
           if-no-files-found: ignore
 
+  # ── Windows installer scripts ──────────────────────────────────────────────
+  # Compiles both installers against stand-in files. It takes about a minute, so
+  # a syntax error in TheWatcher.iss is reported long before the Windows job
+  # would have got as far as building the real installers (about 25 minutes in).
+  # The Windows job waits for this one.
+  installers:
+    name: Windows installer scripts
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile both installers with stand-in files
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          # What the build and the packaging step produce in the real job.
+          foreach ($path in 'builddir-release/server/TheWatcherServer.exe',
+                            'builddir-release/agent/TheWatcherAgent.exe',
+                            'release-stage/crt/vcruntime140.dll',
+                            'dashboard/dist/index.html') {
+            New-Item -ItemType File -Force $path | Out-Null
+            Set-Content -Path $path -Value 'stand-in'
+          }
+
+          # The runner image ships Inno Setup; install it if that ever changes.
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'choco install innosetup failed' }
+          }
+
+          $env:THEWATCHER_VERSION = $env:VERSION
+          foreach ($component in 'server', 'agent') {
+            $env:THEWATCHER_COMPONENT = $component
+            # /O keeps the stand-in installers out of the workspace.
+            & $iscc "/O$env:RUNNER_TEMP\installers" packaging\windows\TheWatcher.iss
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed for the $component installer" }
+          }
+          Get-ChildItem "$env:RUNNER_TEMP\installers"
+
   # ── Windows ────────────────────────────────────────────────────────────────
   windows:
     name: Windows x86_64
-    needs: [prepare, dashboard]
+    needs: [prepare, dashboard, installers]
     runs-on: windows-latest
     timeout-minutes: 90
     env:

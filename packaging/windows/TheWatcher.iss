@@ -530,8 +530,10 @@ begin
   begin
     if Msg <> '' then
       Msg := Msg + #13#10#13#10;
-    Msg := Msg + 'These services were running before the upgrade but did not start again: ' + StartError + '.' +
-           #13#10 + 'Check the service log and the Windows event log, then start them with: sc.exe start <name>';
+    // #13#10 stays at the end of the line: the preprocessor reads a line that
+    // starts with "#" as a directive ("Unknown preprocessor directive").
+    Msg := Msg + 'These services were running before the upgrade but did not start again: ' + StartError + '.' + #13#10 +
+           'Check the service log and the Windows event log, then start them with: sc.exe start <name>';
   end;
   if Msg <> '' then
   begin

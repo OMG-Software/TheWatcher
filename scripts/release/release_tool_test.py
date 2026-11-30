@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -472,6 +473,15 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
         self.assertIn("'server', 'agent'", windows)
         self.assertNotIn("Compress-Archive", windows)
 
+    def test_when_the_installer_script_is_checked_then_both_installers_compile_before_the_long_windows_build(self):
+        # A syntax error in TheWatcher.iss should fail in a minute, not after
+        # the 25-minute Windows build.
+        installers = self.job_text("installers")
+        self.assertIn("THEWATCHER_COMPONENT", installers)
+        self.assertIn("'server', 'agent'", installers)
+        self.assertIn("ISCC", installers)
+        self.assertRegex(self.job_text("windows"), r"needs:\s*\[[^\]]*\binstallers\b")
+
     def test_when_the_linux_job_packages_then_server_and_agent_are_separate_packages(self):
         linux = self.job_text("linux")
         self.assertIn("for component in server agent", linux)
@@ -510,6 +520,7 @@ class GivenTheLinuxSetupScript(unittest.TestCase):
         self.assertLess(body.index("crb"), body.index("powertools"))
 
 
+@unittest.skipUnless(shutil.which("bash"), "needs bash (FreeBSD does not ship it)")
 @unittest.skipIf(
     sys.platform == "win32" and not os.environ.get("RELEASE_TOOL_SHELL_TESTS"),
     "needs bash; set RELEASE_TOOL_SHELL_TESTS=1 to run with Git Bash",
@@ -583,6 +594,22 @@ class GivenTheWindowsInstallerScript(unittest.TestCase):
         removed. Split on the header line, not the text: a comment in [Dirs]
         also says "[Code]"."""
         return re.split(r"^\[Code\]\s*$", cls.variant(component), flags=re.M)[0]
+
+    # The directives the preprocessor (ISPP) knows and this script may use.
+    DIRECTIVES = {"define", "undef", "if", "ifdef", "ifndef", "elif", "else", "endif", "error", "include", "pragma"}
+
+    def test_when_a_line_starts_with_a_hash_then_it_is_a_preprocessor_directive(self):
+        # ISPP reads every line whose first non-blank character is "#" as a
+        # directive. A Pascal character literal such as #13#10 that starts a
+        # continuation line is therefore "Unknown preprocessor directive" and
+        # the installer does not compile. Keep such literals mid-line.
+        for number, line in enumerate(self.TEXT.splitlines(), 1):
+            stripped = line.strip()
+            if not stripped.startswith("#"):
+                continue
+            word = re.match(r"#\s*(\w*)", stripped).group(1)
+            with self.subTest(line=number, text=stripped[:50]):
+                self.assertIn(word, self.DIRECTIVES)
 
     def test_when_no_component_is_chosen_then_the_script_refuses_to_compile(self):
         self.assertIn('GetEnv("THEWATCHER_COMPONENT")', self.TEXT)
@@ -735,6 +762,11 @@ class GivenTheReleaseScripts(unittest.TestCase):
                 with self.subTest(script=script.name, command=line.strip()):
                     self.assertIn("--proto '=https'", line)
                     self.assertIn("--proto-redir '=https'", line)
+                    # GitHub's CDN answers some failed downloads with a
+                    # non-standard status (618, "jwt:expired"). Plain --retry
+                    # only retries 408/429/5xx, so a download that is fine a
+                    # second later would fail the build.
+                    self.assertIn("--retry-all-errors", line)
 
 
 if __name__ == "__main__":
