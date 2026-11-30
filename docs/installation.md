@@ -96,6 +96,14 @@ password: look_at_me
 Change this account immediately after initial setup once user-editing controls
 are available for your deployment process.
 
+## Prebuilt Packages
+
+Every push to `main` publishes server and agent packages for Windows, FreeBSD
+and the major Linux distros to the rolling `latest` release on GitHub. Use them
+instead of building from source. [Rolling Release](releases.md) lists the
+assets, the install command for each package manager, and what the packages do
+not include yet (service units, signatures).
+
 ## Linux And BSD Dashboard Publishing
 
 Build the dashboard on the host that will publish it:
@@ -400,38 +408,65 @@ Uninstall services:
 Use `--service-name <name>` on install, service mode, and uninstall when
 running multiple instances on one machine.
 
-## Windows EXE Installer
+## Windows EXE Installers
 
-The repository includes an Inno Setup script:
+The server and the agent have separate installers, built from one Inno Setup
+script:
 
 ```text
 packaging\windows\TheWatcher.iss
 ```
 
+The script builds the component named by the `THEWATCHER_COMPONENT` environment
+variable (`server` or `agent`) and refuses to compile without it. Each
+installer has its own identity, so they install, upgrade and uninstall
+independently, and each only stops, registers and starts its own service. The
+rolling release ([Rolling Release](releases.md)) publishes both.
+
 Prerequisites:
 
 - Build the server and agent with `.\meson-build.cmd` (or `meson compile -C
   builddir-release TheWatcherServer TheWatcherAgent`).
-- Build the dashboard with `npm.cmd run build` if the installer should include
-  static dashboard files.
+- Build the dashboard with `npm.cmd run build` if the server installer should
+  include static dashboard files.
 - Install Inno Setup 6 on the packaging machine.
 
-Build the installer:
+Build both installers from the repository root (the path below is relative to
+it; if you built the dashboard, `cd ..` out of `dashboard` first):
 
 ```powershell
-iscc.exe packaging\windows\TheWatcher.iss
+foreach ($component in 'server', 'agent') {
+  $env:THEWATCHER_COMPONENT = $component
+  iscc.exe packaging\windows\TheWatcher.iss
+}
 ```
 
-The installer writes application files under:
+Each is written to `packaging\windows\dist\TheWatcher-<component>-<version>-windows.exe`.
+
+**Upgrading from the old combined installer.** Earlier versions had one
+installer for both. Neither new installer reuses its identity, and both refuse
+to run while that installation is present, so uninstall it first (Settings,
+Apps, Installed apps). That removes both services and keeps the configuration
+in `C:\ProgramData\TheWatcher`. Then install the server and agent installers you
+need. A fresh install starts nothing, so afterwards start each service you
+installed, once its configuration is in place:
+
+```powershell
+sc.exe start TheWatcherServer
+sc.exe start TheWatcherAgent
+```
+
+The installers write application files under:
 
 ```text
 C:\Program Files\TheWatcher
 ```
 
-It creates `C:\ProgramData\TheWatcher`, installs `TheWatcherServer` and
-`TheWatcherAgent` as Windows services using their existing service install
-flags, and removes both services on uninstall. Since 0.8.0 the installer
-resets the config directory ACL to SYSTEM and Administrators only — earlier
+Both create `C:\ProgramData\TheWatcher`; the server installer installs
+`TheWatcherServer` as a Windows service and the agent installer installs
+`TheWatcherAgent`, each using its existing service install flags and removing
+its own service on uninstall. Since 0.8.0 the installers
+reset the config directory ACL to SYSTEM and Administrators only — earlier
 installers granted `Users:modify`, so upgrades should re-run the 0.8.0
 installer to pick up the restricted ACL. Edit
 `C:\ProgramData\TheWatcher\TheWatcherAgent.conf` after installation so
@@ -445,6 +480,10 @@ Linux and BSD builds use the same Meson targets. Run the binaries in
 foreground mode under a host supervisor such as systemd, rc.d, or another
 service manager. The Windows service flags intentionally return an
 explanatory error outside Windows.
+
+The [rolling-release packages](releases.md) install the binaries and the
+dashboard bundle but no service unit, so the supervisor definition is yours to
+write.
 
 Typical config paths:
 

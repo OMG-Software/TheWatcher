@@ -1,0 +1,445 @@
+{
+  "plan_id": "release-latest-pipeline",
+  "title": "CI job: build, tag and publish a rolling 'latest' release (server + agent) for Windows, Linux distros and FreeBSD",
+  "description": "Add .github/workflows/release.yml. On every push to main (and on manual dispatch) it builds and tests TheWatcherServer and TheWatcherAgent on every target platform, packages them natively per platform, moves the lightweight tag `latest` to the built commit and replaces the assets of the GitHub pre-release named `latest`. Linux gets native distro packages (.deb, .rpm, .apk, Arch .pkg.tar.zst) built per distro inside that distro's container for x86_64 and aarch64, packaged with a pinned, checksum-verified nfpm, and install-smoke-tested in a clean container of the same distro. Windows gets one Inno Setup installer per component (server, agent) built from a single script. FreeBSD gets native .pkg files. The server packages ship the dashboard bundle. All logic that can be unit-tested lives in scripts/release/release_tool.py (stdlib only) with GIVEN/WHEN/THEN tests registered in Meson; the workflow stays a thin orchestration layer.",
+  "status": "in_progress",
+  "iteration": 1,
+  "decisions": [
+    "D1 (user): Linux artifacts are native distro packages (.deb/.rpm/.apk/Arch pkg), not tarballs.",
+    "D2 (user): x86_64 for every platform plus aarch64 for Linux. Windows and FreeBSD stay x86_64 (amd64).",
+    "D3 (user): Linux server builds include PostgreSQL (libpq). Windows and FreeBSD servers are SQLite-only, as in CI today. The Linux build fails if the server binary does not link libpq, so support cannot silently disappear.",
+    "D4 (user, refined twice): 'client' means TheWatcherAgent. Every platform has exactly two packages, a server package and an agent package, both attached to the release; nothing bundles them. The dashboard bundle ships inside the server package. Windows therefore has two installers (TheWatcher.iss, chosen by THEWATCHER_COMPONENT) and no zips. Both installers have new AppIds (neither reuses the old combined installer's, because Setup appends to the uninstall log of a matching AppId) and refuse to run while the old combined installation exists, so it must be uninstalled first.",
+    "D5 (stated default, not contested): trigger = push to main + workflow_dispatch; PRs touching the release machinery build without publishing. The release is a GitHub pre-release called `latest` so versioned releases keep GitHub's 'Latest' badge. Asset names are stable (no version in the file name) so permanent download URLs work; the version lives in package metadata and in the release notes.",
+    "D6: Distro set = the families scripts/setup-build-env-linux.sh already supports: debian-12, ubuntu-22.04, ubuntu-24.04 (deb); fedora-43, rocky-9, opensuse-tumbleweed (rpm); alpine-3.22 (apk); arch (archlinux, x86_64 only because Arch has no official aarch64 image). openSUSE Leap 15.x is excluded: its python3 is 3.6 and cannot install the meson>=1.4 the setup script requires.",
+    "D7: Each distro builds natively in its own container (docker run on the host runner, not a job-level container:, because JS actions such as checkout need a glibc node that Alpine/Arch/openSUSE images lack). The project's own setup-build-env-linux.sh installs the toolchain, so that script is exercised on every distro.",
+    "D8: Linux distro builds pass -Dwerror=false. -Werror stays the quality gate in ci.yml on gcc 11; rolling distros ship newer compilers whose new warnings must not block a release. Warnings still appear in the job log. Windows and FreeBSD reuse meson-build.cmd / meson-build-bsd.sh unchanged, with the same compilers CI uses.",
+    "D9: Out of scope, recorded as follow-ups: systemd/OpenRC/rc.d service units, package signing, Windows arm64, FreeBSD aarch64, refactoring ci.yml to share scripts/release/prefetch-wraps.sh.",
+    "D10: nfpm 2.49.0 is pinned and its tarball sha256 is verified (values taken from the upstream checksums.txt)."
+  ],
+  "acceptance_criteria": [
+    "A push to main produces a pre-release `latest` whose tag points at the pushed commit and whose assets are exactly the newly built set plus SHA256SUMS; assets from a previous run that are no longer produced are removed.",
+    "Assets exist for server and agent on: Windows x86_64 (a server installer and an agent installer), FreeBSD 14 amd64 (.pkg), and Linux debian-12, ubuntu-22.04, ubuntu-24.04, fedora-43, rocky-9, opensuse-tumbleweed, alpine-3.22 (x86_64 + aarch64) and arch (x86_64).",
+    "Every Linux package is installed in a clean container of its own distro and `TheWatcherServer --version` / `TheWatcherAgent --version` report the project version.",
+    "Pull requests and manual runs from other branches build and package everything but never publish or move the tag.",
+    "Only the publish job has contents: write; every other job is read-only.",
+    "meson test (suite release) passes on every platform; docs/ and CHANGELOG.md describe the pipeline; version bumped to 0.10.1 consistently."
+  ],
+  "open_questions": [],
+  "follow_ups": [
+    "Real maintainer contact for package metadata (currently OMG-Software <noreply@github.com>).",
+    "systemd / OpenRC / rc.d unit files and a service user in the packages.",
+    "Sign packages and SHA256SUMS.",
+    "The first workflow run on GitHub is the only verification of container, nfpm and FreeBSD pkg steps; none can run on this Windows development machine."
+  ],
+  "tasks": [
+    {
+      "id": "T1",
+      "title": "Release tooling library (Python, stdlib only) with BDD tests",
+      "description": "scripts/release/release_tool.py holds every piece of release logic that can be tested without a runner: version extraction, Linux matrix expansion from packaging/linux/distros.json, asset naming, nfpm config rendering, SHA256SUMS, stale-asset computation, release-notes text, FreeBSD +MANIFEST rendering, and a small argparse CLI the workflow calls. scripts/release/release_tool_test.py is written first and registered as a Meson test in suite `release`.",
+      "status": "complete",
+      "is_leaf": false,
+      "dependencies": [],
+      "acceptance_criteria": [
+        "All unit tests pass with `python -m unittest` and through `meson test --suite release`.",
+        "No third-party Python modules are needed."
+      ],
+      "tests": {
+        "unit": [],
+        "integration": []
+      },
+      "implementation_notes": "Follow scripts/check_raii_locks_test.py: unittest classes named Given..., methods test_when_..._then_..., sys.path insert of the script dir. Version regex reuses the one in scripts/check_version_consistency.py (project\\((?:[^)]*?)version:\\s*'([^']+)', re.S).",
+      "subtasks": [
+        {
+          "id": "T1.1",
+          "title": "Project version reader",
+          "description": "read_project_version(meson_build_text) returns the version in the project() call and raises ValueError when absent.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [],
+          "acceptance_criteria": [
+            "Ignores 'version'-like text inside default_options",
+            "Raises ValueError without a project version"
+          ],
+          "tests": {
+            "unit": [
+              "GIVEN a meson.build whose project() call spans lines and has default_options WHEN the version is read THEN the project version is returned",
+              "GIVEN a meson.build with no project version WHEN the version is read THEN ValueError is raised"
+            ],
+            "integration": [
+              "GIVEN the real meson.build WHEN the version is read THEN it equals the version check_version_consistency.py expects"
+            ]
+          },
+          "implementation_notes": "scripts/release/release_tool.py::read_project_version.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T1.2",
+          "title": "Distro catalogue and Linux build matrix",
+          "description": "packaging/linux/distros.json lists id, image, format, arches, per-distro runtime depends (common + server-only), and the non-interactive install command for the smoke test. linux_matrix() expands distro x arch into GitHub matrix entries (runner ubuntu-24.04 for x86_64, ubuntu-24.04-arm for aarch64).",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [],
+          "acceptance_criteria": [
+            "Catalogue covers deb, rpm, apk and archlinux formats and both architectures",
+            "A distro limited to x86_64 yields no aarch64 entry",
+            "ids are unique and safe in file names"
+          ],
+          "tests": {
+            "unit": [
+              "GIVEN a catalogue entry listing two arches WHEN the matrix is expanded THEN two entries exist with the right runner each",
+              "GIVEN an entry limited to x86_64 WHEN expanded THEN no aarch64 entry exists",
+              "GIVEN a duplicate id WHEN the catalogue is validated THEN ValueError is raised"
+            ],
+            "integration": [
+              "GIVEN the real catalogue WHEN validated THEN every format deb/rpm/apk/archlinux and both arches are present"
+            ]
+          },
+          "implementation_notes": "Install commands: apt-get update && apt-get install -y /pkgs/*.deb; dnf install -y /pkgs/*.rpm; zypper --non-interactive install --allow-unsigned-rpm /pkgs/*.rpm; apk add --no-cache --allow-untrusted /pkgs/*.apk; pacman -Sy --noconfirm && pacman -U --noconfirm /pkgs/*.pkg.tar.zst. Runtime depends: deb libc6,libstdc++6,libgcc-s1 (+libpq5 server); rpm Fedora/Rocky libstdc++,libgcc (+libpq); openSUSE libstdc++6,libgcc_s1 (+libpq5); apk libstdc++,libgcc (+libpq); arch gcc-libs (+postgresql-libs).",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T1.3",
+          "title": "Asset naming and checksums",
+          "description": "asset_name(component, platform, arch, ext) -> thewatcher-<component>-<platform>-<arch>.<ext>; checksum_lines(paths) -> sha256sum-format text; stale_assets(existing, new) -> names to delete.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [],
+          "acceptance_criteria": [
+            "Unknown component rejected",
+            "SHA256SUMS never lists itself",
+            "Stale list is exactly existing minus new"
+          ],
+          "tests": {
+            "unit": [
+              "GIVEN a server deb for debian-12 x86_64 WHEN named THEN thewatcher-server-debian-12-x86_64.deb",
+              "GIVEN files on disk WHEN checksummed THEN each line is '<sha256>  <name>' sorted by name and SHA256SUMS is excluded",
+              "GIVEN existing and new asset sets WHEN stale assets are computed THEN only assets missing from the new set are returned"
+            ],
+            "integration": []
+          },
+          "implementation_notes": "hashlib.sha256 in 1 MiB chunks. Component whitelist: server, agent, installer.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T1.4",
+          "title": "nfpm config rendering",
+          "description": "render_nfpm_config(component, distro, arch, version, release, stage_dir, repo_root) returns the nfpm configuration as JSON text (valid YAML, so tests can parse it): name thewatcher-<component>, version, release, arch amd64/arm64, maintainer, homepage, license GPL-3.0, depends, contents. Server contents: stage binary -> /usr/bin/TheWatcherServer (0755), dashboard tree -> /usr/share/thewatcher/dashboard, LICENSE -> /usr/share/doc/thewatcher-server/copyright. Agent contents: binary + LICENSE only.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T1.2"
+          ],
+          "acceptance_criteria": [
+            "Server config depends on libpq for its distro; agent does not",
+            "Agent config has no dashboard content",
+            "arch mapped x86_64->amd64, aarch64->arm64"
+          ],
+          "tests": {
+            "unit": [
+              "GIVEN the server on debian-12 x86_64 WHEN the config is rendered THEN it installs the binary at /usr/bin/TheWatcherServer mode 0755, the dashboard tree under /usr/share/thewatcher/dashboard, depends on libpq5, arch amd64",
+              "GIVEN the agent WHEN rendered THEN it has no dashboard content and no libpq dependency",
+              "GIVEN aarch64 WHEN rendered THEN arch is arm64",
+              "GIVEN an unknown component WHEN rendered THEN ValueError is raised"
+            ],
+            "integration": []
+          },
+          "implementation_notes": "License is GPL-3.0 (LICENSE at repo root; README states no 'or later' so only-3.0 is not asserted: use 'GPL-3.0'). Output is JSON because YAML is a JSON superset and JSON round-trips in tests without a YAML library; nfpm reads it with -f.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T1.5",
+          "title": "Release notes and FreeBSD manifest",
+          "description": "render_release_notes(version, sha, run_url, assets) -> markdown body. render_freebsd_manifest(component, version, release, stage_dir, abi) -> +MANIFEST JSON listing every staged file with its sha256 (pkg create -M needs the file list; the man page documents no scan of rootdir).",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T1.3"
+          ],
+          "acceptance_criteria": [
+            "Notes name the version, short commit, run URL and every asset",
+            "Manifest version is <version>_<release>, prefix /usr/local, lists each file with the correct sha256"
+          ],
+          "tests": {
+            "unit": [
+              "GIVEN a version, sha, run URL and assets WHEN notes are rendered THEN they contain the version, the 7-char sha, the run URL and each asset name",
+              "GIVEN a staged tree WHEN the FreeBSD manifest is rendered THEN each file appears under /usr/local with its sha256 and version is 0.10.1_7 for release 7"
+            ],
+            "integration": []
+          },
+          "implementation_notes": "FreeBSD manifest fields: name, version, origin sysutils/thewatcher-<component>, comment, desc, maintainer, www, abi and arch (same value), prefix, flatsize, files{}. Output .pkg uses the default tzst format.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T1.6",
+          "title": "Command line front end",
+          "description": "main(argv) with subcommands version, matrix, nfpm-config, checksums, stale-assets, notes, freebsd-manifest, asset-name. Each prints to stdout and returns 0, or prints to stderr and returns 2 on bad input.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T1.1",
+            "T1.2",
+            "T1.3",
+            "T1.4",
+            "T1.5"
+          ],
+          "acceptance_criteria": [
+            "Matrix subcommand prints {\"include\": [...]} usable by fromJSON",
+            "Bad arguments exit 2 with a message"
+          ],
+          "tests": {
+            "unit": [
+              "GIVEN the matrix subcommand WHEN run THEN stdout is JSON with an include list",
+              "GIVEN an unknown subcommand WHEN run THEN the exit code is 2"
+            ],
+            "integration": []
+          },
+          "implementation_notes": "argparse; no shell=True anywhere; paths only ever read, never executed.",
+          "subtasks": [],
+          "open_questions": []
+        }
+      ],
+      "open_questions": []
+    },
+    {
+      "id": "T2",
+      "title": "Platform scripts",
+      "description": "Small POSIX sh scripts under scripts/release/: linux-build.sh (runs inside the distro container), install-nfpm.sh (download + sha256 verify, host), smoke-install.sh (clean container), prefetch-wraps.sh (FreeBSD VM has no outbound network), freebsd-package.sh (in the VM).",
+      "status": "complete",
+      "is_leaf": false,
+      "dependencies": [
+        "T1"
+      ],
+      "acceptance_criteria": [
+        "`bash -n` / `sh -n` clean on every script",
+        "linux-build.sh fails when the server binary does not link libpq"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": [
+          "First GitHub run on the PR branch exercises every script (none can run on the Windows dev machine)."
+        ]
+      },
+      "implementation_notes": "linux-build.sh: ensure bash (apk add bash on Alpine), pacman -Syu on Arch to avoid partial upgrades, bash scripts/setup-build-env-linux.sh --skip-node, PATH=$HOME/.local/bin:$PATH, meson setup builddir-release --buildtype=release --default-library=static --backend=ninja -Dwerror=false, meson compile, meson test --print-errorlogs, grep -aq 'libpq\\.so' on the server binary, strip and copy to release-stage/, chown -R to HOST_UID:HOST_GID. docker run uses --network host so the integration tests see the runner's loopback exactly as ci.yml does.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T3",
+      "title": "Workflow .github/workflows/release.yml",
+      "description": "Jobs: prepare (runs the tooling tests, emits version/release/matrix), dashboard (npm ci + build, uploads dist), linux (matrix distro x arch: cache wraps, docker build+test, nfpm package, clean-container install smoke test, upload), windows (msvc-dev-cmd + meson-build.cmd, zips, Inno Setup installer, upload), freebsd (vmactions, prefetch wraps, build+test+pkg create, upload), publish (main only, contents: write, needs all, downloads assets, SHA256SUMS, stale-head guard, moves tag via API, creates/edits the pre-release, uploads --clobber, deletes stale assets).",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [
+        "T1",
+        "T2"
+      ],
+      "acceptance_criteria": [
+        "actionlint reports no problems",
+        "Top-level permissions contents: read; only publish has contents: write",
+        "publish runs only on refs/heads/main and only when the run's SHA is still the tip of main",
+        "concurrency serialises publishes and never cancels one that is running"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": [
+          "actionlint locally; a test asserts the permission and publish-guard properties of the parsed workflow."
+        ]
+      },
+      "implementation_notes": "Existing ci.yml pins actions by major tag (checkout@v4, cache@v4, upload-artifact@v4, ilammy/msvc-dev-cmd@v1, vmactions/freebsd-vm@v1); use the same. FreeBSD release '14.2' to match ci.yml. Windows: choco install innosetup when ISCC.exe is absent; THEWATCHER_VERSION env feeds packaging/windows/TheWatcher.iss. Tag move: gh api PATCH git/refs/tags/latest (force) falling back to POST on 404; release: gh release create on first run, otherwise gh release edit + gh release upload --clobber. Needs the repo's 'immutable releases' setting OFF.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T4",
+      "title": "Meson registration, docs, changelog",
+      "description": "Register release_tool_test.py in meson.build (suite release). Add docs/releases.md; update docs/installation.md, docs/development.md, docs/01-progress-tracker.md and README link; CHANGELOG.md 0.10.1 entry (required by scripts/check_version_consistency.py).",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [
+        "T1",
+        "T3"
+      ],
+      "acceptance_criteria": [
+        "meson test version_consistency passes",
+        "docs list assets, install commands per distro, verification, how to add a distro, and the known limits"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": [
+          "meson test --suite release and version_consistency run locally."
+        ]
+      },
+      "implementation_notes": "Mirror the existing lint registration block at the end of meson.build.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T5",
+      "title": "Verification",
+      "description": "Run the unit tests, actionlint, bash -n on the scripts, meson test for the new suite and version_consistency. Then, only with the user's go-ahead, push the branch so the workflow's PR run exercises the container, nfpm and FreeBSD steps for real.",
+      "status": "in_progress",
+      "is_leaf": true,
+      "dependencies": [
+        "T4"
+      ],
+      "acceptance_criteria": [
+        "All local checks green",
+        "Anything that could not be run locally is stated plainly"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": []
+      },
+      "implementation_notes": "actionlint is installed at C:\\Users\\retro\\go\\bin. Local python is `python` (python3 is the Store stub).",
+      "subtasks": [],
+      "open_questions": []
+    }
+  ],
+  "dag": {
+    "nodes": [
+      {
+        "id": "T1",
+        "label": "Release tooling library",
+        "status": "complete",
+        "is_leaf": false
+      },
+      {
+        "id": "T1.1",
+        "label": "Version reader",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T1.2",
+        "label": "Distro catalogue + matrix",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T1.3",
+        "label": "Asset naming + checksums",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T1.4",
+        "label": "nfpm config",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T1.5",
+        "label": "Notes + FreeBSD manifest",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T1.6",
+        "label": "CLI front end",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T2",
+        "label": "Platform scripts",
+        "status": "complete",
+        "is_leaf": false
+      },
+      {
+        "id": "T3",
+        "label": "release.yml",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T4",
+        "label": "Meson, docs, changelog",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T5",
+        "label": "Verification",
+        "status": "in_progress",
+        "is_leaf": true
+      }
+    ],
+    "edges": [
+      {
+        "from": "T1.2",
+        "to": "T1.4",
+        "label": "nfpm depends come from the catalogue"
+      },
+      {
+        "from": "T1.3",
+        "to": "T1.5",
+        "label": "notes list asset names"
+      },
+      {
+        "from": "T1.1",
+        "to": "T1.6"
+      },
+      {
+        "from": "T1.2",
+        "to": "T1.6"
+      },
+      {
+        "from": "T1.3",
+        "to": "T1.6"
+      },
+      {
+        "from": "T1.4",
+        "to": "T1.6"
+      },
+      {
+        "from": "T1.5",
+        "to": "T1.6"
+      },
+      {
+        "from": "T1.6",
+        "to": "T2",
+        "label": "scripts call the CLI"
+      },
+      {
+        "from": "T2",
+        "to": "T3",
+        "label": "workflow invokes the scripts"
+      },
+      {
+        "from": "T1.6",
+        "to": "T3",
+        "label": "workflow calls the CLI"
+      },
+      {
+        "from": "T3",
+        "to": "T4",
+        "label": "docs describe the finished workflow"
+      },
+      {
+        "from": "T4",
+        "to": "T5"
+      }
+    ]
+  },
+  "verification": {
+    "done_locally": [
+      "python scripts/release/release_tool_test.py: 54 tests pass",
+      "meson test thewatcher:release_tool thewatcher:version_consistency thewatcher:raii_locks thewatcher:raii_locks_checker in a scratch build dir: 4/4 OK",
+      "actionlint on release.yml and ci.yml: clean",
+      "bash -n on every scripts/release/*.sh: clean",
+      "Mutation check: granting contents: write to the windows job makes the workflow-safety test fail; restored byte-for-byte"
+    ],
+    "not_possible_locally": [
+      "docker builds per distro (no Docker on this Windows machine)",
+      "nfpm packaging and the clean-container install smoke test",
+      "FreeBSD pkg create in the VM",
+      "Inno Setup installer build, Windows zips",
+      "publish job (needs GitHub; only runs on main)"
+    ]
+  }
+}

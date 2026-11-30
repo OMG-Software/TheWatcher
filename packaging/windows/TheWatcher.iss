@@ -1,16 +1,32 @@
+; One script, two installers. THEWATCHER_COMPONENT picks the component, so the
+; server and the agent are always separate packages:
+;   THEWATCHER_COMPONENT=server  builds TheWatcher-server-<version>-windows.exe
+;   THEWATCHER_COMPONENT=agent   builds TheWatcher-agent-<version>-windows.exe
+; Each has its own AppId and name, so they install, upgrade and uninstall
+; independently, and each manages only its own service. They share the {app}
+; root and the configuration directory under {commonappdata}\TheWatcher.
 #define AppName "TheWatcher"
 #define AppVersion GetEnv("THEWATCHER_VERSION")
 #if AppVersion == ""
-#define AppVersion "0.10.0"
+#define AppVersion "0.10.1"
+#endif
+#define Component GetEnv("THEWATCHER_COMPONENT")
+#if (Component != "server") && (Component != "agent")
+#error Set THEWATCHER_COMPONENT to server or agent before compiling, for example: set THEWATCHER_COMPONENT=server
 #endif
 
 [Setup]
-AppId={{B0EA81D4-B2A5-4F11-8D68-0D282E9BE3C3}
-AppName={#AppName}
+#if Component == "server"
+AppId={{B94E273C-BD27-4184-82A2-8F6726F6DE2E}
+AppName={#AppName} Server
+#else
+AppId={{0EDA80FF-F84A-44C5-B376-F3017E8EE1E6}
+AppName={#AppName} Agent
+#endif
 AppVersion={#AppVersion}
 DefaultDirName={autopf}\TheWatcher
 DefaultGroupName=TheWatcher
-OutputBaseFilename=TheWatcher-{#AppVersion}-windows
+OutputBaseFilename=TheWatcher-{#Component}-{#AppVersion}-windows
 OutputDir=dist
 ArchitecturesInstallIn64BitMode=x64
 PrivilegesRequired=admin
@@ -19,9 +35,18 @@ SolidCompression=yes
 WizardStyle=modern
 
 [Files]
+; The binary is built with /MD, so it needs the Visual C++ runtime. The release
+; workflow stages the toolchain's redistributable DLLs in release-stage\crt and
+; they are installed beside the executable (app-local deployment). Absent in a
+; local build, hence skipifsourcedoesntexist.
+#if Component == "server"
 Source: "..\..\builddir-release\server\TheWatcherServer.exe"; DestDir: "{app}\server"; Flags: ignoreversion
-Source: "..\..\builddir-release\agent\TheWatcherAgent.exe"; DestDir: "{app}\agent"; Flags: ignoreversion
 Source: "..\..\dashboard\dist\*"; DestDir: "{app}\dashboard"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\server"; Flags: ignoreversion skipifsourcedoesntexist
+#else
+Source: "..\..\builddir-release\agent\TheWatcherAgent.exe"; DestDir: "{app}\agent"; Flags: ignoreversion
+Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\agent"; Flags: ignoreversion skipifsourcedoesntexist
+#endif
 
 [Dirs]
 ; SEC-45: the config directory holds SERVER_SECRET_KEY, the Postgres DSN and
@@ -33,16 +58,33 @@ Source: "..\..\dashboard\dist\*"; DestDir: "{app}\dashboard"; Flags: ignoreversi
 Name: "{commonappdata}\TheWatcher"
 
 [UninstallRun]
-Filename: "{app}\agent\TheWatcherAgent.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated
+#if Component == "server"
 Filename: "{app}\server\TheWatcherServer.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated
+#else
+Filename: "{app}\agent\TheWatcherAgent.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated
+#endif
 
 [Icons]
+#if Component == "server"
 Name: "{group}\TheWatcher Dashboard"; Filename: "{app}\dashboard\index.html"; Check: DashboardExists
+#endif
 
 [Code]
 const
   // The Z85 alphabet of common/crypto.hpp; a CURVE key is 40 of these.
   Z85Alphabet = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#';
+  // The AppId of the old installer that put the server and the agent in one
+  // package (see InitializeSetup). Neither new installer uses it.
+  LegacyAppId = '{B0EA81D4-B2A5-4F11-8D68-0D282E9BE3C3}';
+  // Which service this installer owns. The code below only stops, registers,
+  // restarts and reports on that one; the other is left alone.
+#if Component == "server"
+  InstallsServer = True;
+  InstallsAgent = False;
+#else
+  InstallsServer = False;
+  InstallsAgent = True;
+#endif
 
 var
   RegistrationError: String;
@@ -408,8 +450,10 @@ begin
   if (Pos(';BU)', Sddl) > 0) or (Pos(';AU)', Sddl) > 0) or (Pos(';WD)', Sddl) > 0) then
     RaiseException('The ACL of ' + Dir + ' still grants access to non-administrators');
 
-  // After the ACL reset so the copied file inherits the restricted ACL.
-  MigrateServerConfig(Dir);
+  // After the ACL reset so the copied file inherits the restricted ACL. Only
+  // the server installer touches the server's config.
+  if InstallsServer then
+    MigrateServerConfig(Dir);
 end;
 
 // Steps that must not fail silently run here, before any file is touched:
@@ -427,14 +471,19 @@ end;
 //   registrations still point at the old configs, so they are started here;
 // - the file copy fails or is cancelled: DeinitializeSetup starts them;
 // - the install finishes: RegisterAll starts them on the new registrations.
+// Each installer handles only its own service (InstallsServer / InstallsAgent);
+// the *WasRunning flag of the other stays False, so every restart below is a
+// no-op for it.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   AgentWasRunning := False;
   ServerWasRunning := False;
-  Result := CheckLegacyServerConfig();
-  if Result = '' then
+  Result := '';
+  if InstallsServer then
+    Result := CheckLegacyServerConfig();
+  if (Result = '') and InstallsAgent then
     Result := StopServiceIfPresent('TheWatcherAgent', AgentWasRunning);
-  if Result = '' then
+  if (Result = '') and InstallsServer then
     Result := StopServiceIfPresent('TheWatcherServer', ServerWasRunning);
   if Result = '' then
   begin
@@ -470,16 +519,24 @@ var
 begin
   Msg := '';
   if RegistrationError <> '' then
+  begin
     Msg := 'The files were installed but service registration failed:' + #13#10 + RegistrationError + #13#10#13#10 +
-           'Fix the problem, then run as Administrator:' + #13#10 +
-           ExpandConstant('"{app}\server\TheWatcherServer.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"') + #13#10 +
-           ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf"');
+           'Fix the problem, then run as Administrator:';
+    if InstallsServer then
+      Msg := Msg + #13#10 +
+             ExpandConstant('"{app}\server\TheWatcherServer.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"');
+    if InstallsAgent then
+      Msg := Msg + #13#10 +
+             ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf"');
+  end;
   if StartError <> '' then
   begin
     if Msg <> '' then
       Msg := Msg + #13#10#13#10;
-    Msg := Msg + 'These services were running before the upgrade but did not start again: ' + StartError + '.' +
-           #13#10 + 'Check the service log and the Windows event log, then start them with: sc.exe start <name>';
+    // #13#10 stays at the end of the line: the preprocessor reads a line that
+    // starts with "#" as a directive ("Unknown preprocessor directive").
+    Msg := Msg + 'These services were running before the upgrade but did not start again: ' + StartError + '.' + #13#10 +
+           'Check the service log and the Windows event log, then start them with: sc.exe start <name>';
   end;
   if Msg <> '' then
   begin
@@ -499,21 +556,27 @@ var
 begin
   ServerRegistered := False;
   AgentRegistered := False;
-  try
-    RegisterService('TheWatcherServer', ExpandConstant('{app}\server\TheWatcherServer.exe'),
-                    ExpandConstant('{commonappdata}\TheWatcher\TheWatcherServer.conf'));
-    ServerRegistered := True;
-  except
-    RegistrationError := GetExceptionMessage();
+  if InstallsServer then
+  begin
+    try
+      RegisterService('TheWatcherServer', ExpandConstant('{app}\server\TheWatcherServer.exe'),
+                      ExpandConstant('{commonappdata}\TheWatcher\TheWatcherServer.conf'));
+      ServerRegistered := True;
+    except
+      RegistrationError := GetExceptionMessage();
+    end;
   end;
-  try
-    RegisterService('TheWatcherAgent', ExpandConstant('{app}\agent\TheWatcherAgent.exe'),
-                    ExpandConstant('{commonappdata}\TheWatcher\TheWatcherAgent.conf'));
-    AgentRegistered := True;
-  except
-    if RegistrationError <> '' then
-      RegistrationError := RegistrationError + #13#10;
-    RegistrationError := RegistrationError + GetExceptionMessage();
+  if InstallsAgent then
+  begin
+    try
+      RegisterService('TheWatcherAgent', ExpandConstant('{app}\agent\TheWatcherAgent.exe'),
+                      ExpandConstant('{commonappdata}\TheWatcher\TheWatcherAgent.conf'));
+      AgentRegistered := True;
+    except
+      if RegistrationError <> '' then
+        RegistrationError := RegistrationError + #13#10;
+      RegistrationError := RegistrationError + GetExceptionMessage();
+    end;
   end;
 
   // The server first, so the agent finds it when it reconnects. A service whose
@@ -539,6 +602,32 @@ procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID = wpFinished) and (PostInstallFailureText <> '') then
     WizardForm.FinishedLabel.Caption := PostInstallFailureText;
+end;
+
+// True when the old combined installer's entry is registered. Both the 64-bit
+// and the 32-bit registry views are checked.
+function LegacyCombinedInstallExists(): Boolean;
+var
+  Key: String;
+begin
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + LegacyAppId + '_is1';
+  Result := RegKeyExists(HKLM64, Key) or RegKeyExists(HKLM32, Key);
+end;
+
+// Setup appends to the uninstall log of an install with the same identity, and
+// neither new installer reuses the old one, so an old combined install would
+// stay beside the new ones and all of them would manage the same services and
+// files. Refusing to run is safer than guessing. Uninstalling the old one
+// removes its services; the configuration under ProgramData is kept.
+function InitializeSetup(): Boolean;
+begin
+  Result := not LegacyCombinedInstallExists();
+  if not Result then
+    SuppressibleMsgBox('An older TheWatcher installation that contains both the server and the agent is installed. ' +
+                       'Uninstall it first (Settings > Apps > Installed apps), then run this installer again. ' +
+                       'Your configuration in ' + ExpandConstant('{commonappdata}\TheWatcher') + ' is kept. ' +
+                       'The services are not running after a reinstall: start them with sc.exe start <name>.',
+                       mbError, MB_OK, IDOK);
 end;
 
 // Called whenever Setup exits. If the install stopped after PrepareToInstall

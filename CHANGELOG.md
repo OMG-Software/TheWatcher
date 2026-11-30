@@ -5,6 +5,81 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-11-30
+
+### Fixed
+
+- `scripts/setup-build-env-linux.sh` failed on Rocky, Alma and CentOS Stream
+  with `No match for argument: ninja-build`: those distros keep it in the
+  CodeReady Builder repository (`crb` on 9, `powertools` on 8), which is
+  disabled by default. The script now enables that repository first. It still
+  warns on RHEL, where the repository comes from `subscription-manager`.
+- The same script failed on Rocky, Alma and CentOS Stream container images with
+  `package curl-minimal conflicts with curl`: those images ship `curl-minimal`,
+  so asking `dnf` for `curl` cannot succeed. It now requests `curl` only when no
+  `curl` is installed.
+- `packaging/windows/TheWatcher.iss` did not compile with Inno Setup
+  (`Unknown preprocessor directive`): a continuation line that started with the
+  Pascal character literal `#13#10` was read by the preprocessor as a directive.
+  Nothing compiled the installer in CI, so it went unnoticed. The line is
+  reworked, a test rejects any line that starts with an unknown `#` directive,
+  and the release workflow compiles both installers in a one-minute check
+  before it starts the Windows build.
+- Release downloads (nfpm, wrap archives) retry on every error, including
+  GitHub's non-standard `618 jwt:expired` answer that `curl --retry` ignores.
+
+### Changed
+
+- **Behaviour change (Windows):** the single installer that installed the server
+  and the agent together is now two installers, one for each, built from
+  `packaging/windows/TheWatcher.iss` with `THEWATCHER_COMPONENT=server` or
+  `agent` (the script refuses to compile without it). Each has its own
+  identity, so they install, upgrade and uninstall independently, and each
+  stops, registers and restarts only its own service. Server and agent are
+  separate packages on every platform. **Upgrade note:** neither installer
+  reuses the old combined installer's identity (Setup would append to its
+  uninstall log and a later server uninstall could replay the old agent
+  removal), and both refuse to run while that installation is present. Uninstall
+  it first, which removes both services and keeps the configuration, then
+  install the ones you need and start their services: a fresh install starts
+  nothing.
+
+### Added
+
+- A rolling `latest` release. Every push to `main` runs
+  `.github/workflows/release.yml`, which builds and tests the server and agent
+  and publishes them to the `latest` GitHub pre-release: native packages for
+  Debian 12, Ubuntu 22.04 and 24.04 (`.deb`), Fedora 43, Rocky Linux 9 and
+  openSUSE Tumbleweed (`.rpm`), Alpine 3.22 (`.apk`) and Arch Linux
+  (`.pkg.tar.zst`) on `x86_64` and `aarch64` (Arch: `x86_64` only); FreeBSD 14
+  `.pkg` files; and Windows installers. Every platform has exactly two
+  packages, a server package and an agent package, both attached to the
+  release. The server packages include the dashboard bundle. Each Linux package is installed in a
+  clean container of its own distro before it is published, and the release
+  carries a `SHA256SUMS` file. Pull requests that change the release machinery
+  run the same build without publishing. See `docs/releases.md`.
+- `packaging/linux/distros.json` lists the Linux distros, their package
+  formats and their runtime dependencies. `scripts/release/release_tool.py`
+  turns it into the build matrix and the package configurations, and has
+  tests (`meson test --suite release`) that also check the workflow keeps a
+  read-only token outside its publish job.
+- The release workflow is hardened as SonarCloud requires: third-party actions
+  are pinned to commit SHAs, the dashboard is installed with
+  `npm ci --ignore-scripts`, and downloads accept HTTPS only (including
+  redirects). Tests fail if any of these regress.
+- The Windows binaries use the shared Visual C++ runtime, which a clean machine
+  lacks. Both Windows installers now ship the runtime DLLs next to the
+  executable (`TheWatcher.iss` installs them when the release workflow has
+  staged them).
+- **Linux releases include PostgreSQL support.** The release build fails if the
+  Linux server binary does not link `libpq`, and the server packages depend on
+  it. The Windows and FreeBSD servers remain SQLite-only.
+
+### Known limits
+
+- The packages are unsigned and ship no service units (systemd, OpenRC, rc.d);
+  see `docs/releases.md`.
+
 ## [0.10.0] - 2026-11-30
 
 ### Security

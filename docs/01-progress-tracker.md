@@ -42,9 +42,18 @@ Status: in progress.
 - Threat model, architecture, dashboard, collector contract, installation,
   configuration, running, logging, service installation, and development docs
   exist.
+- A rolling `latest` release is published on every push to `main`: native
+  packages for the major Linux distros (x86_64 and aarch64), FreeBSD `.pkg`
+  files, and separate Windows server and agent installers, so every platform
+  has one server package and one agent package (see [Rolling Release](releases.md)).
 
 ### TODO
 
+- Confirm the first runs of the rolling release workflow on GitHub (container
+  builds, nfpm packaging, FreeBSD `pkg create`, publish) and fix what they
+  turn up; the container and VM steps cannot run on a developer workstation.
+- Ship service units (systemd, OpenRC, rc.d) and a service user in the release
+  packages, and sign the packages and `SHA256SUMS`.
 - Add a repeatable alpha smoke-test checklist that covers server startup, agent
   enrollment, metrics submission, dashboard login, alert creation, and command
   dispatch.

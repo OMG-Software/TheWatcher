@@ -61,6 +61,8 @@ the agent writes back to `TheWatcherAgent.conf`.
 
 - [Installation](docs/installation.md): build outputs, install locations,
   Windows service installation, non-Windows supervision.
+- [Rolling Release](docs/releases.md): prebuilt Linux, FreeBSD, and Windows
+  packages published from `main`, how to install and verify them.
 - [Configuration](docs/configuration.md): every server and agent config option,
   default config paths, generated files, and command-line overrides.
 - [Running](docs/running.md): foreground start/stop, service start/stop,
