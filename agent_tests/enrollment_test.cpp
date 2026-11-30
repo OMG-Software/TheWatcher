@@ -477,34 +477,38 @@ SCENARIO("Enrollment recovers on a fresh socket and stops promptly when asked")
                     },
                     std::chrono::seconds(1), std::chrono::milliseconds(10)));
                 REQUIRE(std::chrono::steady_clock::now() - requested < std::chrono::seconds(1));
+            }
+        }
+    }
+}
 
-                SCENARIO("A stop requested before Agent::start is not cleared by start (issue #84)")
-                {
-                    GIVEN("an agent that is told to stop before it starts, with no server to enroll with")
-                    {
-                        thewatcher::crypto::init();
-                        const auto kp = thewatcher::crypto::generate_curve_keypair();
-                        AgentConfig cfg;
-                        cfg.agent_id = "early-stop-agent";
-                        cfg.agent_public_key = kp.public_key_z85;
-                        cfg.agent_secret_key = kp.secret_key_z85;
-                        cfg.enrollment_address = "tcp://127.0.0.1:1";
-                        Agent agent(cfg);
-                        agent.stop();
+SCENARIO("A stop requested before Agent::start is not cleared by start (issue #84)")
+{
+    GIVEN("an agent that is told to stop before it starts, with no server to enroll with")
+    {
+        thewatcher::crypto::init();
+        const auto kp = thewatcher::crypto::generate_curve_keypair();
+        AgentConfig cfg;
+        cfg.agent_id = "early-stop-agent";
+        cfg.agent_public_key = kp.public_key_z85;
+        cfg.agent_secret_key = kp.secret_key_z85;
+        cfg.enrollment_address = "tcp://127.0.0.1:1";
+        Agent agent(cfg);
+        agent.stop();
 
-                        WHEN("start() is called afterwards")
-                        {
-                            thewatcher::test::BackgroundCall finished([&] {
-                                agent.start();
-                            });
-                            const auto status = finished.wait_for(std::chrono::seconds(5));
-                            if (status != std::future_status::ready)
-                                agent.stop(); // make start() return so the worker thread can be joined
+        WHEN("start() is called afterwards")
+        {
+            thewatcher::test::BackgroundCall finished([&] {
+                agent.start();
+            });
+            const auto status = finished.wait_for(std::chrono::seconds(5));
+            if (status != std::future_status::ready)
+                agent.stop(); // make start() return so the worker thread can be joined
 
-                            THEN("start() returns instead of retrying enrollment forever")
-                            {
-                                REQUIRE(status == std::future_status::ready);
-                            }
-                        }
-                    }
-                }
+            THEN("start() returns instead of retrying enrollment forever")
+            {
+                REQUIRE(status == std::future_status::ready);
+            }
+        }
+    }
+}
