@@ -1133,7 +1133,8 @@ SCENARIO("[postgres] Sessions are stored as SHA-256 hashes of their tokens")
 
             THEN("only the expired row is removed")
             {
-                CHECK(stored_session_tokens(schema.dsn(), user_id) == std::vector<std::string>{hash_session_token(first)});
+                CHECK(stored_session_tokens(schema.dsn(), user_id) ==
+                      std::vector<std::string>{hash_session_token(first)});
             }
         }
 
@@ -1158,7 +1159,8 @@ SCENARIO("[postgres] A session created after a credentials check is also stored 
 
             THEN("the table holds only the hash and the raw token still looks up")
             {
-                CHECK(stored_session_tokens(schema.dsn(), user_id) == std::vector<std::string>{hash_session_token(token)});
+                CHECK(stored_session_tokens(schema.dsn(), user_id) ==
+                      std::vector<std::string>{hash_session_token(token)});
                 const auto found = store.get_session(token, 5000);
                 REQUIRE(found.has_value());
                 CHECK(found->token == token);
@@ -1711,7 +1713,8 @@ SCENARIO("[postgres] Store statements run at READ COMMITTED whatever the connect
 
     GIVEN("a store connection opened with a DSN that makes SERIALIZABLE the default")
     {
-        postgres::Connection conn(dsn_with_server_options(schema.dsn(), "-c default_transaction_isolation=serializable"));
+        postgres::Connection conn(
+            dsn_with_server_options(schema.dsn(), "-c default_transaction_isolation=serializable"));
 
         WHEN("a statement runs outside any transaction block")
         {

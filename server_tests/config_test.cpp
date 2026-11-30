@@ -384,7 +384,6 @@ SCENARIO("Server config LOG_* keys control the log level and rotation (issue #99
     }
 }
 
-
 namespace
 {
 // Writes a config file made of the given lines and returns its path.

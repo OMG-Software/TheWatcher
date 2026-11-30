@@ -1842,6 +1842,9 @@ void ApiServer::setup_routes()
             if (username.empty() || password.empty())
                 throw validation::ValidationError("username and password are required");
             require_valid(validation::check_text("username", username, validation::limits::username_bytes));
+            // A NUL would cut the name short in C-string APIs and in PostgreSQL text columns.
+            if (username.find('\0') != std::string::npos)
+                throw validation::ValidationError("username must not contain NUL bytes");
             require_valid(validation::check_text("password", password, validation::limits::password_bytes));
             if (!is_valid_role(role))
                 throw validation::ValidationError("invalid role");

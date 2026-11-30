@@ -514,12 +514,12 @@ SCENARIO("The same limits apply on every endpoint that accepts the same kind of 
         {
             REQUIRE(fx.post("/api/agents/a1/set_interval",
                             json{
-                                {"interval_seconds", 86401}
+                                {"interval_seconds", 3601}
             })
                         ->status == 400);
             REQUIRE(fx.post("/api/agents/a1/set_interval",
                             json{
-                                {"interval_seconds", 86400}
+                                {"interval_seconds", 3600}
             })
                         ->status == 200);
             REQUIRE(fx.post("/api/agents/a1/set_process_limit",
@@ -987,7 +987,7 @@ SCENARIO("A command body is validated before the agent's connection state is che
                             ->status == 400);
                 REQUIRE(fx.post("/api/agents/off1/set_interval",
                                 json{
-                                    {"interval_seconds", 86401}
+                                    {"interval_seconds", 3601}
                 })
                             ->status == 400);
                 REQUIRE(fx.post("/api/agents/off1/set_process_limit",
