@@ -124,12 +124,6 @@ public:
         return inner_->set_agent_collector_config(agent_id, config);
     }
 
-    void mark_agent_offline(const std::string& agent_id) override
-    {
-        const auto lock = lock_for_call(__func__);
-        return inner_->mark_agent_offline(agent_id);
-    }
-
     void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected) override
     {
         const auto lock = lock_for_call(__func__);
@@ -352,12 +346,6 @@ public:
     {
         const auto lock = lock_for_call(__func__);
         return inner_->list_status_history(agent_id, limit);
-    }
-
-    std::vector<StatusHistoryRow> latest_status_per_indicator(const std::string& agent_id) override
-    {
-        const auto lock = lock_for_call(__func__);
-        return inner_->latest_status_per_indicator(agent_id);
     }
 
     std::optional<PendingStatusRecord> get_pending_status(const std::string& agent_id,
@@ -640,38 +628,6 @@ public:
     {
         const auto lock = lock_for_call(__func__);
         return inner_->get_runbook(agent_id, indicator, status);
-    }
-
-    // Retention (#76): each prune is one Store call, so it runs under the lock
-    // like any other and cannot interleave with a write it would race.
-    void prune_status_history_before(int64_t cutoff_ms) override
-    {
-        const auto lock = lock_for_call(__func__);
-        return inner_->prune_status_history_before(cutoff_ms);
-    }
-
-    void prune_alerts_before(int64_t cutoff_ms) override
-    {
-        const auto lock = lock_for_call(__func__);
-        return inner_->prune_alerts_before(cutoff_ms);
-    }
-
-    void prune_log_matches_before(int64_t cutoff_ms) override
-    {
-        const auto lock = lock_for_call(__func__);
-        return inner_->prune_log_matches_before(cutoff_ms);
-    }
-
-    void prune_silences_before(int64_t cutoff_ms) override
-    {
-        const auto lock = lock_for_call(__func__);
-        return inner_->prune_silences_before(cutoff_ms);
-    }
-
-    void prune_maintenance_windows_before(int64_t cutoff_ms) override
-    {
-        const auto lock = lock_for_call(__func__);
-        return inner_->prune_maintenance_windows_before(cutoff_ms);
     }
 
 private:
