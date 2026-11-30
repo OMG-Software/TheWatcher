@@ -11,6 +11,7 @@
 #include "common/zmq_liveness.hpp"
 #include "ingest_sanitize.hpp"
 #include "offline_alerts.hpp"
+#include "peer_address.hpp"
 #include "report_generator.hpp"
 #include "retention.hpp"
 #include "router_send.hpp"
@@ -33,6 +34,20 @@ namespace
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::system_clock::now().time_since_epoch())
             .count();
+    }
+
+    // The "Peer-Address" property libzmq attaches to a received message, or an
+    // empty string when the transport sets none.
+    std::string peer_address_of(zmq::message_t& msg)
+    {
+        try
+        {
+            return msg.gets("Peer-Address");
+        }
+        catch (const zmq::error_t&)
+        {
+            return {};
+        }
     }
 
     // SEC-05, #157: every string that came from a peer goes through this one
@@ -497,9 +512,11 @@ void Server::handle_router_frame(zmq::socket_t& router)
 
     // Update last_seen timestamp for every inbound frame.
     const bool was_offline = !rec->connected;
-    // Narrow update: only last_seen and connected change, so a concurrent
-    // operator save of any other column is never reverted (#51).
-    store_->touch_agent(agent_id, now_ms(), true);
+    // Narrow update: only last_seen, connected and the peer address change, so a
+    // concurrent operator save of any other column is never reverted (#51).
+    // Issue #65: remember where the agent connects from. Only a valid IP is kept;
+    // an unreadable address leaves the last known one in place.
+    store_->touch_agent(agent_id, now_ms(), true, parse_peer_ip(peer_address_of(identity_msg)));
     if (was_offline)
     {
         offline_alerts_->agent_seen(agent_id); // #156: an operator disconnect ends here
@@ -820,14 +837,10 @@ void Server::handle_enrollment(zmq::socket_t& enroll)
         constexpr int64_t rate_entry_ttl_ms = 60'000;
         const auto enroll_now = now_ms();
 
-        std::string peer_address = "unknown";
-        try
-        {
-            peer_address = msg.gets("Peer-Address");
-        }
-        catch (const zmq::error_t&)
-        {
-        }
+        const auto raw_peer_address = peer_address_of(msg);
+        const std::string peer_address = raw_peer_address.empty() ? "unknown" : raw_peer_address;
+        // Untrusted text until parsed: only a valid IP literal is stored.
+        const auto peer_ip = parse_peer_ip(raw_peer_address);
 
         for (auto it = enrollment_last_request_ms_.begin(); it != enrollment_last_request_ms_.end();)
             it = (enroll_now - it->second > rate_entry_ttl_ms) ? enrollment_last_request_ms_.erase(it) : std::next(it);
@@ -896,6 +909,8 @@ void Server::handle_enrollment(zmq::socket_t& enroll)
                 }
                 existing->hostname = req.hostname;
                 existing->platform = req.platform;
+                if (!peer_ip.empty())
+                    existing->ip_address = peer_ip;
                 store_->upsert_agent(*existing);
             }
         }
@@ -936,6 +951,7 @@ void Server::handle_enrollment(zmq::socket_t& enroll)
             rec.curve_public_key_z85 = req.curve_public_key_z85;
             rec.approved = false;
             rec.rejected = false;
+            rec.ip_address = peer_ip;
             rec.first_seen = now_ms();
             rec.last_seen = rec.first_seen;
             store_->upsert_agent(rec);

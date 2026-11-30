@@ -30,7 +30,7 @@ public:
                                int64_t until_ms) override;
     void set_agent_thresholds(const AgentRecord& rec) override;
     void set_agent_collector_config(const std::string& agent_id, const CollectorConfig& config) override;
-    void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected) override;
+    void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected, const std::string& ip_address = {}) override;
     void set_agent_collection_interval(const std::string& agent_id, int seconds) override;
     void set_agent_heartbeat_interval(const std::string& agent_id, int seconds) override;
     void set_agent_process_limit(const std::string& agent_id, int limit) override;
@@ -46,9 +46,11 @@ public:
                         const std::string& role) override;
     void set_user_groups(int64_t user_id, const std::vector<int64_t>& group_ids) override;
     std::vector<int64_t> get_user_groups(int64_t user_id) override;
-    int disable_user(int64_t user_id) override;
-    int enable_user(int64_t user_id) override;
-    int delete_user(int64_t user_id) override;
+    int disable_user(int64_t user_id, const UserScope& scope = {}) override;
+    int enable_user(int64_t user_id, const UserScope& scope = {}) override;
+    int delete_user(int64_t user_id, const UserScope& scope = {}) override;
+    int update_user_access(int64_t user_id, const std::optional<std::string>& role,
+                           const std::optional<std::vector<int64_t>>& group_ids, const UserScope& scope = {}) override;
     void update_user_password(int64_t user_id, const std::string& password_hash) override;
     void create_session(const SessionRecord& session) override;
     std::optional<SessionRecord> get_session(const std::string& token, int64_t now_ms) override;
@@ -64,7 +66,7 @@ public:
                                                                              const std::string& caller_token,
                                                                              const WallClock& clock) override;
     std::optional<int> enable_user_and_revoke_sessions(int64_t user_id) override;
-    int disable_user_and_revoke_sessions(int64_t user_id) override;
+    int disable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) override;
 
     void insert_metrics(const MetricsRow& row) override;
     std::vector<MetricsRow> get_metrics(const std::string& agent_id, int limit) override;

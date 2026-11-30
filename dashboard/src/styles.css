@@ -1265,6 +1265,7 @@ td {
    centres it in the top layer, so it needs no backdrop element or z-index. Padding, max size and
    colour undo the browser's own dialog box; the max size keeps 24px clear around it. */
 .modal-panel {
+  position: relative;
   display: grid;
   gap: 0;
   width: min(480px, 100%);

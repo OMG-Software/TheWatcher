@@ -194,6 +194,7 @@ namespace
         a.description = col(r, row, 27);
         a.heartbeat_interval = col_int(r, row, 28);
         a.runbook_markdown = col(r, row, 29);
+        a.ip_address = col(r, row, 30);
         return a;
     }
 
@@ -330,7 +331,8 @@ void PostgresStore::init_schema()
             collector_config_json       TEXT NOT NULL DEFAULT '',
             description                 TEXT NOT NULL DEFAULT '',
             heartbeat_interval          INTEGER NOT NULL DEFAULT 5,
-            runbook_markdown            TEXT NOT NULL DEFAULT ''
+            runbook_markdown            TEXT NOT NULL DEFAULT '',
+            ip_address                  TEXT NOT NULL DEFAULT ''
         );
     )");
     add_column_if_missing("agents", "rejected",
@@ -375,6 +377,8 @@ void PostgresStore::init_schema()
                           "ALTER TABLE agents ADD COLUMN IF NOT EXISTS heartbeat_interval INTEGER NOT NULL DEFAULT 5;");
     add_column_if_missing("agents", "runbook_markdown",
                           "ALTER TABLE agents ADD COLUMN IF NOT EXISTS runbook_markdown TEXT NOT NULL DEFAULT '';");
+    add_column_if_missing("agents", "ip_address",
+                          "ALTER TABLE agents ADD COLUMN IF NOT EXISTS ip_address TEXT NOT NULL DEFAULT '';");
     exec(R"(
         CREATE TABLE IF NOT EXISTS metrics (
             id           BIGSERIAL PRIMARY KEY,
@@ -664,6 +668,7 @@ void PostgresStore::upsert_agent(const AgentRecord& rec)
         rec.description.c_str(),
         p_hi.c_str(),
         rec.runbook_markdown.c_str(),
+        rec.ip_address.c_str(),
     };
     Res res(conn_.exec_params(R"(
         INSERT INTO agents(agent_id,hostname,platform,curve_public_key_z85,approved,rejected,connected,
@@ -672,9 +677,9 @@ void PostgresStore::upsert_agent(const AgentRecord& rec)
             memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,
             disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,
             network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,
-            collector_config_json,description,heartbeat_interval,runbook_markdown)
+            collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address)
         VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7::boolean,$8::boolean,$9,$10,$11,$12,$13,$14,
-               $15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30)
+               $15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31)
         ON CONFLICT(agent_id) DO UPDATE SET
             hostname=EXCLUDED.hostname,
             platform=EXCLUDED.platform,
@@ -688,9 +693,10 @@ void PostgresStore::upsert_agent(const AgentRecord& rec)
             collector_config_json=EXCLUDED.collector_config_json,
             heartbeat_interval=EXCLUDED.heartbeat_interval,
             runbook_markdown=EXCLUDED.runbook_markdown,
+            ip_address=CASE WHEN EXCLUDED.ip_address<>'' THEN EXCLUDED.ip_address ELSE agents.ip_address END,
             last_seen=EXCLUDED.last_seen;
     )",
-                              30, nullptr, params, nullptr, nullptr, 0));
+                         31, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "upsert_agent");
 }
 
@@ -703,7 +709,7 @@ namespace
         "memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,"
         "disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,"
         "network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,"
-        "collector_config_json,description,heartbeat_interval,runbook_markdown FROM agents";
+        "collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address FROM agents";
 } // namespace
 
 std::optional<AgentRecord> PostgresStore::get_agent(const std::string& agent_id)
@@ -842,12 +848,14 @@ void PostgresStore::set_agent_collector_config(const std::string& agent_id, cons
     check_res(res.r, "set_agent_collector_config");
 }
 
-void PostgresStore::touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected)
+void PostgresStore::touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected,
+                                const std::string& ip_address)
 {
     const auto p_ls = s(last_seen_ms);
-    const char* params[] = {p_ls.c_str(), connected ? "true" : "false", agent_id.c_str()};
-    Res res(conn_.exec_params("UPDATE agents SET last_seen=$1,connected=$2::boolean WHERE agent_id=$3;", 3, nullptr,
-                              params, nullptr, nullptr, 0));
+    const char* params[] = {p_ls.c_str(), connected ? "true" : "false", ip_address.c_str(), agent_id.c_str()};
+    Res res(conn_.exec_params("UPDATE agents SET last_seen=$1,connected=$2::boolean,"
+                              "ip_address=CASE WHEN $3::text<>'' THEN $3::text ELSE ip_address END WHERE agent_id=$4;",
+                              4, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "touch_agent");
 }
 
@@ -1060,44 +1068,231 @@ std::vector<int64_t> PostgresStore::get_user_groups(int64_t user_id)
     return out;
 }
 
+namespace
+{
+    // Condition true when removing or demoting the row would leave no enabled
+    // global admin. The legacy role name 'admin' still counts, for databases
+    // that predate the six-role model.
+    constexpr const char* WOULD_REMOVE_LAST_ADMIN =
+        "(role IN ('global_admin','admin') AND disabled=FALSE AND "
+        "(SELECT COUNT(*) FROM users WHERE role IN ('global_admin','admin') AND disabled=FALSE) <= 1)";
+
+    // Arbitrary application-wide key for the advisory lock that serialises
+    // changes able to remove a global admin.
+    constexpr const char* USER_ADMIN_LOCK_SQL = "SELECT pg_advisory_xact_lock(7467001);";
+
+    // A transaction that holds the user-admin advisory lock until it ends.
+    // Two concurrent removals therefore run one after the other, and the
+    // second one sees the first one's committed result when it counts admins
+    // (READ COMMITTED takes a fresh snapshot for every statement). It is a
+    // postgres::Transaction underneath, so the connection knows it is inside a
+    // transaction and never resets it mid-way, and it rolls back unless
+    // commit() was called.
+    class UserAdminTransaction
+    {
+    public:
+        explicit UserAdminTransaction(postgres::Connection& conn)
+            : tx_(conn)
+        {
+            // If taking the lock throws, tx_ is destroyed with the exception and rolls back.
+            Res res(conn.exec(USER_ADMIN_LOCK_SQL));
+            check_res(res.r, "lock user admin changes");
+        }
+
+        void commit()
+        {
+            tx_.commit();
+        }
+
+    private:
+        postgres::Transaction tx_;
+    };
+
+    int affected_rows(PGresult* res)
+    {
+        const char* affected = PQcmdTuples(res);
+        return affected != nullptr ? std::atoi(affected) : 0;
+    }
+
+    struct TargetState
+    {
+        std::string role;
+        std::vector<int64_t> groups;
+    };
+
+    // The role and groups of a non-built-in user, or nullopt when the id is
+    // unknown or built-in. The rows are locked (FOR UPDATE) until the
+    // transaction ends, and the caller already holds the user-admin advisory
+    // lock that every membership or role change takes, so the state cannot move
+    // between this read and the write that follows.
+    std::optional<TargetState> read_target(postgres::Connection& conn, int64_t user_id)
+    {
+        const auto p = s(user_id);
+        const char* params[] = {p.c_str()};
+        Res user(conn.exec_params( "SELECT role FROM users WHERE user_id=$1 AND built_in=FALSE FOR UPDATE;", 1,
+                              nullptr, params, nullptr, nullptr, 0));
+        check_res(user.r, "read_target");
+        if (PQntuples(user.r) == 0)
+            return std::nullopt;
+        TargetState target;
+        target.role = col(user.r, 0, 0);
+        Res groups(conn.exec_params( "SELECT group_id FROM user_groups WHERE user_id=$1 ORDER BY group_id FOR UPDATE;",
+                                1, nullptr, params, nullptr, nullptr, 0));
+        check_res(groups.r, "read_target groups");
+        for (int i = 0; i < PQntuples(groups.r); ++i)
+            target.groups.push_back(col_int64(groups.r, i, 0));
+        return target;
+    }
+
+    // 1 when the scope may act on the user (always for an unrestricted actor),
+    // 0 for an unknown or built-in user, kOutOfScope otherwise. The transaction
+    // is already open.
+    int account_scope_verdict(postgres::Connection& conn, int64_t user_id, const UserScope& scope)
+    {
+        if (!scope.restricted)
+            return 1;
+        const auto target = read_target(conn, user_id);
+        if (!target)
+            return 0;
+        return within_scope(scope, target->role, target->groups, ScopeKind::Account) ? 1 : kOutOfScope;
+    }
+
+    // True when the user exists, is not built-in, and is the only enabled
+    // global admin. Used to tell a refused change from an unknown id.
+    bool is_last_global_admin(postgres::Connection& conn, int64_t user_id)
+    {
+        const auto p = s(user_id);
+        const char* params[] = {p.c_str()};
+        const auto sql =
+            std::string("SELECT 1 FROM users WHERE user_id=$1 AND built_in=FALSE AND ") + WOULD_REMOVE_LAST_ADMIN + ";";
+        Res res(conn.exec_params( sql.c_str(), 1, nullptr, params, nullptr, nullptr, 0));
+        check_res(res.r, "is_last_global_admin");
+        return PQntuples(res.r) > 0;
+    }
+} // namespace
+
 // Disables a non-built-in user. Returns the affected row count, so 0 means an
-// unknown id or a built-in user. Throws on SQL error.
-int PostgresStore::disable_user(int64_t user_id)
+// unknown id or a built-in user, and kLastGlobalAdmin means this is the only
+// enabled global admin. Throws on SQL error.
+int PostgresStore::disable_user(int64_t user_id, const UserScope& scope)
 {
     const auto p = s(user_id);
     const char* params[] = {p.c_str()};
+    UserAdminTransaction tx(conn_);
+    if (const auto verdict = account_scope_verdict(conn_, user_id, scope); verdict != 1)
+        return verdict;
     // SEC-14: the built-in admin must not be disableable — deleting it would
     // let the next bootstrap recreate it with the public default password.
-    Res res(conn_.exec_params("UPDATE users SET disabled=TRUE WHERE user_id=$1 AND built_in=FALSE;", 1, nullptr, params,
-                              nullptr, nullptr, 0));
+    const auto sql = std::string("UPDATE users SET disabled=TRUE WHERE user_id=$1 AND built_in=FALSE AND NOT ") +
+                     WOULD_REMOVE_LAST_ADMIN + ";";
+    Res res(conn_.exec_params(sql.c_str(), 1, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "disable_user");
-    const char* affected = PQcmdTuples(res.r);
-    return affected != nullptr ? std::atoi(affected) : 0;
+    auto changed = affected_rows(res.r);
+    if (changed == 0 && is_last_global_admin(conn_, user_id))
+        changed = kLastGlobalAdmin;
+    tx.commit();
+    return changed;
 }
 
-int PostgresStore::enable_user(int64_t user_id)
+int PostgresStore::enable_user(int64_t user_id, const UserScope& scope)
 {
     const auto p = s(user_id);
     const char* params[] = {p.c_str()};
-    Res res(conn_.exec_params("UPDATE users SET disabled=FALSE WHERE user_id=$1;", 1, nullptr, params, nullptr, nullptr,
-                              0));
-    check_res(res.r, "enable_user");
-    const char* affected = PQcmdTuples(res.r);
-    return affected != nullptr ? std::atoi(affected) : 0; // 0: no such user
+    UserAdminTransaction tx(conn_);
+    if (const auto verdict = account_scope_verdict(conn_, user_id, scope); verdict != 1)
+        return verdict;
+    // Only a disabled user changes, so a retried enable is not a transition and signs nobody out.
+    Res upd(conn_.exec_params("UPDATE users SET disabled=FALSE WHERE user_id=$1::bigint AND disabled=TRUE;", 1, nullptr,
+                              params, nullptr, nullptr, 0));
+    check_res(upd.r, "enable_user");
+    if (affected_rows(upd.r) > 0)
+    {
+        // Defence in depth: disabling already revoked the sessions, so this drops only leftovers.
+        Res del(conn_.exec_params("DELETE FROM sessions WHERE user_id=$1::bigint;", 1, nullptr, params, nullptr,
+                                  nullptr, 0));
+        check_res(del.r, "enable_user delete sessions");
+        tx.commit();
+        return 1;
+    }
+    Res exists(conn_.exec_params("SELECT 1 FROM users WHERE user_id=$1::bigint;", 1, nullptr, params, nullptr, nullptr, 0));
+    check_res(exists.r, "enable_user exists");
+    const int found = PQntuples(exists.r) > 0 ? 1 : 0; // already enabled: success, nothing written
+    tx.commit();
+    return found;
 }
 
 // Deletes a non-built-in user. Returns the affected row count, so 0 means an
-// unknown id or a built-in user. Throws on SQL error.
-int PostgresStore::delete_user(int64_t user_id)
+// unknown id or a built-in user, and kLastGlobalAdmin means this is the only
+// enabled global admin. Throws on SQL error.
+int PostgresStore::delete_user(int64_t user_id, const UserScope& scope)
 {
     const auto p = s(user_id);
     const char* params[] = {p.c_str()};
+    UserAdminTransaction tx(conn_);
+    if (const auto verdict = account_scope_verdict(conn_, user_id, scope); verdict != 1)
+        return verdict;
     // SEC-14: same built_in guard as SQLite — never delete the bootstrap admin.
-    Res res(conn_.exec_params("DELETE FROM users WHERE user_id=$1 AND built_in=FALSE;", 1, nullptr, params, nullptr,
-                              nullptr, 0));
+    const auto sql =
+        std::string("DELETE FROM users WHERE user_id=$1 AND built_in=FALSE AND NOT ") + WOULD_REMOVE_LAST_ADMIN + ";";
+    Res res(conn_.exec_params(sql.c_str(), 1, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "delete_user");
-    const char* affected = PQcmdTuples(res.r);
-    return affected != nullptr ? std::atoi(affected) : 0;
+    auto changed = affected_rows(res.r);
+    if (changed == 0 && is_last_global_admin(conn_, user_id))
+        changed = kLastGlobalAdmin;
+    tx.commit();
+    return changed;
+}
+
+// Sets role and/or groups in one transaction. Returns 1 on success, 0 for an
+// unknown or built-in user, kOutOfScope when a restricted scope may not make
+// the change, and kLastGlobalAdmin when the new role would leave no enabled
+// global admin. An unknown group id throws and rolls everything back. The
+// target's role and groups are read (and locked) inside the transaction, so a
+// scoped edit is checked against the state it then writes.
+int PostgresStore::update_user_access(int64_t user_id, const std::optional<std::string>& role,
+                                      const std::optional<std::vector<int64_t>>& group_ids, const UserScope& scope)
+{
+    const auto p_uid = s(user_id);
+    UserAdminTransaction tx(conn_);
+    const auto target = read_target(conn_, user_id);
+    if (!target)
+        return 0;
+
+    const auto plan = plan_access_update(scope, role, group_ids, target->role, target->groups);
+    if (plan.verdict != 1)
+        return plan.verdict;
+
+    if (plan.role)
+    {
+        // Keeping an admin role cannot remove the last admin, so only a
+        // demotion needs the guard.
+        const bool keeps_admin = keeps_admin_role(*plan.role);
+        const auto sql = std::string("UPDATE users SET role=$1 WHERE user_id=$2 AND built_in=FALSE") +
+                         (keeps_admin ? ";" : std::string(" AND NOT ") + WOULD_REMOVE_LAST_ADMIN + ";");
+        const char* params[] = {plan.role->c_str(), p_uid.c_str()};
+        Res res(conn_.exec_params( sql.c_str(), 2, nullptr, params, nullptr, nullptr, 0));
+        check_res(res.r, "update_user_access role");
+        if (affected_rows(res.r) == 0)
+            return is_last_global_admin(conn_, user_id) ? kLastGlobalAdmin : 0;
+    }
+    if (plan.groups)
+    {
+        const char* del_params[] = {p_uid.c_str()};
+        Res del(conn_.exec_params( "DELETE FROM user_groups WHERE user_id=$1;", 1, nullptr, del_params, nullptr,
+                             nullptr, 0));
+        check_res(del.r, "update_user_access delete groups");
+        for (const auto group_id : *plan.groups)
+        {
+            const auto p_gid = s(group_id);
+            const char* params[] = {p_uid.c_str(), p_gid.c_str()};
+            Res ins(conn_.exec_params(
+                                 "INSERT INTO user_groups(user_id,group_id) VALUES($1,$2) ON CONFLICT DO NOTHING;", 2,
+                                 nullptr, params, nullptr, nullptr, 0));
+            check_res(ins.r, "update_user_access insert group");
+        }
+    }
+    tx.commit();
+    return 1;
 }
 
 void PostgresStore::update_user_password(int64_t user_id, const std::string& password_hash)
@@ -1355,23 +1550,30 @@ std::optional<int> PostgresStore::enable_user_and_revoke_sessions(int64_t user_i
     return 0; // already enabled: success, nothing revoked, nothing written
 }
 
-int PostgresStore::disable_user_and_revoke_sessions(int64_t user_id)
+int PostgresStore::disable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope)
 {
     const auto p_uid = s(user_id);
-    // Same two-statement order as the password reset, for the same reason.
-    // The built-in admin is excluded exactly as in disable_user.
-    postgres::Transaction tx(conn_);
     const char* params[] = {p_uid.c_str()};
-    Res upd(conn_.exec_params( "UPDATE users SET disabled=TRUE WHERE user_id=$1::bigint AND built_in=FALSE;", 1,
-                         nullptr, params, nullptr, nullptr, 0));
+    // Same order as disable_user (advisory lock, scope check, guarded UPDATE of the users row), then the
+    // sessions rows: the same two-statement order as the password reset, for the same reason. The built-in
+    // admin and the last enabled global admin are refused exactly as in disable_user.
+    UserAdminTransaction tx(conn_);
+    if (const auto verdict = account_scope_verdict(conn_, user_id, scope); verdict != 1)
+        return verdict;
+    const auto sql = std::string("UPDATE users SET disabled=TRUE WHERE user_id=$1::bigint AND built_in=FALSE AND NOT ") +
+                     WOULD_REMOVE_LAST_ADMIN + ";";
+    Res upd(conn_.exec_params(sql.c_str(), 1, nullptr, params, nullptr, nullptr, 0));
     check_res(upd.r, "disable_user_and_revoke_sessions update");
-    const char* changed = PQcmdTuples(upd.r);
-    const int affected = changed != nullptr ? std::atoi(changed) : 0;
+    auto affected = affected_rows(upd.r);
     if (affected > 0)
     {
-        Res del(conn_.exec_params( "DELETE FROM sessions WHERE user_id=$1::bigint;", 1, nullptr, params, nullptr,
-                             nullptr, 0));
+        Res del(conn_.exec_params("DELETE FROM sessions WHERE user_id=$1::bigint;", 1, nullptr, params, nullptr,
+                                  nullptr, 0));
         check_res(del.r, "disable_user_and_revoke_sessions delete");
+    }
+    else if (is_last_global_admin(conn_, user_id))
+    {
+        affected = kLastGlobalAdmin;
     }
     tx.commit();
     return affected;
