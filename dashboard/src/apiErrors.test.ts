@@ -85,7 +85,7 @@ describe('GIVEN loadDashboardData with failing sections', () => {
     );
 
   it('WHEN a section fails with a server error THEN it is reported in errors and not passed off as empty data', async () => {
-    vi.stubGlobal('fetch', respond({ '/api/alerts/unacknowledged': failure(500, 'Internal Server Error', { error: 'database is locked' }) }));
+    vi.stubGlobal('fetch', respond({ '/api/alerts/unacknowledged?limit=1000': failure(500, 'Internal Server Error', { error: 'database is locked' }) }));
 
     const data = await loadDashboardData();
 

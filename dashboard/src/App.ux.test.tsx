@@ -141,12 +141,16 @@ describe('GIVEN the Alerts page selection (issue #110)', () => {
     await waitFor(() => expect(within(screen.getByLabelText('Filter by agent')).getByRole('option', { name: 'db-01' })).toBeInTheDocument());
   });
 
-  it('WHEN the list reaches the server cap THEN the page says it is truncated', async () => {
-    const many = Array.from({ length: 1000 }, (_, i) => alertRow(i + 1, 'agent-1'));
-    await openDashboard(new FakeApi('global_admin').on('GET /api/alerts', ok(many)));
+  it('WHEN the list is longer than one page THEN every page is read and nothing is called truncated', async () => {
+    const firstPage = Array.from({ length: 1000 }, (_, i) => alertRow(i + 1, 'agent-1'));
+    const lastPage = [alertRow(1001, 'agent-1')];
+    let requests = 0;
+    const api = new FakeApi('global_admin').on('GET /api/alerts', () => ok(requests++ === 0 ? firstPage : lastPage));
+    await openDashboard(api);
     goTo('Alerts');
 
-    expect(await screen.findByText(/Showing the newest 1000 alerts/)).toBeInTheDocument();
+    await waitFor(() => expect(requests).toBe(2));
+    expect(screen.queryByText(/Showing the newest/)).toBeNull();
   });
 });
 

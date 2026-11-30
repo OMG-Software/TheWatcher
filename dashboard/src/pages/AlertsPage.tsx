@@ -16,9 +16,6 @@ import { colorLabel, safeRunbookUrl } from '../uiLogic';
 
 const ARCHIVED_POLL_MS = 5000;
 
-/** The server returns at most this many alerts per list (newest first). */
-export const ALERT_LIST_CAP = 1000;
-
 export function AlertsPage({
   agents,
   alerts,
@@ -73,7 +70,6 @@ export function AlertsPage({
   // they do not come back when the filter is cleared. (Adjusting state while rendering is the React pattern for this.)
   if (selectedIds.length !== selected.size) setSelected(new Set(selectedIds));
   const allSelected = displayedIds.length > 0 && selectedIds.length === displayedIds.length;
-  const truncated = baseAlerts.length >= ALERT_LIST_CAP;
 
   const toggleSelect = (id: number) =>
     setSelected((prev) => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
@@ -169,7 +165,6 @@ export function AlertsPage({
           </div>
         </div>
       ) : null}
-      {truncated ? <div className="banner" role="status">Showing the newest {ALERT_LIST_CAP} alerts. Older alerts are not listed; acknowledge or archive some to see them.</div> : null}
       {showArchived && archived.loading ? <div className="banner">Loading archived alerts...</div> : null}
       {showArchived && archived.error ? <LoadFailed what="archived alerts" message={archived.error} stale={!archivedUnavailable} onRetry={() => void archived.refresh()} /> : null}
       <div className="table-container">

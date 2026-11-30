@@ -393,9 +393,10 @@ Bulk selection only counts alerts that are on screen: changing a filter drops
 hidden alerts from the selection itself (clearing the filter does not bring them
 back), and the bulk buttons show and act on the
 visible selection. The agent filter also lists agents that only have archived
-alerts once Show archived is on. The server returns at most 1000 alerts per
-list; when a list reaches that size the page says it is truncated (it does not
-page yet).
+alerts once Show archived is on. The alert lists are read page by page (1000
+alerts per request, newest first, each page continuing after the last alert of
+the previous one with the `before_created_at`/`before_alert_id` cursor), so a
+list is never cut short.
 
 ### Users & Groups
 

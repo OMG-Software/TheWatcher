@@ -17,6 +17,14 @@ type Handler = FakeReply | (() => FakeReply | Promise<FakeReply>);
  * A fake REST server for UI tests. Routes are keyed "METHOD /path"; anything
  * not listed answers 200 with an empty list. `calls` records every request.
  */
+/** Drops the alert lists' paging parameters (limit, before_*): a route is keyed without them, whatever the page. */
+function withoutPaging(url: string): string {
+  const [path, query] = url.split('?');
+  if (!query || !path.startsWith('/api/alerts')) return url;
+  const kept = query.split('&').filter((part) => !/^(limit|before_created_at|before_alert_id)=/.test(part));
+  return kept.length > 0 ? `${path}?${kept.join('&')}` : path;
+}
+
 export class FakeApi {
   readonly calls: { method: string; path: string; body: unknown }[] = [];
   private readonly routes = new Map<string, Handler>();
@@ -35,7 +43,7 @@ export class FakeApi {
   install() {
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
-      const path = String(url);
+      const path = withoutPaging(String(url));
       this.calls.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
       const handler = this.routes.get(`${method} ${path}`);
       const reply = typeof handler === 'function' ? await handler() : (handler ?? ok([]));
