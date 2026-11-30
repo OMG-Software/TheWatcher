@@ -1,8 +1,9 @@
 import React from 'react';
 import { Pause, Play, Plus, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { changeUserPassword, createGroup, createUser, deleteUser, disableUser, enableUser } from '../api';
+import { ActionError } from '../components/ActionError';
 import { ActionButton } from '../components/ActionButton';
-import type { RunAction } from '../hooks/useRunAction';
+import { ActionFailureContext, type RunAction } from '../hooks/useRunAction';
 import type { GroupRecord, SessionInfo, UserRecord } from '../models';
 import { canManageGroups, canManageUsers, isGlobal } from '../permissions';
 import {
@@ -17,13 +18,13 @@ import {
 import { accountTypeLabel } from '../uiLogic';
 
 export function UsersPage({
-  busyAction,
+  isBusy,
   groups,
   runAction,
   session,
   users,
 }: {
-  busyAction: string | null;
+  isBusy: (key: string) => boolean;
   groups: GroupRecord[];
   runAction: RunAction;
   session: SessionInfo;
@@ -35,6 +36,15 @@ export function UsersPage({
   const [role, setRole] = React.useState<UserRecord['role']>('group_viewer');
   const [groupId, setGroupId] = React.useState<number>(groups[0]?.group_id ?? 0);
   const [pwForm, setPwForm] = React.useState<PasswordFormState>(closedPasswordForm);
+  const { clear } = React.useContext(ActionFailureContext);
+  const pwKey = `user:${pwForm.userId}:pw`;
+  const pwBusy = isBusy(pwKey);
+  // The password dialog cannot be dismissed while saving; dismissing drops its old failure.
+  const closePw = () => {
+    if (pwBusy) return;
+    clear(pwKey);
+    setPwForm(closedPasswordForm);
+  };
 
   const admin = canManageUsers(session.role);
   const globalAdmin = session.role === 'global_admin';
@@ -52,11 +62,11 @@ export function UsersPage({
   return (
     <main className="table-wrap management-wrap">
       {pwForm.userId !== null ? (
-        <div className="modal-backdrop" onClick={() => setPwForm(closedPasswordForm)}>
+        <div className="modal-backdrop" role="presentation" onClick={closePw}>
           <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
               <h2>Change Password</h2>
-              <button className="icon-button" onClick={() => setPwForm(closedPasswordForm)}><X size={14} /></button>
+              <button className="icon-button" disabled={pwBusy} onClick={closePw} aria-label="Close"><X size={14} /></button>
             </div>
             {changingOwnPassword ? (
               <label>
@@ -65,7 +75,7 @@ export function UsersPage({
                   type="password"
                   autoComplete="current-password"
                   autoFocus
-                  disabled={pwForm.saving}
+                  disabled={pwBusy}
                   value={pwForm.current}
                   onChange={(e) => setPwForm({ ...pwForm, current: e.target.value })}
                 />
@@ -78,27 +88,33 @@ export function UsersPage({
                 autoComplete="new-password"
                 autoFocus={!changingOwnPassword}
                 // Locked while saving: the answer replaces the form with the one that was sent.
-                disabled={pwForm.saving}
+                disabled={pwBusy}
                 value={pwForm.value}
                 onChange={(e) => setPwForm({ ...pwForm, value: e.target.value })}
               />
             </label>
-            {pwForm.error ? <p className="form-error" role="alert">{pwForm.error}</p> : null}
+            <ActionError actionKey={pwKey} />
             <div className="button-row modal-actions">
-              <button className="text-button secondary" onClick={() => setPwForm(closedPasswordForm)}>Cancel</button>
+              <button className="text-button secondary" disabled={pwBusy} onClick={closePw}>Cancel</button>
               <button
                 className="text-button"
-                disabled={pwForm.saving || !pwForm.value || (changingOwnPassword && !pwForm.current)}
+                disabled={pwBusy || !pwForm.value || (changingOwnPassword && !pwForm.current)}
                 onClick={() => {
                   const id = pwForm.userId;
                   if (id === null) return;
                   const sent = { ...pwForm, error: null, saving: true };
                   const current = changingOwnPassword ? sent.current : undefined;
-                  setPwForm(sent);
-                  // The modal stays open until the server accepts the change; a refusal is shown inside it. The answer is
-                  // applied only if this opening is still shown, so dismissing the modal meanwhile is final.
-                  void submitPasswordChange(sent, () => changeUserPassword(id, sent.value, current)).then((result) =>
-                    setPwForm((shown) => settlePasswordChange(shown, sent, result)),
+                  // The dialog closes only once the server accepts the change. A refusal keeps it open with the new
+                  // password, drops the wrong current one, and is shown inside it by <ActionError>. The answer is
+                  // applied only if this opening is still the one shown.
+                  void runAction(
+                    pwKey,
+                    async () => {
+                      const result = await submitPasswordChange(sent, () => changeUserPassword(id, sent.value, current));
+                      setPwForm((shown) => settlePasswordChange(shown, sent, result));
+                      if (result.error !== null) throw new Error(result.error);
+                    },
+                    { inline: true },
                   );
                 }}
               >
@@ -109,24 +125,29 @@ export function UsersPage({
         </div>
       ) : null}
       <div className="management-header"><h1>Users & Groups</h1></div>
+      <ActionError actionKey="group:create" />
+      <ActionError actionKey="user:create" />
       <div className="management-grid">
         {canManageGroups(session.role) ? <form
           className="inline-form"
           onSubmit={(event) => {
             event.preventDefault();
             if (!groupName.trim()) return;
-            void runAction('group:create', () => createGroup(groupName.trim())).then(() => setGroupName(''));
+            void runAction('group:create', () => createGroup(groupName.trim()), { inline: true }).then((saved) => {
+              if (saved) setGroupName('');
+            });
           }}
         >
           <input aria-label="Group name" placeholder="Group name" value={groupName} onChange={(event) => setGroupName(event.target.value)} />
-          <ActionButton busy={busyAction === 'group:create'} icon={<Plus size={14} />} label="Group" onClick={() => undefined} type="submit" />
+          <ActionButton busy={isBusy('group:create')} icon={<Plus size={14} />} label="Group" onClick={() => undefined} type="submit" />
         </form> : null}
         {admin ? <form
           className="inline-form user-form"
           onSubmit={(event) => {
             event.preventDefault();
             if (!username.trim() || !password) return;
-            void runAction('user:create', () => createUser(username.trim(), password, role, groupId ? [groupId] : [])).then(() => {
+            void runAction('user:create', () => createUser(username.trim(), password, role, groupId ? [groupId] : []), { inline: true }).then((saved) => {
+              if (!saved) return;
               setUsername('');
               setPassword('');
             });
@@ -148,7 +169,7 @@ export function UsersPage({
               <option key={group.group_id} value={group.group_id}>{group.name}</option>
             ))}
           </select>
-          <ActionButton busy={busyAction === 'user:create'} icon={<Plus size={14} />} label="User" onClick={() => undefined} type="submit" />
+          <ActionButton busy={isBusy('user:create')} icon={<Plus size={14} />} label="User" onClick={() => undefined} type="submit" />
         </form> : null}
       </div>
       <div className="table-container">
@@ -166,7 +187,7 @@ export function UsersPage({
                   <div className="button-row">
                     {canChangePw ? (
                       <ActionButton
-                        busy={busyAction === `user:${user.user_id}:pw`}
+                        busy={isBusy(`user:${user.user_id}:pw`)}
                         icon={<SlidersHorizontal size={14} />}
                         label="Password"
                         onClick={() => setPwForm(openPasswordForm(user.user_id))}
@@ -175,14 +196,14 @@ export function UsersPage({
                     {globalAdmin && !user.built_in ? (
                       user.disabled ? (
                         <ActionButton
-                          busy={busyAction === `user:${user.user_id}:enable`}
+                          busy={isBusy(`user:${user.user_id}:enable`)}
                           icon={<Play size={14} />}
                           label="Enable"
                           onClick={() => runAction(`user:${user.user_id}:enable`, () => enableUser(user.user_id))}
                         />
                       ) : (
                         <ActionButton
-                          busy={busyAction === `user:${user.user_id}:disable`}
+                          busy={isBusy(`user:${user.user_id}:disable`)}
                           icon={<Pause size={14} />}
                           label="Disable"
                           onClick={() => runAction(`user:${user.user_id}:disable`, () => disableUser(user.user_id))}
@@ -191,7 +212,7 @@ export function UsersPage({
                     ) : null}
                     {globalAdmin && !user.built_in ? (
                       <ActionButton
-                        busy={busyAction === `user:${user.user_id}:delete`}
+                        busy={isBusy(`user:${user.user_id}:delete`)}
                         danger
                         icon={<Trash2 size={14} />}
                         label="Delete"
