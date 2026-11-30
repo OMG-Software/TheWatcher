@@ -4,6 +4,7 @@
 #include "common/SingleLog.hpp"
 #include "common/agent_limits.hpp"
 #include "common/zmq_limits.hpp"
+#include "common/zmq_liveness.hpp"
 #include "enrollment.hpp"
 
 #include <algorithm>
@@ -93,9 +94,6 @@ namespace
     constexpr auto kDisconnectFlushGrace = std::chrono::milliseconds{500};
     // Pending frames are dropped after this long at shutdown (ZMQ_LINGER).
     constexpr int kLingerMs = 250;
-    // ZeroMQ PING/PONG keepalive: detects half-open connections.
-    constexpr int kZmqHeartbeatIntervalMs = 5'000;
-    constexpr int kZmqHeartbeatTimeoutMs = 15'000;
     constexpr const char* kMonitorEndpoint = "inproc://thewatcher-agent-dealer-monitor";
 
     template <typename... Ts>
@@ -194,9 +192,9 @@ void Agent::start()
     // "would block" and the bounded outbox absorbs the frames, instead of
     // ZeroMQ buffering up to its high-water mark.
     dealer_.set(zmq::sockopt::immediate, true);
-    // Detect half-open TCP connections.
-    dealer_.set(zmq::sockopt::heartbeat_ivl, kZmqHeartbeatIntervalMs);
-    dealer_.set(zmq::sockopt::heartbeat_timeout, kZmqHeartbeatTimeoutMs);
+    // #143: notice a vanished server and let the server notice this agent
+    // (ZMTP heartbeats plus TCP keepalive; detects half-open connections).
+    proto::apply_connection_liveness(dealer_);
     if (!config_.server_public_key.empty())
     {
         LOG_DEBUG("Configuring DEALER socket with CURVE keys");
