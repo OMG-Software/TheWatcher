@@ -17,9 +17,10 @@ upgrades an older one) and in the release notes.
 
 ## Assets
 
-Server and agent are separate packages on every platform. The agent is the
-"client": install it on each monitored host. The server packages also carry
-the dashboard bundle.
+Every platform has exactly two packages, a server package and an agent
+package, and both are attached to the release for download. Nothing bundles
+the two. The agent is the "client": install it on each monitored host. The
+server packages also carry the dashboard bundle.
 
 | Platform | Assets (`<arch>` is `x86_64` or `aarch64`) |
 | --- | --- |
@@ -32,16 +33,16 @@ the dashboard bundle.
 | Alpine 3.22 | `thewatcher-{server,agent}-alpine-3.22-<arch>.apk` |
 | Arch Linux (`x86_64` only) | `thewatcher-{server,agent}-arch-x86_64.pkg.tar.zst` |
 | FreeBSD 14 | `thewatcher-{server,agent}-freebsd-14-amd64.pkg` |
-| Windows (`x86_64`) | `thewatcher-installer-windows-x86_64.exe` (both, as services), `thewatcher-{server,agent}-windows-x86_64.zip` |
+| Windows (`x86_64`) | `thewatcher-{server,agent}-windows-x86_64.exe` (one installer each) |
 | All | `SHA256SUMS` |
 
 Pick the package built for your distro and CPU. Each Linux package is built
 natively on that distro, so it links that distro's libraries.
 
 The Windows binaries are built with the shared Visual C++ runtime (`/MD`). Both
-zips and the installer therefore carry the runtime DLLs (`vcruntime140.dll`,
+installers therefore carry the runtime DLLs (`vcruntime140.dll`,
 `msvcp140.dll` and friends, copied from the build toolchain's redistributable
-folder) next to each executable, so no separate Visual C++ Redistributable is
+folder) next to the executable, so no separate Visual C++ Redistributable is
 needed. Windows 10 or later is required, because the Universal CRT is part of
 the operating system.
 
@@ -78,6 +79,11 @@ sudo pkg add ./thewatcher-agent-freebsd-14-amd64.pkg
 
 Package managers install the dependencies listed in the package (the C++
 runtime and, for the server on Linux, `libpq`).
+
+On Windows, run `thewatcher-agent-windows-x86_64.exe` or
+`thewatcher-server-windows-x86_64.exe` as Administrator. Each installs and
+registers only its own service and uninstalls independently; see
+[Installation](installation.md#windows-exe-installers).
 
 ## What is in the packages
 
@@ -117,8 +123,8 @@ and on pull requests that touch the release machinery. Only `main` publishes.
    container of the same distro and checks that both binaries report the
    project version. `aarch64` jobs run natively on Arm runners.
 4. **windows** builds and tests with `meson-build.cmd`, stages the MSVC runtime
-   DLLs, zips each component and builds the Inno Setup installer from
-   `packaging/windows/TheWatcher.iss`.
+   DLLs and builds one Inno Setup installer per component from
+   `packaging/windows/TheWatcher.iss` (selected with `THEWATCHER_COMPONENT`).
 5. **freebsd** builds and tests in a FreeBSD 14 VM with `meson-build-bsd.sh`
    and creates the `.pkg` files with `pkg create`.
 6. **publish** needs every job above. It writes `SHA256SUMS`, uploads the

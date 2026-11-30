@@ -44,7 +44,8 @@ Status: in progress.
   exist.
 - A rolling `latest` release is published on every push to `main`: native
   packages for the major Linux distros (x86_64 and aarch64), FreeBSD `.pkg`
-  files, and Windows zips plus the installer (see [Rolling Release](releases.md)).
+  files, and separate Windows server and agent installers, so every platform
+  has one server package and one agent package (see [Rolling Release](releases.md)).
 
 ### TODO
 

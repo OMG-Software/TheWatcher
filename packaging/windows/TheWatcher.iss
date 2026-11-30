@@ -1,16 +1,32 @@
+; One script, two installers. THEWATCHER_COMPONENT picks the component, so the
+; server and the agent are always separate packages:
+;   THEWATCHER_COMPONENT=server  builds TheWatcher-server-<version>-windows.exe
+;   THEWATCHER_COMPONENT=agent   builds TheWatcher-agent-<version>-windows.exe
+; Each has its own AppId and name, so they install, upgrade and uninstall
+; independently, and each manages only its own service. They share the {app}
+; root and the configuration directory under {commonappdata}\TheWatcher.
 #define AppName "TheWatcher"
 #define AppVersion GetEnv("THEWATCHER_VERSION")
 #if AppVersion == ""
 #define AppVersion "0.10.1"
 #endif
+#define Component GetEnv("THEWATCHER_COMPONENT")
+#if (Component != "server") && (Component != "agent")
+#error Set THEWATCHER_COMPONENT to server or agent before compiling, for example: set THEWATCHER_COMPONENT=server
+#endif
 
 [Setup]
+#if Component == "server"
 AppId={{B0EA81D4-B2A5-4F11-8D68-0D282E9BE3C3}
-AppName={#AppName}
+AppName={#AppName} Server
+#else
+AppId={{0EDA80FF-F84A-44C5-B376-F3017E8EE1E6}
+AppName={#AppName} Agent
+#endif
 AppVersion={#AppVersion}
 DefaultDirName={autopf}\TheWatcher
 DefaultGroupName=TheWatcher
-OutputBaseFilename=TheWatcher-{#AppVersion}-windows
+OutputBaseFilename=TheWatcher-{#Component}-{#AppVersion}-windows
 OutputDir=dist
 ArchitecturesInstallIn64BitMode=x64
 PrivilegesRequired=admin
@@ -19,15 +35,18 @@ SolidCompression=yes
 WizardStyle=modern
 
 [Files]
+; The binary is built with /MD, so it needs the Visual C++ runtime. The release
+; workflow stages the toolchain's redistributable DLLs in release-stage\crt and
+; they are installed beside the executable (app-local deployment). Absent in a
+; local build, hence skipifsourcedoesntexist.
+#if Component == "server"
 Source: "..\..\builddir-release\server\TheWatcherServer.exe"; DestDir: "{app}\server"; Flags: ignoreversion
-Source: "..\..\builddir-release\agent\TheWatcherAgent.exe"; DestDir: "{app}\agent"; Flags: ignoreversion
 Source: "..\..\dashboard\dist\*"; DestDir: "{app}\dashboard"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
-; The binaries are built with /MD, so they need the Visual C++ runtime. The
-; release workflow stages the toolchain's redistributable DLLs in
-; release-stage\crt and they are installed beside each executable (app-local
-; deployment). Absent in a local build, hence skipifsourcedoesntexist.
 Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\server"; Flags: ignoreversion skipifsourcedoesntexist
+#else
+Source: "..\..\builddir-release\agent\TheWatcherAgent.exe"; DestDir: "{app}\agent"; Flags: ignoreversion
 Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\agent"; Flags: ignoreversion skipifsourcedoesntexist
+#endif
 
 [Dirs]
 ; SEC-45: the config directory holds SERVER_SECRET_KEY, the Postgres DSN and
@@ -39,16 +58,30 @@ Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\agent"; Flags: ignoreve
 Name: "{commonappdata}\TheWatcher"
 
 [UninstallRun]
-Filename: "{app}\agent\TheWatcherAgent.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated
+#if Component == "server"
 Filename: "{app}\server\TheWatcherServer.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated
+#else
+Filename: "{app}\agent\TheWatcherAgent.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated
+#endif
 
 [Icons]
+#if Component == "server"
 Name: "{group}\TheWatcher Dashboard"; Filename: "{app}\dashboard\index.html"; Check: DashboardExists
+#endif
 
 [Code]
 const
   // The Z85 alphabet of common/crypto.hpp; a CURVE key is 40 of these.
   Z85Alphabet = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#';
+  // Which service this installer owns. The code below only stops, registers,
+  // restarts and reports on that one; the other is left alone.
+#if Component == "server"
+  InstallsServer = True;
+  InstallsAgent = False;
+#else
+  InstallsServer = False;
+  InstallsAgent = True;
+#endif
 
 var
   RegistrationError: String;
@@ -414,8 +447,10 @@ begin
   if (Pos(';BU)', Sddl) > 0) or (Pos(';AU)', Sddl) > 0) or (Pos(';WD)', Sddl) > 0) then
     RaiseException('The ACL of ' + Dir + ' still grants access to non-administrators');
 
-  // After the ACL reset so the copied file inherits the restricted ACL.
-  MigrateServerConfig(Dir);
+  // After the ACL reset so the copied file inherits the restricted ACL. Only
+  // the server installer touches the server's config.
+  if InstallsServer then
+    MigrateServerConfig(Dir);
 end;
 
 // Steps that must not fail silently run here, before any file is touched:
@@ -433,14 +468,19 @@ end;
 //   registrations still point at the old configs, so they are started here;
 // - the file copy fails or is cancelled: DeinitializeSetup starts them;
 // - the install finishes: RegisterAll starts them on the new registrations.
+// Each installer handles only its own service (InstallsServer / InstallsAgent);
+// the *WasRunning flag of the other stays False, so every restart below is a
+// no-op for it.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   AgentWasRunning := False;
   ServerWasRunning := False;
-  Result := CheckLegacyServerConfig();
-  if Result = '' then
+  Result := '';
+  if InstallsServer then
+    Result := CheckLegacyServerConfig();
+  if (Result = '') and InstallsAgent then
     Result := StopServiceIfPresent('TheWatcherAgent', AgentWasRunning);
-  if Result = '' then
+  if (Result = '') and InstallsServer then
     Result := StopServiceIfPresent('TheWatcherServer', ServerWasRunning);
   if Result = '' then
   begin
@@ -476,10 +516,16 @@ var
 begin
   Msg := '';
   if RegistrationError <> '' then
+  begin
     Msg := 'The files were installed but service registration failed:' + #13#10 + RegistrationError + #13#10#13#10 +
-           'Fix the problem, then run as Administrator:' + #13#10 +
-           ExpandConstant('"{app}\server\TheWatcherServer.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"') + #13#10 +
-           ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf"');
+           'Fix the problem, then run as Administrator:';
+    if InstallsServer then
+      Msg := Msg + #13#10 +
+             ExpandConstant('"{app}\server\TheWatcherServer.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"');
+    if InstallsAgent then
+      Msg := Msg + #13#10 +
+             ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf"');
+  end;
   if StartError <> '' then
   begin
     if Msg <> '' then
@@ -505,21 +551,27 @@ var
 begin
   ServerRegistered := False;
   AgentRegistered := False;
-  try
-    RegisterService('TheWatcherServer', ExpandConstant('{app}\server\TheWatcherServer.exe'),
-                    ExpandConstant('{commonappdata}\TheWatcher\TheWatcherServer.conf'));
-    ServerRegistered := True;
-  except
-    RegistrationError := GetExceptionMessage();
+  if InstallsServer then
+  begin
+    try
+      RegisterService('TheWatcherServer', ExpandConstant('{app}\server\TheWatcherServer.exe'),
+                      ExpandConstant('{commonappdata}\TheWatcher\TheWatcherServer.conf'));
+      ServerRegistered := True;
+    except
+      RegistrationError := GetExceptionMessage();
+    end;
   end;
-  try
-    RegisterService('TheWatcherAgent', ExpandConstant('{app}\agent\TheWatcherAgent.exe'),
-                    ExpandConstant('{commonappdata}\TheWatcher\TheWatcherAgent.conf'));
-    AgentRegistered := True;
-  except
-    if RegistrationError <> '' then
-      RegistrationError := RegistrationError + #13#10;
-    RegistrationError := RegistrationError + GetExceptionMessage();
+  if InstallsAgent then
+  begin
+    try
+      RegisterService('TheWatcherAgent', ExpandConstant('{app}\agent\TheWatcherAgent.exe'),
+                      ExpandConstant('{commonappdata}\TheWatcher\TheWatcherAgent.conf'));
+      AgentRegistered := True;
+    except
+      if RegistrationError <> '' then
+        RegistrationError := RegistrationError + #13#10;
+      RegistrationError := RegistrationError + GetExceptionMessage();
+    end;
   end;
 
   // The server first, so the agent finds it when it reconnects. A service whose

@@ -214,8 +214,9 @@ jobs:
         run: .\meson-build.cmd
         shell: cmd
 
-      # Two zips (server with the dashboard, agent alone) and the Inno Setup
-      # installer that installs both as services.
+      # Two Inno Setup installers, one per component, built from the same
+      # script: the server (with the dashboard) and the agent are separate
+      # packages here as on every other platform.
       - name: Package
         shell: pwsh
         run: |
@@ -227,6 +228,7 @@ jobs:
           # msvcp140.dll and friends, which a clean Windows machine lacks. Ship
           # the toolchain's redistributable copies next to each executable
           # (app-local deployment; the Universal CRT is part of Windows 10+).
+          # TheWatcher.iss installs release-stage\crt beside the executable.
           # msvc-dev-cmd exports VCToolsRedistDir from the Visual Studio
           # environment that built the binaries.
           if (-not $env:VCToolsRedistDir) { throw 'VCToolsRedistDir is not set; cannot find the MSVC runtime' }
@@ -236,35 +238,25 @@ jobs:
           New-Item -ItemType Directory -Force release-stage/crt | Out-Null
           Copy-Item "$($crt.FullName)/*.dll" release-stage/crt
 
-          $binaries = [ordered]@{ server = 'TheWatcherServer'; agent = 'TheWatcherAgent' }
-          foreach ($component in $binaries.Keys) {
-            $stage = "release-stage/$component"
-            New-Item -ItemType Directory -Force $stage | Out-Null
-            Copy-Item "builddir-release/$component/$($binaries[$component]).exe" $stage
-            Copy-Item release-stage/crt/*.dll $stage
-            Copy-Item LICENSE $stage
-            if ($component -eq 'server') {
-              Copy-Item dashboard/dist "$stage/dashboard" -Recurse
-            }
-            $asset = python $tool asset-name --component $component --platform windows --arch x86_64 --ext zip
-            if ($LASTEXITCODE -ne 0) { throw "asset-name failed for $component" }
-            Compress-Archive -Path "$stage/*" -DestinationPath "release-out/$asset"
-          }
-
           # The runner image may not ship Inno Setup.
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
           if (-not (Test-Path $iscc)) {
             choco install innosetup --no-progress -y
             if ($LASTEXITCODE -ne 0) { throw 'choco install innosetup failed' }
           }
-          # TheWatcher.iss reads the version from this variable.
-          $env:THEWATCHER_VERSION = $env:VERSION
-          & $iscc packaging\windows\TheWatcher.iss
-          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
 
-          $installer = python $tool asset-name --component installer --platform windows --arch x86_64 --ext exe
-          if ($LASTEXITCODE -ne 0) { throw 'asset-name failed for the installer' }
-          Move-Item "packaging/windows/dist/TheWatcher-$env:VERSION-windows.exe" "release-out/$installer"
+          # TheWatcher.iss reads the version and the component from these
+          # variables; it refuses to compile without a component.
+          $env:THEWATCHER_VERSION = $env:VERSION
+          foreach ($component in 'server', 'agent') {
+            $env:THEWATCHER_COMPONENT = $component
+            & $iscc packaging\windows\TheWatcher.iss
+            if ($LASTEXITCODE -ne 0) { throw "ISCC failed for the $component installer" }
+
+            $asset = python $tool asset-name --component $component --platform windows --arch x86_64 --ext exe
+            if ($LASTEXITCODE -ne 0) { throw "asset-name failed for $component" }
+            Move-Item "packaging/windows/dist/TheWatcher-$component-$env:VERSION-windows.exe" "release-out/$asset"
+          }
           Get-ChildItem release-out
 
       - uses: actions/upload-artifact@v4

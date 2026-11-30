@@ -165,6 +165,13 @@ class GivenAssetNaming(unittest.TestCase):
         with self.assertRaises(ValueError):
             tool.asset_name("dashboard", "debian-12", "x86_64", "deb")
 
+    def test_when_a_combined_package_is_requested_then_value_error_is_raised(self):
+        # Server and agent are always separate packages; there is no "installer"
+        # or other bundle that holds both.
+        for combined in ("installer", "all", "bundle"):
+            with self.subTest(component=combined), self.assertRaises(ValueError):
+                tool.asset_name(combined, "windows", "x86_64", "exe")
+
     def test_when_a_part_could_escape_the_file_name_then_value_error_is_raised(self):
         with self.assertRaises(ValueError):
             tool.asset_name("server", "../etc", "x86_64", "deb")
@@ -459,6 +466,17 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
         self.assertIn("VCToolsRedistDir", windows)
         self.assertIn("Microsoft.VC*.CRT", windows)
 
+    def test_when_the_windows_job_packages_then_server_and_agent_get_separate_installers_and_no_zips(self):
+        windows = self.job_text("windows")
+        self.assertIn("THEWATCHER_COMPONENT", windows)
+        self.assertIn("'server', 'agent'", windows)
+        self.assertNotIn("Compress-Archive", windows)
+
+    def test_when_the_linux_job_packages_then_server_and_agent_are_separate_packages(self):
+        linux = self.job_text("linux")
+        self.assertIn("for component in server agent", linux)
+        self.assertIn("nfpm package", linux)
+
     def test_when_npm_installs_dependencies_then_lifecycle_scripts_are_disabled(self):
         # No dependency's install script may run: the dashboard bundle ships
         # inside every published server package.
@@ -533,15 +551,98 @@ install_packages_rhel
             self.assertIn(package, requested)
 
 
-class GivenTheWindowsInstaller(unittest.TestCase):
-    def test_when_the_installer_is_compiled_then_it_installs_the_runtime_beside_the_server_and_the_agent(self):
-        iss = (REPO_ROOT / "packaging" / "windows" / "TheWatcher.iss").read_text(encoding="utf-8")
-        for folder in (r"{app}\server", r"{app}\agent"):
-            with self.subTest(folder=folder):
+class GivenTheWindowsInstallerScript(unittest.TestCase):
+    """TheWatcher.iss builds one installer per component, chosen by the
+    THEWATCHER_COMPONENT environment variable, so server and agent are always
+    separate packages. Inno Setup is not available here, so these read the
+    script the way its preprocessor would for each component."""
+
+    TEXT = (REPO_ROOT / "packaging" / "windows" / "TheWatcher.iss").read_text(encoding="utf-8")
+
+    @classmethod
+    def variant(cls, component):
+        """The script's lines for one component: the `#if Component == "x"` /
+        `#else` / `#endif` blocks that apply, and everything outside them."""
+        kept, in_block, active = [], False, True
+        for line in cls.TEXT.splitlines():
+            stripped = line.strip()
+            match = re.match(r'#if\s+Component\s*==\s*"(\w+)"', stripped)
+            if match:
+                in_block, active = True, match.group(1) == component
+            elif in_block and stripped.startswith("#else"):
+                active = not active
+            elif in_block and stripped.startswith("#endif"):
+                in_block, active = False, True
+            elif active:
+                kept.append(line)
+        return "\n".join(kept)
+
+    @classmethod
+    def packaging_sections(cls, component):
+        """Everything before the [Code] section: what is installed, run and
+        removed. Split on the header line, not the text: a comment in [Dirs]
+        also says "[Code]"."""
+        return re.split(r"^\[Code\]\s*$", cls.variant(component), flags=re.M)[0]
+
+    def test_when_no_component_is_chosen_then_the_script_refuses_to_compile(self):
+        self.assertIn('GetEnv("THEWATCHER_COMPONENT")', self.TEXT)
+        self.assertRegex(self.TEXT, r"#error[^\n]*THEWATCHER_COMPONENT")
+
+    def test_when_the_server_installer_is_compiled_then_it_installs_the_server_and_the_dashboard_only(self):
+        sections = self.packaging_sections("server")
+        self.assertIn("TheWatcherServer.exe", sections)
+        self.assertIn(r"dashboard\dist", sections)
+        self.assertNotIn("TheWatcherAgent.exe", sections)
+
+    def test_when_the_agent_installer_is_compiled_then_it_installs_the_agent_only(self):
+        sections = self.packaging_sections("agent")
+        self.assertIn("TheWatcherAgent.exe", sections)
+        self.assertNotIn("TheWatcherServer.exe", sections)
+        self.assertNotIn("dashboard", sections)
+
+    def test_when_each_installer_is_removed_then_it_uninstalls_only_its_own_service(self):
+        # Guards that the sections after [Dirs] are really being examined.
+        for component, own, other in (("server", "TheWatcherServer", "TheWatcherAgent"), ("agent", "TheWatcherAgent", "TheWatcherServer")):
+            sections = self.packaging_sections(component)
+            with self.subTest(component=component):
+                self.assertIn("[UninstallRun]", sections)
+                self.assertIn(f'{own}.exe"; Parameters: "--uninstall-service"', sections)
+                self.assertNotIn(f"{other}.exe", sections)
+
+    def test_when_the_agent_installer_is_compiled_then_there_is_no_dashboard_shortcut(self):
+        self.assertIn("[Icons]", self.packaging_sections("agent"))
+        self.assertNotIn("DashboardExists", self.packaging_sections("agent"))
+        self.assertIn("DashboardExists", self.packaging_sections("server"))
+
+    def test_when_each_installer_is_compiled_then_the_runtime_goes_beside_its_own_executable(self):
+        for component, other in (("server", "agent"), ("agent", "server")):
+            sections = self.packaging_sections(component)
+            with self.subTest(component=component):
                 self.assertRegex(
-                    iss,
-                    r'Source:\s*"[^"]*release-stage\\crt\\\*\.dll";\s*DestDir:\s*"' + re.escape(folder) + '"',
+                    sections,
+                    r'Source:\s*"[^"]*release-stage\\crt\\\*\.dll";\s*DestDir:\s*"' + re.escape("{app}\\" + component) + '"',
                 )
+                self.assertNotIn("{app}\\" + other, sections)
+
+    def test_when_both_installers_are_installed_then_each_has_its_own_identity(self):
+        # Distinct AppIds and names let them install, upgrade and uninstall independently.
+        ids, names = {}, {}
+        for component in ("server", "agent"):
+            variant = self.variant(component)
+            ids[component] = re.search(r"AppId=\{\{([0-9A-Fa-f-]{36})\}", variant).group(1)
+            names[component] = re.search(r"^AppName=(.+)$", variant, re.M).group(1).strip()
+        self.assertNotEqual(ids["server"], ids["agent"])
+        self.assertNotEqual(names["server"], names["agent"])
+
+    def test_when_the_installers_are_built_then_the_file_name_carries_the_component(self):
+        self.assertIn("OutputBaseFilename=TheWatcher-{#Component}-{#AppVersion}-windows", self.TEXT)
+
+    def test_when_the_script_runs_then_it_manages_only_the_service_it_installs(self):
+        server, agent = self.variant("server"), self.variant("agent")
+        self.assertIn("InstallsServer = True;", server)
+        self.assertIn("InstallsAgent = False;", server)
+        self.assertIn("InstallsServer = False;", agent)
+        self.assertIn("InstallsAgent = True;", agent)
 
 
 @unittest.skipIf(
@@ -607,6 +708,11 @@ class GivenAnInstalledPackage(unittest.TestCase):
 
 
 class GivenTheReleaseScripts(unittest.TestCase):
+    def test_when_freebsd_is_packaged_then_server_and_agent_are_separate_packages(self):
+        script = (REPO_ROOT / "scripts" / "release" / "freebsd-package.sh").read_text(encoding="utf-8")
+        self.assertIn("for component in server agent", script)
+        self.assertIn("pkg create", script)
+
     def test_when_the_release_exists_then_assets_are_uploaded_before_the_tag_and_notes_change(self):
         # GitHub has no transactions. Moving the tag and rewriting the notes
         # only after the uploads means a failed upload never advertises a

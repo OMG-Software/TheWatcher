@@ -24,9 +24,9 @@ import re
 import sys
 from pathlib import Path
 
-# Release components. "installer" is the Windows setup program that bundles both.
+# Release components. Server and agent are always separate packages on every
+# platform; nothing bundles the two.
 COMPONENTS = ("server", "agent")
-ASSET_COMPONENTS = COMPONENTS + ("installer",)
 
 # Package format -> file extension of the package nfpm writes.
 FORMAT_EXTENSIONS = {"deb": "deb", "rpm": "rpm", "apk": "apk", "archlinux": "pkg.tar.zst"}
@@ -119,8 +119,8 @@ def linux_matrix(distros):
 
 def asset_name(component, platform, arch, ext):
     """Stable release asset name: thewatcher-<component>-<platform>-<arch>.<ext>."""
-    if component not in ASSET_COMPONENTS:
-        raise ValueError(f"unknown component {component!r}; choose from {list(ASSET_COMPONENTS)}")
+    if component not in COMPONENTS:
+        raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
     for label, part in (("platform", platform), ("arch", arch), ("ext", ext)):
         if not _SAFE_PART.match(part):
             raise ValueError(f"{label} {part!r} is not safe in a file name")

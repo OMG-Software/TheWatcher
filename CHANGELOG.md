@@ -19,6 +19,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   so asking `dnf` for `curl` cannot succeed. It now requests `curl` only when no
   `curl` is installed.
 
+### Changed
+
+- **Behaviour change (Windows):** the single installer that installed the server
+  and the agent together is now two installers, one for each, built from
+  `packaging/windows/TheWatcher.iss` with `THEWATCHER_COMPONENT=server` or
+  `agent` (the script refuses to compile without it). Each has its own
+  identity, so they install, upgrade and uninstall independently, and each
+  stops, registers and restarts only its own service. Server and agent are
+  separate packages on every platform. **Upgrade note:** uninstall the old
+  combined installer first; the new server installer reuses its identity, so it
+  would upgrade that entry in place but leave the old agent files and service
+  untracked.
+
 ### Added
 
 - A rolling `latest` release. Every push to `main` runs
@@ -27,8 +40,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Debian 12, Ubuntu 22.04 and 24.04 (`.deb`), Fedora 43, Rocky Linux 9 and
   openSUSE Tumbleweed (`.rpm`), Alpine 3.22 (`.apk`) and Arch Linux
   (`.pkg.tar.zst`) on `x86_64` and `aarch64` (Arch: `x86_64` only); FreeBSD 14
-  `.pkg` files; and Windows zips plus the Inno Setup installer. The server
-  packages include the dashboard bundle. Each Linux package is installed in a
+  `.pkg` files; and Windows installers. Every platform has exactly two
+  packages, a server package and an agent package, both attached to the
+  release. The server packages include the dashboard bundle. Each Linux package is installed in a
   clean container of its own distro before it is published, and the release
   carries a `SHA256SUMS` file. Pull requests that change the release machinery
   run the same build without publishing. See `docs/releases.md`.
@@ -42,9 +56,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `npm ci --ignore-scripts`, and downloads accept HTTPS only (including
   redirects). Tests fail if any of these regress.
 - The Windows binaries use the shared Visual C++ runtime, which a clean machine
-  lacks. The release zips and the Inno Setup installer now ship the runtime
-  DLLs next to the server and agent (`TheWatcher.iss` installs them when the
-  release workflow has staged them).
+  lacks. Both Windows installers now ship the runtime DLLs next to the
+  executable (`TheWatcher.iss` installs them when the release workflow has
+  staged them).
 - **Linux releases include PostgreSQL support.** The release build fails if the
   Linux server binary does not link `libpq`, and the server packages depend on
   it. The Windows and FreeBSD servers remain SQLite-only.
