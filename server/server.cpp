@@ -637,9 +637,8 @@ void Server::handle_router_frame(zmq::socket_t& router)
             // dashboard. The pipeline applies maintenance, silences, severity
             // validation, de-duplication and the webhook (#52). The text was
             // cleaned on ingest (#56) and is cut on a character boundary.
-            alerts_->raise({agent_id, match.indicator_name, "green", match.severity,
-                            "Log match in " + match.path + ": " + text::truncate_utf8(match.matched_line, 200),
-                            server_now, true});
+            alerts_->raise(log_match_request(agent_id, match.indicator_name, match.severity, match.path,
+                                             match.matched_line, server_now));
         }
         catch (const std::exception& e)
         {

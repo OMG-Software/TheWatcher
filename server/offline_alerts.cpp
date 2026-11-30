@@ -2,6 +2,7 @@
 
 #include "common/SingleLog.hpp"
 #include "common/text_safety.hpp"
+#include "indicators.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -116,7 +117,7 @@ int OfflineAlerts::raise_for_offline_agents(int64_t now_ms)
     {
         if (is_operator_disconnected(agent_id))
             continue;
-        const auto outcome = pipeline_.raise({agent_id, "Heartbeat", "green", "red",
+        const auto outcome = pipeline_.raise({agent_id, std::string(indicators::kHeartbeat), "green", "red",
                                               "Agent has gone offline (no heartbeat received)", now_ms, false, true});
         if (outcome == AlertOutcome::Raised)
         {

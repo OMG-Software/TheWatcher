@@ -630,6 +630,13 @@ public:
         return inner_->get_runbook(agent_id, indicator, status);
     }
 
+    std::vector<RunbookRecord> get_runbook_candidates(const std::string& agent_id, const std::string& indicator,
+                                                      const std::string& status) override
+    {
+        const auto lock = lock_for_call(__func__);
+        return inner_->get_runbook_candidates(agent_id, indicator, status);
+    }
+
 private:
     // Takes the store's lock for one call of `method`. The lock is only ever
     // held by a unique_lock, so it is released however the call ends: a free
