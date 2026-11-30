@@ -732,7 +732,7 @@ SCENARIO("A corrupt stored setting does not turn GET /api/settings into a 500")
             THEN("the default is reported")
             {
                 REQUIRE(res->status == 200);
-                REQUIRE(json::parse(res->body)["offline_after_seconds"] == 120);
+                REQUIRE(json::parse(res->body)["offline_after_seconds"] == 60); // the config default (OFFLINE_AFTER_SECONDS)
             }
         }
     }
