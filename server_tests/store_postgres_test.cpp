@@ -1763,4 +1763,74 @@ SCENARIO("[postgres] Enabling revokes leftover sessions only on a real disabled-
         store.delete_user(user_id);
     }
 }
+
+SCENARIO("[postgres] query_alerts pages by a (created_at, alert_id) cursor")
+{
+    test::TestSchema schema;
+    GIVEN("three alerts of one agent, two sharing a created_at")
+    {
+        PostgresStore store(schema.dsn());
+        const std::string agent_id = "pg-test-agent-cursor";
+        try
+        {
+            store.delete_agent(agent_id);
+        }
+        catch (...)
+        {
+        }
+        store.upsert_agent(make_agent(agent_id));
+        const auto add = [&](int64_t created_at) {
+            AlertRecord alert;
+            alert.agent_id = agent_id;
+            alert.indicator = "cpu";
+            alert.old_status = "green";
+            alert.new_status = "red";
+            alert.message = "m";
+            alert.created_at = created_at;
+            return store.insert_alert(alert);
+        };
+        const auto older = add(1790000000100);
+        const auto tie_a = add(1790000000200);
+        const auto tie_b = add(1790000000200);
+
+        WHEN("the cursor is the later of the tied alerts")
+        {
+            AlertQuery query;
+            query.before = AlertCursor{1790000000200, tie_b};
+            query.limit = 10;
+            std::vector<int64_t> mine;
+            for (const auto& row : store.query_alerts(query))
+            {
+                if (row.agent_id == agent_id)
+                    mine.push_back(row.alert_id);
+            }
+
+            THEN("the tied lower id and the older alert follow, newest first")
+            {
+                REQUIRE(mine == std::vector<int64_t>{tie_a, older});
+            }
+        }
+        store.delete_agent(agent_id);
+    }
+}
+
+SCENARIO("[postgres] create_group_if_absent reports whether it inserted")
+{
+    test::TestSchema schema;
+    GIVEN("a PostgresStore")
+    {
+        PostgresStore store(schema.dsn());
+        // The store has no group delete, so each run uses a name of its own.
+        const std::string name =
+            "pg-test-group-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+
+        THEN("the first create returns the id and the second reports it exists")
+        {
+            const auto first = store.create_group_if_absent(name);
+            REQUIRE(first.has_value());
+            REQUIRE_FALSE(store.create_group_if_absent(name).has_value());
+        }
+    }
+}
+
 #endif // HAVE_LIBPQ

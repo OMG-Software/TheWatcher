@@ -166,6 +166,12 @@ public:
         return inner_->create_group(name);
     }
 
+    std::optional<int64_t> create_group_if_absent(const std::string& name) override
+    {
+        const auto lock = lock_for_call(__func__);
+        return inner_->create_group_if_absent(name);
+    }
+
     std::vector<int64_t> get_agent_groups(const std::string& agent_id) override
     {
         const auto lock = lock_for_call(__func__);
@@ -384,6 +390,18 @@ public:
     {
         const auto lock = lock_for_call(__func__);
         return inner_->list_alerts(include_deleted);
+    }
+
+    std::vector<AlertRecord> query_alerts(const AlertQuery& query) override
+    {
+        const auto lock = lock_for_call(__func__);
+        return inner_->query_alerts(query);
+    }
+
+    std::optional<AlertRecord> get_alert(int64_t alert_id) override
+    {
+        const auto lock = lock_for_call(__func__);
+        return inner_->get_alert(alert_id);
     }
 
     std::vector<AlertRecord> list_unacknowledged_alerts() override

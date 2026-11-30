@@ -4,6 +4,8 @@
 // movable prepared statement, a step helper that never hides an error as "no
 // rows", and a transaction guard. Header-only so tests can exercise them.
 
+#include "store.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -108,10 +110,19 @@ private:
 };
 
 // Throws when `rc` is not a success code.
+// Throws on any failing result code. A UNIQUE or PRIMARY KEY violation throws
+// UniqueViolation (a std::runtime_error) so the API can answer 409 instead of
+// treating it as a server fault.
 inline void check(int rc, sqlite3* db, const char* ctx)
 {
     if (rc != SQLITE_OK && rc != SQLITE_ROW && rc != SQLITE_DONE)
-        throw std::runtime_error(std::string(ctx) + ": " + sqlite3_errmsg(db));
+    {
+        const auto message = std::string(ctx) + ": " + sqlite3_errmsg(db);
+        const auto extended = sqlite3_extended_errcode(db);
+        if (extended == SQLITE_CONSTRAINT_UNIQUE || extended == SQLITE_CONSTRAINT_PRIMARYKEY)
+            throw UniqueViolation(message);
+        throw std::runtime_error(message);
+    }
 }
 
 // Steps a read statement. Returns true on SQLITE_ROW and false on SQLITE_DONE;
@@ -124,7 +135,8 @@ inline bool step_row(sqlite3_stmt* stmt, sqlite3* db, const char* ctx)
         return true;
     if (rc == SQLITE_DONE)
         return false;
-    throw std::runtime_error(std::string(ctx) + ": " + sqlite3_errmsg(db));
+    check(rc, db, ctx); // throws: rc is neither ROW nor DONE
+    return false;       // not reached
 }
 
 // Runs `sql` and throws on failure.
