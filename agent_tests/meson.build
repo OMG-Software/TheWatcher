@@ -77,6 +77,13 @@ agent_runtime_test = executable(
   dependencies: [agent_dep, catch2_dep, cbor_dep, cppzmq_dep, sodium_dep, platform_deps],
 )
 test('agent_runtime', agent_runtime_test, is_parallel: false, timeout: 180)
+network_collector_test = executable(
+  'network_collector_test',
+  ['network_collector_test.cpp'],
+  include_directories: root_inc,
+  dependencies: [collectors_dep, common_dep, catch2_dep, platform_deps],
+)
+test('network_collector', network_collector_test)
 
 process_collector_test = executable(
   'process_collector_test',
