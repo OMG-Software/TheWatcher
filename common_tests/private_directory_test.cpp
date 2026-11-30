@@ -7,6 +7,8 @@
 
 #ifdef _WIN32
 #include "common/secure_file_acl.hpp"
+#else
+#include <unistd.h> // geteuid
 #endif
 
 #include <catch2/catch_test_macros.hpp>
@@ -29,6 +31,11 @@ namespace
 // controls. Windows: %ProgramData% (Users can create folders there, and it passes
 // the ancestor check on a stock install). POSIX: the build directory, whose
 // ancestors are the developer's or CI runner's own (never a shared temp directory).
+// The exception is a test run as root: the FreeBSD CI VM rsyncs the checkout in
+// owned by the runner's uid and runs the tests as root, and a root process rightly
+// refuses ancestors that another user owns (they could replace the directory). The
+// system temp directory is root-owned and sticky, which the check accepts, and
+// ScopedTempDir still creates its own directory 0700 and atomically below it.
 fs::path scratch_base()
 {
 #ifdef _WIN32
@@ -40,7 +47,9 @@ fs::path scratch_base()
     std::free(program_data);
     return base;
 #else
-    return {}; // the default: ".tmp" under the build directory, not a shared temp directory
+    if (geteuid() == 0)
+        return fs::temp_directory_path(); // NOSONAR - see above: root-owned sticky directory, unique 0700 child
+    return {};                            // the default: ".tmp" under the build directory, not a shared temp directory
 #endif
 }
 
