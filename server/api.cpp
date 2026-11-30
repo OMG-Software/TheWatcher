@@ -2235,12 +2235,14 @@ void ApiServer::setup_routes()
             auto id = req.path_params.at("id");
             if (!require_agent_access(req, res, "operator", id))
                 return;
-            if (!admit_command(id, res))
-                return;
+            // Validate the request before judging the agent's state, so a bad
+            // value is a 400 whether or not the agent is online.
             auto body = json::parse(req.body);
             int secs = body.at("interval_seconds").get<int>();
             if (!in_range(secs, kCollectionIntervalRange))
                 throw std::runtime_error(range_message("interval_seconds", kCollectionIntervalRange));
+            if (!admit_command(id, res))
+                return;
             LOGF_INFO("Setting collection interval id=%s interval_seconds=%d", id.c_str(), secs);
 
             store_.set_agent_collection_interval(id, secs);
@@ -2284,12 +2286,13 @@ void ApiServer::setup_routes()
             auto id = req.path_params.at("id");
             if (!require_agent_access(req, res, "operator", id))
                 return;
-            if (!admit_command(id, res))
-                return;
+            // Validate the request before judging the agent's state (see set_interval).
             auto body = json::parse(req.body);
             int limit = body.at("limit").get<int>();
             if (!in_range(limit, kProcessLimitRange))
                 throw std::runtime_error(range_message("limit", kProcessLimitRange));
+            if (!admit_command(id, res))
+                return;
             LOGF_INFO("Setting process limit id=%s limit=%d", id.c_str(), limit);
 
             store_.set_agent_process_limit(id, limit);
