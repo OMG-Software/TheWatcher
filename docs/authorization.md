@@ -25,8 +25,8 @@ behave exactly as `global_admin`, `global_operator` and `global_viewer`.
 |--------|---------|
 | 401 | no valid session |
 | 403 | the role may never use the route, or the resource exists but is outside the caller's groups |
-| 404 | the id does not exist. Order: role first. Then, for alerts and views, existence (a missing alert id is 404 for every operator role, archived alerts count as existing) and then group scope. For per-agent routes, group scope comes before existence: an agent outside a group user's groups is 403 whether or not it exists. Silences and maintenance windows answer 403 for a group user's missing id as well. |
-| 400 | malformed body, unknown group, or a value that is not allowed |
+| 404 | the id does not exist. Order: role first. Then, for alerts and views, existence (a missing alert id is 404 for every operator role, archived alerts count as existing) and then group scope. For per-agent routes, group scope comes before existence: an agent outside a group user's groups is 403 whether or not it exists. Silences and maintenance windows answer 403 for a group user's missing id as well. An agent or group id named in a request body that does not exist is a 404 too (`docs/api.md`). |
+| 400 | malformed body, or a value that is not allowed |
 | 409 | the request conflicts with current state: an agent that is not pending, a duplicate key, or a stale configuration revision |
 
 The API answers 403, not 404, for a resource that exists but is out of scope.
@@ -42,7 +42,7 @@ test. Do not change a single route to 404 without changing the rule.
 - **Approval names its groups.** `POST /api/agents/:id/approve` needs a JSON
   body with `group_ids`; `[]` means "no group" and the agent is then visible to
   global roles only. There is no default group. The request is validated first
-  (404 unknown agent, 400 bad or unknown group ids, 409 not pending or key
+  (404 unknown agent or group, 400 a malformed group list, 409 not pending or key
   already bound) and approval and groups are written in one transaction.
 - **Passwords.** Permission is checked before the user is looked up: anyone but
   a global admin gets 403 for every id except their own, whether or not it
@@ -52,7 +52,7 @@ test. Do not change a single route to 404 without changing the rule.
 - **Agent groups** are changed by global operators and admins only. The
   Configure save (`collector_config`) accepts `group_ids` from a group user
   only when it equals the agent's current groups; a different list is a 403.
-  Unknown group ids are a 400 everywhere.
+  Unknown group ids are a 404 everywhere.
 - **Configure saves and concurrent edits.** `GET /api/agents` returns a
   `config_revision` for each agent, a hash of the fields the Configure modal
   saves. `collector_config` accepts it back as `config_revision`; if the agent

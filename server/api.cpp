@@ -2101,10 +2101,12 @@ void ApiServer::setup_routes()
     http_->Get("/api/alerts/unacknowledged", list_alerts_handler(true));
 
     // Loads the alert a single-alert route targets. Answers 404 when it does
-    // not exist or is archived, 403 when its agent is outside the user's groups.
+    // not exist, 403 when its agent is outside the user's groups (an archived
+    // alert still exists, so another group's archived alert is a 403 too), and
+    // 404 when it is archived and the caller may see it.
     auto find_accessible_alert = [this](const SessionRecord& session, int64_t alert_id, httplib::Response& res) {
         const auto alert = store_.get_alert(alert_id);
-        if (!alert || alert->deleted_at != 0)
+        if (!alert)
         {
             send_error(res, 404, "alert not found");
             return false;
@@ -2112,6 +2114,11 @@ void ApiServer::setup_routes()
         if (!can_access_agent(session, alert->agent_id))
         {
             send_error(res, 403, "alert is outside the user's groups");
+            return false;
+        }
+        if (alert->deleted_at != 0)
+        {
+            send_error(res, 404, "alert not found");
             return false;
         }
         return true;
@@ -2332,88 +2339,87 @@ void ApiServer::setup_routes()
     });
 
     // POST /api/agents/:id/approve — approve an agent
-    http_->Post(
-        "/api/agents/:id/approve", [this, first_missing_group](const httplib::Request& req, httplib::Response& res) {
-            auto session = require_role(req, res, "operator");
-            if (!session)
-                return;
-            if (!is_global_role(session->role))
+    http_->Post("/api/agents/:id/approve", [this, first_missing_group](const httplib::Request& req,
+                                                                       httplib::Response& res) {
+        auto session = require_role(req, res, "operator");
+        if (!session)
+            return;
+        if (!is_global_role(session->role))
+        {
+            res.status = 403;
+            set_json(res, json{
+                              {"error", "permission denied"}
+            });
+            return;
+        }
+        try
+        {
+            auto id = req.path_params.at("id");
+            const auto pending = store_.get_agent(id);
+            if (!pending)
             {
-                res.status = 403;
-                set_json(res, json{
-                                  {"error", "permission denied"}
-                });
+                send_error(res, 404, "agent not found");
                 return;
             }
-            try
+            // Validate everything before changing anything (issue #63). The
+            // body must name the groups explicitly: [] means "no group",
+            // visible to global roles only. There is no default group.
+            const auto body = parse_json_body(req);
+            if (!body.is_object() || !body.contains("group_ids"))
+                throw validation::ValidationError("group_ids is required (use [] for no group)");
+            const auto group_ids = parse_group_ids(body.at("group_ids"));
+            require_valid(validation::check_count("group_ids", group_ids.size(), validation::limits::max_group_ids));
+            if (const auto missing = first_missing_group(group_ids))
             {
-                auto id = req.path_params.at("id");
-                const auto pending = store_.get_agent(id);
-                if (!pending)
+                send_error(res, 404, "group " + std::to_string(*missing) + " not found");
+                return;
+            }
+            if (pending->approved || pending->rejected)
+            {
+                send_error(res, 409, "agent is not pending");
+                return;
+            }
+            // A CURVE key may be bound to one approved agent only: approving a
+            // second record with the same key would rebind it in ZAP and cut
+            // the original agent off. Enrollment already refuses duplicates;
+            // this also covers records stored before that check existed.
+            if (!pending->curve_public_key_z85.empty())
+            {
+                for (const auto& other : store_.list_approved_agents())
                 {
-                    send_error(res, 404, "agent not found");
-                    return;
-                }
-                // Validate everything before changing anything (issue #63). The
-                // body must name the groups explicitly: [] means "no group",
-                // visible to global roles only. There is no default group.
-                const auto body = parse_json_body(req);
-                if (!body.is_object() || !body.contains("group_ids"))
-                    throw validation::ValidationError("group_ids is required (use [] for no group)");
-                const auto group_ids = parse_group_ids(body.at("group_ids"));
-                require_valid(
-                    validation::check_count("group_ids", group_ids.size(), validation::limits::max_group_ids));
-                if (const auto missing = first_missing_group(group_ids))
-                {
-                    send_error(res, 404, "group " + std::to_string(*missing) + " not found");
-                    return;
-                }
-                if (pending->approved || pending->rejected)
-                {
-                    send_error(res, 409, "agent is not pending");
-                    return;
-                }
-                // A CURVE key may be bound to one approved agent only: approving a
-                // second record with the same key would rebind it in ZAP and cut
-                // the original agent off. Enrollment already refuses duplicates;
-                // this also covers records stored before that check existed.
-                if (!pending->curve_public_key_z85.empty())
-                {
-                    for (const auto& other : store_.list_approved_agents())
+                    if (other.agent_id != id && other.curve_public_key_z85 == pending->curve_public_key_z85)
                     {
-                        if (other.agent_id != id && other.curve_public_key_z85 == pending->curve_public_key_z85)
-                        {
-                            LOGF_WARNING("Refusing to approve agent id=%s: key already bound to agent_id=%s",
-                                         id.c_str(), other.agent_id.c_str());
-                            res.status = 409;
-                            set_json(res, json{
-                                              {"error", "public key already belongs to another approved agent"}
-                            });
-                            return;
-                        }
+                        LOGF_WARNING("Refusing to approve agent id=%s: key already bound to agent_id=%s", id.c_str(),
+                                     other.agent_id.c_str());
+                        res.status = 409;
+                        set_json(res, json{
+                                          {"error", "public key already belongs to another approved agent"}
+                        });
+                        return;
                     }
                 }
-                LOGF_INFO("Approving agent id=%s group_count=%zu", id.c_str(), group_ids.size());
-                // Approval and group membership are one store transaction; false
-                // means another request approved or rejected the agent first.
-                if (!store_.approve_pending_agent(id, group_ids))
-                {
-                    send_error(res, 409, "agent is not pending");
-                    return;
-                }
-                // SEC-04: bind the key to the agent it belongs to so ZAP can
-                // report the authenticated identity for the data plane.
-                zap_.add_key(pending->curve_public_key_z85, pending->agent_id);
-                LOGF_DEBUG("Approved agent key added to ZAP id=%s", id.c_str());
-                set_json(res, json{
-                                  {"ok", true}
-                });
             }
-            catch (const std::exception& e)
+            LOGF_INFO("Approving agent id=%s group_count=%zu", id.c_str(), group_ids.size());
+            // Approval and group membership are one store transaction; false
+            // means another request approved or rejected the agent first.
+            if (!store_.approve_pending_agent(id, group_ids))
             {
-                respond_to_exception(req, res, e);
+                send_error(res, 409, "agent is not pending");
+                return;
             }
-        });
+            // SEC-04: bind the key to the agent it belongs to so ZAP can
+            // report the authenticated identity for the data plane.
+            zap_.add_key(pending->curve_public_key_z85, pending->agent_id);
+            LOGF_DEBUG("Approved agent key added to ZAP id=%s", id.c_str());
+            set_json(res, json{
+                              {"ok", true}
+            });
+        }
+        catch (const std::exception& e)
+        {
+            respond_to_exception(req, res, e);
+        }
+    });
 
     // POST /api/agents/:id/reject — reject an agent enrollment
     http_->Post("/api/agents/:id/reject", [this](const httplib::Request& req, httplib::Response& res) {
@@ -3974,7 +3980,6 @@ void ApiServer::setup_routes()
                 validation::check_text("agent_ids entry", agent_id, validation::limits::agent_id_bytes, true));
     };
 
-
     // A view as the session may see it: group-scoped users only get the agent
     // ids they can access themselves (issue #163), so a view never reveals an
     // agent of another group.
@@ -4033,52 +4038,52 @@ void ApiServer::setup_routes()
     });
 
     // POST /api/views — create a view (operator+)
-    http_->Post("/api/views", [this, view_for_session, require_assignable_view_group, validate_view_name,
-                               validate_view_agents, view_references_exist](const httplib::Request& req,
-                                                                            httplib::Response& res) {
-        try
-        {
-            auto session = require_role(req, res, "operator");
-            if (!session)
-                return;
-            auto body = parse_json_body(req);
-            ViewRecord rec;
-            rec.name = body.at("name").get<std::string>();
-            rec.owner_user_id = session->user_id;
-            rec.is_public = body.value("is_public", false);
-            rec.group_id = body.value("group_id", static_cast<int64_t>(0));
-            require_assignable_view_group(*session, rec.group_id);
-            if (body.contains("agent_ids"))
-            {
-                if (!body["agent_ids"].is_array())
-                    throw validation::ValidationError("agent_ids must be an array of agent ids");
-                rec.agent_ids = body["agent_ids"].get<std::vector<std::string>>();
-            }
-            validate_view_name(rec.name);
-            validate_view_agents(rec.agent_ids);
-            // SEC-11: a view may only reference agents its creator can see.
-            if (!is_global_role(session->role))
-            {
-                for (const auto& agent_id : rec.agent_ids)
-                {
-                    if (!can_access_agent(*session, agent_id))
-                        throw validation::ValidationError("view references an agent outside your access");
-                }
-            }
-            if (!view_references_exist(res, rec.agent_ids, rec.group_id))
-                return;
-            rec.created_at = now_ms();
-            const auto id = store_.create_view(rec);
-            rec.view_id = id;
-            rec.owner_username = session->username;
-            res.status = 201;
-            set_json(res, view_for_session(*session, rec));
-        }
-        catch (const std::exception& e)
-        {
-            respond_to_exception(req, res, e);
-        }
-    });
+    http_->Post("/api/views",
+                [this, view_for_session, require_assignable_view_group, validate_view_name, validate_view_agents,
+                 view_references_exist](const httplib::Request& req, httplib::Response& res) {
+                    try
+                    {
+                        auto session = require_role(req, res, "operator");
+                        if (!session)
+                            return;
+                        auto body = parse_json_body(req);
+                        ViewRecord rec;
+                        rec.name = body.at("name").get<std::string>();
+                        rec.owner_user_id = session->user_id;
+                        rec.is_public = body.value("is_public", false);
+                        rec.group_id = body.value("group_id", static_cast<int64_t>(0));
+                        require_assignable_view_group(*session, rec.group_id);
+                        if (body.contains("agent_ids"))
+                        {
+                            if (!body["agent_ids"].is_array())
+                                throw validation::ValidationError("agent_ids must be an array of agent ids");
+                            rec.agent_ids = body["agent_ids"].get<std::vector<std::string>>();
+                        }
+                        validate_view_name(rec.name);
+                        validate_view_agents(rec.agent_ids);
+                        // SEC-11: a view may only reference agents its creator can see.
+                        if (!is_global_role(session->role))
+                        {
+                            for (const auto& agent_id : rec.agent_ids)
+                            {
+                                if (!can_access_agent(*session, agent_id))
+                                    throw validation::ValidationError("view references an agent outside your access");
+                            }
+                        }
+                        if (!view_references_exist(res, rec.agent_ids, rec.group_id))
+                            return;
+                        rec.created_at = now_ms();
+                        const auto id = store_.create_view(rec);
+                        rec.view_id = id;
+                        rec.owner_username = session->username;
+                        res.status = 201;
+                        set_json(res, view_for_session(*session, rec));
+                    }
+                    catch (const std::exception& e)
+                    {
+                        respond_to_exception(req, res, e);
+                    }
+                });
 
     // GET /api/views/:id
     http_->Get("/api/views/:id", [this, view_for_session](const httplib::Request& req, httplib::Response& res) {
@@ -4117,8 +4122,8 @@ void ApiServer::setup_routes()
 
     // PUT /api/views/:id — update (see can_modify_view)
     http_->Put("/api/views/:id", [this, view_for_session, require_assignable_view_group, validate_view_name,
-                                  validate_view_agents, view_references_exist](const httplib::Request& req,
-                                                                               httplib::Response& res) {
+                                  validate_view_agents,
+                                  view_references_exist](const httplib::Request& req, httplib::Response& res) {
         try
         {
             auto session = require_role(req, res, "operator");

@@ -132,10 +132,11 @@ dashboard pages with the cursor.
 | `POST /api/groups` | global admin | `{name}` | `200 {group_id}`. `409` name exists; one atomic insert decides, so two simultaneous requests for a new name cannot both succeed. |
 | `GET /api/users` | viewer | none | Array of `{user_id, username, role, built_in, disabled, group_ids}`; group users see users that share a group. |
 | `POST /api/users` | admin | `{username, password, role?, group_ids?}` (`role` defaults to `group_viewer`) | `200 {user_id}`. `400` invalid role or over a limit or group admin creating a global user, `404` unknown group, `409` username exists. Group admins can only assign their own groups. |
-| `PUT /api/users/:id/disable` | global admin | none | `{ok}`. `404` unknown or built-in user. |
-| `PUT /api/users/:id/enable` | global admin | none | `{ok}`. `404` unknown user. |
-| `DELETE /api/users/:id` | global admin | none | `{ok}`. `404` unknown or built-in user. |
-| `PUT /api/users/:id/password` | viewer; own account, or global admin for any | `{password}` | `{ok}`. `403` another user's account, `404` unknown user. |
+| `PUT /api/users/:id/disable` | global admin, or a group admin for a user wholly inside their groups | none | `{ok}`; revokes the user's sessions in the same transaction. `403` the user is outside the caller's groups, `404` unknown or built-in user, `409` the last global admin. |
+| `PUT /api/users/:id/enable` | global admin, or a group admin for a user wholly inside their groups | none | `{ok}`; leftover sessions are dropped only on a real disabled-to-enabled change. `403` outside the caller's groups, `404` unknown user. |
+| `DELETE /api/users/:id` | global admin, or a group admin for a user wholly inside their groups | none | `{ok}`. `403` outside the caller's groups, `404` unknown or built-in user, `409` the last global admin. |
+| `PUT /api/users/:id` | global admin, or group admin within their groups | `{role?, group_ids?}` (at least one) | `{ok}`. A global admin sets any role and groups. A group admin may act only on group users who share one of their groups, may set group roles only, and `group_ids` replaces only the target's membership of the admin's own groups. `400` invalid role, over a limit, or neither field; `403` outside the caller's groups; `404` unknown user or group; `409` the built-in user or the last global admin. Audited as `user_update`. |
+| `PUT /api/users/:id/password` | viewer; own account, or global admin for any | `{password, current_password?}` | `{ok}`. Changing your own password needs `current_password`: `400` when it is missing, `403` when it is wrong, `429` when too many wrong guesses were made. `403` another user's account (checked before the id is looked up), `404` unknown user. |
 
 ## Agents
 
@@ -144,17 +145,17 @@ under Roles. `404` is returned when the agent does not exist.
 
 | Route | Role | Request | Response and errors |
 | --- | --- | --- | --- |
-| `GET /api/pending-enrollments` | operator and global | none | Array of agent records awaiting approval. |
-| `GET /api/agents` | viewer | none | Array of approved agents the caller can see, each with `group_ids`. |
-| `POST /api/agents/:id/approve` | operator and global | optional JSON object `{group_ids}` (defaults to the Admins group) | `{ok}`. `400` if the body is not a JSON object, `404` unknown agent or group, `409` public key already bound to another approved agent. The body is validated before the agent is approved. |
-| `POST /api/agents/:id/reject` | operator and global | none | `{ok}`; removes the key from ZAP. `404`. |
+| `GET /api/pending-enrollments` | any global role (a group role gets `403`) | none | Array of agent records awaiting approval. |
+| `GET /api/agents` | viewer | none | Array of approved agents the caller can see, each with `group_ids`. Each agent also carries `config_revision` (a hash of what the Configure modal saves) and `indicator_status` (`{indicator: status}`, the status engine's verdict per indicator). |
+| `POST /api/agents/:id/approve` | operator and global | `{group_ids}`, required (`[]` approves into no group, visible to global roles only; there is no default group) | `{ok}`. `400` if the body is not a JSON object or has no `group_ids`, `404` unknown agent or group, `409` the agent is not pending or its public key is already bound to another approved agent. Approval and group assignment are one transaction. The body is validated before the agent is approved. |
+| `POST /api/agents/:id/reject` | operator and global | none | `{ok}`. `404` unknown agent, `409` the agent is not pending (a pending agent has no key in ZAP yet, so none is removed). |
 | `POST /api/agents/:id/groups` | operator and global | `{group_ids}` | `{ok}`. `404` unknown agent or group. |
-| `DELETE /api/agents/:id` | operator, agent access | none | `{ok}`. Removes the agent, its metrics, alerts and group links, and in one transaction its silences, maintenance windows, agent runbooks and its id in views, so a re-enrolled agent starts clean. A view whose stored config cannot be decoded and mentions the agent makes the delete fail with `500` (nothing is deleted) rather than keeping the id. |
+| `DELETE /api/agents/:id` | admin, agent access | none | `{ok}`. Removes the agent, its metrics, alerts and group links, and in one transaction its silences, maintenance windows, agent runbooks and its id in views, so a re-enrolled agent starts clean. A view whose stored config cannot be decoded and mentions the agent makes the delete fail with `500` (nothing is deleted) rather than keeping the id. |
 | `POST /api/agents/:id/command` | operator, agent access | `{command_type, args?}` (`args` is an array of at most 4096 integers from 0 to 255, checked before it becomes bytes; omitted and empty are valid) | `{ok, command_id}`. `400` malformed body, `command_type` that is not an integer from 0 to 255 (it is never wrapped), or unknown `command_type`, `409` the agent is offline. The body is validated first, so an invalid body is `400` for an offline agent too; `409` is only for a valid request. |
 | `POST /api/agents/:id/set_interval` | operator, agent access | `{interval_seconds}` | `{ok}`; saved and sent to the agent. `400` invalid body (checked before the agent state), `409` the agent is offline. |
 | `POST /api/agents/:id/set_process_limit` | operator, agent access | `{limit}` | `{ok}`; saved and sent to the agent. `400` invalid body (checked before the agent state), `409` the agent is offline. |
 | `POST /api/agents/:id/thresholds` | operator, agent access | `{thresholds: {cpu, memory, disk, network: {warning_pct_of_avg, degraded_pct_of_avg, critical_pct_of_avg}}}`, values finite, above zero and increasing | `{ok}`. |
-| `POST /api/agents/:id/collector_config` | operator, agent access | `{collection_interval, process_limit, heartbeat_interval?, collector_config, runbook_markdown?, group_ids?}` | `{ok}`. Only a global admin may add, edit or remove log monitors (`403`); `group_ids` is applied only for global roles. |
+| `POST /api/agents/:id/collector_config` | operator, agent access | `{collection_interval, process_limit, heartbeat_interval?, collector_config, runbook_markdown?, group_ids?, config_revision?}` | `{ok}`. Only a global admin may add, edit or remove log monitors (`403`). `group_ids` is validated for every role (`404` unknown group) and only a global role may change the agent's groups: a group user may resubmit the current list but not alter it (`403`). `config_revision` (from `GET /api/agents`) makes the save conditional: `409` when someone else changed the configuration since. |
 | `POST /api/agents/:id/maintenance` | operator, agent access | `{reason?, until_ms?}` (`until_ms` 0 or omitted means until resumed) | `{ok}`; pauses the agent and clears its active alerts. |
 | `POST /api/agents/:id/pause` | operator, agent access | none | `{ok}`; enters maintenance and queues PAUSE. |
 | `POST /api/agents/:id/resume` | operator, agent access | none | `{ok}`; leaves maintenance and queues RESUME. |
@@ -180,7 +181,7 @@ under Roles. `404` is returned when the agent does not exist.
 | --- | --- | --- | --- |
 | `GET /api/alerts` | viewer | `?include_archived=1`, `?limit=`, `?offset=` or the cursor `?before_created_at=&before_alert_id=` | Array of alerts the caller can see: `{alert_id, agent_id, indicator, old_status, new_status, message, created_at, acknowledged_by, acknowledged_at, deleted_at, note, escalated_at, runbook_url, runbook_markdown}`. |
 | `GET /api/alerts/unacknowledged` | viewer | `?limit=`, `?offset=` or the cursor `?before_created_at=&before_alert_id=` | Same shape, active and unacknowledged only. |
-| `POST /api/alerts/:id/ack` | operator | optional `{note}` | `{ok}`. `404` unknown or archived alert, `403` alert's agent is outside the caller's groups. |
+| `POST /api/alerts/:id/ack` | operator | optional `{note}` | `{ok}`. `404` unknown alert, or an archived one the caller may see, `403` alert's agent is outside the caller's groups (also for another group's archived alert: it still exists). |
 | `POST /api/alerts/bulk-ack` | operator | `{alert_ids, note?}` | `{ok, count}`. Ids that do not exist, are archived or are outside the caller's groups are skipped and not counted. `400` for a non-integer id, over 1000 ids or a `note` that is not a string. The dashboard splits a larger selection into sequential batches of 1000; if a later batch fails, the earlier batches stay applied. |
 | `POST /api/alerts/bulk-archive` | operator | `{alert_ids}` | `{ok, count}`, with the same rules. The dashboard batches by 1000 ids as for bulk-ack, and earlier batches stay applied if a later one fails. |
 | `DELETE /api/alerts/:id` | operator | none | `{ok}`; archives (soft-deletes) the alert. `404`, `403` as for ack. |
@@ -195,8 +196,9 @@ Global roles may also use `"*"` (all agents).
 | `GET /api/maintenance-windows` | viewer | none | Array of `{window_id, agent_id, start_ms, end_ms, reason, created_by, created_at}`. |
 | `POST /api/maintenance-windows` | operator | `{agent_id?, start_ms, end_ms, reason?}` (`agent_id` defaults to `*`) | `{window_id}`. `400` if `end_ms` is not after `start_ms`, `403` outside the caller's groups, `404` unknown agent. |
 | `DELETE /api/maintenance-windows/:id` | operator | none | `{ok}`. `403` outside the caller's groups, `404`. |
-| `GET /api/silences` | operator | none | Array of `{silence_id, agent_id, indicator, reason, until_ms, created_by, created_at}`. |
-| `POST /api/silences` | operator | `{agent_id?, indicator?, reason?, until_ms}` (`agent_id` and `indicator` default to `*`) | `{silence_id}`. `400` if `until_ms` is not in the future, `403`, `404` unknown agent. |
+| `GET /api/silences` | viewer | none | Array of `{silence_id, agent_id, indicator, reason, until_ms, created_by, created_at}`. |
+| `GET /api/indicators` | viewer | none | Array of `{name, label, qualifier}`: the indicator kinds alerts are raised on. A silence or runbook for a kind (`disk`) also covers its per-item indicators (`disk:/`). |
+| `POST /api/silences` | operator | `{agent_id?, indicator?, reason?, until_ms}` (`agent_id` and `indicator` default to `*`; `indicator` is stored in the engine's spelling, 1 to 256 characters) | `{silence_id}`. `400` if `until_ms` is not in the future, `403`, `404` unknown agent. |
 | `DELETE /api/silences/:id` | operator | none | `{ok}`. `403`, `404`. |
 
 ## Views
@@ -217,13 +219,13 @@ belong to.
 | Route | Role | Request | Response and errors |
 | --- | --- | --- | --- |
 | `GET /api/runbooks` | viewer | none | Array of `{runbook_id, agent_id, indicator, status, url, markdown, notes, created_by, created_at}`; agent runbooks only for agents the caller can see. |
-| `POST /api/runbooks` | global admin | `{status, url, agent_id?, indicator?, notes?}` (`status` is `yellow`, `amber` or `red`; `url` starts with `http://` or `https://`; `indicator` defaults to `*`) | `201` with the runbook. `404` unknown agent. |
-| `DELETE /api/runbooks/:id` | global admin | none | `{ok}`. `404`. |
+| `POST /api/runbooks` | operator; a global runbook needs a global admin, an agent runbook an operator with access to the agent | `{status, url, agent_id?, indicator?, notes?}` (`status` is `yellow`, `amber` or `red`; `url` is an `http://` or `https://` URL without spaces, at most 2048 bytes; `indicator` defaults to `*`) | `201` with the runbook. `404` unknown agent. |
+| `DELETE /api/runbooks/:id` | operator; same rule as creating it | none | `{ok}`. `404`. |
 
 ## Settings and reports
 
 | Route | Role | Request | Response and errors |
 | --- | --- | --- | --- |
-| `GET /api/settings` | operator and global | none | `{webhook_url, offline_after_seconds, escalation_timeout_seconds, metrics_retention_days, reports_enabled, reports_schedule, reports_hour, reports_day_of_week, reports_webhook_url}`. A stored value that is not a number is reported as its default. |
-| `PUT /api/settings` | operator and global | any of the fields above | `{ok}`. Ranges: `offline_after_seconds` 10 to 86400, `escalation_timeout_seconds` 60 to 604800, `metrics_retention_days` 1 to 365, `reports_schedule` `daily` or `weekly`, `reports_hour` 0 to 23, `reports_day_of_week` 0 to 6. |
+| `GET /api/settings` | operator and global | none | `{webhook_url, offline_after_seconds, escalation_timeout_seconds, metrics_retention_days, reports_enabled, reports_schedule, reports_hour, reports_day_of_week, reports_webhook_url}`. A stored value that is not a number is reported as its default. Other global roles see the webhook URLs masked and `webhooks_masked: true`. |
+| `PUT /api/settings` | operator and global | any of the fields above | `{ok}`. Ranges: `offline_after_seconds` 10 to 86400, `escalation_timeout_seconds` 60 to 604800, `metrics_retention_days` 1 to 365, `reports_schedule` `daily` or `weekly`, `reports_hour` 0 to 23, `reports_day_of_week` 0 to 6. Only a global admin may change a webhook URL (`403` otherwise); the masked form or an omitted field means unchanged. |
 | `POST /api/reports/send` | operator and global | none | `{sent, report}`; builds and sends the fleet digest now. |

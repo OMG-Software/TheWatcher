@@ -280,7 +280,7 @@ SCENARIO("A view group must exist (issue #62)")
 
             THEN("it is rejected")
             {
-                REQUIRE(res.status == 400);
+                REQUIRE(res.status == 404);
                 REQUIRE(w.store->list_views(0).empty());
             }
         }
@@ -385,7 +385,7 @@ SCENARIO("Group changes through the Configure save are explicit and validated (i
 
             THEN("the save is rejected as a whole")
             {
-                REQUIRE(res.status == 400);
+                REQUIRE(res.status == 404);
                 REQUIRE(w.store->get_agent_groups("agent-a") == std::vector<int64_t>{w.group_a});
                 REQUIRE(w.store->get_agent("agent-a")->collection_interval == 30);
             }
@@ -445,9 +445,9 @@ SCENARIO("Group changes through the Configure save are explicit and validated (i
                                                  {"group_ids", {w.group_a}}
             });
 
-            THEN("they are 400 and 404 and the groups are unchanged")
+            THEN("both are 404 and the groups are unchanged")
             {
-                REQUIRE(bad_group.status == 400);
+                REQUIRE(bad_group.status == 404);
                 REQUIRE(bad_agent.status == 404);
                 REQUIRE(w.store->get_agent_groups("agent-a") == std::vector<int64_t>{w.group_a});
             }
@@ -616,9 +616,9 @@ SCENARIO("Approving an agent names its groups and changes nothing on a bad reque
                                            {"group_ids", {dev, 999}}
             });
 
-            THEN("it is a 400 and the agent is still pending with no groups")
+            THEN("it is a 404 and the agent is still pending with no groups")
             {
-                REQUIRE(res.status == 400);
+                REQUIRE(res.status == 404);
                 REQUIRE_FALSE(w.store->get_agent("new-host")->approved);
                 REQUIRE(w.store->get_agent_groups("new-host").empty());
             }

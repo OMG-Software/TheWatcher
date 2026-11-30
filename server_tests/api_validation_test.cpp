@@ -732,7 +732,8 @@ SCENARIO("A corrupt stored setting does not turn GET /api/settings into a 500")
             THEN("the default is reported")
             {
                 REQUIRE(res->status == 200);
-                REQUIRE(json::parse(res->body)["offline_after_seconds"] == 60); // the config default (OFFLINE_AFTER_SECONDS)
+                REQUIRE(json::parse(res->body)["offline_after_seconds"] ==
+                        60); // the config default (OFFLINE_AFTER_SECONDS)
             }
         }
     }
@@ -1276,11 +1277,11 @@ SCENARIO("Collector group_ids are only checked for callers whose group_ids are a
             };
         };
 
-        THEN("the operator's removed group id is ignored, the admin's is 404")
+        THEN("an unknown group id is a 404 for the operator and the admin alike")
         {
             REQUIRE(user.Post("/api/agents/agent-a/collector_config", body_with(json::array({98765})).dump(),
                               "application/json")
-                        ->status == 200);
+                        ->status == 404);
             REQUIRE(fx.post("/api/agents/agent-a/collector_config", body_with(json::array({98765})))->status == 404);
             REQUIRE(fx.store->get_agent_groups("agent-a") == std::vector<int64_t>{group_a});
         }

@@ -1658,7 +1658,7 @@ int PostgresStore::disable_user_and_revoke_sessions(int64_t user_id, const UserS
 {
     const auto p_uid = s(user_id);
     const char* params[] = {p_uid.c_str()};
-t    check_res(upd.r, "disable_user_and_revoke_sessions update");
+    t check_res(upd.r, "disable_user_and_revoke_sessions update");
     auto affected = affected_rows(upd.r);
     if (affected > 0)
     {

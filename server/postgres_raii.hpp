@@ -72,8 +72,7 @@ public:
             nullptr);
         // READ COMMITTED for statements outside a Transaction as well (see below).
         if (!pin_isolation_level())
-            throw std::runtime_error("PostgreSQL isolation setup failed: " +
-                                     std::string(PQerrorMessage(conn_.get())));
+            throw std::runtime_error("PostgreSQL isolation setup failed: " + std::string(PQerrorMessage(conn_.get())));
     }
 
     Connection(const Connection&) = delete;

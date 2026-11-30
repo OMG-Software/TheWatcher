@@ -495,7 +495,7 @@ SCENARIO("A global admin edits a user's role and groups")
 
         WHEN("the request is malformed")
         {
-            THEN("each case is a 400 and nothing changes")
+            THEN("each case is a 400, or a 404 for an unknown group, and nothing changes")
             {
                 REQUIRE(put_user(fx.client, user, json::object()) == 400);
                 REQUIRE(put_user(fx.client, user,
@@ -505,7 +505,7 @@ SCENARIO("A global admin edits a user's role and groups")
                 REQUIRE(put_user(fx.client, user,
                                  {
                                      {"group_ids", ids({999999})}
-                }) == 400);
+                }) == 404);
                 REQUIRE(put_user(fx.client, user,
                                  {
                                      {"group_ids", "A"}
