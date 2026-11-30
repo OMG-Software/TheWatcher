@@ -9,12 +9,15 @@
 #include "../server/store.hpp"
 #include "../server/zap_handler.hpp"
 #include "common/crypto.hpp"
+#include "test_support/background_call.hpp"
 #include "test_support/net_helpers.hpp"
 #include "test_support/server_fixture.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <nlohmann/json.hpp>
 
+#include <chrono>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -25,7 +28,6 @@
 
 using thewatcher::server::AgentRecord;
 using thewatcher::server::ApiServer;
-using thewatcher::test::free_http_port;
 using thewatcher::test::login_as_default_admin;
 
 namespace
@@ -36,12 +38,11 @@ struct ApiFixture
 {
     ApiFixture()
         : store(thewatcher::server::make_store("sqlite", ":memory:"))
-        , api(*store, zap, "127.0.0.1", port)
-        , client("http://127.0.0.1:" + std::to_string(port))
+        , api(*store, zap, "127.0.0.1", 0)
+        , client(start(api))
     {
         client.set_connection_timeout(5, 0);
         client.set_read_timeout(5, 0);
-        api.start();
     }
 
     ~ApiFixture()
@@ -49,13 +50,21 @@ struct ApiFixture
         api.stop();
     }
 
-    // Declared first so it is initialised before `api` uses it.
-    int port = free_http_port();
     zmq::context_t ctx{1};
     std::unique_ptr<thewatcher::server::Store> store;
     thewatcher::server::ZapHandler zap{ctx};
     ApiServer api;
     httplib::Client client;
+
+private:
+    // Starts `api` on its OS-assigned port (held from the bind on, so no other
+    // process can take it) and returns the base URL of that port, which the
+    // client member is built from.
+    static std::string start(ApiServer& api)
+    {
+        api.start();
+        return "http://127.0.0.1:" + std::to_string(api.port());
+    }
 };
 
 AgentRecord agent(const std::string& agent_id, const std::string& key, bool approved)
@@ -71,6 +80,33 @@ AgentRecord agent(const std::string& agent_id, const std::string& key, bool appr
 
 } // namespace
 
+SCENARIO("An ApiServer asked for port 0 binds an OS-assigned port and reports it")
+{
+    GIVEN("an API server configured with port 0")
+    {
+        zmq::context_t ctx{1};
+        auto store = thewatcher::server::make_store("sqlite", ":memory:");
+        thewatcher::server::ZapHandler zap{ctx};
+        ApiServer api(*store, zap, "127.0.0.1", 0);
+
+        WHEN("it is started")
+        {
+            api.start();
+
+            THEN("it reports a non-zero port and answers HTTP on it")
+            {
+                REQUIRE(api.port() > 0);
+                httplib::Client client("http://127.0.0.1:" + std::to_string(api.port()));
+                client.set_connection_timeout(5, 0);
+                client.set_read_timeout(5, 0);
+                REQUIRE(login_as_default_admin(client));
+            }
+
+            api.stop();
+        }
+    }
+}
+
 SCENARIO("ApiServer::start reports an address that cannot be bound")
 {
     GIVEN("an API server configured for an address this host does not own")
@@ -81,7 +117,7 @@ SCENARIO("ApiServer::start reports an address that cannot be bound")
         zmq::context_t ctx{1};
         auto store = thewatcher::server::make_store("sqlite", ":memory:");
         thewatcher::server::ZapHandler zap{ctx};
-        ApiServer api(*store, zap, "192.0.2.1", free_http_port());
+        ApiServer api(*store, zap, "192.0.2.1", 0);
 
         WHEN("it is started")
         {
@@ -110,7 +146,7 @@ SCENARIO("Approval refuses a CURVE key that another approved agent holds")
 
         WHEN("an admin approves the agent with the duplicated key")
         {
-            auto res = fx.client.Post("/api/agents/duplicate-agent/approve", "", "application/json");
+            auto res = fx.client.Post("/api/agents/duplicate-agent/approve", R"({"group_ids":[]})", "application/json");
 
             THEN("the request is refused with 409 and nothing is rebound")
             {
@@ -125,7 +161,7 @@ SCENARIO("Approval refuses a CURVE key that another approved agent holds")
 
         WHEN("an admin approves an agent whose key is not in use")
         {
-            auto res = fx.client.Post("/api/agents/unique-agent/approve", "", "application/json");
+            auto res = fx.client.Post("/api/agents/unique-agent/approve", R"({"group_ids":[]})", "application/json");
 
             THEN("the approval succeeds and the key is bound to that agent")
             {
@@ -217,6 +253,82 @@ SCENARIO("GET /api/agents survives an agent hostname with invalid UTF-8 (issue #
     }
 }
 
+SCENARIO("GET /api/agents carries the status engine's latest status per indicator (issue #114)")
+{
+    GIVEN("an agent whose cpu went green to red and whose disk went green to amber")
+    {
+        ApiFixture fx;
+        fx.store->upsert_agent(agent("a1", "", true));
+        fx.store->upsert_agent(agent("quiet", "", true));
+        using thewatcher::server::StatusHistoryRow;
+        fx.store->insert_status_history(StatusHistoryRow{0, "a1", "cpu", "grey", "green", "cpu ok", 1000});
+        fx.store->insert_status_history(StatusHistoryRow{0, "a1", "cpu", "green", "red", "cpu high", 2000});
+        fx.store->insert_status_history(StatusHistoryRow{0, "a1", "disk:/", "grey", "amber", "disk full", 1500});
+        REQUIRE(login_as_default_admin(fx.client));
+
+        WHEN("the agent list is requested")
+        {
+            auto res = fx.client.Get("/api/agents");
+
+            THEN("each agent lists the newest status of every indicator it has history for")
+            {
+                REQUIRE(res);
+                REQUIRE(res->status == 200);
+                const auto agents = nlohmann::json::parse(res->body);
+                REQUIRE(agents.size() == 2);
+                for (const auto& item : agents)
+                {
+                    if (item["agent_id"] == "a1")
+                    {
+                        REQUIRE(item["indicator_status"]["cpu"] == "red");
+                        REQUIRE(item["indicator_status"]["disk:/"] == "amber");
+                        REQUIRE(item["indicator_status"].size() == 2);
+                    }
+                    else
+                    {
+                        // No evaluation yet: an empty object, not a missing field.
+                        REQUIRE(item["indicator_status"].is_object());
+                        REQUIRE(item["indicator_status"].empty());
+                    }
+                }
+            }
+        }
+    }
+}
+
+SCENARIO("indicator_status keeps a stable indicator whose only row is old (issue #114)")
+{
+    GIVEN("an agent with one old disk:/ transition to green and 250 newer cpu transitions")
+    {
+        ApiFixture fx;
+        fx.store->upsert_agent(agent("a1", "", true));
+        using thewatcher::server::StatusHistoryRow;
+        fx.store->insert_status_history(StatusHistoryRow{0, "a1", "disk:/", "grey", "green", "disk ok", 1});
+        for (int i = 0; i < 250; ++i)
+        {
+            const bool high = i % 2 == 0;
+            fx.store->insert_status_history(StatusHistoryRow{0, "a1", "cpu", high ? "green" : "yellow",
+                                                             high ? "yellow" : "green", "cpu flaps", 1000 + i});
+        }
+        REQUIRE(login_as_default_admin(fx.client));
+
+        WHEN("the agent list is requested")
+        {
+            auto res = fx.client.Get("/api/agents");
+
+            THEN("disk:/ is still green and cpu has its newest status")
+            {
+                REQUIRE(res);
+                REQUIRE(res->status == 200);
+                const auto agents = nlohmann::json::parse(res->body);
+                REQUIRE(agents.size() == 1);
+                REQUIRE(agents[0]["indicator_status"]["disk:/"] == "green");
+                REQUIRE(agents[0]["indicator_status"]["cpu"] == "green"); // i=249 is odd: yellow -> green
+            }
+        }
+    }
+}
+
 SCENARIO("Oversize settings values are rejected, not truncated (issue #147)")
 {
     GIVEN("a logged-in global admin")
@@ -298,6 +410,30 @@ SCENARIO("Only real loopback addresses get the loopback origin exception (issue 
     }
 }
 
+SCENARIO("ApiServer::stop returns promptly when called right after start (issue #50)")
+{
+    GIVEN("an API server that has just been started")
+    {
+        zmq::context_t ctx{1};
+        auto store = thewatcher::server::make_store("sqlite", ":memory:");
+        thewatcher::server::ZapHandler zap{ctx};
+        ApiServer api(*store, zap, "127.0.0.1", 0); // 0: the OS picks a free port
+        api.start();
+
+        WHEN("stop() is called before the accept loop has had time to run")
+        {
+            thewatcher::test::BackgroundCall stopped([&] {
+                api.stop();
+            });
+
+            THEN("stop() returns instead of waiting on a listener that never ends")
+            {
+                REQUIRE(stopped.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
+            }
+        }
+    }
+}
+
 SCENARIO("Commands for agents that are not connected are refused (issue #54)")
 {
     GIVEN("an approved agent that is offline and one that is connected")
@@ -349,6 +485,25 @@ SCENARIO("Commands for agents that are not connected are refused (issue #54)")
                 fx.api.drain_commands(queued);
                 REQUIRE(queued.size() == 1);
                 REQUIRE(queued[0].agent_id == "agent-online");
+            }
+        }
+    }
+}
+
+SCENARIO("ApiServer::stop without start is harmless (issue #50)")
+{
+    GIVEN("an API server that was never started")
+    {
+        zmq::context_t ctx{1};
+        auto store = thewatcher::server::make_store("sqlite", ":memory:");
+        thewatcher::server::ZapHandler zap{ctx};
+        ApiServer api(*store, zap, "127.0.0.1", 0); // 0: the OS picks a free port
+
+        WHEN("stop() is called")
+        {
+            THEN("it returns without error")
+            {
+                REQUIRE_NOTHROW(api.stop());
             }
         }
     }

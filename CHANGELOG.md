@@ -5,6 +5,853 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.10.0] - 2026-11-30
+
+### Security
+
+- Deleting an agent and approving the same id again with a new key no longer
+  revives the old key's live session. ZAP now reports `<agent_id>:<key>` as
+  the session identity and the server compares the key with the agent's
+  record on every frame (#144).
+
+- A deleted agent that is approved again with the same key no longer revives
+  the old session: ZAP now reports `<agent_id>:<generation>:<key>`, where the
+  generation changes with every fresh approval of a key, and the server checks
+  it on every frame. The key goes last, so a Z85 key containing `:` parses
+  correctly. Frames whose `agent_id` does not have the enrollment format are
+  dropped, also when CURVE is disabled (#183).
+
+- The server sanitises every agent-supplied string (log-match indicator,
+  severity and path, hostnames, mount points, interface and process names)
+  before logging it, through one function, so an agent can no longer forge
+  log lines (#157).
+
+- Every route that parses a JSON body now answers `415` for a non-JSON
+  `Content-Type` (acknowledge and bulk acknowledge did not). Integer fields
+  (`interval_seconds`, `limit`, collector intervals, settings, `until_ms`,
+  `start_ms`, `end_ms`) reject `2.5`, strings and booleans with 400 instead of
+  truncating them, so `until_ms: 0.5` can no longer start indefinite
+  maintenance. Command `args` must be an array of at most 4096 integers from 0
+  to 255, checked before conversion.
+
+- Deleting an agent reads view agent lists as decoded strings: an escaped id is
+  found, `node-ab` no longer blocks `node-a`, a malformed list that contains the
+  id aborts the delete, and text that is not JSON is refused when it mentions
+  the id or could hide it behind an escape. The agent's ZAP key is removed only
+  after the delete commits.
+
+- A login whose session cannot be stored is a logged generic 500, not a 400
+  carrying the database error.
+
+- Creating a missing config-directory level no longer follows a link: it is
+  opened with `O_NOFOLLOW` and only a directory the server just created is
+  chmodded (a link or non-directory at that level is refused; on Windows a
+  junction is refused). Before, `chmod` followed a link that appeared after the
+  existence check.
+
+- `command_type` of `POST /api/agents/:id/command` must be an integer from 0 to
+  255; before, 262 wrapped to a valid type and 6.5 was accepted as 6.
+
+- The config-directory check now runs on the deepest existing level before
+  any missing level is created, so a symlink planted by another user (for
+  example `/tmp/link/new/...`) no longer makes the server create directories
+  inside the link target before refusing.
+
+- A config path that goes through a symbolic link or junction is now judged
+  where the link lives: the path is walked as given, and each link needs a
+  directory that passes the ancestor check and its own owner/ACL (POSIX: a
+  link in a sticky directory must be owned by root or the current user;
+  Windows: the link's owner and DACL are read without following it). Before,
+  only the resolved target chain was checked, so another user who owned
+  `/tmp/link` could retarget it after the check.
+
+- Command routes (`/command`, `/set_interval`, `/set_process_limit`) validate
+  the body before checking whether the agent is online, so an invalid body is
+  `400` for an offline agent instead of `409`.
+
+- The config-directory check now covers every existing ancestor up to the
+  filesystem root, not only the directory itself: another user who can write
+  to an ancestor (for example `/shared` for `/shared/thewatcher/...`) could
+  rename or replace the checked directory between the check and the open.
+  POSIX: an ancestor must be owned by root or the current user and must not be
+  group/other writable unless it has the sticky bit (like `/tmp`). Windows: the
+  owner must be SYSTEM, Administrators, TrustedInstaller or the current user,
+  and no other account may hold `DELETE`, `FILE_DELETE_CHILD`, `WRITE_DAC`,
+  `WRITE_OWNER` or `GENERIC_ALL` on it (inherit-only entries and the add-file
+  right Users have on `C:\ProgramData` are ignored). Default locations still
+  pass.
+
+- The Windows ACL check no longer skips entries it cannot read: an
+  object-specific allow entry (or any type other than allow/deny) now makes the
+  directory unsafe, and the error names the entry type. Deny entries are
+  skipped.
+
+- `--uninstall-service` is handled before the config directory is validated, so
+  a machine with a loose or missing config directory can still remove the
+  service. `--install-service` and a normal start keep the check.
+
+- **Behaviour change:** the server refuses to start when the directory that
+  holds its config can be changed by other local users (Windows: an owner other
+  than SYSTEM, Administrators or the current user, or a write-type allow entry
+  for any other account such as Users; POSIX: not owned by root or the current
+  user, or group/other writable). A missing directory is created private. Before,
+  a standard user could pre-create `C:\ProgramData\TheWatcher` and plant a
+  `TheWatcherServer.conf` the server then trusted. Hand-made installs with loose
+  permissions must fix them (the installer already does) or pass `--config` with
+  a private path; see `docs/configuration.md` (#58).
+
+- A group admin's scope over a user (role change, disable, enable, delete,
+  membership edit) is now checked inside the store's write transaction instead
+  of by a separate read in the API, so a user moved out of the admin's groups
+  during the request cannot be changed and concurrent memberships are not
+  overwritten (#64). The PostgreSQL user-admin transaction now rolls back when
+  `COMMIT` fails instead of leaving the shared connection in an aborted
+  transaction.
+
+- The last enabled global admin can no longer be disabled, deleted or demoted;
+  the API answers 409. The check is part of the store write (one statement on
+  SQLite, an advisory-locked transaction on PostgreSQL), so concurrent requests
+  cannot both pass it (#64).
+
+- A global operator's `PUT /api/settings` is no longer a way to test guesses at a
+  webhook URL: any webhook value other than the masked form is a 403 without
+  being compared to the stored URL.
+
+- **Behaviour change:** `DELETE /api/agents/:id` is admins only: a global admin
+  for any agent, a group admin for agents of their own groups. Global and group
+  operators get 403 (it was open to every operator) and the dashboard no longer
+  shows them Delete. Since reject now applies to pending agents only, deleting
+  is how an approved agent is revoked, and a global operator can no longer do
+  that.
+
+- **Behaviour change:** webhook URLs in `/api/settings` are admin-only. A global
+  operator gets them masked (`https://host/…`, with `webhooks_masked: true`) and
+  a `PUT` that changes either URL is a 403 with nothing written; the masked
+  value sent back is ignored for every role. The Settings page shows them
+  read-only to operators.
+
+- `PUT /api/users/:id/password` checks permission before looking the user up:
+  a non-admin gets 403 for any id but their own, so user ids can no longer be
+  probed. A global admin gets 404 (was 400) for an unknown id.
+
+- Views no longer reveal agent ids from other groups: group-scoped users
+  only receive the agent ids they can access, in the list, in a single view
+  and in create/update replies (#163).
+
+- Agent approval is validated first and written in one transaction. It must
+  name its groups (`group_ids`, `[]` for none); the old fallback to a group
+  literally named "Admins" is gone. Unknown agent is 404, an agent that is not
+  pending is 409, a bad or unknown group is 400, and in each case nothing is
+  changed (#63).
+
+- `make_store` no longer writes the PostgreSQL DSN, password included, to the
+  debug log: the logged target goes through `redact_dsn`, which now also
+  handles quoted passwords (`password='a b'`), spaces around `=` and
+  `postgresql://user:pw@host/db` URIs, including a `password=` query
+  parameter (#81, part of #12).
+
+### Fixed
+
+- A reconnecting agent is no longer shut out by its own dead connection:
+  the ROUTER and the agent DEALER use ZMTP heartbeats and TCP keepalive, and
+  the ROUTER uses `ZMQ_ROUTER_HANDOVER` (#143).
+
+- **Behaviour change:** an approved agent that enrolls again with a different
+  key is now refused with a "public key mismatch" reply instead of being told
+  it is approved and then never connecting. Rotate a key by deleting the
+  agent and approving the new enrollment (#155, documented in
+  `docs/threat-model.md`).
+
+- Invalid UTF-8 in agent-reported strings is replaced with U+FFFD when
+  metrics, log matches and enrollment requests arrive, so alerts, reports
+  and storage never see it. A failing scheduled report no longer ends the
+  server loop (rest of #56).
+
+- Docs: the local sanitizer command in `docs/build-environment.md` now
+  excludes the `timing` suite like CI's blocking step, and the informational
+  `--suite timing` command is listed separately.
+
+- Tests: test servers no longer take their ports from a probe-and-release
+  helper. That picked a port, freed it and let the server bind it later, so
+  two draws in one process could match, test processes could pick the same
+  port, and on FreeBSD (default ephemeral range from 10000) an outgoing
+  connection could take it; the server then failed with "Failed to listen"
+  (seen on FreeBSD CI in `server_enrollment_security`). `ServerFixture`,
+  `ServerRunner` and the API tests now bind OS-assigned ports
+  (`tcp://127.0.0.1:*`, API port 0) that the server holds from the bind on, and
+  read the actual ones back. `Server` gained `router_endpoint()`,
+  `enrollment_endpoint()` and `api_port()`, `ApiServer` gained `port()` and
+  accepts port 0, and the server logs the endpoints it actually bound. The
+  config file loader is unchanged. `free_zmq_endpoint()` / `free_http_port()`
+  remain for code that still calls them, but now take an OS-assigned port
+  instead of walking the fixed 20000-32767 range (which overlaps the FreeBSD
+  and OpenBSD ephemeral ranges), and remember what they handed out so a
+  process never gets the same port twice. Nothing in the tree calls them
+  besides the `net_helpers` test.
+
+- The dashboard pages alerts with a keyset cursor (`before_created_at`,
+  `before_alert_id`) instead of `offset`, so alerts that arrive, are
+  acknowledged or are archived between requests no longer repeat or skip rows.
+  `GET /api/alerts` and `/api/alerts/unacknowledged` accept the cursor (both
+  values or neither; not with `offset`); `offset` still works for other clients.
+
+- Bulk acknowledge and archive from the dashboard send ids in batches of 1000,
+  so "Select all" on more than 1000 alerts no longer fails with 400. A failing
+  batch stops the rest; earlier batches stay applied.
+
+- `SqliteStore::create_group_if_absent` is one `INSERT ... ON CONFLICT DO
+  NOTHING RETURNING` statement, no longer reading the connection-wide
+  `sqlite3_changes` and `sqlite3_last_insert_rowid`, which another thread's write
+  could change (a wrong 409 or a wrong `group_id`).
+
+- `Content-Type` is matched by its media type: `application/json` in any case,
+  with optional parameters. `application/jsonp`, `application/json-patch+json`
+  and `text/application/json` were accepted by a substring match and are now 415.
+
+- `docs/api.md` said two simultaneous requests for one new group name both
+  succeed; one succeeds and the other gets 409.
+
+- A query `limit` larger than the route maximum now clamps however large it is
+  (`limit=2147483648` was 400); zero and malformed values stay 400.
+
+- `POST /api/groups` decides its `409` with one atomic insert instead of a list
+  followed by an insert, in both stores (`Store::create_group_if_absent`).
+
+- `PUT /api/views/:id` checks agent existence only for agents it adds and
+  validates only the fields it supplies, so a stale or legacy view can be
+  renamed or re-saved. Collector `group_ids` are checked only for callers whose
+  `group_ids` are applied (global roles).
+
+- A repeated config key is validated only at its last occurrence, and an error
+  names that line. On the BSDs the legacy `/etc/thewatcher` config is used only
+  once the preferred file is known to be absent; an unreadable preferred path
+  is reported.
+
+- The dashboard reads every page of `/api/alerts` and `/api/alerts/unacknowledged`
+  (`limit`/`offset` until a short page), so more than 1000 alerts are all shown.
+
+- The store delete cascade and view rewrite check their SQLite bind results.
+
+- REST API errors are consistent: a malformed numeric id in a path or
+  query (`/api/alerts/abc/ack`, `?limit=x`) is a 400 and an unknown id (alert,
+  agent, user, window, silence, runbook, view, or an agent or group named in a
+  body) is a 404, where before they were an empty 500, a 400 carrying exception
+  text, or a silent success. A duplicate user or group name is a 409. Every
+  error is `{"error": "<message>"}` and a server fault is a generic
+  `internal error` (#67).
+
+- Input limits are now one shared set (`server/api_validation.hpp`) applied on
+  every endpoint: maintenance, silence and window reasons, silence agent and
+  indicator, timestamps, collection interval, readings, list sizes, view name
+  and agents, runbook url and notes, settings webhook URL (#69).
+
+- Approving an agent with an invalid body no longer leaves it approved without
+  groups; the body is validated first (#67).
+
+- `/api/alerts` and `/api/alerts/unacknowledged` filter by the caller's groups
+  and page (`limit`, `offset`, default and maximum 1000) in one SQL query,
+  and ack, archive and the bulk routes look alerts up by id instead of loading
+  the whole table. One undecodable metrics row is skipped and logged instead
+  of failing `/api/metrics` (#68).
+
+- Deleting an agent also deletes its silences, maintenance windows and
+  agent runbooks and removes its id from views, in one transaction, so an
+  agent that re-enrolls with the same id starts clean (#146).
+
+- `GET /api/settings` no longer fails with a 500 when a stored numeric setting
+  is corrupt, and `/api/uptime` no longer divides by zero for an agent with a
+  stored interval of 0 (#67).
+
+- Error statuses now separate the client's mistakes from server faults:
+  validation errors stay 400, a database failure in a mutation handler is a
+  logged generic 500 instead of a 400 carrying the SQL error, and a duplicate
+  username that loses a race is 409 (the store raises a typed
+  `UniqueViolation`) (#67).
+
+- Views reject an `agent_ids` that is not an array and answer 404 for an
+  agent or group that does not exist, `bulk-ack` rejects a non-string `note`,
+  and approve rejects a body that is not a JSON object (#67, #69).
+
+- Deleting an agent no longer silently skips a view whose stored config is
+  malformed: a config that mentions the agent fails the delete and rolls it
+  back (#146).
+
+- The SQLite store checks the result of the view scan, alert query and
+  single-alert lookup: an error is raised instead of being read as "no more
+  rows", so a failed scan during agent delete rolls the delete back (#146).
+
+- On Windows the default server config path is no longer guessed from the
+  `ProgramData` environment variable or a fixed `C:\ProgramData` when the
+  shell call fails; the server stops and asks for `--config` (#58).
+
+- Server config values are validated at load with errors that name the key
+  and line (`API_PORT: not a number (line 3)`): port range, offline interval
+  range, `DB_TYPE`, a Postgres DSN, and a complete, matching CURVE keypair.
+  Unknown keys log a warning. The Windows default path no longer reads an
+  uninitialised buffer if the shell call fails (#58).
+
+- Silences on `disk`, `network` and `process` never matched real alerts, which
+  are named `disk:<mount>`, `network:<interface>` and `process:<name>`. A
+  silence on a kind now covers all its indicators, indicator names live in one
+  header (`server/indicators.hpp`) that a test checks against the status engine,
+  and the old `heartbeat` and `processes` spellings still match (#151).
+
+- Runbook URLs are validated (http and https only) when created and again before
+  they are attached to an alert, so `javascript:` links cannot be stored or
+  rendered. The check parses the scheme and authority (host, optional port, no
+  userinfo) instead of matching a prefix (#11).
+
+- A stored runbook URL that fails validation no longer hides a valid lower-
+  precedence runbook, and a custom indicator such as `Auth` no longer matches
+  `Auth:Failure` (only built-in kinds match by prefix) (#53).
+
+- Offline (`Heartbeat`) and log-match alerts now get their runbook link; webhook
+  delivery for them is #52 (#53). The alert pipeline resolves the link for
+  every alert with the same precedence and URL validation, applies silences by
+  indicator kind in its single silence check, and the webhook payload carries
+  the agent's `runbook_markdown`.
+
+- Dashboard: `ActionButton`, `AgentConfigModal` and `StatusHistoryModal` held
+  Windows-1252 bytes for "…" and "—", which `vite build` rejects as invalid
+  UTF-8. They are UTF-8 again, and a new test fails whenever any file under
+  `dashboard/src` is not valid UTF-8, whatever its extension, since vitest
+  decodes such files without complaint. Only binary assets (images, fonts,
+  media) are skipped.
+
+- `POST /api/alerts/:id/ack` and `DELETE /api/alerts/:id` answer 404 for an id
+  that does not exist (archived alerts count as existing) and keep 403 for an
+  alert of another group.
+
+- A Configure save with a stale revision gets 409 even when its membership list
+  is out of date; a runbook edit takes the Configure lock so it cannot be
+  reverted by a save that read the agent earlier.
+
+- Views written before group scoping have their group copied from the view
+  config into the group column at startup, so the store's list finds them for
+  the group's members (SQLite and PostgreSQL).
+
+- Dashboard: a bookmarked view with a failed views load shows Retry on
+  Monitoring, an agent id such as `constructor` can no longer break approval,
+  and renaming a group operator's ungrouped view keeps it ungrouped.
+
+- `POST /api/agents/:id/reject` answers 404 for an unknown agent and 409 for an
+  agent that is not pending, instead of 200. It no longer removes a ZAP key
+  (a pending agent has none). `Store::reject_agent` now returns whether it
+  rejected the agent.
+
+- Group-scoped users can see and open public and ungrouped views, including
+  their own. View visibility is decided in the API only, and legacy views whose
+  group is stored only in the view config are matched too (#60).
+
+- Group admins and operators can edit and delete the views of their own groups
+  (#61).
+
+- The Configure save no longer drops `group_ids` silently: a group user who
+  changes an agent's groups gets a 403, unknown group ids are a 400 (also for
+  `POST /api/agents/:id/groups`, which answers 404 for an unknown agent), and
+  the config, the runbook and the groups are saved in one transaction (#62).
+
+- The Configure modal no longer overwrites a concurrent edit: saves carry the
+  `config_revision` the modal opened with and a stale one is refused with 409.
+  The Group control is now a set of checkboxes, so extra memberships survive an
+  edit (#112).
+
+- A global viewer can read pending enrollments and silences, and group users
+  see all-agents (`*`) maintenance windows, read only (#66).
+
+- The Pending Enrollments list has a group picker (default: no group)
+  instead of always approving into the first group, and a `#view-N` bookmark to
+  a missing view is cleared with a notice (#63, #60).
+
+- The role x route policy is documented in `docs/authorization.md` and
+  enforced by a table-driven test over every route (#71).
+
+- `SynchronizedStore` forwards `has_open_alert`, and the per-agent
+  `mark_agent_offline`, `latest_status_per_indicator` and retention
+  `prune_*_before` calls (#46, #43, #76), under its lock.
+
+- A successful DISCONNECT, PAUSE or RESUME ACK is applied by
+  `apply_command_ack` through the server's one `StatusEngine`, so the engine's
+  maintenance state stays in step with the stored flag. A PAUSE ACK keeps the
+  maintenance reason and expiry the API stored before sending the command;
+  only an agent not yet in maintenance gets open-ended `command` maintenance.
+
+- Fixed a use-after-free in the agent: `RESTART_COLLECTORS`, `GET_STATUS` and
+  `CONFIG_UPDATE` ran on the IO thread while the collection thread used the
+  collectors. The collection thread is now their only owner and applies
+  posted requests between passes; the raw `log_collector_` pointer and the
+  `dynamic_cast` are gone (#87, part of #100).
+
+- Fixed Ctrl-C hanging the agent on Linux/BSD: a blocking send under the
+  outbox lock, a stop request erased by `start()`, a race between `stop()` and
+  thread creation, and 10-15 s uninterruptible enrollment waits. Sends are
+  non-blocking, the outbox is bounded (metrics are dropped oldest-first,
+  heartbeats first out), one stop source is never reset, and enrollment stops
+  within about 100 ms (#83).
+
+- A `DISCONNECT` command now makes the agent process exit (and the Windows
+  service stop) instead of idling with no threads (#85).
+
+- The agent validates the collection interval (1-3600 s), heartbeat interval
+  (1-60 s) and process limit (1-1000) in the config file, `CONFIG_UPDATE` and
+  commands, rejecting out-of-range values naming the key; command integers
+  are narrowed with a range check; the server REST API enforces the same
+  ranges (#88).
+
+- Heartbeat and interval changes apply at once, heartbeats run on their own
+  timer and top the outbox, config is requested on connect and every 10 s
+  (also while paused), and the agent reports connected only after the real
+  handshake (#89).
+
+- Added agent lifecycle, shutdown, heartbeat and config validation tests
+  (part of #101). Tests join their threads with `std::jthread` (part of #100).
+
+- The network collector reports 64-bit counters on Windows (`GetIfEntry2`),
+  so throughput is no longer 0 at counter wraparound, and counts non-unicast
+  packets. A counter reset no longer reports 0 throughput (#91).
+
+- The Linux network collector reports each interface's IPv4/IPv6 address,
+  MAC and real link state (`IFF_UP`/`IFF_RUNNING`) through `getifaddrs`, so a
+  down interface can alert. FreeBSD, OpenBSD, NetBSD and DragonFly now have a
+  network collector (`getifaddrs` with `if_data` counters). The BSD code was
+  not compiled locally (#92).
+
+- Interface error and drop counts are sent as the change since the previous
+  sample instead of totals since boot, and the dashboard marks Network red
+  only when the last interval had 10 or more errors/drops, so it no longer
+  stays red until reboot (#152).
+
+- The default network evaluation (no explicit config) skips loopback, BSD and
+  Windows pseudo interfaces and interfaces that are down, in the status engine
+  and the dashboard. Interfaces named in the collector config are still
+  evaluated, and a down one is red. `NetworkMetrics` gains an `is_loopback`
+  field (#57). Windows loopback adapters are now reported (flagged
+  `is_loopback`) so a config can select them, and the dashboard's primary IP
+  skips loopback and pseudo interfaces.
+
+- Network collector hardening: IPv6 link-local detection covers all of
+  `fe80::/10`; Windows counters are tracked by interface index so a renamed
+  adapter keeps its history; an unreadable `/proc/net/dev` skips the sample
+  and keeps the baseline instead of producing a huge false delta; if
+  `getifaddrs` fails the `/proc` fallback reports interfaces down (#92, #91).
+
+- Signals no longer abort threads on Linux and the BSDs. `SIGINT` and
+  `SIGTERM` are blocked in every thread and handled by one watcher thread,
+  and ZeroMQ calls interrupted by anything else (`EINTR`) are retried
+  instead of throwing, in the server loop, the ZAP handler, the agent I/O
+  loop and agent enrollment (#84).
+
+- A Windows service Stop that arrives while the server or agent is still
+  starting is no longer lost: it is remembered and applied once the worker
+  exists. `Server::stop()` before or during startup also stays in effect
+  (`run()` used to overwrite it), and a service worker that fails now makes
+  the process exit non-zero (#84).
+
+- The server survives a failing loop iteration (a database error, a
+  corrupt stored setting such as `escalation_timeout_seconds` or
+  `reports.hour`): it logs, backs off and retries, and a non-numeric
+  setting uses its default. After 50 failures in a row it exits. The
+  foreground server now exits `1`, not `0`, after a worker error (#47).
+
+- `ApiServer::stop()` straight after `start()` returns promptly and
+  `stop()` without `start()` is harmless; regression tests added. The
+  bind-failure part of #50 was fixed by #138 (#50).
+
+- Windows service command lines quote arguments with the
+  `CommandLineToArgvW` backslash rules, so a path ending in `\` or a value
+  with an embedded `"` no longer swallows the following arguments (#161).
+
+- The Windows service helpers close their `SC_HANDLE`s through an RAII
+  wrapper (part of #100), and the test server runner uses `std::jthread`.
+  The stop/start/run deadline tests use a new `test_support/background_call.hpp`
+  helper instead of `std::async`.
+
+- Log files are no longer truncated on every start (#99). A failed
+  rotation (a rename or remove error) no longer truncates the live log: the
+  logger keeps appending and writes a warning (#99).
+
+- A service Stop that arrives before the agent starts is no longer cleared by
+  `Agent::start()`; the agent's stop state is sticky. `--install-service` now
+  forwards `--log-level` to the service command line for both binaries, and
+  agent ZeroMQ sends, like receives, retry on `EINTR` (#84, #99).
+
+- `meson-build.cmd` locates Visual Studio 2022 or newer with `vswhere.exe`
+  instead of a hard-coded "18" BuildTools path, uses an already-available
+  `cl.exe`, and says what to install when none is found. Its failure
+  handling was broken: `|| exit /b %ERRORLEVEL%` expands the stale value
+  while the line is parsed, so a failed `meson setup` still exited 0. Every
+  step is now followed by `if errorlevel 1 exit /b %ERRORLEVEL%` on its own
+  line, which reports the real exit code (#124).
+  The wrappers only pass `--reconfigure` to an already-configured build
+  directory.
+
+- The documented `meson test` names were executable targets, not test names
+  (`config_test`, `store_test`, `server_agent_integration_test`); README.md
+  and the docs now use the real names (`server_config`, `store`,
+  `server_agent_integration`, ...) (#132).
+
+- Build and CI descriptions match the scripts and wraps: Windows CI comment,
+  Linux Meson install via pipx/venv, libcbor sourced from GitHub with a
+  local overlay (#136).
+
+- The BSD setup script no longer pins package versions that go stale
+  (`py39-pip`, `gcc%11`, `autoconf-2.71`, `python311`); it uses unversioned
+  names, picks the newest libpq client, and installs the rest of the
+  optional packages one by one (#129).
+
+- `meson.build` no longer silently prefers system libzmq/libsodium over the
+  documented local static subprojects; a wrongly wired `cppzmq` on that
+  path is gone too (#125).
+
+- PostgreSQL store parity (#74 #75 #77 #80 #81 #82, part of #12):
+  - `get_metrics_in_window` returns the newest 2,880 rows, oldest first, on
+    both backends. SQLite used to return the oldest 2,880 and PostgreSQL
+    returned all rows, so the anomaly baseline was built from stale or
+    different data. The limit is a parameter; a limit of 0 or less returns
+    no rows on every backend (it was "unlimited" on SQLite and an error on
+    PostgreSQL) for `get_metrics`, `list_status_history` and
+    `list_log_matches` too (#74, #80).
+  - PostgreSQL status history orders by `created_at DESC, id DESC`, so two
+    transitions in one millisecond have a defined "latest" (#75). Ties are
+    broken by id in the other list queries (agents, silences, log matches,
+    views, runbooks, maintenance windows) on both backends (#80).
+  - `list_groups` and `list_users` sort by name in byte order on both
+    backends (PostgreSQL used the id order and its database collation);
+    `active_maintenance_windows` is ordered on PostgreSQL; `latest_metrics`
+    returns exactly one row per agent when the newest timestamps tie;
+    `create_session` replaces an existing token on PostgreSQL as on SQLite
+    (it used to keep the old row) (#80).
+  - New indexes: `metrics(timestamp_ms)`, `alerts(agent_id, indicator,
+    deleted_at)`, `agent_groups(group_id)`, `user_groups(group_id)`,
+    `sessions(expires_at)`, `sessions(user_id)`. `prune_metrics_before`
+    deletes in batches of 5,000 rows (#77).
+  - The PostgreSQL store reconnects (`PQreset`, three attempts) instead of
+    failing every call until the process restarts: reads are retried once on
+    the new connection, a write that dies with the connection is reported,
+    not repeated. Migrations use `current_schema()` instead of `public` and
+    `ADD COLUMN IF NOT EXISTS`, run in one transaction under a
+    transaction-scoped advisory lock so nodes starting together do not race,
+    and the default-admin bootstrap is atomic. A database from before the
+    per-indicator threshold columns existed now gains them (it failed on the
+    first `get_agent`) (#81).
+  - The PostgreSQL tests no longer skip silently or share a database: see
+    Added (#82).
+  - The server's periodic scan (offline marking, dead-agent alerts,
+    escalation, maintenance windows, report) catches store errors, logs them
+    and retries on the next tick; a database error used to leave `run()` and
+    stop the server. `docs/ha-topology.md` no longer says failover loses no
+    data: committed data survives, an in-flight write can fail (#81).
+  - The PostgreSQL test DSN helper accepts both libpq DSN forms: a
+    `postgresql://` URI gets `options` as a URL-encoded query parameter
+    instead of a keyword (#82).
+  - The PostgreSQL reconnect tests now cut the connection while a write, a
+    read and a transaction are in flight (test seam
+    `PostgresStore::set_statement_hook`), and assert the documented policy:
+    an in-flight write fails and is not repeated, an in-flight read is
+    retried, a transaction fails and rolls back, and the next call
+    reconnects (#82).
+  - `store_postgres_suite` with no PostgreSQL server now shows as a Meson
+    SKIP (exit code 77) instead of a FAIL: Catch2 exits with 4 when every
+    test case is skipped, and the PostgreSQL test `main` maps that to 77.
+    `THEWATCHER_REQUIRE_POSTGRES=1` still turns it into a failure (#82).
+
+- Dashboard: errors are no longer lost or disguised. API errors keep the
+  HTTP status and the server's message (`ApiError`); a failed action shows
+  that message (page banner, or inline in the form or dialog that started
+  it) on every page (#104). A failed load is shown as "could not load", never
+  as "no data" or an all-clear: a failed required load replaces the page with
+  an error and Retry, a failed section (alerts, silences, maintenance, users,
+  views, pending enrollments) is flagged and keeps its last good data (#105).
+
+- Dashboard: a 401 from any call returns to the login screen with a "session
+  expired" notice and stops polling; the login page warns when it is served
+  over plain HTTP, where the `Secure` session cookie is dropped (#106).
+
+- Dashboard: polling skips a tick while a request is in flight, ignores
+  responses that a newer request overtook, and pauses while the tab is
+  hidden. The archived-alerts list polls on its own timer instead of
+  re-fetching on every dashboard poll (#107).
+
+- Dashboard: Settings no longer falls back to built-in defaults when loading
+  fails, so Save cannot overwrite the real settings; it shows an error and
+  Retry instead (#108).
+
+- Dashboard: forms and dialogs (silence, maintenance, group, user, view,
+  password, acknowledge, settings, runbook) keep their input and stay open
+  when a save fails (#166).
+
+- Dashboard: review fixes for the error handling. A slow startup session probe
+  can no longer overwrite a newer sign-in; an overtaken older load can no
+  longer become the snapshot a failed section falls back to; a failed refresh
+  after a successful change no longer reports the change as failed (and so
+  cannot invite a duplicate); metric history and log matches load and fail
+  independently; Settings is locked while a save runs; acknowledge, agent
+  configuration, password and view dialogs cannot be dismissed while saving
+  and drop their old error on close; the groups load failure is flagged on
+  Monitoring and Views; and the runbooks page shows "Loading" instead of "No
+  runbooks configured." before its first load; a failed reload after a successful
+  change is now actually reported (`refresh()` returns the load error); modal
+  backdrops are marked `role="presentation"` (#104, #105, #106, #166).
+
+- Dashboard: an action stays busy until its post-action refresh has settled, so
+  a control cannot repeat a create or acknowledge while the result loads;
+  `refresh()` coalesces into at most one in-flight request plus one queued
+  follow-up instead of starting concurrent requests; and a failed settings
+  reload after a successful save keeps the saved values visible with a warning
+  (#104, #105).
+
+- Dashboard: overlapping actions no longer clear each other's busy state;
+  `runAction` refuses a key that is already running (no second request) and
+  `useRunAction` gains `isBusy(key)` (#104, #105).
+
+- Dashboard review fixes: Show archived no longer reads as an empty list while
+  loading or after a failed load ("No alerts." only for a loaded empty list;
+  a failed load says "Archived alerts are unavailable."), and a successful
+  alert action reloads the archived list and drops a request that started
+  before it; every page uses the per-key `isBusy(key)` instead of
+  `busyAction`, so the view editor's Cancel stays disabled while its own save
+  runs even if another action starts; a 401 from a request that started under
+  an earlier session no longer signs out a newer one; a saved change whose
+  refresh failed is no longer labelled "Action failed"; an inline failure whose
+  form has closed or unmounted is shown in the page banner instead of being
+  lost; and Settings tracks only the fields the user changed, so a reload
+  cannot be overridden by untouched values (#187).
+
+- **Behaviour change:** signing out keeps the user signed in until the server
+  confirms. A 401 counts as signed out; any other failure shows "Sign out
+  failed, and your session is still active" with Try again, instead of
+  clearing the screen while the session cookie may still be valid (#187).
+
+- Dashboard: `usePolling` aborts the in-flight request on cleanup, unmount and
+  when polling is disabled, passing an `AbortSignal` to the fetcher (an abort is
+  never shown as an error, a late response is still ignored, and a fetcher
+  that ignores the signal still works); it also gains `reload()` to replace an
+  out-of-date request. The API functions the polling callers use take an
+  optional `signal` (#187, #190).
+
+- Dashboard: destructive actions (delete agent, user, view, maintenance
+  window; bulk archive) now ask for confirmation in a dialog that names the
+  target (#109).
+
+- Dashboard: Alerts bulk actions only count and act on alerts that are on
+  screen, and the agent filter lists agents that only have archived alerts
+  (#110).
+
+- Dashboard: an expanded Monitoring row refreshes its metric history and log
+  matches on the poll interval, with cancellation and per-part errors (#111).
+  Archived alerts no longer refetch on every render; the polling hook fixed
+  that earlier.
+
+- Dashboard: clicking a component status dot no longer expands or collapses
+  its row; hidden alerts are dropped from the Alerts selection instead of
+  returning when the filter is cleared; and collapsing a Monitoring row aborts
+  its in-flight history and log requests (`fetchMetricHistory` and
+  `fetchLogMatches` take an optional `signal`) (#190).
+
+- Dashboard: runbooks render numbered lists, inline code, bold, italic, line
+  breaks and links with parentheses in the URL, still without injecting HTML
+  (#113).
+
+- Dashboard: health shows the status engine's verdict instead of classifying
+  the latest sample, so a one-sample spike is not red when no alert is raised;
+  an offline host reads Offline in the row as in the counter (#114).
+
+- Dashboard: accessibility: a shared accessible dialog, keyboard row
+  expansion, status in words on component dots, labelled icon buttons and
+  selects, `aria-current` tabs, visible focus, `autocomplete` on login, and an
+  accessible info tooltip replacing `title=` help (#115).
+
+- Dashboard: every dialog, the Configure modal included, is now a native
+  `<dialog>` opened with `showModal()`. It replaces the clickable backdrop `div`
+  and `role="dialog"` panel that Sonar flagged (S6848). The browser makes the
+  page behind it inert, so the scripted Tab trap is gone. Escape, backdrop click
+  and focus in and back work as before, and the look is unchanged
+  (`::backdrop`). A backdrop click now needs both the press and the release
+  outside the dialog, so dragging a text selection out of a dialog no longer
+  closes it. Escape inside an open info tip no longer also closes the dialog
+  in a real browser.
+
+- Dashboard: a view filter whose view was deleted or is not visible is dropped
+  instead of showing an empty fleet (#165).
+
+- Dashboard: components with nothing monitored (no disks, interfaces or process
+  watches) no longer hold a healthy host in Warning (#167).
+
+- Dashboard: the maintenance button no longer sends a hard-coded reason; the
+  operator can enter one (optional).
+
+- Dashboard: time is read through a clock hook, not during render, and the
+  `react-hooks` warnings in the files touched are fixed.
+
+### Changed
+
+- `SynchronizedStore` forwarders take the store's lock through
+  `lock_for_call(__func__)`, which holds the mutex only through a
+  `std::unique_lock`: it tries the lock and, if another call holds it, blocks
+  by constructing a new one, never by a bare `lock()`. A test seam,
+  `set_lock_observer`, is told with the method's name when a call waits for
+  the lock and when it takes it, so race tests can prove that two calls
+  overlapped instead of inferring it from sleeps. Production installs no
+  observer and takes the same path without the reports. `store_concurrency`
+  checks the events exactly: `Acquired` alone for an uncontended call,
+  `Waiting` then `Acquired` for a call that arrives while another holds the
+  lock.
+
+- Log files default to `INFO` instead of `TRACE`, are appended to, and
+  rotate by size (default 10 MiB, 5 backups). New `LOG_LEVEL`,
+  `LOG_MAX_SIZE_MB` and `LOG_MAX_FILES` config keys and a `--log-level`
+  option on both binaries; set `LOG_LEVEL=trace` to get the old output (#99).
+
+- **Behaviour change:** `/api/alerts` returns at most 1000 alerts per request
+  (newest first); use `limit` and `offset` to page. `limit` values above a
+  route's maximum are clamped and non-numeric or non-positive values are
+  rejected with 400 (#68, #67).
+
+- **Behaviour change:** a negative `OFFLINE_AFTER_SECONDS` and a half-set or
+  mismatched `SERVER_PUBLIC_KEY`/`SERVER_SECRET_KEY` now stop startup. `0`
+  still disables offline detection, with a warning (#58).
+
+- The default server config path on FreeBSD, OpenBSD, NetBSD and DragonFly is
+  `/usr/local/etc/thewatcher/TheWatcherServer.conf`; an existing
+  `/etc/thewatcher` config is still used when the new file is absent (#58).
+
+- Alert runbook links now follow a documented precedence: an agent's own
+  runbook beats a global one, and within each the exact indicator beats its
+  kind (`disk` for `disk:/`), which beats `*`. Alerts and webhook payloads carry
+  the matched `runbook_url`, and webhook payloads also carry the agent's
+  `runbook_markdown`. Operators can create and delete runbook links for agents in
+  their groups; global links stay admin-only. The runbooks table is kept as the
+  link store, so existing rows keep working (#53, #11).
+
+- The dashboard has a Runbooks page, shows an alert's runbook link, and builds
+  the Silences indicator picker from the new `GET /api/indicators` (#53, #11, #151).
+
+- **Behaviour change:** `POST /api/agents/:id/approve` now requires a JSON body
+  with `group_ids` (use `[]` for no group). A request without it is a 400.
+  `GET /api/agents` returns a `config_revision` per agent and
+  `POST /api/agents/:id/collector_config` accepts it back (#63, #112).
+
+- `GET /api/silences` and `GET /api/pending-enrollments` need a viewer role
+  rather than an operator (#66).
+
+- **Protocol:** frames carry a protocol version (`proto::PROTOCOL_VERSION` =
+  2, element 5 of the frame array; a frame without it is version 1), and every
+  decoder accepts longer arrays and ignores unknown trailing fields, so later
+  additive changes stay compatible in both directions. A frame with an
+  unsupported version is rejected with an explicit error. See
+  `docs/architecture.md`. Releases before 0.9.0 need exact array lengths and
+  cannot read 0.9.0 agents' frames, so upgrade the server before the agents
+  (#102).
+
+- `-Dsystem_zeromq=true` opts in to pkg-config libzmq (>= 4.3.2) and
+  libsodium (>= 1.0.18); it fails when they are missing, and cppzmq always
+  comes from its wrap (#125).
+
+- Every pip install in CI and in the BSD setup script is binary-only
+  (`--only-binary :all:`) and pinned (`meson==1.11.1`, plus `ninja==1.13.2` in the Windows CI job). The BSD
+  setup script pip-installs only Meson, because PyPI has no BSD wheels for
+  Ninja, and the sanitizer job installs Meson into a venv (PEP 668). The
+  version checks no longer take paths from the command line:
+  `check_version_consistency.py` derives the repository root from its own
+  location and `check_binary_version.py` receives fixed names (`server`,
+  `agent`) resolved against the Meson build root (#122, #127).
+
+- Catch2 and cppzmq test suites are disabled, and the wrappers and CI run
+  `meson test --suite thewatcher`, so third-party suites no longer run with
+  ours (#126).
+
+- Tests: `server_uninstall_order_test` keeps its scratch tree in the build
+  directory instead of the system temp directory. Only
+  `private_directory_test` still needs another base, because every ancestor
+  of its scratch path must pass the private-directory check.
+
+### Added
+
+- A lock rule check: every lock must be held through an RAII wrapper
+  (`std::scoped_lock`, `std::lock_guard`, `std::unique_lock`,
+  `std::shared_lock` or a project RAII type). `scripts/check_raii_locks.py`
+  fails on a bare `lock()`, `unlock()`, `try_lock()` or `lock_shared()` call
+  (and their variants), `std::lock`/`std::try_lock`, or an OS lock function
+  such as `pthread_mutex_lock` or `EnterCriticalSection`. Comments and string
+  literals are ignored. An exceptional case passes only with a
+  `// raii-lock-exception: <reason>` comment on the same line or a
+  comment-only line above. It runs as the `RAII locks` CI job and as the
+  meson `lint` tests `raii_locks_checker` and `raii_locks`, so every platform
+  build checks it too (docs/development.md).
+
+- `-Dpostgres=auto|enabled|disabled` Meson feature option (default `auto`);
+  `enabled` fails configuration without libpq. The setup scripts install
+  libpq, the docs list the package per platform, and CI builds with
+  `-Dpostgres=enabled` (#123).
+
+- `TheWatcherServer --version` and `TheWatcherAgent --version`. The version
+  comes from `meson.build` through `common/version.hpp`; the server also
+  reports whether PostgreSQL support is compiled in. A `version_consistency`
+  test and a CI job check `dashboard/package.json`, `package-lock.json`,
+  `packaging/windows/TheWatcher.iss` and `CHANGELOG.md` against it (#127).
+
+- CI job `Linux (ASan + UBSan, debug)` runs the whole suite with
+  AddressSanitizer and UndefinedBehaviorSanitizer in a debug build. The
+  bundled libsodium is not instrumented (Argon2 under ASan made password
+  hashing take seconds) and Meson timeouts are scaled; no sanitizer finding
+  was reported by the existing suite. `login_rate_limit` assumes real-time
+  windows and fails under the slowdown, so it is also in a `timing` Meson
+  suite: the job runs `--suite thewatcher --no-suite timing`, then
+  `--suite timing` as a separate informational step (#122). Selecting by
+  suite replaces filtering `meson test --list` output, whose name format
+  changed in Meson 1.11 and let the test back into the blocking step.
+
+- Users can be edited: `PUT /api/users/:id` changes a user's role and/or groups,
+  and the Users page has an Edit dialog. Group admins can now edit, disable,
+  enable and delete the users of their own groups (group-scoped users only; a
+  change to a user who is also in another group is limited to the admin's own
+  groups). The Password button now follows the server rule (global admin or the
+  user) (#64).
+
+- The agent IP address (the peer address the server saw, not necessarily the
+  agent's own behind a NAT or proxy) is stored on the agent record, with a
+  migration for SQLite and PostgreSQL, refreshed on every data-plane frame and
+  at enrollment, returned as `ip_address` by `/api/agents` and
+  `/api/pending-enrollments`, and shown on the Monitoring, Agents and Pending
+  pages (#65).
+
+- Data-plane tests: every frame type through a running server with CURVE
+  keys, ZAP over a real CURVE connection, command dispatch and ACK, stale
+  sessions, reconnect handover and hostile strings. Maintenance flows are
+  tested only as far as the PAUSE/DISCONNECT command entry points (#59).
+
+- `store_test.cpp` runs against PostgreSQL as well: the new
+  `store_postgres_suite` meson test builds the same scenarios with a
+  `PostgresStore` in a private schema per scenario. `store_postgres` holds
+  PostgreSQL-only scenarios: legacy-schema migration, non-public schema,
+  concurrent node start, reconnection, rollback on a cut connection, two
+  nodes sharing state, the heartbeat-alert race. Without a server they skip
+  visibly (meson exit code 77); `THEWATCHER_REQUIRE_POSTGRES=1`, set in CI,
+  turns an unreachable server into a failure. `meson.build` no longer
+  overrides `THEWATCHER_POSTGRES_TEST_DSN` (#82, part of #12).
+
+- Dashboard UI behaviour tests with React Testing Library and jsdom (exact
+  devDependency versions): role gating, action and load errors, 401 to login,
+  polling guard and hidden-tab pause, Settings after a failed load, and forms
+  after a failed save (#118).
+
+- `GET /api/agents` returns `indicator_status`, the status engine's latest
+  status per indicator (the newest row of each, however long ago it
+  changed), so the dashboard can show what alerting acted on (#114). Adds
+  `Store::latest_indicator_status_all`, which reads it for all agents in one
+  query (`MAX(id)` per agent and indicator).
+
+- Dashboard Settings: status history, alerts and log matches retention fields
+  (shown disabled and not sent until the server supports them, #174), and a notice when an Alerts list
+  reaches the server's 1000-alert cap.
+
+- `docs/api.md`: a reference for every REST route (role, request and response
+  shapes, error codes, limits, paging). The README index now lists it, the
+  threat model and the HA topology guide (#134).
+
+- Store methods `query_alerts` (filter, group visibility, paging) and
+  `get_alert` for SQLite and PostgreSQL (#68).
+
 ## [0.9.0] - 2026-11-27
 
 ### Security
@@ -17,18 +864,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   its own bucket instead of the proxy's address. This only holds if the
   trusted proxy overwrites or strips any client-supplied `X-Real-IP` and
   `X-Forwarded-For` (#153).
+
 - Unknown and disabled usernames are verified against a dummy Argon2 hash to
   reduce timing-based username enumeration (not eliminate it), and the login rate
   limit check and failure count are one atomic step, so concurrent guesses
   cannot exceed the limits (#154).
+
 - Sessions are revoked when a password changes (the caller's own session is
   kept on a self-service change), and when a user is disabled or deleted;
   expired sessions are purged periodically. New store methods
   `delete_sessions_for_user` and `delete_expired_sessions` (SQLite and
   PostgreSQL) (#145).
+
 - Authentication and authorization events are audit logged as `AUDIT` lines
   at NOTICE: login success/failure/lockout, logout, every 403, user
   create/disable/enable/delete, password change and session revocation (#70).
+
 - Hardened the new login and session code after review: a successful login
   releases only its own throttle slot, an empty forwarded header and the
   wrong address family no longer fall back to the proxy address or trust
@@ -37,10 +888,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   revocation are atomic, and the dummy hash is generated randomly at startup.
   New store methods `create_session_if_credentials_current` and
   `update_user_password_and_revoke_sessions` (#145, #153, #154).
+
 - Login throttle follow-ups: an attempt that outlives its throttle window no
   longer decrements a newer window's slot (reservations remember the window
   they were counted in), and an empty first `X-Forwarded-For` header line is
   malformed instead of being skipped when the lines are joined (#153, #154).
+
 - Review follow-ups on user and session handling: disabling a user and
   revoking their sessions is now one atomic store operation
   (`disable_user_and_revoke_sessions`), enabling an unknown user id returns
@@ -48,9 +901,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   invalid entry anywhere in `X-Forwarded-For` makes the header malformed, and
   the expired-session purge rechecks that it is still due and advances its
   clock only on success (#145, #153, #70).
+
 - Enabling a user now relies on a single UPDATE that reports the rows it
   changed (`enable_user` returns a count), so enabling an id deleted a moment
   earlier returns 404 instead of success (#145).
+
 - On PostgreSQL a login now locks the user row (`FOR SHARE`) before inserting
   its session, and the password reset and disable run UPDATE then DELETE as
   two statements in one transaction, so a login racing a reset or disable
@@ -58,18 +913,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   mid-request now returns 404 instead of being audited as a success
   (`update_user_password_and_revoke_sessions` returns no value for an unknown
   user) (#145).
+
 - The agent no longer trusts the server key in an enrollment reply: it must
   be 40 Z85 characters decoding to a 32-byte key, and the config writer
   refuses any value containing CR or LF. Before, a crafted key could inject
   `SERVER_ADDRESS` or `ALLOW_INSECURE` lines into the saved config (#148).
+
 - The agent config is now written atomically through an owner-only temporary
   file and renamed over the old one; write errors are reported. On Windows the
   file gets a protected DACL (SYSTEM, Administrators, owner) instead of the
   parent directory's inherited rights (#149).
+
 - Fixed a server crash (NULL dereference) and heap over-read when a metrics
   or collector-config payload has a CBOR `null`/`true`/`false`/`undefined`
   or a half/single-precision float where a double is expected. All float
   widths now decode; simple values are rejected (#139).
+
 - Fixed an agent crash when a monitored log has a long line: `std::regex`
   recursion overflowed the thread stack (about 40 KB was enough). Only the
   first 4 KiB of a line is matched, and matching runs on a helper thread
@@ -77,6 +936,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   4 KiB of a line is no longer reported, and `$` does not match at the cut.
   A pattern that nests groups more than 16 levels deep is skipped with a
   warning; 100 nested groups overflowed the 64 MB stack.
+
 - **Behaviour change:** the data plane no longer trusts the ROUTER routing
   id. Agents no longer set it (libzmq generates one), and the server sends
   commands only to the connection that last sent an authenticated frame for
@@ -90,15 +950,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   server from this release still works with 0.8.0 agents.
   The server also forgets an agent's route when the agent is marked
   offline.
+
 - The webhook URL check rejects non-canonical IPv4 forms that the resolver
   still reads as addresses (octal `0251.0376.0251.0376`, hex `0x7f000001`,
   decimal `2130706433`, short `127.1`, `0`, trailing dot) and IPv6 forms
   that embed or translate to IPv4 (`::a.b.c.d`, `::ffff:0:a.b.c.d`, NAT64
   `64:ff9b::/96` and `64:ff9b:1::/48`, 6to4 `2002::/16`), plus `fec0::/10`
   and `100::/64` (#142).
+
 - The browser Origin check accepts the loopback exception only for real
   `127.0.0.0/8` addresses; DNS names such as `127.attacker.example` no
   longer match (#164).
+
 - Changing your own password now requires `current_password` in the
   `PUT /api/users/:id/password` body, for every role including a global
   admin. A missing or non-string value is 400; a wrong value is 403 and
@@ -108,6 +971,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   audited as `password_change` `failure` (or `locked_out`, 429). The dashboard
   asks for the current password only on your own account, and now shows the
   server's reason when a change is refused (#145).
+
 - Review follow-ups on the password change and sessions (#145): a username
   containing a NUL byte is rejected at login and user creation (it bypassed the
   login throttle keys); a self-service password change is applied only if the
@@ -145,6 +1009,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   wait no longer counts. The `auth_sessions` suite gets a 120-second test
   timeout like `login_rate_limit`, because its real Argon2 work exceeded
   meson's 30-second default on the Linux and FreeBSD CI runners.
+
 - A self-service password change is now also refused when the account was
   disabled, or the session that sent it ended, between the current-password
   check and the update: the one UPDATE also requires the user to be enabled
@@ -183,6 +1048,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `THEWATCHER_POSTGRES_TEST_DSN` is a `postgresql://` URI. The parser's own
   test makes its URI password at run time, so no credential is written in the
   source.
+
 - Session tokens are stored as their SHA-256 (lowercase hex) instead of raw, so a
   database copy or backup no longer contains usable logins. The stores hash
   inside `create_session`, `get_session`, `delete_session`,
@@ -200,16 +1066,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   of being rebuilt for every metrics frame, so stale-metric detection and the
   anomaly baseline cache work and metrics are no longer pruned on every frame
   (#43).
+
 - One maintenance state machine now serves manual, timed and scheduled
   maintenance. Entering maintenance marks the agent's real indicators Blue
   (not the phantom `disk`, `network`, `processes`); Blue no longer suppresses
   the first alert after maintenance ends; scheduled windows go through the
   same enter/exit code as manual maintenance (#44).
+
 - Timed manual maintenance (`until_ms`) now ends when its time passes (#45).
+
 - The dashboard `offline_after_seconds` setting now takes effect (the setting
   page shows the real default, 60), and the offline timeout per agent is
   `max(setting, 3 x heartbeat_interval)`, so a slow heartbeat no longer makes
   an agent flap offline (#46).
+
 - Review follow-ups for the status engine: command routes expire with the same
   per-agent offline timeout as the offline scan; an acknowledged PAUSE keeps
   the maintenance reason and expiry set by the API instead of making timed
@@ -218,24 +1088,30 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   disables, a positive value enables even if the config disables it); the engine drops
   state of deleted agents; expiring timed maintenance inside an active window
   hands over to the window without a gap.
+
 - A NaN or infinite reading no longer raises a "grey" alert: Grey means no
   data and never alerts (#55).
+
 - Alerts, status history, log matches, expired silences and ended
   maintenance windows are now pruned by an hourly server job that does not
   depend on metrics arriving. New settings `status_history_retention_days`,
   `alerts_retention_days` and `log_matches_retention_days` (#76).
+
 - All alerts now go through one pipeline that applies maintenance, silences,
   severity validation, de-duplication, the runbook link and the webhook.
   Log-match alerts no longer fire during maintenance, offline and log-match
   alerts now send the webhook and offline alerts honour silences, and 100
   matching log lines leave one open alert (#52).
+
 - Alert webhooks and scheduled reports are delivered by a worker thread with a
   bounded queue and timeouts, so a slow webhook no longer stalls the data
   plane (#48).
+
 - The scheduled report reads its last-sent time at startup, so a restart in
   the scheduled hour does not send it twice. A non-2xx response is a failure
   and is retried with backoff; invalid `reports.*` values no longer throw
   (#49). The `reports.*` settings are documented.
+
 - Commands for an agent that is not connected now get `409` from the API
   instead of being dropped after a success reply, and the ROUTER reports
   undeliverable commands (#54). The check uses the server's live routes, so
@@ -243,13 +1119,17 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   sends a frame, and every command route (`command`, `set_interval`,
   `set_process_limit` too) checks it before changing or queuing anything.
   Commands are sent without blocking on a full send queue.
+
 - `GET /api/settings` no longer fails on a malformed `reports.hour` or
   `reports.day_of_week`, and `reports.last_sent_ms` with trailing junk reads
   as never sent (#49).
+
 - An operator DISCONNECT no longer raises a red "Agent has gone offline"
   alert that escalates; the agent is marked operator-disconnected until it
   sends a frame again (#156).
+
 - Added behavioural tests for `ReportGenerator` (part of #137).
+
 - Log tailing (#90): each indicator keeps its own read offset, so two
   indicators on one file both match; a monitor starts at the end of an
   existing file instead of replaying its history as new alerts (a file that
@@ -259,25 +1139,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   file is read again from its start. A regex engine failure on one line (for
   example MSVC `error_stack`) skips that line and is logged once per poll,
   instead of stalling the file.
+
 - Log patterns that can backtrack exponentially are rejected (#169). The
   server answers 400 when a collector config is saved with one and the agent
   skips it with a warning. Refused: back-references; a repeated group that
   contains a quantifier or alternation, such as `(a+)+` or `(a|aa)*`;
   overlapping unbounded quantifiers back to back, such as `.*.*`; and more
   than three unbounded quantifiers (`*`, `+`, `{n,}`) in one pattern.
+
 - Dashboard: `tsc` no longer writes `.js`/`.d.ts` files into `dashboard/src`
   (`noEmit`), the 21 committed compiled twins are removed, and vitest runs
   only `*.test.ts(x)`. Before, Vite served the stale twins and every test ran
   twice, once from its compiled copy (#103).
+
 - Agent enrollment recovers after a reply timeout: each attempt uses a new
   REQ socket, so a late server is reached without restarting the agent (#86).
+
 - An enrollment reply that cannot be decoded is logged and retried instead
   of terminating the agent (#160). An approved reply with an invalid server
   key or a fingerprint that does not match still stops enrollment with an
   error.
+
 - IPv6 server addresses such as `[2001:db8::1]:5555` are parsed correctly in
   the agent config; an unbracketed IPv6 address is rejected with a clear
   error (#98).
+
 - Alert notes longer than 4,096 bytes are cut on a UTF-8 character
   boundary. Oversize `runbook_markdown` (collector config) and
   `reports_webhook_url` (settings) are rejected with 400 instead of being
@@ -286,46 +1172,61 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   every user. The agent, metrics and agent-metrics lists use the same
   serialisation, and so do the alert and report webhook payloads (#147,
   part of #56).
+
 - Agent `--server`, `--enrollment` and `--server-key` overrides are no
   longer written to the config file when the agent saves it after
   enrollment (#150). A `--server-key` override no longer fails enrollment
   against the file's old fingerprint pin.
+
 - Disk usage now matches `df`: `free_bytes` is the space available to
   unprivileged writers, and root-reserved blocks count as used (#158).
+
 - Encoding a frame with an empty payload no longer passes a null pointer to
   libcbor (undefined behaviour reported by UBSan on every heartbeat) (#162).
+
 - The store is now safe to share between threads. `make_store` returns the
   backend wrapped in `SynchronizedStore`, which holds one mutex for every
   call, so HTTP workers, the data-plane thread and the status engine no
   longer interleave statements or transactions on the single SQLite or
   PostgreSQL connection (#73).
+
 - Group assignments on PostgreSQL (`set_agent_groups`, `set_user_groups`) are
   transactional: a failed insert, such as an unknown group id, no longer
   leaves the agent or user with no groups. The configure-modal save
   (`POST /api/agents/:id/collector_config`) is one transaction through the
   new `save_agent_configuration`, so a failure saves nothing (#72).
+
 - SQLite reads no longer report a database error as "no rows": a locked or
-  failing database makes `get_session`, `is_silenced`,
+  failing database makes `get_session`, `is_silenced`, `has_open_alert`,
   `get_offline_unalerted_agent_ids` and the list calls throw instead of
-  returning an empty result (an active silence could be ignored). The
+  returning an empty result (an active silence could be ignored, and alert
+  de-duplication could be skipped, creating a duplicate alert). The
   connection now waits up to 5 seconds for a competing lock (#78).
+
 - Bulk acknowledge and bulk delete of alerts run in one transaction on both
   backends, and the dead-agent alert is created with an atomic
   insert-if-absent (#79). On PostgreSQL this runs under a per-agent advisory
   lock, so two server nodes cannot create duplicates once every node runs
   0.9.0. A pre-0.9.0 node does not take the lock: during a rolling upgrade,
   upgrade every node before running them concurrently, or accept that one
-  duplicate Heartbeat alert per agent is possible in that window.
+  duplicate Heartbeat alert per agent is possible in that window. The offline
+  scan reaches it through `AlertPipeline` (`AlertRequest::single_open_heartbeat`),
+  so silences, maintenance and the webhook still apply and the webhook is sent
+  only when the insert happened. `insert_heartbeat_alert_if_absent` now returns
+  the new alert id (0 when a live Heartbeat alert already existed).
+
 - A heartbeat or an API setting no longer rewrites the whole agent row from a
   stale snapshot, which silently reverted a collector config, heartbeat
   interval, runbook or maintenance change saved at the same moment. The data
   plane and API now use narrow setters (`touch_agent`,
   `set_agent_collection_interval`, `set_agent_heartbeat_interval`,
   `set_agent_process_limit`); `upsert_agent` is for enrollment (#51).
+
 - The store owns its database handles with RAII (`sqlite::Connection`,
   `postgres::Connection`), so a constructor that throws no longer leaks the
   connection; prepared statements are movable and transactions use a guard
   that rolls back without masking the original error (part of #100).
+
 - The Windows installer registers the server service with
   `TheWatcherServer.conf`, the file the server actually reads, instead of a
   non-existent `server.json`; the docs name the same file and
@@ -347,55 +1248,68 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   registration checks exit codes and retries while the old service is marked
   for deletion; a registration or restart failure shows what to run by hand
   and makes setup exit with code 10 (#131).
+
 - Disk collector (Linux): LVM/device-mapper volumes now report I/O rates
   (`/dev/mapper/<name>` is mapped to its `dm-N` node, and symlinks such as
   `/dev/disk/by-uuid/...` are resolved); loop, snap (squashfs), pseudo and
   bind-mounted duplicates are no longer reported; octal escapes such as
   `\040` in mount paths are decoded so those disks are no longer dropped
   (#96).
+
 - Disk collector (Linux): loop-device filtering, de-duplication and the
   `/proc/diskstats` lookup now all use the device resolved once through
   symlinks, so a `/dev/disk/by-id/...` alias of a loop device is excluded and
   two aliases of one volume are reported once; the reported `device` stays the
   string from the mount table (#96).
+
 - Disk collector (BSD): every real mount is reported through `getmntinfo`
   instead of only `/` (FreeBSD, OpenBSD, NetBSD; not yet compiled on
   OpenBSD or NetBSD) (#93, part of).
+
 - Process collector: a watch longer than 15 characters now matches on Linux
   through the executable basename (`/proc/<pid>/exe`, falling back to
   `argv[0]`); matching is case-insensitive on Windows; a matched process is
   reported under the watch name (#95).
+
 - Process CPU is now percent of one core on every OS (Windows was divided by
   the core count, and Linux/BSD values were clamped to 100); a process using
   two cores reports about 200 (#95).
+
 - Windows process collection opens each process with
   `PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ`, the rights
   `GetProcessMemoryInfo` documents. If that is denied (protected processes,
   other users' processes) it reopens with `PROCESS_QUERY_LIMITED_INFORMATION`
   only: the process stays listed with its name and CPU and its memory is
   reported as 0 (#95).
+
 - The Toolhelp snapshot, process handles and the Linux `/proc` `DIR*` are now
   RAII-owned (#100, part of).
+
 - Process collector (BSD): FreeBSD owner comes from the uid, not the login
   name; OpenBSD (`struct kinfo_proc`, `p_*`) and NetBSD (`kinfo_proc2`) now
   have their own readers instead of the FreeBSD layout (#93).
+
 - The CPU collector reports a real usage value on its first `update()` and
   after a collector restart. The constructor takes a baseline and the first
   update waits until it is at least 100 ms old. Calls closer than 100 ms to
   the previous sample report the previous result instead of a few-tick
   delta (#97).
+
 - Memory collector swap figures can no longer underflow. Windows reads the
   real page files (`EnumPageFilesW`) instead of the commit limit (#94).
   FreeBSD sums `vm.swap_info` instead of `vm.swap_reserved` (#159). A host
   with no swap reports 0/0/0, and every subtraction is clamped (the Linux
   `used_bytes` too).
+
 - CPU usage is collected on FreeBSD (`kern.cp_time`, `kern.cp_times`),
   OpenBSD (`KERN_CPTIME`, `KERN_CPTIME2`) and NetBSD (`kern.cp_time`), with
   load averages from `getloadavg`. Memory is collected on OpenBSD
   (`VM_UVMEXP`) and NetBSD (`VM_UVMEXP2`). The OpenBSD and NetBSD code has
   not been compiled yet. Disk and process collectors are still open (part
   of #93).
+
 - Added behavioural tests for the CPU and memory collectors (part of #137).
+
 - The Linux CI build (GCC 11, `-O3 -Werror`) compiles again:
   `protocol_security_test` builds its CBOR payloads in a buffer sized up
   front instead of appending with `vector::insert`, which tripped a GCC 11
@@ -408,15 +1322,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   HA guide uses the real `TheWatcherServer.conf` KEY=VALUE format with its
   failover and single-writer caveats, and architecture, configuration, README
   and tracker match (#130).
+
 - Documentation: the new-collector checklists point at the real files
   (`common/metrics.hpp` for the struct and CBOR, `server/api_json.hpp` for the
   JSON mapping), and the nonexistent `dashboard_tests/` directory and
   temperature collector references are gone (#133).
+
 - Agent and server metric log lines no longer print a `temperatures=` count
   (#133).
+
 - The server config save now uses the shared `common::write_private_file_atomic`
   helper (atomic, owner-only write) that the agent config also uses; the
   duplicated code in `server/config.cpp` is removed. No behaviour change (#149).
+
 - The whole C++ tree is formatted with the root `.clang-format`, and CI
   fails any PR whose C++ is not (`clang-format` 22.1.5, pinned). The
   formatting commit is listed in `.git-blame-ignore-revs`. A new include
@@ -424,24 +1342,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   that need them (#121). The CI job installs `clang-format` with
   `--only-binary :all:`, so no source-distribution setup script can run.
   The CI workflow limits `GITHUB_TOKEN` to `contents: read`.
+
 - SonarCloud leaves test code out of duplication detection
   (`.sonarcloud.properties`); BDD scenarios repeat their setup on purpose.
   Test files are still analysed for bugs and vulnerabilities.
+
 - CI runs for every pull request, not only those targeting `main`, so
   stacked PRs are built and tested too (#119).
+
 - `.gitignore` covers local build directories (`build-*/`, `builddir-*/`),
   build archives (`*.zip`), nested review clones (`.codex-*/`) and
   `.serena/`. `plans/` is no longer ignored, matching the tracked plan
   history. `*.cmd`/`*.bat` are checked out with CRLF (#128).
+
 - Version bumped to 0.9.0 in `meson.build`, `dashboard/package.json` and
   the Windows installer.
+
 - Dashboard: `main.tsx` is split into `App.tsx`, `pages/`, `components/`,
   `hooks/` and `permissions.ts` (role helpers, now unit tested); inline
   styles moved into `styles.css`. No behaviour change (#117).
+
 - Dashboard: removed the unused API helpers `deleteAlert` (identical to
   `archiveAlert`), `setAgentGroups`, `setAgentRunbook`, `setAgentInterval`,
   `setAgentProcessLimit`, `setAgentThresholds` and `fetchUptimeReport`, and
   the unused imports in `main.tsx` (#116).
+
 - `docs/dashboard.md` now describes the UI as it behaves, including the
   Silences, Maintenance and Settings pages, the fixed maintenance reason and
   the first-group approval, and that the server does not serve the bundle
@@ -453,6 +1378,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `npm run lint`, and a `dashboard` CI job running
   `npm ci --ignore-scripts` (no package install scripts), lint, build, tests
   and `npm audit --omit=dev` (#120).
+
 - Dashboard: the footer shows the dashboard version from `package.json`
   (#127).
 

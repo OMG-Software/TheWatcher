@@ -3,10 +3,12 @@
 #include "common/SingleLog.hpp"
 #include "common/metrics.hpp"
 #include "common/protocol.hpp"
+#include "indicators.hpp"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <stdexcept>
 #include <vector>
@@ -59,9 +61,48 @@ namespace
         return nullptr;
     }
 
+    // True when name is `prefix` followed only by digits (lo, lo0, enc0).
+    bool is_numbered_device(const std::string& name, const std::string& prefix)
+    {
+        return name.compare(0, prefix.size(), prefix) == 0 &&
+               std::all_of(name.begin() + static_cast<std::ptrdiff_t>(prefix.size()), name.end(), [](unsigned char ch) {
+                   return std::isdigit(ch) != 0;
+               });
+    }
+
+    // True for interfaces that are not real links: loopback and pseudo devices
+    // (BSD lo0/pflog0/pfsync0/enc0, Windows loopback and tunnel pseudo
+    // adapters). The agent's is_loopback flag is authoritative; the name
+    // patterns catch pseudo devices the agent cannot flag and older agents.
+    bool is_loopback_or_pseudo_interface(const NetworkMetrics& network)
+    {
+        if (network.is_loopback)
+            return true;
+
+        std::string name = network.interface_name;
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char ch) {
+            return static_cast<char>(std::tolower(ch));
+        });
+
+        for (const char* prefix : {"lo", "pflog", "pfsync", "enc", "ipfw"})
+        {
+            if (is_numbered_device(name, prefix))
+                return true;
+        }
+        for (const char* fragment : {"loopback", "pseudo-interface", "isatap", "teredo", "6to4"})
+        {
+            if (name.find(fragment) != std::string::npos)
+                return true;
+        }
+        return false;
+    }
+
+    // With no explicit network configuration only real, connected interfaces
+    // are evaluated: a down interface (disconnected Wi-Fi/VPN, unused NIC) is
+    // ignored unless the operator configures it by name.
     bool should_monitor_default_network(const NetworkMetrics& network)
     {
-        return network.interface_name != "lo";
+        return network.is_up && !is_loopback_or_pseudo_interface(network);
     }
 } // namespace
 
@@ -137,7 +178,7 @@ void StatusEngine::evaluate_metrics(const std::string& agent_id, const SystemMet
     const auto config = agent ? agent->collector_config : default_collector_config();
 
     {
-        const auto indicator = std::string("cpu");
+        const auto indicator = std::string(indicators::kCpu);
         const auto raw = classify_percent(metrics.cpu.usage_percent, config.cpu);
         const auto previous_row = store_.latest_status_for_indicator(agent_id, indicator);
         const auto previous = previous_row ? status_from_string(previous_row->new_status) : IndicatorStatus::Grey;
@@ -151,7 +192,7 @@ void StatusEngine::evaluate_metrics(const std::string& agent_id, const SystemMet
     }
 
     {
-        const auto indicator = std::string("memory");
+        const auto indicator = std::string(indicators::kMemory);
         const auto raw = classify_percent(metrics.memory.usage_percent, config.memory);
         const auto previous_row = store_.latest_status_for_indicator(agent_id, indicator);
         const auto previous = previous_row ? status_from_string(previous_row->new_status) : IndicatorStatus::Grey;
@@ -176,7 +217,7 @@ void StatusEngine::evaluate_metrics(const std::string& agent_id, const SystemMet
         const auto thresholds = disk_config ? disk_config->thresholds : PercentThresholds{};
         const AnomalyConfig no_anomaly{};
         const auto& anomaly_cfg = disk_config ? disk_config->anomaly : no_anomaly;
-        const auto indicator = "disk:" + disk.mount_point;
+        const auto indicator = indicators::make(indicators::kDisk, disk.mount_point);
         const auto raw = classify_percent(disk.usage_percent, thresholds);
         const auto previous_row = store_.latest_status_for_indicator(agent_id, indicator);
         const auto previous = previous_row ? status_from_string(previous_row->new_status) : IndicatorStatus::Grey;
@@ -208,7 +249,7 @@ void StatusEngine::evaluate_metrics(const std::string& agent_id, const SystemMet
         if (!network.is_up)
             raw = IndicatorStatus::Red;
 
-        const auto indicator = "network:" + network.interface_name;
+        const auto indicator = indicators::make(indicators::kNetwork, network.interface_name);
         const auto previous_row = store_.latest_status_for_indicator(agent_id, indicator);
         const auto previous = previous_row ? status_from_string(previous_row->new_status) : IndicatorStatus::Grey;
         const auto confirmed = confirm_numeric_status(agent_id, indicator, previous, raw, config.network_readings);
@@ -235,7 +276,7 @@ void StatusEngine::evaluate_metrics(const std::string& agent_id, const SystemMet
                 ++seen;
         }
 
-        const auto indicator = "process:" + watch.name;
+        const auto indicator = indicators::make(indicators::kProcess, watch.name);
         IndicatorStatus next = IndicatorStatus::Green;
         if (seen < watch.expected_count)
         {

@@ -1,9 +1,17 @@
+// PostgreSQL-specific store behaviour: migration, reconnection, schema
+// handling and multi-node use. The shared Store contract (every scenario in
+// store_test.cpp) is run against PostgreSQL by the store_postgres_suite test.
+//
+// Each scenario gets its own throwaway schema (postgres_test_support.hpp), so
+// the tests are isolated, order-independent and safe to re-run on a used
+// database. See docs/development.md for how to point them at a server.
 #ifdef HAVE_LIBPQ
 
 #include "../server/postgres_raii.hpp"
 #include "../server/session_token.hpp"
 #include "../server/store_postgres.hpp"
 #include "../server/store_synchronized.hpp"
+#include "postgres_test_support.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -28,20 +36,11 @@
 
 using namespace thewatcher;
 using namespace thewatcher::server;
-
-// ── Helpers ──────────────────────────────────────────────────────────────────
+using thewatcher::server::test::run_sql;
+using thewatcher::server::test::TestSchema;
 
 namespace
 {
-
-// Returns DSN from environment or a sensible local default.
-const char* test_dsn()
-{
-    const char* env = std::getenv("THEWATCHER_POSTGRES_TEST_DSN");
-    if (env && *env)
-        return env;
-    return "host=localhost dbname=thewatcher_test user=thewatcher_test password=thewatcher_test";
-}
 
 // A conninfo value in single quotes, with backslash and quote escaped as libpq
 // expects in keyword/value form.
@@ -55,6 +54,15 @@ std::string quote_conninfo_value(std::string_view value)
         quoted += c;
     }
     return quoted + "'";
+}
+
+// A name that is unique across runs: a per-process counter plus the clock.
+// Uniqueness is all the tests need, so there is no random source.
+std::string unique_name(const std::string& prefix)
+{
+    static std::atomic<unsigned> counter{0};
+    const auto ticks = std::chrono::steady_clock::now().time_since_epoch().count();
+    return prefix + std::to_string(ticks) + "-" + std::to_string(counter++);
 }
 
 // Returns `dsn` with `extra` added to its server `options` (after any it
@@ -127,24 +135,6 @@ thewatcher::server::WallClock clock_reaching(int64_t first, int64_t later)
     };
 }
 
-// Returns true if a PostgreSQL server is reachable at the test DSN.
-// Result is cached after the first probe so subsequent calls are free.
-bool postgres_is_available()
-{
-    static bool checked = false;
-    static bool available = false;
-    if (!checked)
-    {
-        checked = true;
-        // A plain connection: only "no server reachable" skips the suite. Once
-        // connected, a store-initialisation or migration error in a test fails it.
-        PGconn* conn = PQconnectdb(test_dsn());
-        available = PQstatus(conn) == CONNECTION_OK;
-        PQfinish(conn);
-    }
-    return available;
-}
-
 AgentRecord make_agent(const std::string& id)
 {
     AgentRecord r;
@@ -152,10 +142,6 @@ AgentRecord make_agent(const std::string& id)
     r.hostname = "host-" + id;
     r.platform = "linux";
     r.curve_public_key_z85 = std::string(40, 'A');
-    r.approved = false;
-    r.rejected = false;
-    r.connected = false;
-    r.maintenance = false;
     r.collection_interval = 30;
     r.process_limit = 50;
     r.first_seen = 1000;
@@ -163,737 +149,507 @@ AgentRecord make_agent(const std::string& id)
     return r;
 }
 
+// Runs a query that returns one value and returns it as text.
+std::string query_scalar(const std::string& sql)
+{
+    postgres::Connection conn(test::postgres_test_dsn());
+    PGresult* res = PQexec(conn, sql.c_str());
+    std::string value;
+    if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0 && !PQgetisnull(res, 0, 0))
+        value = PQgetvalue(res, 0, 0);
+    PQclear(res);
+    return value;
+}
+
+AlertRecord heartbeat_alert(const std::string& agent_id)
+{
+    AlertRecord alert;
+    alert.agent_id = agent_id;
+    alert.indicator = "Heartbeat";
+    alert.old_status = "green";
+    alert.new_status = "red";
+    alert.created_at = 2000;
+    return alert;
+}
+
 } // namespace
 
-// ── Bootstrap ─────────────────────────────────────────────────────────────────
+// ── Connecting ───────────────────────────────────────────────────────────────
 
-SCENARIO("[postgres] A freshly opened PostgresStore bootstraps the default admin user")
+SCENARIO("[postgres] Opening a store on an unreachable server fails with an error")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("a connected PostgresStore")
+    GIVEN("a DSN that points at a closed port")
     {
-        PostgresStore store(test_dsn());
-
-        THEN("the default admin user exists")
+        WHEN("a PostgresStore is constructed")
         {
-            auto user = store.get_user_by_username("thewatcher");
-            REQUIRE(user.has_value());
-            CHECK(user->role == "global_admin");
-        }
-
-        THEN("list_users returns at least the built-in admin")
-        {
-            auto users = store.list_users();
-            REQUIRE_FALSE(users.empty());
-            auto it = std::find_if(users.begin(), users.end(), [](const UserRecord& u) {
-                return u.username == "thewatcher";
-            });
-            REQUIRE(it != users.end());
+            THEN("it throws instead of returning a half-usable store")
+            {
+                REQUIRE_THROWS(PostgresStore("host=127.0.0.1 port=1 dbname=none user=none connect_timeout=2"));
+            }
         }
     }
 }
 
-// ── Agent CRUD ────────────────────────────────────────────────────────────────
+// ── Migration ────────────────────────────────────────────────────────────────
 
-SCENARIO("[postgres] Agents can be upserted and retrieved")
+SCENARIO("[postgres] A database created by an older version is migrated in place")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("a PostgresStore and a new agent record")
+    test::TestSchema schema;
+    GIVEN("a legacy schema whose tables lack the newer columns, holding one row each")
     {
-        PostgresStore store(test_dsn());
-        const std::string id = "pg-test-agent-crud";
+        const auto& n = schema.name();
+        run_sql("CREATE TABLE " + n +
+                ".agents (agent_id TEXT PRIMARY KEY, hostname TEXT NOT NULL DEFAULT '', "
+                "platform TEXT NOT NULL DEFAULT '', curve_public_key_z85 TEXT NOT NULL DEFAULT '', "
+                "approved BOOLEAN NOT NULL DEFAULT FALSE, first_seen BIGINT NOT NULL DEFAULT 0, "
+                "last_seen BIGINT NOT NULL DEFAULT 0)");
+        run_sql("INSERT INTO " + n +
+                ".agents(agent_id,hostname,approved,first_seen,last_seen) "
+                "VALUES('old-agent','old-host',TRUE,5,6)");
+        run_sql("CREATE TABLE " + n +
+                ".alerts (alert_id BIGSERIAL PRIMARY KEY, "
+                "agent_id TEXT NOT NULL REFERENCES " +
+                n +
+                ".agents(agent_id) ON DELETE CASCADE, "
+                "indicator TEXT NOT NULL, old_status TEXT NOT NULL, new_status TEXT NOT NULL, "
+                "message TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, "
+                "acknowledged_by TEXT NOT NULL DEFAULT '', acknowledged_at BIGINT NOT NULL DEFAULT 0, "
+                "deleted_at BIGINT NOT NULL DEFAULT 0)");
+        run_sql("INSERT INTO " + n +
+                ".alerts(agent_id,indicator,old_status,new_status,created_at) "
+                "VALUES('old-agent','cpu','green','red',7)");
+        run_sql("CREATE TABLE " + n +
+                ".runbooks (runbook_id BIGSERIAL PRIMARY KEY, "
+                "indicator TEXT NOT NULL DEFAULT '*', status TEXT NOT NULL, url TEXT NOT NULL, "
+                "notes TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', "
+                "created_at BIGINT NOT NULL DEFAULT 0)");
+        run_sql("INSERT INTO " + n + ".runbooks(indicator,status,url) VALUES('cpu','red','http://old')");
 
-        // Clean up from any prior run.
-        try
+        WHEN("a store is opened on it")
         {
-            store.delete_agent(id);
-        }
-        catch (...)
-        {
-        }
+            PostgresStore store(schema.dsn());
 
-        AgentRecord rec = make_agent(id);
-
-        WHEN("the agent is upserted")
-        {
-            store.upsert_agent(rec);
-
-            THEN("get_agent returns the record")
+            THEN("the old rows survive and the new columns carry their defaults")
             {
-                auto got = store.get_agent(id);
-                REQUIRE(got.has_value());
-                CHECK(got->hostname == rec.hostname);
-                CHECK(got->platform == rec.platform);
+                const auto agent = store.get_agent("old-agent");
+                REQUIRE(agent.has_value());
+                CHECK(agent->hostname == "old-host");
+                CHECK(agent->approved);
+                CHECK(agent->collection_interval == 30);
+                CHECK(agent->runbook_markdown.empty());
+
+                const auto alerts = store.list_alerts(false);
+                REQUIRE(alerts.size() == 1);
+                CHECK(alerts[0].note.empty());
+                CHECK(alerts[0].escalated_at == 0);
+
+                const auto runbooks = store.list_runbooks();
+                REQUIRE(runbooks.size() == 1);
+                CHECK(runbooks[0].agent_id.empty());
+                CHECK(runbooks[0].url == "http://old");
             }
 
-            THEN("list_agents includes the record")
+            AND_WHEN("the migrated database is opened again")
             {
-                auto agents = store.list_agents();
-                auto it = std::find_if(agents.begin(), agents.end(), [&](const AgentRecord& a) {
-                    return a.agent_id == id;
-                });
-                REQUIRE(it != agents.end());
-            }
-
-            AND_WHEN("the agent is approved")
-            {
-                store.approve_agent(id);
-
-                THEN("list_approved_agents includes it")
+                THEN("the migration is idempotent")
                 {
-                    auto approved = store.list_approved_agents();
-                    auto it = std::find_if(approved.begin(), approved.end(), [&](const AgentRecord& a) {
-                        return a.agent_id == id;
-                    });
-                    REQUIRE(it != approved.end());
-                }
-
-                THEN("list_pending_agents does not include it")
-                {
-                    auto pending = store.list_pending_agents();
-                    auto it = std::find_if(pending.begin(), pending.end(), [&](const AgentRecord& a) {
-                        return a.agent_id == id;
-                    });
-                    REQUIRE(it == pending.end());
-                }
-            }
-
-            AND_WHEN("the agent is deleted")
-            {
-                store.delete_agent(id);
-
-                THEN("get_agent returns nullopt")
-                {
-                    REQUIRE_FALSE(store.get_agent(id).has_value());
+                    REQUIRE_NOTHROW(PostgresStore(schema.dsn()));
+                    PostgresStore again(schema.dsn());
+                    REQUIRE(again.get_agent("old-agent").has_value());
                 }
             }
         }
     }
 }
 
-SCENARIO("[postgres] get_agent returns nullopt for an unknown id")
+SCENARIO("[postgres] The store lives in the schema its search_path selects, not in public")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("a PostgresStore")
+    test::TestSchema schema;
+    GIVEN("a DSN whose search_path is a private schema")
     {
-        PostgresStore store(test_dsn());
-        THEN("get_agent for a non-existent id returns nullopt")
+        WHEN("the store is opened twice (the second open re-runs every migration)")
         {
-            REQUIRE_FALSE(store.get_agent("pg-no-such-agent-xyz").has_value());
-        }
-    }
-}
+            PostgresStore first(schema.dsn());
+            first.upsert_agent(make_agent("schema-agent"));
 
-// ── Metrics ───────────────────────────────────────────────────────────────────
-
-SCENARIO("[postgres] Metrics can be inserted and retrieved")
-{
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("a PostgresStore with a registered agent")
-    {
-        PostgresStore store(test_dsn());
-        const std::string id = "pg-test-agent-metrics";
-        try
-        {
-            store.delete_agent(id);
-        }
-        catch (...)
-        {
-        }
-        store.upsert_agent(make_agent(id));
-
-        WHEN("a metrics row is inserted")
-        {
-            MetricsRow row;
-            row.agent_id = id;
-            row.timestamp_ms = 5000;
-            row.metrics_cbor = {1, 2, 3, 4};
-            store.insert_metrics(row);
-
-            THEN("get_metrics returns the row")
+            THEN("the second open does not fail trying to re-add existing columns")
             {
-                auto rows = store.get_metrics(id, 10);
-                REQUIRE_FALSE(rows.empty());
-                CHECK(rows.front().timestamp_ms == 5000);
-                CHECK(rows.front().metrics_cbor == row.metrics_cbor);
+                REQUIRE_NOTHROW(PostgresStore(schema.dsn()));
             }
 
-            THEN("count_metrics_in_window counts it")
+            AND_THEN("the tables are in the private schema")
             {
-                auto count = store.count_metrics_in_window(id, 4000, 6000);
-                CHECK(count == 1);
-            }
-
-            THEN("latest_metrics includes this agent")
-            {
-                auto latest = store.latest_metrics();
-                auto it = std::find_if(latest.begin(), latest.end(), [&](const MetricsRow& r) {
-                    return r.agent_id == id;
-                });
-                REQUIRE(it != latest.end());
-                CHECK(it->timestamp_ms == 5000);
-            }
-        }
-
-        store.delete_agent(id);
-    }
-}
-
-// ── Alerts ────────────────────────────────────────────────────────────────────
-
-SCENARIO("[postgres] Alerts can be inserted, listed, acknowledged, and soft-deleted")
-{
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("a PostgresStore with a registered agent")
-    {
-        PostgresStore store(test_dsn());
-        const std::string agent_id = "pg-test-agent-alerts";
-        try
-        {
-            store.delete_agent(agent_id);
-        }
-        catch (...)
-        {
-        }
-        store.upsert_agent(make_agent(agent_id));
-
-        AlertRecord alert;
-        alert.agent_id = agent_id;
-        alert.indicator = "cpu";
-        alert.old_status = "green";
-        alert.new_status = "red";
-        alert.message = "CPU spike";
-        alert.created_at = 10000;
-
-        WHEN("an alert is inserted")
-        {
-            const int64_t aid = store.insert_alert(alert);
-            REQUIRE(aid > 0);
-
-            THEN("list_alerts includes the alert")
-            {
-                auto alerts = store.list_alerts(false);
-                auto it = std::find_if(alerts.begin(), alerts.end(), [aid](const AlertRecord& a) {
-                    return a.alert_id == aid;
-                });
-                REQUIRE(it != alerts.end());
-                CHECK(it->indicator == "cpu");
-                CHECK(it->new_status == "red");
-            }
-
-            THEN("list_unacknowledged_alerts includes the alert")
-            {
-                auto unacked = store.list_unacknowledged_alerts();
-                auto it = std::find_if(unacked.begin(), unacked.end(), [aid](const AlertRecord& a) {
-                    return a.alert_id == aid;
-                });
-                REQUIRE(it != unacked.end());
-            }
-
-            AND_WHEN("the alert is acknowledged")
-            {
-                store.acknowledge_alert(aid, "thewatcher", 20000, "checked");
-
-                THEN("it no longer appears in list_unacknowledged_alerts")
-                {
-                    auto unacked = store.list_unacknowledged_alerts();
-                    auto it = std::find_if(unacked.begin(), unacked.end(), [aid](const AlertRecord& a) {
-                        return a.alert_id == aid;
-                    });
-                    CHECK(it == unacked.end());
-                }
-            }
-
-            AND_WHEN("the alert is soft-deleted")
-            {
-                store.soft_delete_alert(aid, 30000);
-
-                THEN("list_alerts(false) excludes it")
-                {
-                    auto active = store.list_alerts(false);
-                    auto it = std::find_if(active.begin(), active.end(), [aid](const AlertRecord& a) {
-                        return a.alert_id == aid;
-                    });
-                    CHECK(it == active.end());
-                }
-
-                THEN("list_alerts(true) includes it")
-                {
-                    auto all = store.list_alerts(true);
-                    auto it = std::find_if(all.begin(), all.end(), [aid](const AlertRecord& a) {
-                        return a.alert_id == aid;
-                    });
-                    REQUIRE(it != all.end());
-                    CHECK(it->deleted_at == 30000);
-                }
-            }
-        }
-
-        store.delete_agent(agent_id);
-    }
-}
-
-// ── Runbooks ──────────────────────────────────────────────────────────────────
-
-SCENARIO("[postgres] Runbooks can be created, listed, and deleted")
-{
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("a PostgresStore")
-    {
-        PostgresStore store(test_dsn());
-
-        // Remove any runbooks left over from prior runs.
-        for (auto& rb : store.list_runbooks())
-            if (rb.indicator == "pg-test-cpu")
-                store.delete_runbook(rb.runbook_id);
-
-        WHEN("a runbook is created")
-        {
-            RunbookRecord rec;
-            rec.indicator = "pg-test-cpu";
-            rec.status = "red";
-            rec.url = "https://example.com/runbook";
-            rec.notes = "Check disk pressure";
-            rec.created_by = "thewatcher";
-            rec.created_at = 1000;
-
-            const int64_t rid = store.create_runbook(rec);
-            REQUIRE(rid > 0);
-
-            THEN("list_runbooks includes the record")
-            {
-                auto books = store.list_runbooks();
-                auto it = std::find_if(books.begin(), books.end(), [rid](const RunbookRecord& r) {
-                    return r.runbook_id == rid;
-                });
-                REQUIRE(it != books.end());
-                CHECK(it->url == rec.url);
-                CHECK(it->notes == rec.notes);
-            }
-
-            THEN("get_runbook finds it by exact indicator+status")
-            {
-                auto rb = store.get_runbook("", "pg-test-cpu", "red");
-                REQUIRE(rb.has_value());
-                CHECK(rb->url == rec.url);
-            }
-
-            AND_WHEN("the runbook is deleted")
-            {
-                store.delete_runbook(rid);
-
-                THEN("list_runbooks no longer includes it")
-                {
-                    auto books = store.list_runbooks();
-                    auto it = std::find_if(books.begin(), books.end(), [rid](const RunbookRecord& r) {
-                        return r.runbook_id == rid;
-                    });
-                    CHECK(it == books.end());
-                }
-
-                THEN("get_runbook returns nullopt")
-                {
-                    CHECK_FALSE(store.get_runbook("", "pg-test-cpu", "red").has_value());
-                }
+                CHECK(query_scalar("SELECT count(*) FROM information_schema.tables WHERE table_schema='" +
+                                   schema.name() + "' AND table_name='agents'") == "1");
+                CHECK(query_scalar("SELECT count(*) FROM " + schema.name() + ".agents") == "1");
             }
         }
     }
 }
 
-SCENARIO("[postgres] get_runbook returns exact indicator match before wildcard")
+SCENARIO("[postgres] The hot-path indexes exist")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("a PostgresStore with a wildcard and an exact runbook for the same status")
+    test::TestSchema schema;
+    GIVEN("a freshly migrated store")
     {
-        PostgresStore store(test_dsn());
+        PostgresStore store(schema.dsn());
 
-        for (auto& rb : store.list_runbooks())
-            if (rb.indicator == "pg-test-exact" || rb.indicator == "*")
-                store.delete_runbook(rb.runbook_id);
-
-        RunbookRecord wildcard;
-        wildcard.indicator = "*";
-        wildcard.status = "amber";
-        wildcard.url = "https://example.com/wildcard";
-        wildcard.created_at = 1;
-        const int64_t wid = store.create_runbook(wildcard);
-
-        RunbookRecord exact;
-        exact.indicator = "pg-test-exact";
-        exact.status = "amber";
-        exact.url = "https://example.com/exact";
-        exact.created_at = 2;
-        const int64_t eid = store.create_runbook(exact);
-
-        THEN("get_runbook for the exact indicator returns the exact match")
+        THEN("the indexes for pruning, alert lookups, group cascades and sessions exist")
         {
-            auto rb = store.get_runbook("", "pg-test-exact", "amber");
-            REQUIRE(rb.has_value());
-            CHECK(rb->url == "https://example.com/exact");
-        }
-
-        THEN("get_runbook for an unknown indicator returns the wildcard")
-        {
-            auto rb = store.get_runbook("", "pg-some-other-indicator", "amber");
-            REQUIRE(rb.has_value());
-            CHECK(rb->url == "https://example.com/wildcard");
-        }
-
-        store.delete_runbook(wid);
-        store.delete_runbook(eid);
-    }
-}
-
-// ── Settings ──────────────────────────────────────────────────────────────────
-
-SCENARIO("[postgres] Settings key-value store persists values with fallback")
-{
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("a PostgresStore")
-    {
-        PostgresStore store(test_dsn());
-
-        THEN("an unset key returns the fallback")
-        {
-            auto val = store.get_setting("pg_test_nonexistent_key", "default");
-            CHECK(val == "default");
-        }
-
-        WHEN("a value is set")
-        {
-            store.set_setting("pg_test_key", "hello_postgres");
-
-            THEN("it is returned by get_setting")
+            for (const char* index : {"idx_metrics_ts", "idx_alerts_agent_indicator", "idx_agent_groups_group",
+                                      "idx_user_groups_group", "idx_sessions_expires", "idx_sessions_user"})
             {
-                auto val = store.get_setting("pg_test_key", "default");
-                CHECK(val == "hello_postgres");
-            }
-
-            AND_WHEN("it is overwritten")
-            {
-                store.set_setting("pg_test_key", "updated");
-                auto val = store.get_setting("pg_test_key", "default");
-                CHECK(val == "updated");
+                INFO(index);
+                CHECK(query_scalar("SELECT count(*) FROM pg_indexes WHERE schemaname='" + schema.name() +
+                                   "' AND indexname='" + index + "'") == "1");
             }
         }
     }
 }
 
-// ── Sessions ──────────────────────────────────────────────────────────────────
-
-SCENARIO("[postgres] Session lifecycle: create, retrieve, and expire")
+SCENARIO("[postgres] Several nodes starting at once migrate the schema exactly once")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("a PostgresStore")
+    test::TestSchema schema;
+    GIVEN("an empty schema and four nodes starting together")
     {
-        PostgresStore store(test_dsn());
+        std::atomic<bool> go{false};
+        std::atomic<int> failures{0};
+        std::mutex error_mutex;
+        std::string first_error; // why a node failed, so a red run says more than a count
+        std::vector<std::thread> nodes;
 
-        SessionRecord session;
-        session.token = "pg-test-session-token-xyz";
-        session.user_id = 1;
-        session.username = "thewatcher";
-        session.role = "global_admin";
-        session.expires_at = 9999999999LL;
-
-        store.create_session(session);
-
-        WHEN("the token is looked up before expiry")
+        WHEN("each node opens a store on the same schema at the same moment")
         {
-            auto got = store.get_session(session.token, 1000);
-            REQUIRE(got.has_value());
-            CHECK(got->username == "thewatcher");
-            CHECK(got->role == "global_admin");
-        }
-
-        WHEN("the token is looked up after expiry")
-        {
-            auto got = store.get_session(session.token, 99999999999LL);
-            CHECK_FALSE(got.has_value());
-        }
-
-        store.delete_session(session.token);
-    }
-}
-
-// ── Maintenance windows ───────────────────────────────────────────────────────
-
-SCENARIO("[postgres] Maintenance windows can be created, listed, and deleted")
-{
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("a PostgresStore")
-    {
-        PostgresStore store(test_dsn());
-
-        MaintenanceWindowRecord rec;
-        rec.agent_id = "*";
-        rec.start_ms = 1000;
-        rec.end_ms = 9000;
-        rec.reason = "pg test maintenance";
-        rec.created_by = "thewatcher";
-        rec.created_at = 500;
-
-        WHEN("a maintenance window is created")
-        {
-            const int64_t wid = store.create_maintenance_window(rec);
-            REQUIRE(wid > 0);
-
-            THEN("list_maintenance_windows includes it")
+            for (int i = 0; i < 4; ++i)
             {
-                auto windows = store.list_maintenance_windows();
-                auto it = std::find_if(windows.begin(), windows.end(), [wid](const MaintenanceWindowRecord& w) {
-                    return w.window_id == wid;
+                nodes.emplace_back([&] {
+                    while (!go.load())
+                        std::this_thread::yield();
+                    try
+                    {
+                        PostgresStore store(schema.dsn());
+                    }
+                    catch (const std::exception& e)
+                    {
+                        ++failures;
+                        const std::scoped_lock lock(error_mutex);
+                        if (first_error.empty())
+                            first_error = e.what();
+                    }
                 });
-                REQUIRE(it != windows.end());
-                CHECK(it->reason == rec.reason);
             }
+            go = true;
+            for (auto& node : nodes)
+                node.join();
 
-            THEN("active_maintenance_windows at time 5000 includes it")
+            THEN("no node fails and there is exactly one default admin and one Admins group")
             {
-                auto active = store.active_maintenance_windows(5000);
-                auto it = std::find_if(active.begin(), active.end(), [wid](const MaintenanceWindowRecord& w) {
-                    return w.window_id == wid;
-                });
-                REQUIRE(it != active.end());
-            }
-
-            THEN("active_maintenance_windows at time 10000 excludes it")
-            {
-                auto active = store.active_maintenance_windows(10000);
-                auto it = std::find_if(active.begin(), active.end(), [wid](const MaintenanceWindowRecord& w) {
-                    return w.window_id == wid;
-                });
-                CHECK(it == active.end());
-            }
-
-            AND_WHEN("the window is deleted")
-            {
-                store.delete_maintenance_window(wid);
-                auto windows = store.list_maintenance_windows();
-                auto it = std::find_if(windows.begin(), windows.end(), [wid](const MaintenanceWindowRecord& w) {
-                    return w.window_id == wid;
-                });
-                CHECK(it == windows.end());
+                INFO("first node error: " << first_error);
+                CHECK(failures == 0);
+                CHECK(query_scalar("SELECT count(*) FROM " + schema.name() + ".users WHERE username='thewatcher'") ==
+                      "1");
+                CHECK(query_scalar("SELECT count(*) FROM " + schema.name() + ".groups WHERE name='Admins'") == "1");
+                CHECK(query_scalar("SELECT count(*) FROM " + schema.name() + ".user_groups") == "1");
             }
         }
     }
 }
 
-// ── Silence rules ─────────────────────────────────────────────────────────────
-
-SCENARIO("[postgres] Silence rules can be created, listed, deleted, and matched")
-{
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("a PostgresStore")
-    {
-        PostgresStore store(test_dsn());
-
-        // Remove any leftover silences from prior runs.
-        for (auto& s : store.list_silences())
-            if (s.agent_id == "pg-silence-agent")
-                store.delete_silence(s.silence_id);
-
-        SilenceRecord rec;
-        rec.agent_id = "pg-silence-agent";
-        rec.indicator = "cpu";
-        rec.reason = "pg test silence";
-        rec.until_ms = 9999999999LL;
-        rec.created_by = "thewatcher";
-        rec.created_at = 1000;
-
-        WHEN("a silence is created")
-        {
-            const int64_t sid = store.create_silence(rec);
-            REQUIRE(sid > 0);
-
-            THEN("list_silences includes it")
-            {
-                auto silences = store.list_silences();
-                auto it = std::find_if(silences.begin(), silences.end(), [sid](const SilenceRecord& s) {
-                    return s.silence_id == sid;
-                });
-                REQUIRE(it != silences.end());
-            }
-
-            THEN("is_silenced returns true for matching agent+indicator before expiry")
-            {
-                CHECK(store.is_silenced("pg-silence-agent", "cpu", 5000));
-            }
-
-            THEN("is_silenced returns false for non-matching agent")
-            {
-                CHECK_FALSE(store.is_silenced("other-agent", "cpu", 5000));
-            }
-
-            AND_WHEN("the silence is deleted")
-            {
-                store.delete_silence(sid);
-                CHECK_FALSE(store.is_silenced("pg-silence-agent", "cpu", 5000));
-            }
-        }
-    }
-}
-
-// ── Atomicity and concurrency (#72, #73, #79, #51) ───────────────────────────
+// ── Reconnecting ─────────────────────────────────────────────────────────────
 
 namespace
 {
-// Removes the agent and the groups a test created so reruns start clean.
-void cleanup_pg(PostgresStore& store, const std::string& agent_id)
+// Terminates every backend that belongs to the store tagged `application`, as
+// a pgBouncer restart or a failover would, and waits until they are gone so
+// the next statement cannot slip in before the server has acted on it.
+void kill_connections(const std::string& application)
 {
-    try
+    run_sql("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name='" + application +
+            "' AND pid<>pg_backend_pid()");
+    for (int i = 0; i < 100; ++i)
     {
-        store.delete_agent(agent_id);
+        if (query_scalar("SELECT count(*) FROM pg_stat_activity WHERE application_name='" + application + "'") == "0")
+            return;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
-    catch (...)
-    {
-    }
+    FAIL("the backend tagged " << application << " did not terminate");
+}
+
+// Cuts the store's connection once, at the moment the store is about to send
+// the first statement that starts with `sql_prefix`: that is, while the call
+// is in flight (and, for a transaction, after BEGIN and earlier statements).
+// Returns a counter of how many times it fired.
+std::shared_ptr<std::atomic<int>> cut_connection_at(PostgresStore& store, const std::string& application,
+                                                    const std::string& sql_prefix)
+{
+    auto fired = std::make_shared<std::atomic<int>>(0);
+    store.set_statement_hook([=](const char* sql) {
+        if (std::string(sql).rfind(sql_prefix, 0) == 0 && fired->fetch_add(1) == 0)
+            kill_connections(application);
+    });
+    return fired;
 }
 } // namespace
 
-SCENARIO("[postgres] A failed group assignment leaves the previous memberships intact")
+SCENARIO("[postgres] A write that dies with its connection is reported, not repeated, and the next call recovers")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("an agent in group A")
+    test::TestSchema schema;
+    GIVEN("a store whose connection is cut while a write is in flight")
     {
-        PostgresStore store(test_dsn());
-        const std::string id = "pg-atomic-groups";
-        cleanup_pg(store, id);
-        store.upsert_agent(make_agent(id));
-        const auto group_a = store.create_group("pg-atomic-A");
-        store.set_agent_groups(id, {group_a});
+        const std::string application = "tw_write_" + schema.name();
+        PostgresStore store(schema.dsn(application));
+        const auto fired = cut_connection_at(store, application, "INSERT INTO server_settings");
 
-        WHEN("an assignment names a group that does not exist")
+        WHEN("the write is made")
         {
-            THEN("it throws and the agent is still in A")
+            THEN("it fails and is not repeated, then the next calls reconnect by themselves")
             {
-                REQUIRE_THROWS(store.set_agent_groups(id, {group_a, 999999999}));
-                REQUIRE(store.get_agent_groups(id) == std::vector<int64_t>{group_a});
+                // The one injected fault is consumed by this first call.
+                REQUIRE_THROWS_AS(store.set_setting("reconnect", "lost"), std::runtime_error);
+                CHECK(fired->load() == 1);
+                CHECK(store.get_setting("reconnect", "absent") == "absent"); // the lost write was not applied
+                REQUIRE_NOTHROW(store.set_setting("reconnect", "second"));
+                CHECK(store.get_setting("reconnect", "absent") == "second");
             }
         }
-
-        WHEN("the configure-modal save names a group that does not exist")
-        {
-            AgentConfigUpdate update;
-            update.collection_interval = 77;
-            update.heartbeat_interval = 9;
-            update.process_limit = 3;
-            update.collector_config = default_collector_config();
-            update.group_ids = std::vector<int64_t>{999999999};
-
-            THEN("it throws and no part is stored")
-            {
-                REQUIRE_THROWS(store.save_agent_configuration(id, update));
-                const auto rec = store.get_agent(id);
-                CHECK(rec->collection_interval == 30);
-                CHECK(rec->heartbeat_interval == 5);
-                CHECK(store.get_agent_groups(id) == std::vector<int64_t>{group_a});
-            }
-        }
-        cleanup_pg(store, id);
     }
 }
 
-SCENARIO("[postgres] A heartbeat touch does not revert saved settings")
+SCENARIO("[postgres] A read that dies with its connection is retried on a fresh one")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("an agent with a saved heartbeat interval and runbook")
+    test::TestSchema schema;
+    GIVEN("a store with a setting, whose connection is cut while a read is in flight")
     {
-        PostgresStore store(test_dsn());
-        const std::string id = "pg-touch";
-        cleanup_pg(store, id);
-        store.upsert_agent(make_agent(id));
-        store.set_agent_heartbeat_interval(id, 17);
-        store.set_agent_runbook(id, "# rb");
+        const std::string application = "tw_read_" + schema.name();
+        PostgresStore store(schema.dsn(application));
+        store.set_setting("reconnect", "kept");
+        const auto fired = cut_connection_at(store, application, "SELECT value FROM server_settings");
 
-        WHEN("a heartbeat touches the agent")
+        WHEN("the setting is read")
         {
-            store.touch_agent(id, 9999, true);
+            const auto value = store.get_setting("reconnect", "absent");
 
-            THEN("only last_seen and connected change")
+            THEN("the caller sees the stored value and never notices the cut")
             {
-                const auto rec = store.get_agent(id);
-                CHECK(rec->last_seen == 9999);
-                CHECK(rec->connected);
-                CHECK(rec->heartbeat_interval == 17);
-                CHECK(rec->runbook_markdown == "# rb");
+                CHECK(value == "kept");
+                CHECK(fired->load() == 1);
             }
         }
-        cleanup_pg(store, id);
     }
 }
 
-SCENARIO("[postgres] A dead-agent heartbeat alert is created once and bulk alert changes are atomic")
+SCENARIO("[postgres] A store that was idle when its connection was cut keeps working")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("an agent with no alerts")
+    test::TestSchema schema;
+    GIVEN("a store whose connection is terminated between two calls")
     {
-        PostgresStore store(test_dsn());
-        const std::string id = "pg-heartbeat-alert";
-        cleanup_pg(store, id);
-        store.upsert_agent(make_agent(id));
+        const std::string application = "tw_idle_" + schema.name();
+        PostgresStore store(schema.dsn(application));
+        store.upsert_agent(make_agent("idle-agent"));
+        kill_connections(application);
+
+        WHEN("a read is issued")
+        {
+            THEN("it succeeds on a fresh connection")
+            {
+                const auto agent = store.get_agent("idle-agent");
+                REQUIRE(agent.has_value());
+                CHECK(agent->hostname == "host-idle-agent");
+            }
+        }
+    }
+}
+
+SCENARIO("[postgres] A connection cut inside a transaction fails the call and rolls the transaction back")
+{
+    test::TestSchema schema;
+    GIVEN("an agent in one group and a transaction that moves it to another")
+    {
+        const std::string application = "tw_txn_" + schema.name();
+        PostgresStore store(schema.dsn(application));
+        store.upsert_agent(make_agent("txn-agent"));
+        const auto old_group = store.create_group("txn-old");
+        const auto new_group = store.create_group("txn-new");
+        store.set_agent_groups("txn-agent", {old_group});
+        // BEGIN and the DELETE have run; the connection dies before the INSERT.
+        const auto fired = cut_connection_at(store, application, "INSERT INTO agent_groups");
+
+        WHEN("the group list is replaced")
+        {
+            THEN("the call fails, the old membership is intact, and the store works again")
+            {
+                // The one injected fault is consumed by this first call.
+                REQUIRE_THROWS_AS(store.set_agent_groups("txn-agent", {new_group}), std::runtime_error);
+                CHECK(fired->load() == 1);
+                CHECK(store.get_agent_groups("txn-agent") == std::vector<int64_t>{old_group});
+                REQUIRE_NOTHROW(store.set_agent_groups("txn-agent", {new_group}));
+                CHECK(store.get_agent_groups("txn-agent") == std::vector<int64_t>{new_group});
+            }
+        }
+    }
+}
+
+// ── Multiple nodes ───────────────────────────────────────────────────────────
+
+SCENARIO("[postgres] Two server nodes on one database share agent state and metrics")
+{
+    test::TestSchema schema;
+    GIVEN("two stores connected to the same schema")
+    {
+        PostgresStore node_a(schema.dsn());
+        PostgresStore node_b(schema.dsn());
+
+        WHEN("node A records an agent and metrics")
+        {
+            node_a.upsert_agent(make_agent("shared-agent"));
+            MetricsRow row;
+            row.agent_id = "shared-agent";
+            row.timestamp_ms = 5000;
+            row.metrics_cbor = {0x01, 0x02, 0x03};
+            node_a.insert_metrics(row);
+
+            THEN("node B sees them at once, and a change by B is visible to A")
+            {
+                REQUIRE(node_b.get_agent("shared-agent").has_value());
+                const auto metrics = node_b.get_metrics("shared-agent", 10);
+                REQUIRE(metrics.size() == 1);
+                CHECK(metrics[0].metrics_cbor == std::vector<uint8_t>{0x01, 0x02, 0x03});
+
+                node_b.approve_agent("shared-agent");
+                CHECK(node_a.get_agent("shared-agent")->approved);
+            }
+        }
+    }
+}
+
+SCENARIO("[postgres] Two server nodes racing to raise a dead-agent alert create exactly one")
+{
+    test::TestSchema schema;
+    GIVEN("two connections to one database and several offline agents")
+    {
+        PostgresStore node_a(schema.dsn());
+        PostgresStore node_b(schema.dsn());
+        std::vector<std::string> ids;
+        for (int i = 0; i < 20; ++i)
+        {
+            ids.push_back("race-" + std::to_string(i));
+            node_a.upsert_agent(make_agent(ids.back()));
+        }
+
+        WHEN("both nodes insert the heartbeat alert for every agent at the same time")
+        {
+            std::atomic<bool> go{false};
+            std::atomic<int> errors{0};
+            std::atomic<int> inserted{0};
+            auto race = [&](PostgresStore& node) {
+                while (!go.load())
+                    std::this_thread::yield();
+                for (const auto& id : ids)
+                {
+                    try
+                    {
+                        if (node.insert_heartbeat_alert_if_absent(heartbeat_alert(id)))
+                            ++inserted;
+                    }
+                    catch (...)
+                    {
+                        ++errors;
+                    }
+                }
+            };
+            std::thread a(race, std::ref(node_a));
+            std::thread b(race, std::ref(node_b));
+            go = true;
+            a.join();
+            b.join();
+
+            THEN("each agent has exactly one live heartbeat alert")
+            {
+                CHECK(errors == 0);
+                CHECK(inserted == static_cast<int>(ids.size()));
+                for (const auto& id : ids)
+                {
+                    int live = 0;
+                    for (const auto& alert : node_a.list_alerts(false))
+                        if (alert.agent_id == id && alert.indicator == "Heartbeat")
+                            ++live;
+                    CHECK(live == 1);
+                }
+            }
+        }
+    }
+}
+
+SCENARIO("[postgres] The open-alert check and the heartbeat insert behave as they do on SQLite")
+{
+    test::TestSchema schema;
+    GIVEN("an agent with one unacknowledged cpu alert")
+    {
+        PostgresStore store(schema.dsn());
+        store.upsert_agent(make_agent("a1"));
         AlertRecord alert;
-        alert.agent_id = id;
-        alert.indicator = "Heartbeat";
+        alert.agent_id = "a1";
+        alert.indicator = "cpu";
         alert.old_status = "green";
         alert.new_status = "red";
-        alert.created_at = 2000;
+        alert.created_at = 1000;
+        const auto id = store.insert_alert(alert);
 
-        WHEN("the heartbeat alert is inserted twice")
+        WHEN("the alert is open")
         {
-            const bool first = store.insert_heartbeat_alert_if_absent(alert);
-            const bool second = store.insert_heartbeat_alert_if_absent(alert);
-
-            THEN("only the first creates a row")
+            THEN("has_open_alert matches only the same agent, indicator and severity")
             {
-                CHECK(first);
-                CHECK_FALSE(second);
+                CHECK(store.has_open_alert("a1", "cpu", "red"));
+                CHECK_FALSE(store.has_open_alert("a1", "cpu", "amber"));
+                CHECK_FALSE(store.has_open_alert("a1", "memory", "red"));
+                CHECK_FALSE(store.has_open_alert("a2", "cpu", "red"));
             }
         }
 
-        WHEN("alerts are acknowledged in bulk")
+        WHEN("the alert is acknowledged")
         {
-            std::vector<int64_t> ids;
-            for (int i = 0; i < 3; ++i)
-            {
-                alert.indicator = "cpu";
-                ids.push_back(store.insert_alert(alert));
-            }
-            store.bulk_acknowledge_alerts(ids, "bob", 5000);
+            store.acknowledge_alert(id, "admin", 2000);
 
-            THEN("all are acknowledged")
+            THEN("it is no longer open")
             {
-                for (const auto& a : store.list_alerts(false))
-                    if (a.agent_id == id)
-                        CHECK(a.acknowledged_at == 5000);
+                CHECK_FALSE(store.has_open_alert("a1", "cpu", "red"));
             }
         }
-        cleanup_pg(store, id);
+
+        WHEN("the alert is deleted")
+        {
+            store.soft_delete_alert(id, 2000);
+
+            THEN("it is no longer open")
+            {
+                CHECK_FALSE(store.has_open_alert("a1", "cpu", "red"));
+            }
+        }
+
+        WHEN("a heartbeat alert is inserted twice")
+        {
+            const auto first = store.insert_heartbeat_alert_if_absent(heartbeat_alert("a1"));
+            const auto second = store.insert_heartbeat_alert_if_absent(heartbeat_alert("a1"));
+
+            THEN("the first returns the new alert id and the second returns 0")
+            {
+                CHECK(first > 0);
+                CHECK(second == 0);
+                CHECK(store.has_open_alert("a1", "Heartbeat", "red"));
+            }
+        }
     }
 }
+
+// ── Threads ──────────────────────────────────────────────────────────────────
 
 SCENARIO("[postgres] Eight threads can use one synchronized store at the same time")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("a shared store with an agent and two groups")
     {
-        SynchronizedStore store(std::make_unique<PostgresStore>(test_dsn()));
+        SynchronizedStore store(std::make_unique<PostgresStore>(schema.dsn()));
         const std::string id = "pg-concurrent";
-        store.delete_agent(id);
         store.upsert_agent(make_agent(id));
         const auto group_a = store.create_group("pg-conc-A");
         const auto group_b = store.create_group("pg-conc-B");
@@ -934,75 +690,6 @@ SCENARIO("[postgres] Eight threads can use one synchronized store at the same ti
                 REQUIRE((groups == std::vector<int64_t>{group_a} || groups == std::vector<int64_t>{group_a, group_b}));
             }
         }
-        store.delete_agent(id);
-    }
-}
-
-SCENARIO("[postgres] Two server nodes racing to raise a dead-agent alert create exactly one")
-{
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
-    GIVEN("two connections to one database and several offline agents")
-    {
-        PostgresStore node_a(test_dsn());
-        PostgresStore node_b(test_dsn());
-        std::vector<std::string> ids;
-        for (int i = 0; i < 20; ++i)
-        {
-            ids.push_back("pg-race-" + std::to_string(i));
-            cleanup_pg(node_a, ids.back());
-            node_a.upsert_agent(make_agent(ids.back()));
-        }
-
-        WHEN("both nodes insert the heartbeat alert for every agent at the same time")
-        {
-            std::atomic<bool> go{false};
-            std::atomic<int> errors{0};
-            std::atomic<int> inserted{0};
-            auto race = [&](PostgresStore& node) {
-                while (!go.load())
-                    std::this_thread::yield();
-                for (const auto& id : ids)
-                {
-                    try
-                    {
-                        AlertRecord alert;
-                        alert.agent_id = id;
-                        alert.indicator = "Heartbeat";
-                        alert.old_status = "green";
-                        alert.new_status = "red";
-                        alert.created_at = 2000;
-                        if (node.insert_heartbeat_alert_if_absent(alert))
-                            ++inserted;
-                    }
-                    catch (...)
-                    {
-                        ++errors;
-                    }
-                }
-            };
-            std::thread a(race, std::ref(node_a));
-            std::thread b(race, std::ref(node_b));
-            go = true;
-            a.join();
-            b.join();
-
-            THEN("each agent has exactly one live heartbeat alert")
-            {
-                CHECK(errors == 0);
-                CHECK(inserted == static_cast<int>(ids.size()));
-                for (const auto& id : ids)
-                {
-                    int live = 0;
-                    for (const auto& alert : node_a.list_alerts(false))
-                        if (alert.agent_id == id && alert.indicator == "Heartbeat")
-                            ++live;
-                    CHECK(live == 1);
-                }
-            }
-        }
-        for (const auto& id : ids)
-            cleanup_pg(node_a, id);
     }
 }
 
@@ -1015,8 +702,8 @@ namespace
 // assertion cannot leave a row lock behind that blocks the worker thread.
 struct PgSideConnection
 {
-    PgSideConnection()
-        : conn(PQconnectdb(test_dsn()))
+    explicit PgSideConnection(const std::string& dsn)
+        : conn(PQconnectdb(dsn.c_str()))
     {
     }
     PgSideConnection(const PgSideConnection&) = delete;
@@ -1114,11 +801,10 @@ bool wait_until_blocked_by(PGconn* observer, int waiter_pid, int holder_pid)
 
 SCENARIO("[postgres] A login waits for a concurrent credential change instead of creating a session")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("a user whose password or enabled flag is being changed in an open transaction")
     {
-        PostgresStore store(test_dsn());
+        PostgresStore store(schema.dsn());
         const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
         const auto old_hash = "old-hash-" + suffix;
         const auto user_id = store.create_user("race-" + suffix, old_hash, "global_viewer");
@@ -1131,8 +817,8 @@ SCENARIO("[postgres] A login waits for a concurrent credential change instead of
         // Declared before the side connection so that connection closes (and
         // releases its lock) first if an assertion fails.
         BackgroundCall<bool> login;
-        PgSideConnection side;
-        PgSideConnection observer;
+        PgSideConnection side(schema.dsn());
+        PgSideConnection observer(schema.dsn());
         REQUIRE(PQstatus(side.conn) == CONNECTION_OK);
         REQUIRE(PQstatus(observer.conn) == CONNECTION_OK);
         // Read before the login thread starts using the store's connection.
@@ -1183,11 +869,10 @@ SCENARIO("[postgres] A login waits for a concurrent credential change instead of
 
 SCENARIO("[postgres] Password change and disable report a missing user and revoke sessions")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("a user with a session")
     {
-        PostgresStore store(test_dsn());
+        PostgresStore store(schema.dsn());
         const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
         const auto user_id = store.create_user("rev-" + suffix, "hash-" + suffix, "global_viewer");
         SessionRecord session;
@@ -1234,12 +919,11 @@ SCENARIO("[postgres] Password change and disable report a missing user and revok
 
 SCENARIO("[postgres] A password reset or disable revokes a session a login committed first")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("a user, one connection for logins and another for credential changes")
     {
-        PostgresStore login_store(test_dsn());
-        PostgresStore change_store(test_dsn());
+        PostgresStore login_store(schema.dsn());
+        PostgresStore change_store(schema.dsn());
         const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
         const auto old_hash = "old-hash-" + suffix;
         const auto user_id = change_store.create_user("order-" + suffix, old_hash, "global_viewer");
@@ -1254,8 +938,8 @@ SCENARIO("[postgres] A password reset or disable revokes a session a login commi
         // releases its locks) first if an assertion fails.
         BackgroundCall<std::optional<int>> reset;
         BackgroundCall<int> disable;
-        PgSideConnection login_tx;
-        PgSideConnection observer;
+        PgSideConnection login_tx(schema.dsn());
+        PgSideConnection observer(schema.dsn());
         REQUIRE(PQstatus(login_tx.conn) == CONNECTION_OK);
         REQUIRE(PQstatus(observer.conn) == CONNECTION_OK);
         // Read before a change thread starts using the store's connection.
@@ -1345,9 +1029,9 @@ namespace
 // Reads the user's session tokens straight from the table through a side
 // connection, so the test sees what is on disk rather than what the store
 // hands back.
-std::vector<std::string> stored_session_tokens(int64_t user_id)
+std::vector<std::string> stored_session_tokens(const std::string& dsn, int64_t user_id)
 {
-    PgSideConnection side;
+    PgSideConnection side(dsn);
     REQUIRE(PQstatus(side.conn) == CONNECTION_OK);
     const auto sql = "SELECT token FROM sessions WHERE user_id=" + std::to_string(user_id) + " ORDER BY token";
     PGresult* res = PQexec(side.conn, sql.c_str());
@@ -1377,11 +1061,10 @@ std::string unique_suffix()
 
 SCENARIO("[postgres] Sessions are stored as SHA-256 hashes of their tokens")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("a user with a session created from a raw token")
     {
-        PostgresStore store(test_dsn());
+        PostgresStore store(schema.dsn());
         const auto suffix = unique_suffix();
         const auto user_id = store.create_user("hash-" + suffix, "hash-of-password", "global_viewer");
         const auto first = "raw-first-" + suffix;
@@ -1390,7 +1073,7 @@ SCENARIO("[postgres] Sessions are stored as SHA-256 hashes of their tokens")
 
         THEN("the table holds the hex hash and no row equals the raw token")
         {
-            const auto rows = stored_session_tokens(user_id);
+            const auto rows = stored_session_tokens(schema.dsn(), user_id);
             REQUIRE(rows.size() == 1);
             CHECK(rows[0] == hash_session_token(first));
             CHECK(rows[0] != first);
@@ -1416,7 +1099,7 @@ SCENARIO("[postgres] Sessions are stored as SHA-256 hashes of their tokens")
             THEN("it is gone")
             {
                 CHECK_FALSE(store.get_session(first, 5000).has_value());
-                CHECK(stored_session_tokens(user_id).empty());
+                CHECK(stored_session_tokens(schema.dsn(), user_id).empty());
             }
         }
 
@@ -1454,7 +1137,7 @@ SCENARIO("[postgres] Sessions are stored as SHA-256 hashes of their tokens")
             THEN("none is left")
             {
                 CHECK(store.delete_sessions_for_user(user_id) == 2);
-                CHECK(stored_session_tokens(user_id).empty());
+                CHECK(stored_session_tokens(schema.dsn(), user_id).empty());
             }
         }
 
@@ -1465,7 +1148,8 @@ SCENARIO("[postgres] Sessions are stored as SHA-256 hashes of their tokens")
 
             THEN("only the expired row is removed")
             {
-                CHECK(stored_session_tokens(user_id) == std::vector<std::string>{hash_session_token(first)});
+                CHECK(stored_session_tokens(schema.dsn(), user_id) ==
+                      std::vector<std::string>{hash_session_token(first)});
             }
         }
 
@@ -1475,11 +1159,10 @@ SCENARIO("[postgres] Sessions are stored as SHA-256 hashes of their tokens")
 
 SCENARIO("[postgres] A session created after a credentials check is also stored hashed")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("a user and the password hash a login just verified")
     {
-        PostgresStore store(test_dsn());
+        PostgresStore store(schema.dsn());
         const auto suffix = unique_suffix();
         const auto password_hash = "login-hash-" + suffix;
         const auto user_id = store.create_user("login-" + suffix, password_hash, "global_viewer");
@@ -1491,7 +1174,8 @@ SCENARIO("[postgres] A session created after a credentials check is also stored 
 
             THEN("the table holds only the hash and the raw token still looks up")
             {
-                CHECK(stored_session_tokens(user_id) == std::vector<std::string>{hash_session_token(token)});
+                CHECK(stored_session_tokens(schema.dsn(), user_id) ==
+                      std::vector<std::string>{hash_session_token(token)});
                 const auto found = store.get_session(token, 5000);
                 REQUIRE(found.has_value());
                 CHECK(found->token == token);
@@ -1504,51 +1188,50 @@ SCENARIO("[postgres] A session created after a credentials check is also stored 
 
 SCENARIO("[postgres] Upgrading clears sessions stored as raw tokens, exactly once")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("a database from before token hashing holding a raw-token session")
     {
         const auto suffix = unique_suffix();
         int64_t user_id = 0;
         {
-            PostgresStore store(test_dsn());
+            PostgresStore store(schema.dsn());
             user_id = store.create_user("migrate-" + suffix, "hash-of-password", "global_viewer");
         }
         // A pre-upgrade database has no migration marker and raw token rows.
         {
-            PgSideConnection side;
+            PgSideConnection side(schema.dsn());
             REQUIRE(PQstatus(side.conn) == CONNECTION_OK);
             side.run(std::string("DELETE FROM server_settings WHERE key='") + session_tokens_hashed_setting + "'");
             side.run("INSERT INTO sessions(token,user_id,created_at,expires_at) VALUES('legacy-raw-" + suffix + "'," +
                      std::to_string(user_id) + ",1,4000000000000)");
         }
-        REQUIRE(stored_session_tokens(user_id) == std::vector<std::string>{"legacy-raw-" + suffix});
+        REQUIRE(stored_session_tokens(schema.dsn(), user_id) == std::vector<std::string>{"legacy-raw-" + suffix});
 
         WHEN("the upgraded server opens it")
         {
-            PostgresStore upgraded(test_dsn());
+            PostgresStore upgraded(schema.dsn());
 
             THEN("the old session is gone and its raw token no longer authenticates")
             {
-                CHECK(stored_session_tokens(user_id).empty());
+                CHECK(stored_session_tokens(schema.dsn(), user_id).empty());
                 CHECK_FALSE(upgraded.get_session("legacy-raw-" + suffix, 5000).has_value());
             }
 
             AND_WHEN("a new session is created and the server is restarted")
             {
                 upgraded.create_session(make_pg_session(user_id, "fresh-" + suffix));
-                PostgresStore restarted(test_dsn());
+                PostgresStore restarted(schema.dsn());
 
                 THEN("the migration does not run again and the new session survives")
                 {
                     CHECK(restarted.get_session("fresh-" + suffix, 5000).has_value());
-                    CHECK(stored_session_tokens(user_id) ==
+                    CHECK(stored_session_tokens(schema.dsn(), user_id) ==
                           std::vector<std::string>{hash_session_token("fresh-" + suffix)});
                 }
             }
         }
 
-        PostgresStore cleanup(test_dsn());
+        PostgresStore cleanup(schema.dsn());
         cleanup.delete_user(user_id);
     }
 }
@@ -1586,12 +1269,11 @@ private:
 
 SCENARIO("[postgres] Two connections replacing an empty membership set never end with the union")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("an agent and a user with no groups, and two connections")
     {
-        PostgresStore first(test_dsn());
-        PostgresStore second(test_dsn());
+        PostgresStore first(schema.dsn());
+        PostgresStore second(schema.dsn());
         const auto suffix = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
         const std::string agent_id = "pg-union-" + suffix;
         first.upsert_agent(make_agent(agent_id));
@@ -1643,11 +1325,10 @@ SCENARIO("[postgres] Two connections replacing an empty membership set never end
 
 SCENARIO("[postgres] A self-service change applies only to the hash that was verified")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("a user with two sessions")
     {
-        PostgresStore store(test_dsn());
+        PostgresStore store(schema.dsn());
         const auto suffix = unique_suffix();
         const auto old_hash = "old-" + suffix;
         const auto user_id = store.create_user("own-" + suffix, old_hash, "global_viewer");
@@ -1795,11 +1476,10 @@ SCENARIO("[postgres] A self-service change applies only to the hash that was ver
 
 SCENARIO("[postgres] A self-service change waits for a sign-out of the caller's session on another node")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("a user with two sessions, one of which another connection is signing out")
     {
-        PostgresStore store(test_dsn());
+        PostgresStore store(schema.dsn());
         const auto suffix = unique_suffix();
         const auto old_hash = "old-" + suffix;
         const auto user_id = store.create_user("out-" + suffix, old_hash, "global_viewer");
@@ -1821,8 +1501,8 @@ SCENARIO("[postgres] A self-service change waits for a sign-out of the caller's 
             // Declared first, so the connections close (rolling back and
             // releasing their locks) before the call is joined.
             BackgroundCall<PasswordChangeResult> change;
-            PgSideConnection observer;
-            PgSideConnection logout;
+            PgSideConnection observer(schema.dsn());
+            PgSideConnection logout(schema.dsn());
             logout.run("BEGIN");
             logout.run(delete_mine);
             const int waiter_pid = store.backend_pid();
@@ -1895,11 +1575,10 @@ SCENARIO("[postgres] A self-service change waits for a sign-out of the caller's 
 // purge must skip rows another transaction holds and leave them for later.
 SCENARIO("[postgres] A purge skips an expired session another transaction holds instead of waiting for it")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("a user with two expired sessions, one of them locked by another transaction")
     {
-        PostgresStore store(test_dsn());
+        PostgresStore store(schema.dsn());
         const auto suffix = unique_suffix();
         const auto user_id = store.create_user("purge-" + suffix, "hash", "global_viewer");
         const auto held = "purge-held-" + suffix;
@@ -1911,8 +1590,8 @@ SCENARIO("[postgres] A purge skips an expired session another transaction holds 
             // Declared first, so the connections close (releasing the lock)
             // before the call is joined.
             BackgroundCall<int> purge;
-            PgSideConnection observer;
-            PgSideConnection holder;
+            PgSideConnection observer(schema.dsn());
+            PgSideConnection holder(schema.dsn());
             // This user's session rows, counted on a connection of its own.
             const auto rows_left = [&] {
                 const auto sql = "SELECT COUNT(*) FROM sessions WHERE user_id=" + std::to_string(user_id);
@@ -2026,20 +1705,19 @@ SCENARIO("A test DSN gains a server option whatever form it is written in")
 
 SCENARIO("[postgres] Store statements run at READ COMMITTED whatever the connection's default")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     // The store's compare-and-swap updates and row locks rely on READ COMMITTED
     // re-checking a row after a lock wait. A DSN option, ALTER ROLE or ALTER
     // DATABASE can make a stricter level the default for every connection.
     GIVEN("a connection whose default isolation level was changed to REPEATABLE READ after it opened")
     {
-        PgSideConnection side;
-        side.run("SET default_transaction_isolation = 'repeatable read'");
+        postgres::Connection conn(schema.dsn());
+        REQUIRE(postgres::run_command(conn.get(), "SET default_transaction_isolation = 'repeatable read'"));
 
         WHEN("a store transaction is opened on it")
         {
-            postgres::Transaction tx(side.conn);
-            const auto level = isolation_level(side.conn);
+            postgres::Transaction tx(conn);
+            const auto level = isolation_level(conn);
 
             THEN("the transaction runs at READ COMMITTED")
             {
@@ -2050,7 +1728,8 @@ SCENARIO("[postgres] Store statements run at READ COMMITTED whatever the connect
 
     GIVEN("a store connection opened with a DSN that makes SERIALIZABLE the default")
     {
-        postgres::Connection conn(dsn_with_server_options(test_dsn(), "-c default_transaction_isolation=serializable"));
+        postgres::Connection conn(
+            dsn_with_server_options(schema.dsn(), "-c default_transaction_isolation=serializable"));
 
         WHEN("a statement runs outside any transaction block")
         {
@@ -2066,11 +1745,10 @@ SCENARIO("[postgres] Store statements run at READ COMMITTED whatever the connect
 
 SCENARIO("[postgres] Enabling revokes leftover sessions only on a real disabled-to-enabled change")
 {
-    if (!postgres_is_available())
-        SKIP("PostgreSQL not available");
+    test::TestSchema schema;
     GIVEN("a disabled user holding a leftover session")
     {
-        PostgresStore store(test_dsn());
+        PostgresStore store(schema.dsn());
         const auto suffix = unique_suffix();
         const auto user_id = store.create_user("en-" + suffix, "hash", "global_viewer");
         store.disable_user(user_id);
@@ -2103,4 +1781,290 @@ SCENARIO("[postgres] Enabling revokes leftover sessions only on a real disabled-
         store.delete_user(user_id);
     }
 }
+
+SCENARIO("[postgres] query_alerts pages by a (created_at, alert_id) cursor")
+{
+    test::TestSchema schema;
+    GIVEN("three alerts of one agent, two sharing a created_at")
+    {
+        PostgresStore store(schema.dsn());
+        const std::string agent_id = "pg-test-agent-cursor";
+        try
+        {
+            store.delete_agent(agent_id);
+        }
+        catch (...)
+        {
+        }
+        store.upsert_agent(make_agent(agent_id));
+        const auto add = [&](int64_t created_at) {
+            AlertRecord alert;
+            alert.agent_id = agent_id;
+            alert.indicator = "cpu";
+            alert.old_status = "green";
+            alert.new_status = "red";
+            alert.message = "m";
+            alert.created_at = created_at;
+            return store.insert_alert(alert);
+        };
+        const auto older = add(1790000000100);
+        const auto tie_a = add(1790000000200);
+        const auto tie_b = add(1790000000200);
+
+        WHEN("the cursor is the later of the tied alerts")
+        {
+            AlertQuery query;
+            query.before = AlertCursor{1790000000200, tie_b};
+            query.limit = 10;
+            std::vector<int64_t> mine;
+            for (const auto& row : store.query_alerts(query))
+            {
+                if (row.agent_id == agent_id)
+                    mine.push_back(row.alert_id);
+            }
+
+            THEN("the tied lower id and the older alert follow, newest first")
+            {
+                REQUIRE(mine == std::vector<int64_t>{tie_a, older});
+            }
+        }
+        store.delete_agent(agent_id);
+    }
+}
+
+SCENARIO("[postgres] create_group_if_absent reports whether it inserted")
+{
+    test::TestSchema schema;
+    GIVEN("a PostgresStore")
+    {
+        PostgresStore store(schema.dsn());
+        // The store has no group delete, so each run uses a name of its own.
+        const std::string name =
+            "pg-test-group-" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count());
+
+        THEN("the first create returns the id and the second reports it exists")
+        {
+            const auto first = store.create_group_if_absent(name);
+            REQUIRE(first.has_value());
+            REQUIRE_FALSE(store.create_group_if_absent(name).has_value());
+        }
+    }
+}
+
+// ── User access and agent address (issues #64, #65) ──────────────────────────
+
+SCENARIO("[postgres] A user's role and groups are edited in one step and the built-in admin is refused")
+{
+    test::TestSchema schema;
+    GIVEN("a PostgresStore, a fresh group and a fresh group viewer")
+    {
+        PostgresStore store(schema.dsn());
+        const auto group = store.create_group(unique_name("pg-access-group-"));
+        const auto username = unique_name("pg-access-user-");
+        const auto id = store.create_user(username, "hash", "group_viewer");
+
+        WHEN("role and groups are updated together")
+        {
+            REQUIRE(store.update_user_access(id, std::string("group_operator"), std::vector<int64_t>{group}) == 1);
+
+            THEN("both are stored")
+            {
+                CHECK(store.get_user_by_username(username)->role == "group_operator");
+                CHECK(store.get_user_groups(id) == std::vector<int64_t>{group});
+            }
+        }
+
+        WHEN("the groups include one that does not exist")
+        {
+            THEN("the update throws and the role is unchanged")
+            {
+                CHECK_THROWS(store.update_user_access(id, std::string("group_operator"), std::vector<int64_t>{-5}));
+                CHECK(store.get_user_by_username(username)->role == "group_viewer");
+            }
+        }
+
+        WHEN("the built-in admin's role is changed")
+        {
+            const auto built_in = store.get_user_by_username("thewatcher");
+            REQUIRE(built_in);
+
+            THEN("nothing changes")
+            {
+                CHECK(store.update_user_access(built_in->user_id, std::string("group_viewer"), std::nullopt) == 0);
+                CHECK(store.get_user_by_username("thewatcher")->role == "global_admin");
+            }
+        }
+
+        WHEN("an extra global admin is created and removed")
+        {
+            const auto extra = store.create_user(username + "-admin", "hash", "global_admin");
+
+            THEN("it can be demoted or deleted because the built-in admin remains enabled")
+            {
+                CHECK(store.update_user_access(extra, std::string("group_viewer"), std::nullopt) == 1);
+                CHECK(store.delete_user(extra) == 1);
+            }
+        }
+
+        store.delete_user(id);
+    }
+}
+
+SCENARIO("[postgres] The agent IP address is stored and not blanked by a later update")
+{
+    test::TestSchema schema;
+    GIVEN("a PostgresStore and an agent with an address")
+    {
+        PostgresStore store(schema.dsn());
+        const std::string id = "pg-test-agent-ip";
+        try
+        {
+            store.delete_agent(id);
+        }
+        catch (...)
+        {
+        }
+        auto rec = make_agent(id);
+        rec.ip_address = "203.0.113.9";
+        store.upsert_agent(rec);
+
+        WHEN("an update carries no address")
+        {
+            rec.ip_address.clear();
+            store.upsert_agent(rec);
+
+            THEN("the last known address is kept")
+            {
+                CHECK(store.get_agent(id)->ip_address == "203.0.113.9");
+            }
+        }
+
+        WHEN("the agent connects from a new address")
+        {
+            rec.ip_address = "198.51.100.2";
+            store.upsert_agent(rec);
+
+            THEN("the new address replaces the old one")
+            {
+                CHECK(store.get_agent(id)->ip_address == "198.51.100.2");
+            }
+        }
+
+        store.delete_agent(id);
+    }
+}
+
+// ── Approval, views and configuration saves (#62, #63, #112) ─────────────────
+
+SCENARIO("[postgres] A pending agent is approved with its groups, rejected only while pending, and saved atomically")
+{
+    test::TestSchema schema;
+    GIVEN("a pending agent and a group")
+    {
+        PostgresStore store(schema.dsn());
+        const auto group = store.create_group("pg-approve-group");
+        store.delete_agent("pg-approve-agent");
+        store.upsert_agent(make_agent("pg-approve-agent"));
+
+        WHEN("it is approved with a group that does not exist")
+        {
+            THEN("the call throws and the agent is still pending with no groups")
+            {
+                REQUIRE_THROWS(store.approve_pending_agent("pg-approve-agent", {group, 987654321}));
+                REQUIRE_FALSE(store.get_agent("pg-approve-agent")->approved);
+                REQUIRE(store.get_agent_groups("pg-approve-agent").empty());
+            }
+        }
+
+        WHEN("it is approved into the group")
+        {
+            REQUIRE(store.approve_pending_agent("pg-approve-agent", {group}));
+
+            THEN("it is approved, in that group, and can no longer be approved or rejected")
+            {
+                REQUIRE(store.get_agent("pg-approve-agent")->approved);
+                REQUIRE(store.get_agent_groups("pg-approve-agent") == std::vector<int64_t>{group});
+                REQUIRE_FALSE(store.approve_pending_agent("pg-approve-agent", {}));
+                REQUIRE_FALSE(store.reject_agent("pg-approve-agent"));
+            }
+
+            AND_WHEN("its Configure fields and groups are saved together")
+            {
+                const auto current = *store.get_agent("pg-approve-agent");
+                AgentConfigUpdate update;
+                update.collection_interval = 77;
+                update.heartbeat_interval = current.heartbeat_interval;
+                update.process_limit = current.process_limit;
+                update.collector_config = current.collector_config;
+                update.runbook_markdown = "steps";
+                update.group_ids = std::vector<int64_t>{};
+                REQUIRE(store.save_agent_configuration("pg-approve-agent", update));
+
+                THEN("both are stored")
+                {
+                    REQUIRE(store.get_agent("pg-approve-agent")->collection_interval == 77);
+                    REQUIRE(store.get_agent("pg-approve-agent")->runbook_markdown == "steps");
+                    REQUIRE(store.get_agent_groups("pg-approve-agent").empty());
+                }
+            }
+        }
+
+        WHEN("a pending agent is rejected")
+        {
+            store.delete_agent("pg-reject-agent");
+            store.upsert_agent(make_agent("pg-reject-agent"));
+
+            THEN("reject_agent reports true once, then false")
+            {
+                REQUIRE(store.reject_agent("pg-reject-agent"));
+                REQUIRE_FALSE(store.reject_agent("pg-reject-agent"));
+                REQUIRE_FALSE(store.reject_agent("pg-no-such-agent"));
+            }
+        }
+    }
+}
+
+SCENARIO("[postgres] A legacy view whose group is only in its config is listed to that group's members")
+{
+    test::TestSchema schema;
+    GIVEN("a view stored with group_id 0 and the group in its config")
+    {
+        int64_t member_id = 0;
+        int64_t view_id = 0;
+        {
+            PostgresStore store(schema.dsn());
+            const auto group = store.create_group("pg-legacy-view-group");
+            member_id = store.create_user("pg-legacy-member-" + std::to_string(group), "hash", "group_viewer");
+            store.set_user_groups(member_id, {group});
+            ViewRecord view;
+            view.name = "pg-legacy";
+            view.owner_user_id = 1;
+            view.group_id = group;
+            view.created_at = 1;
+            view_id = store.create_view(view);
+        }
+        {
+            // Simulate a row written before group scoping: the column is 0.
+            PGconn* conn = PQconnectdb(schema.dsn().c_str());
+            REQUIRE(PQstatus(conn) == CONNECTION_OK);
+            const auto sql = "UPDATE views SET group_id=0 WHERE view_id=" + std::to_string(view_id) + ";";
+            PQclear(PQexec(conn, sql.c_str()));
+            PQfinish(conn);
+        }
+
+        WHEN("the store is opened again")
+        {
+            PostgresStore store(schema.dsn());
+
+            THEN("the group member's list includes the view")
+            {
+                const auto views = store.list_views(member_id);
+                REQUIRE(std::any_of(views.begin(), views.end(), [view_id](const ViewRecord& v) {
+                    return v.view_id == view_id;
+                }));
+            }
+        }
+    }
+}
+
 #endif // HAVE_LIBPQ

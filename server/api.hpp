@@ -65,7 +65,17 @@ public:
     // Non-blocking start. Binds the port before returning, then runs the accept
     // loop on a worker thread. Throws std::runtime_error if the bind fails, so
     // Server::run() reports a startup failure instead of a running server.
+    // Port 0 binds an OS-assigned port, which stays held by the listening
+    // socket from the bind on, so nothing else can take it.
     void start();
+
+    // The port being listened on: the constructor's port, or the OS-assigned
+    // one when that was 0. Set by start() before the accept thread runs, so
+    // read it after start() returns (or, via Server, after startup succeeds).
+    int port() const
+    {
+        return port_;
+    }
 
     void stop();
 
@@ -207,6 +217,7 @@ private:
     ConnectivityCheck connectivity_check_;
     std::queue<PendingCommand> cmd_queue_;
     std::mutex cmd_mutex_;
+    std::mutex config_mutex_; // serialises Configure saves (revision check + write)
 
     // Login failure tracker for rate limiting (M-1): (client_ip, username) -> (fail_count, window_start_ms)
     std::unordered_map<std::string, std::pair<int, int64_t>> login_failures_;

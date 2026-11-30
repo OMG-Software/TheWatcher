@@ -833,6 +833,59 @@ SCENARIO("classify_percent threshold boundaries: exact values produce the correc
     }
 }
 
+SCENARIO("Network Mbps thresholds and per-agent CPU thresholds decide the status (dashboard no longer classifies)")
+{
+    GIVEN("an approved agent with a custom CPU warning threshold of 50 percent")
+    {
+        SqliteStore store(":memory:");
+        insert_approved_agent(store, "agent-thresholds");
+        auto agent = store.get_agent("agent-thresholds");
+        REQUIRE(agent.has_value());
+        agent->collector_config.cpu.warning_percent = 50.0;
+        store.set_agent_collector_config(agent->agent_id, agent->collector_config);
+        StatusEngine engine(store);
+
+        auto baseline = metrics_with_cpu(10.0);
+        insert_metrics(store, "agent-thresholds", 1000, baseline);
+        engine.evaluate_metrics("agent-thresholds", baseline, 1000);
+
+        WHEN("CPU is 55 percent, below the default warning but above the custom one")
+        {
+            auto sample = metrics_with_cpu(55.0);
+            insert_metrics(store, "agent-thresholds", 2000, sample);
+            engine.evaluate_metrics("agent-thresholds", sample, 2000);
+
+            THEN("cpu is yellow")
+            {
+                auto s = store.latest_status_for_indicator("agent-thresholds", "cpu");
+                REQUIRE(s.has_value());
+                REQUIRE(s->new_status == "yellow");
+            }
+        }
+
+        WHEN("an interface carries exactly 100, 200 and 300 Mbps in turn")
+        {
+            const auto network_status = [&](int64_t at, int64_t bytes_per_sec) {
+                auto sample = metrics_with_cpu(10.0);
+                sample.networks[0].interface_name = "eth0";
+                sample.networks[0].bytes_recv_per_sec = bytes_per_sec;
+                sample.networks[0].bytes_sent_per_sec = 0;
+                insert_metrics(store, "agent-thresholds", at, sample);
+                engine.evaluate_metrics("agent-thresholds", sample, at);
+                return store.latest_status_for_indicator("agent-thresholds", "network:eth0")->new_status;
+            };
+
+            THEN("the status is green below 100, yellow at 100, amber at 200 and red at 300")
+            {
+                REQUIRE(network_status(2000, 12'000'000) == "green");
+                REQUIRE(network_status(3000, 12'500'000) == "yellow");
+                REQUIRE(network_status(4000, 25'000'000) == "amber");
+                REQUIRE(network_status(5000, 37'500'000) == "red");
+            }
+        }
+    }
+}
+
 // ── Direct green → red jump ───────────────────────────────────────────────────
 
 SCENARIO("CPU jumps directly from green to red without intermediate states when readings=1")
@@ -1122,6 +1175,86 @@ SCENARIO("record_transition leaves runbook_url empty when no matching runbook ex
                 });
                 REQUIRE(it != alerts.end());
                 REQUIRE(it->runbook_url.empty());
+            }
+        }
+    }
+}
+
+SCENARIO("Status engine default network evaluation skips loopback, pseudo and down interfaces")
+{
+    GIVEN("an approved agent with no explicit network configuration")
+    {
+        SqliteStore store(":memory:");
+        insert_approved_agent(store, "agent-default-net");
+
+        auto make_interface = [](const std::string& name, bool is_up, bool is_loopback) {
+            NetworkMetrics network;
+            network.interface_name = name;
+            network.is_up = is_up;
+            network.is_loopback = is_loopback;
+            return network;
+        };
+
+        auto metrics = metrics_with_cpu(10.0);
+        metrics.networks.clear();
+        metrics.networks.push_back(make_interface("eth0", true, false));
+        metrics.networks.push_back(make_interface("lo", true, true));
+        metrics.networks.push_back(make_interface("lo0", true, false));      // BSD loopback, name only
+        metrics.networks.push_back(make_interface("weirdloop", true, true)); // loopback by flag only
+        metrics.networks.push_back(make_interface("pflog0", false, false));  // BSD pseudo, down
+        metrics.networks.push_back(make_interface("enc0", true, false));     // BSD pseudo
+        metrics.networks.push_back(make_interface("Loopback Pseudo-Interface 1", true, false));
+        metrics.networks.push_back(make_interface("Wi-Fi", false, false)); // disconnected adapter
+
+        WHEN("metrics are evaluated")
+        {
+            StatusEngine engine(store);
+            insert_metrics(store, "agent-default-net", 1000, metrics);
+            engine.evaluate_metrics("agent-default-net", metrics, 1000);
+
+            THEN("only the real, up interface gets a status")
+            {
+                REQUIRE(store.latest_status_for_indicator("agent-default-net", "network:eth0").has_value());
+                for (const auto* name :
+                     {"lo", "lo0", "weirdloop", "pflog0", "enc0", "Loopback Pseudo-Interface 1", "Wi-Fi"})
+                {
+                    INFO(name);
+                    REQUIRE_FALSE(store.latest_status_for_indicator("agent-default-net", std::string("network:") + name)
+                                      .has_value());
+                }
+            }
+        }
+    }
+
+    GIVEN("an agent whose configuration explicitly names a down interface")
+    {
+        SqliteStore store(":memory:");
+        insert_approved_agent(store, "agent-explicit-net");
+        auto agent = store.get_agent("agent-explicit-net");
+        REQUIRE(agent.has_value());
+        NetworkInterfaceConfig network_config;
+        network_config.interface_name = "eth1";
+        agent->collector_config.networks.push_back(network_config);
+        store.set_agent_collector_config(agent->agent_id, agent->collector_config);
+
+        auto metrics = metrics_with_cpu(10.0);
+        metrics.networks.clear();
+        NetworkMetrics eth1;
+        eth1.interface_name = "eth1";
+        eth1.is_up = false;
+        metrics.networks.push_back(eth1);
+
+        WHEN("metrics are evaluated")
+        {
+            StatusEngine engine(store);
+            insert_metrics(store, "agent-explicit-net", 1000, metrics);
+            engine.evaluate_metrics("agent-explicit-net", metrics, 1000);
+
+            THEN("the down interface is still reported red")
+            {
+                auto status = store.latest_status_for_indicator("agent-explicit-net", "network:eth1");
+                REQUIRE(status.has_value());
+                REQUIRE(status->new_status == "red");
             }
         }
     }

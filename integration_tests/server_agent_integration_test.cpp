@@ -143,7 +143,7 @@ thewatcher::proto::EnrollResponse send_enrollment_request(const thewatcher::agen
 struct ServerThreadGuard
 {
     thewatcher::server::Server& server;
-    std::thread& thread;
+    std::jthread& thread; // joined on scope exit even if a REQUIRE throws
 
     ~ServerThreadGuard()
     {
@@ -156,7 +156,7 @@ struct ServerThreadGuard
 struct AgentThreadGuard
 {
     thewatcher::agent::Agent& agent;
-    std::thread& thread;
+    std::jthread& thread; // joined on scope exit even if a REQUIRE throws
 
     ~AgentThreadGuard()
     {
@@ -180,18 +180,18 @@ SCENARIO("A real agent enrolls, sends metrics, disconnects, and the server recor
         const thewatcher::test::ScopedTempDir scratch("thewatcher-integration");
 
         thewatcher::server::ServerConfig server_config;
-        server_config.bind_address = free_zmq_endpoint();
-        server_config.enrollment_address = free_zmq_endpoint();
+        // OS-assigned ports: the server holds them from the bind on, and the
+        // actual endpoints are read back from it once it has started.
+        server_config.bind_address = "tcp://127.0.0.1:*";
+        server_config.enrollment_address = "tcp://127.0.0.1:*";
         server_config.api_host = "127.0.0.1";
-        server_config.api_port = free_http_port();
+        server_config.api_port = 0;
         server_config.db_path = (scratch.path() / "thewatcher.db").string();
         server_config.server_public_key = server_keys.public_key_z85;
         server_config.server_secret_key = server_keys.secret_key_z85;
 
         thewatcher::agent::AgentConfig agent_config;
         agent_config.agent_id = agent_id;
-        agent_config.server_address = server_config.bind_address;
-        agent_config.enrollment_address = server_config.enrollment_address;
         agent_config.agent_public_key = agent_keys.public_key_z85;
         agent_config.agent_secret_key = agent_keys.secret_key_z85;
         agent_config.collection_interval = 1;
@@ -201,7 +201,7 @@ SCENARIO("A real agent enrolls, sends metrics, disconnects, and the server recor
         thewatcher::server::StartupSignal startup;
         std::exception_ptr server_error;
 
-        std::thread server_thread([&] {
+        std::jthread server_thread([&] {
             try
             {
                 server.run(&startup);
@@ -218,7 +218,11 @@ SCENARIO("A real agent enrolls, sends metrics, disconnects, and the server recor
         REQUIRE(startup_result.started);
         REQUIRE(server_error == nullptr);
 
-        httplib::Client client("http://127.0.0.1:" + std::to_string(server_config.api_port));
+        // The agent connects to the endpoints the server actually bound.
+        agent_config.server_address = server.router_endpoint();
+        agent_config.enrollment_address = server.enrollment_endpoint();
+
+        httplib::Client client("http://127.0.0.1:" + std::to_string(server.api_port()));
         client.set_connection_timeout(5, 0);
         client.set_read_timeout(5, 0);
 
@@ -247,7 +251,10 @@ SCENARIO("A real agent enrolls, sends metrics, disconnects, and the server recor
                 },
                 5s));
 
-            REQUIRE(post_ok(client, "/api/agents/" + agent_id + "/approve"));
+            REQUIRE(post_json(client, "/api/agents/" + agent_id + "/approve",
+                              json{
+                                  {"group_ids", json::array()}
+            }));
             // A second enrollment request within 10 s is rate-limited; verify approval
             // via the HTTP API instead and let the CURVE handshake prove key exchange.
             REQUIRE(eventually(
@@ -258,7 +265,7 @@ SCENARIO("A real agent enrolls, sends metrics, disconnects, and the server recor
                 5s));
 
             thewatcher::agent::Agent agent(agent_config);
-            std::thread agent_thread([&] {
+            std::jthread agent_thread([&] {
                 agent.start();
             });
             AgentThreadGuard agent_guard{agent, agent_thread};
@@ -539,6 +546,8 @@ SCENARIO("Alert silence rules can be created, listed, and deleted via the HTTP A
 
         WHEN("a silence scoped to a specific agent and indicator is created")
         {
+            // A silence may only name an agent that exists.
+            REQUIRE(fx.enroll_and_approve("my-agent"));
             const int64_t until_ms = now_ms() + 7'200'000;
             const auto result = post_json(fx.client, "/api/silences",
                                           {
@@ -972,6 +981,12 @@ SCENARIO("Views API supports full CRUD and enforces public/private visibility be
 
         WHEN("the admin creates a private view with two agent IDs")
         {
+            // A view may only name agents that exist (404 otherwise); agent-c is used by the update below.
+            for (const auto* agent_id : {"agent-a", "agent-b", "agent-c"})
+            {
+                REQUIRE(fx.enroll_and_approve(agent_id));
+                std::this_thread::sleep_for(std::chrono::milliseconds(1100)); // per-source enrollment rate limit
+            }
             const auto created = post_json_created(fx.client, "/api/views",
                                                    {
                                                        {"name",      "Production"                       },

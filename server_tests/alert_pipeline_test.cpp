@@ -11,6 +11,7 @@
 #include <nlohmann/json.hpp>
 
 #include <mutex>
+#include <thread>
 #include <vector>
 
 using namespace thewatcher::server;
@@ -211,6 +212,43 @@ SCENARIO("Every alert kind sends the webhook (issue #52)")
                     },
                     5s, 10ms));
                 REQUIRE(capture.bodies[0]["indicator"] == "app-errors");
+            }
+        }
+    }
+}
+
+SCENARIO("Two server nodes racing never both raise a Heartbeat alert (issues #79, #52)")
+{
+    GIVEN("an agent that already has a live Heartbeat alert from another node and a configured webhook")
+    {
+        SqliteStore store(":memory:");
+        add_agent(store, "a1", false, /*connected=*/false);
+        store.set_setting("notifications.webhook_url", "http://hooks.example.net/alert");
+        AlertRecord other_node;
+        other_node.agent_id = "a1";
+        other_node.indicator = "Heartbeat";
+        other_node.old_status = "green";
+        other_node.new_status = "red";
+        other_node.created_at = 4000;
+        REQUIRE(store.insert_heartbeat_alert_if_absent(other_node) > 0);
+        Capture capture;
+        NotificationWorker worker({}, [&](const Notification& n) {
+            return capture.record(n);
+        });
+        AlertPipeline pipeline(store, worker);
+
+        WHEN("this node raises a Heartbeat alert without its own open-alert check having seen the first one")
+        {
+            AlertRequest request{"a1", "Heartbeat", "green", "red", "Agent has gone offline", 5000};
+            request.single_open_heartbeat = true;
+            const auto outcome = pipeline.raise(request);
+
+            THEN("the insert is refused, only one alert exists and no webhook is sent")
+            {
+                REQUIRE(outcome == AlertOutcome::Deduplicated);
+                REQUIRE(store.list_alerts(false).size() == 1);
+                std::this_thread::sleep_for(100ms);
+                REQUIRE(capture.size() == 0);
             }
         }
     }
@@ -598,6 +636,51 @@ SCENARIO("The pipeline and the status engine agree on maintenance at a window bo
                 REQUIRE_FALSE(store.get_agent("agent-window")->maintenance);
                 REQUIRE(pipeline.raise({"agent-window", "cpu", "green", "red", "high", end, false}) ==
                         AlertOutcome::Raised);
+            }
+        }
+    }
+}
+
+SCENARIO("A webhook alert carries the runbook link and the agent's markdown runbook (issue #53)")
+{
+    GIVEN("a configured webhook, an agent with a markdown runbook and a global runbook for a log indicator")
+    {
+        SqliteStore store(":memory:");
+        AgentRecord agent;
+        agent.agent_id = "a1";
+        agent.hostname = "a1-host";
+        agent.platform = "linux";
+        agent.approved = true;
+        agent.first_seen = 1;
+        agent.last_seen = 1000;
+        agent.runbook_markdown = "# App errors\nRestart the app";
+        store.upsert_agent(agent);
+        RunbookRecord runbook;
+        runbook.indicator = "app-errors";
+        runbook.status = "red";
+        runbook.url = "https://wiki/app-errors";
+        store.create_runbook(runbook);
+        store.set_setting("notifications.webhook_url", "http://hooks.example.net/alert");
+        Capture capture;
+        NotificationWorker worker({}, [&](const Notification& n) {
+            return capture.record(n);
+        });
+        AlertPipeline pipeline(store, worker);
+
+        WHEN("a log-match alert is raised")
+        {
+            REQUIRE(pipeline.raise(log_alert("a1")) == AlertOutcome::Raised);
+
+            THEN("the stored alert and the webhook payload both carry the runbook")
+            {
+                REQUIRE(eventually(
+                    [&] {
+                        return capture.size() == 1;
+                    },
+                    5s, 10ms));
+                REQUIRE(capture.bodies[0]["runbook_url"] == "https://wiki/app-errors");
+                REQUIRE(capture.bodies[0]["runbook_markdown"] == "# App errors\nRestart the app");
+                REQUIRE(store.list_alerts(true).at(0).runbook_url == "https://wiki/app-errors");
             }
         }
     }

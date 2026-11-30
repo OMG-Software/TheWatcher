@@ -1,19 +1,29 @@
 #include "server.hpp"
 
+#include "agent_id.hpp"
+#include "command_ack.hpp"
 #include "common/SingleLog.hpp"
 #include "common/commands.hpp"
 #include "common/crypto.hpp"
 #include "common/metrics.hpp"
+#include "common/text_safety.hpp"
 #include "common/zmq_limits.hpp"
+#include "common/zmq_liveness.hpp"
+#include "common/zmq_retry.hpp"
+#include "ingest_sanitize.hpp"
 #include "offline_alerts.hpp"
+#include "peer_address.hpp"
 #include "report_generator.hpp"
 #include "retention.hpp"
 #include "router_send.hpp"
+#include "setting_parse.hpp"
 #include "status_engine.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <stdexcept>
+#include <thread>
 
 namespace thewatcher::server
 {
@@ -30,22 +40,28 @@ namespace
             .count();
     }
 
-    // SEC-05: attacker-controlled strings may carry CR/LF or ANSI control
-    // characters used for log forging; replace them before logging. The result
-    // is also truncated to 64 characters.
-    std::string sanitize_log_text(std::string_view text)
+    // The "Peer-Address" property libzmq attaches to a received message, or an
+    // empty string when the transport sets none.
+    std::string peer_address_of(zmq::message_t& msg)
     {
-        constexpr std::size_t max_length = 64;
-        std::string out;
-        out.reserve(std::min<std::size_t>(text.size(), max_length));
-        for (char c : text)
+        try
         {
-            const auto uc = static_cast<unsigned char>(c);
-            out.push_back((uc < 0x20 || uc == 0x7F) ? '?' : c);
-            if (out.size() >= max_length)
-                break;
+            return msg.gets("Peer-Address");
         }
-        return out;
+        catch (const zmq::error_t&)
+        {
+            return {};
+        }
+    }
+
+    // SEC-05, #157: every string that came from a peer goes through this one
+    // sanitiser before it is logged (see common/text_safety.hpp).
+    using text::sanitize_log_text;
+
+    // Logs take a C string; keeps the call sites short.
+    std::string safe(const std::string& peer_text)
+    {
+        return sanitize_log_text(peer_text);
     }
 
     const char* frame_type_name(uint8_t type)
@@ -80,30 +96,30 @@ namespace
         LOGF_DEBUG(
             "Received metrics agent_id=%s host=%s platform=%s timestamp_ms=%lld payload_size=%zu uptime_seconds=%.0f "
             "cpu_usage=%.2f memory_usage=%.2f disks=%zu networks=%zu processes=%zu",
-            agent_id.c_str(), metrics.hostname.c_str(), metrics.platform.c_str(), static_cast<long long>(timestamp_ms),
-            payload_size, metrics.uptime_seconds, metrics.cpu.usage_percent, metrics.memory.usage_percent,
-            metrics.disks.size(), metrics.networks.size(), metrics.top_processes.size());
+            safe(agent_id).c_str(), safe(metrics.hostname).c_str(), safe(metrics.platform).c_str(),
+            static_cast<long long>(timestamp_ms), payload_size, metrics.uptime_seconds, metrics.cpu.usage_percent,
+            metrics.memory.usage_percent, metrics.disks.size(), metrics.networks.size(), metrics.top_processes.size());
         if (!metrics.disks.empty())
         {
             const auto& disk = metrics.disks.front();
             LOGF_TRACE("Received first disk agent_id=%s mount=%s fs=%s usage=%.2f total_bytes=%llu used_bytes=%llu",
-                       agent_id.c_str(), disk.mount_point.c_str(), disk.filesystem.c_str(), disk.usage_percent,
-                       static_cast<unsigned long long>(disk.total_bytes),
+                       safe(agent_id).c_str(), safe(disk.mount_point).c_str(), safe(disk.filesystem).c_str(),
+                       disk.usage_percent, static_cast<unsigned long long>(disk.total_bytes),
                        static_cast<unsigned long long>(disk.used_bytes));
         }
         if (!metrics.networks.empty())
         {
             const auto& network = metrics.networks.front();
             LOGF_TRACE("Received first network agent_id=%s interface=%s up=%d recv_per_sec=%llu sent_per_sec=%llu",
-                       agent_id.c_str(), network.interface_name.c_str(), network.is_up ? 1 : 0,
+                       safe(agent_id).c_str(), safe(network.interface_name).c_str(), network.is_up ? 1 : 0,
                        static_cast<unsigned long long>(network.bytes_recv_per_sec),
                        static_cast<unsigned long long>(network.bytes_sent_per_sec));
         }
         if (!metrics.top_processes.empty())
         {
             const auto& process = metrics.top_processes.front();
-            LOGF_TRACE("Received top process agent_id=%s pid=%u name=%s cpu=%.2f rss_bytes=%llu", agent_id.c_str(),
-                       process.pid, process.name.c_str(), process.cpu_percent,
+            LOGF_TRACE("Received top process agent_id=%s pid=%u name=%s cpu=%.2f rss_bytes=%llu",
+                       safe(agent_id).c_str(), process.pid, safe(process.name).c_str(), process.cpu_percent,
                        static_cast<unsigned long long>(process.memory_rss_bytes));
         }
     }
@@ -177,6 +193,14 @@ void Server::run(StartupSignal* startup)
     // connection handshake so hostile peers cannot exhaust server memory.
     router.set(zmq::sockopt::maxmsgsize, kDataPlaneMaxMessageBytes);
     router.set(zmq::sockopt::handshake_ivl, kHandshakeIvlMs);
+    // #143: heartbeats and TCP keepalive drop peers that vanished without
+    // closing, and handover lets a reconnecting agent replace a connection that
+    // still holds its routing id. Handover is safe because the routing id is
+    // only an address: identity comes from ZAP (#141, SEC-04), commands go to
+    // the route learned from authenticated frames, and every frame is checked
+    // against the session key (#144).
+    apply_connection_liveness(router);
+    router.set(zmq::sockopt::router_handover, true);
 
     if (!config_.server_public_key.empty())
     {
@@ -189,7 +213,8 @@ void Server::run(StartupSignal* startup)
         LOG_WARNING("Server public key is empty; ROUTER socket CURVE encryption is disabled");
     }
     router.bind(config_.bind_address);
-    LOGF_INFO("ROUTER bound to %s", config_.bind_address.c_str());
+    router_endpoint_ = router.get(zmq::sockopt::last_endpoint);
+    LOGF_INFO("ROUTER bound to %s", router_endpoint_.c_str());
 
     // REP: plain-text enrollment handshake (no CURVE)
     zmq::socket_t enroll(ctx_, ZMQ_REP);
@@ -201,12 +226,14 @@ void Server::run(StartupSignal* startup)
     enroll.set(zmq::sockopt::handshake_ivl, kHandshakeIvlMs);
     enroll.set(zmq::sockopt::sndtimeo, kEnrollSendTimeoutMs);
     enroll.bind(config_.enrollment_address);
-    LOGF_INFO("Enrollment REP bound to %s", config_.enrollment_address.c_str());
+    enrollment_endpoint_ = enroll.get(zmq::sockopt::last_endpoint);
+    LOGF_INFO("Enrollment REP bound to %s", enrollment_endpoint_.c_str());
 
     api_->start();
-    LOGF_INFO("REST API on %s:%d", config_.api_host.c_str(), config_.api_port);
+    LOGF_INFO("REST API on %s:%d", config_.api_host.c_str(), api_->port());
 
-    running_.store(true);
+    // A stop() that arrived while the sockets were binding stays in effect:
+    // stop_requested_ is only ever set by stop(), never cleared here.
     if (startup)
         startup->succeed();
     auto next_offline_scan = std::chrono::steady_clock::now();
@@ -216,79 +243,114 @@ void Server::run(StartupSignal* startup)
         {static_cast<void*>(enroll), 0, ZMQ_POLLIN, 0},
     };
 
-    while (running_.load())
+    // Issue #47: nothing thrown by one iteration (a SQLite/Postgres error, a
+    // socket error) may end the loop. The failure is logged and retried after
+    // a growing pause. Only a run of kFatalFailureStreak failures in a row is
+    // treated as fatal and rethrown so the process exits non-zero and the
+    // supervisor restarts it.
+    constexpr int kFatalFailureStreak = 50;
+    int failure_streak = 0;
+    while (!stop_requested_.load())
     {
-        zmq::poll(items, 2, std::chrono::milliseconds{100});
-
-        if (items[0].revents & ZMQ_POLLIN)
+        try
         {
-            // SEC-01: no handler exception may escape run() — the ROUTER has
-            // no reply state, so logging and continuing is always safe.
-            try
-            {
-                handle_router_frame(router);
-            }
-            catch (const std::exception& e)
-            {
-                LOGF_ERROR("ROUTER handler error: %s", e.what());
-            }
-        }
+            // EINTR from a signal is a retry, not an error (issue #84).
+            thewatcher::zmqutil::retry_on_eintr([&] {
+                return zmq::poll(items, 2, std::chrono::milliseconds{100});
+            });
 
-        if (items[1].revents & ZMQ_POLLIN)
-        {
-            // handle_enrollment guarantees a reply on every path; this is a
-            // last-resort backstop for failures before its internal try block.
-            try
+            if (items[0].revents & ZMQ_POLLIN)
             {
-                handle_enrollment(enroll);
-            }
-            catch (const std::exception& e)
-            {
-                LOGF_ERROR("Enrollment handler error: %s", e.what());
-            }
-        }
-
-        dispatch_commands(router);
-        if (std::chrono::steady_clock::now() >= next_offline_scan)
-        {
-            const auto now = now_ms();
-            if (offline_alerts_->detection_enabled())
-            {
-                // #46: the cutoff is per agent (dashboard setting, heartbeat
-                // interval). Raising marks silent agents offline first.
-                offline_alerts_->raise_for_offline_agents(now);
-                expire_routes();
-            }
-
-            // Escalate unacknowledged alerts older than the configurable timeout.
-            const auto escalation_seconds_str = store_->get_setting("escalation_timeout_seconds", "3600");
-            const auto escalation_seconds = std::stoi(escalation_seconds_str);
-            if (escalation_seconds > 0)
-            {
-                const auto esc_cutoff = now - (static_cast<int64_t>(escalation_seconds) * 1000LL);
-                store_->escalate_old_alerts(esc_cutoff, now);
-            }
-
-            run_periodic_maintenance(now);
-
-            // Evict dispatched commands that never received an ACK (M-8).
-            constexpr int64_t command_ttl_ms = 5LL * 60LL * 1000LL;
-            for (auto it = dispatched_commands_.begin(); it != dispatched_commands_.end();)
-            {
-                if (now - it->second.dispatched_at_ms > command_ttl_ms)
+                // SEC-01: no handler exception may escape run() — the ROUTER has
+                // no reply state, so logging and continuing is always safe.
+                try
                 {
-                    LOGF_DEBUG("Evicting stale dispatched command id=%s", it->first.c_str());
-                    it = dispatched_commands_.erase(it);
+                    handle_router_frame(router);
                 }
-                else
+                catch (const std::exception& e)
                 {
-                    ++it;
+                    LOGF_ERROR("ROUTER handler error: %s", e.what());
                 }
             }
 
-            maybe_send_report(now);
+            if (items[1].revents & ZMQ_POLLIN)
+            {
+                // handle_enrollment guarantees a reply on every path; this is a
+                // last-resort backstop for failures before its internal try block.
+                try
+                {
+                    handle_enrollment(enroll);
+                }
+                catch (const std::exception& e)
+                {
+                    LOGF_ERROR("Enrollment handler error: %s", e.what());
+                }
+            }
 
-            next_offline_scan = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+            dispatch_commands(router);
+            if (std::chrono::steady_clock::now() >= next_offline_scan)
+            {
+                // Advance first so a failing check is retried once a second
+                // instead of on every poll.
+                next_offline_scan = std::chrono::steady_clock::now() + std::chrono::seconds{1};
+                const auto now = now_ms();
+                if (offline_alerts_->detection_enabled())
+                {
+                    // #46: the cutoff is per agent (dashboard setting, heartbeat
+                    // interval). Raising marks silent agents offline first.
+                    offline_alerts_->raise_for_offline_agents(now);
+                    expire_routes();
+                }
+
+                // Escalate unacknowledged alerts older than the configurable timeout.
+                const auto escalation_seconds = parse_int_setting(
+                    store_->get_setting("escalation_timeout_seconds", "3600"), 3600, "escalation_timeout_seconds");
+                if (escalation_seconds > 0)
+                {
+                    const auto esc_cutoff = now - (static_cast<int64_t>(escalation_seconds) * 1000LL);
+                    store_->escalate_old_alerts(esc_cutoff, now);
+                }
+
+                run_periodic_maintenance(now);
+
+                // Evict dispatched commands that never received an ACK (M-8).
+                constexpr int64_t command_ttl_ms = 5LL * 60LL * 1000LL;
+                for (auto it = dispatched_commands_.begin(); it != dispatched_commands_.end();)
+                {
+                    if (now - it->second.dispatched_at_ms > command_ttl_ms)
+                    {
+                        LOGF_DEBUG("Evicting stale dispatched command id=%s", it->first.c_str());
+                        it = dispatched_commands_.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+
+                // A bad report setting or a failing webhook must not stop the loop.
+                try
+                {
+                    maybe_send_report(now);
+                }
+                catch (const std::exception& e)
+                {
+                    LOGF_ERROR("Scheduled report failed: %s", e.what());
+                }
+            }
+            failure_streak = 0;
+        }
+        catch (const std::exception& e)
+        {
+            ++failure_streak;
+            LOGF_ERROR("Server loop error (%d in a row): %s", failure_streak, e.what());
+            if (failure_streak >= kFatalFailureStreak)
+                throw;
+            // Back off up to 5 s, in short slices so stop() stays responsive.
+            const auto pause = std::chrono::milliseconds{std::min(failure_streak * 100, 5000)};
+            for (auto waited = std::chrono::milliseconds{0}; waited < pause && !stop_requested_.load();
+                 waited += std::chrono::milliseconds{50})
+                std::this_thread::sleep_for(std::chrono::milliseconds{50});
         }
     }
 
@@ -335,7 +397,7 @@ void Server::run_periodic_maintenance(int64_t now_ms)
 void Server::stop()
 {
     LOG_FUNCTION_TRACE
-    running_.store(false);
+    stop_requested_.store(true);
 }
 
 // ── ROUTER handler ────────────────────────────────────────────────────────────
@@ -355,28 +417,36 @@ void Server::handle_router_frame(zmq::socket_t& router)
     // parts would otherwise make the next blocking recv() wait for a later
     // message and stall this thread (enrollment, commands, offline scans).
     zmq::message_t identity_msg, delim_msg, payload_msg;
-    if (!router.recv(identity_msg, zmq::recv_flags::none))
+    if (!thewatcher::zmqutil::retry_on_eintr([&] {
+            return router.recv(identity_msg, zmq::recv_flags::none);
+        }))
         return;
     if (!router.get(zmq::sockopt::rcvmore))
     {
         LOG_DEBUG("Dropping ROUTER message with no delimiter or payload frame");
         return;
     }
-    if (!router.recv(delim_msg, zmq::recv_flags::none))
+    if (!thewatcher::zmqutil::retry_on_eintr([&] {
+            return router.recv(delim_msg, zmq::recv_flags::none);
+        }))
         return;
     if (!router.get(zmq::sockopt::rcvmore))
     {
         LOG_DEBUG("Dropping ROUTER message with no payload frame");
         return;
     }
-    if (!router.recv(payload_msg, zmq::recv_flags::none))
+    if (!thewatcher::zmqutil::retry_on_eintr([&] {
+            return router.recv(payload_msg, zmq::recv_flags::none);
+        }))
         return;
 
     // Drain unexpected extra frames so the socket state stays clean.
     while (router.get(zmq::sockopt::rcvmore))
     {
         zmq::message_t extra;
-        if (!router.recv(extra, zmq::recv_flags::none))
+        if (!thewatcher::zmqutil::retry_on_eintr([&] {
+                return router.recv(extra, zmq::recv_flags::none);
+            }))
             break;
     }
 
@@ -395,14 +465,27 @@ void Server::handle_router_frame(zmq::socket_t& router)
     }
 
     const std::string& agent_id = frame.agent_id;
+    // The id is a database key and a routing identity: with CURVE the ZAP
+    // identity must equal it, without CURVE nothing else vouches for it, so
+    // it must have the enrollment format before it reaches storage (#183).
+    if (!is_valid_agent_id(agent_id))
+    {
+        LOGF_WARNING("Dropping frame with invalid agent_id format identity_size=%zu length=%zu type=%s",
+                     identity_msg.size(), agent_id.size(), frame_type_name(frame.type));
+        return;
+    }
+    // Peer-supplied: every log line below uses this sanitised copy (#157).
+    const std::string log_id = sanitize_log_text(agent_id);
     LOGF_TRACE("Received frame identity_size=%zu agent_id=%s type=%s raw_type=%u payload_size=%zu frame_timestamp=%lld",
-               identity_msg.size(), sanitize_log_text(agent_id).c_str(), frame_type_name(frame.type),
-               static_cast<unsigned>(frame.type), frame.payload.size(), static_cast<long long>(frame.timestamp_ms));
+               identity_msg.size(), log_id.c_str(), frame_type_name(frame.type), static_cast<unsigned>(frame.type),
+               frame.payload.size(), static_cast<long long>(frame.timestamp_ms));
 
     // SEC-04: when CURVE is enabled, the ZAP-authenticated identity is
     // authoritative. frame.agent_id is attacker-controlled payload; a peer
     // whose key belongs to a different agent must not be able to poison
     // another agent's metrics, alerts or config.
+    std::string session_key;              // the CURVE key this session authenticated with (#144)
+    std::uint64_t session_generation = 0; // the approval generation of that key (#183)
     if (!config_.server_public_key.empty())
     {
         std::string authenticated_id;
@@ -416,13 +499,16 @@ void Server::handle_router_frame(zmq::socket_t& router)
         {
             // Property absent (e.g. peer connected without a ZAP identity).
         }
-        if (authenticated_id != agent_id)
+        const auto session = parse_session_identity(authenticated_id);
+        if (!session || session->agent_id != agent_id)
         {
             LOGF_WARNING("Dropping frame from authenticated agent_id=%s claiming agent_id=%s type=%s",
-                         sanitize_log_text(authenticated_id).c_str(), sanitize_log_text(agent_id).c_str(),
+                         session ? sanitize_log_text(session->agent_id).c_str() : "<none>", log_id.c_str(),
                          frame_type_name(frame.type));
             return;
         }
+        session_key = session->key_z85;
+        session_generation = session->generation;
     }
 
     // SEC-09: approval is enforced per frame, not only at handshake time.
@@ -431,9 +517,24 @@ void Server::handle_router_frame(zmq::socket_t& router)
     auto rec = store_->get_agent(agent_id);
     if (!rec || !rec->approved || rec->rejected)
     {
-        LOGF_WARNING("Dropping frame from non-approved agent_id=%s type=%s", sanitize_log_text(agent_id).c_str(),
+        LOGF_WARNING("Dropping frame from non-approved agent_id=%s type=%s", log_id.c_str(),
                      frame_type_name(frame.type));
         forget_route(agent_id);
+        return;
+    }
+
+    // Issue #144: libzmq fixes the identity at the handshake, so a session
+    // opened with a key that was since deleted or replaced still carries the
+    // agent_id. Accept it only while its key is the record's current key. The
+    // route is left alone: it belongs to the agent's current session.
+    // Issue #183: a deleted agent approved again with the same key has the same
+    // (agent_id, key), so the generation must match too: ZAP gives every fresh
+    // approval a new one.
+    if (!config_.server_public_key.empty() &&
+        (session_key != rec->curve_public_key_z85 || zap_->generation_for_key(session_key) != session_generation))
+    {
+        LOGF_WARNING("Dropping frame from a session whose key approval is no longer current agent_id=%s type=%s",
+                     log_id.c_str(), frame_type_name(frame.type));
         return;
     }
 
@@ -443,16 +544,18 @@ void Server::handle_router_frame(zmq::socket_t& router)
 
     // Update last_seen timestamp for every inbound frame.
     const bool was_offline = !rec->connected;
-    // Narrow update: only last_seen and connected change, so a concurrent
-    // operator save of any other column is never reverted (#51).
-    store_->touch_agent(agent_id, now_ms(), true);
+    // Narrow update: only last_seen, connected and the peer address change, so a
+    // concurrent operator save of any other column is never reverted (#51).
+    // Issue #65: remember where the agent connects from. Only a valid IP is kept;
+    // an unreadable address leaves the last known one in place.
+    store_->touch_agent(agent_id, now_ms(), true, parse_peer_ip(peer_address_of(identity_msg)));
     if (was_offline)
     {
         offline_alerts_->agent_seen(agent_id); // #156: an operator disconnect ends here
         store_->archive_heartbeat_alerts_for_agent(agent_id, now_ms());
-        LOGF_INFO("Agent reconnected, archived heartbeat alerts for agent_id=%s", agent_id.c_str());
+        LOGF_INFO("Agent reconnected, archived heartbeat alerts for agent_id=%s", log_id.c_str());
     }
-    LOGF_TRACE("Updated last_seen for agent_id=%s", agent_id.c_str());
+    LOGF_TRACE("Updated last_seen for agent_id=%s", log_id.c_str());
 
     auto ftype = static_cast<FrameType>(frame.type);
 
@@ -461,6 +564,10 @@ void Server::handle_router_frame(zmq::socket_t& router)
         try
         {
             auto metrics = unpack<SystemMetrics>(frame.payload);
+            // #56: invalid UTF-8 in agent strings must not reach the status
+            // engine, the store or any JSON. Re-encode the payload only when
+            // something changed, so unchanged frames are still stored verbatim.
+            const bool text_changed = sanitize_agent_text(metrics);
             log_received_metrics_summary(agent_id, metrics, frame.timestamp_ms, frame.payload.size());
             // SEC-07: the agent-supplied timestamp is untrusted. Storage,
             // status evaluation and — critically — the retention prune gate
@@ -470,21 +577,21 @@ void Server::handle_router_frame(zmq::socket_t& router)
             MetricsRow row;
             row.agent_id = agent_id;
             row.timestamp_ms = server_now;
-            row.metrics_cbor = frame.payload; // already CBOR-encoded SystemMetrics; store verbatim.
+            row.metrics_cbor = text_changed ? pack(metrics) : frame.payload; // CBOR SystemMetrics, verbatim if clean
             store_->insert_metrics(row);
             status_engine_->evaluate_metrics(agent_id, metrics, server_now);
-            LOGF_DEBUG("Stored metrics agent_id=%s timestamp_ms=%lld payload_size=%zu", agent_id.c_str(),
+            LOGF_DEBUG("Stored metrics agent_id=%s timestamp_ms=%lld payload_size=%zu", log_id.c_str(),
                        static_cast<long long>(server_now), row.metrics_cbor.size());
         }
         catch (const std::exception& e)
         {
-            LOGF_WARNING("Metrics error for %s: %s", agent_id.c_str(), e.what());
+            LOGF_WARNING("Metrics error for %s: %s", log_id.c_str(), e.what());
         }
     }
     else if (ftype == FrameType::HEARTBEAT)
     {
         // last_seen already updated; no further action needed.
-        LOGF_DEBUG("Heartbeat processed agent_id=%s timestamp_ms=%lld payload_size=%zu", agent_id.c_str(),
+        LOGF_DEBUG("Heartbeat processed agent_id=%s timestamp_ms=%lld payload_size=%zu", log_id.c_str(),
                    static_cast<long long>(frame.timestamp_ms), frame.payload.size());
     }
     else if (ftype == FrameType::CONFIG_REQUEST)
@@ -497,7 +604,7 @@ void Server::handle_router_frame(zmq::socket_t& router)
             LOGF_DEBUG("Sending config update agent_id=%s interval_seconds=%d heartbeat_interval_seconds=%d "
                        "process_limit=%d disk_configs=%zu "
                        "network_configs=%zu process_watches=%zu",
-                       agent_id.c_str(), cfg.interval_seconds, cfg.heartbeat_interval_seconds, cfg.process_limit,
+                       log_id.c_str(), cfg.interval_seconds, cfg.heartbeat_interval_seconds, cfg.process_limit,
                        cfg.collector_config.disks.size(), cfg.collector_config.networks.size(),
                        cfg.collector_config.processes.size());
             Frame response;
@@ -515,7 +622,7 @@ void Server::handle_router_frame(zmq::socket_t& router)
         }
         else
         {
-            LOGF_DEBUG("Ignoring config request from unknown agent_id=%s", agent_id.c_str());
+            LOGF_DEBUG("Ignoring config request from unknown agent_id=%s", log_id.c_str());
         }
     }
     else if (ftype == FrameType::COMMAND_ACK)
@@ -533,52 +640,26 @@ void Server::handle_router_frame(zmq::socket_t& router)
                 if (command->second.target_agent_id != agent_id)
                 {
                     LOGF_WARNING("Ignoring ACK from agent_id=%s for command_id=%s targeted at agent_id=%s",
-                                 agent_id.c_str(), ack.command_id.c_str(), command->second.target_agent_id.c_str());
+                                 log_id.c_str(), safe(ack.command_id).c_str(), command->second.target_agent_id.c_str());
                 }
                 else
                 {
-                    if (ack.success &&
-                        (command->second.type == CommandType::DISCONNECT ||
-                         command->second.type == CommandType::PAUSE || command->second.type == CommandType::RESUME))
-                    {
-                        auto command_agent = store_->get_agent(agent_id);
-                        if (command_agent)
-                        {
-                            // Narrow updates only: rewriting the whole row from this
-                            // snapshot would revert concurrent operator saves.
-                            const auto ack_time = now_ms();
-                            if (command->second.type == CommandType::DISCONNECT)
-                            {
-                                store_->touch_agent(agent_id, ack_time, false);
-                                // #156: deliberate, so the offline scan must not alert.
-                                offline_alerts_->mark_operator_disconnect(agent_id);
-                            }
-                            else
-                            {
-                                store_->touch_agent(agent_id, ack_time, command_agent->connected);
-                                if (command->second.type == CommandType::PAUSE)
-                                {
-                                    // Keeps the reason and expiry the API already stored.
-                                    status_engine_->pause_agent(agent_id, ack_time);
-                                }
-                                else
-                                {
-                                    // Clears the maintenance columns with a narrow update.
-                                    status_engine_->exit_maintenance(agent_id);
-                                }
-                            }
-                        }
-                    }
+                    // Only DISCONNECT, PAUSE and RESUME change the stored agent;
+                    // see apply_command_ack for why other ACKs leave it alone.
+                    // The server's one StatusEngine is passed so its
+                    // maintenance bookkeeping stays in step (#43, #44).
+                    if (ack.success)
+                        apply_command_ack(*store_, *offline_alerts_, *status_engine_, agent_id, command->second.type,
+                                          now_ms());
                     dispatched_commands_.erase(command);
                 }
             }
-            LOGF_INFO("ACK from %s cmd=%s ok=%d msg=%s", sanitize_log_text(agent_id).c_str(),
-                      sanitize_log_text(ack.command_id).c_str(), ack.success ? 1 : 0,
-                      sanitize_log_text(ack.message).c_str());
+            LOGF_INFO("ACK from %s cmd=%s ok=%d msg=%s", log_id.c_str(), sanitize_log_text(ack.command_id).c_str(),
+                      ack.success ? 1 : 0, sanitize_log_text(ack.message).c_str());
         }
         catch (const std::exception& e)
         {
-            LOGF_WARNING("Failed to unpack command ACK from %s: %s", agent_id.c_str(), e.what());
+            LOGF_WARNING("Failed to unpack command ACK from %s: %s", log_id.c_str(), e.what());
         }
     }
     else if (ftype == FrameType::LOG_MATCH)
@@ -586,6 +667,7 @@ void Server::handle_router_frame(zmq::socket_t& router)
         try
         {
             auto match = unpack<LogMatch>(frame.payload);
+            sanitize_agent_text(match); // #56
             // SEC-07: record and alert times come from the server clock; the
             // agent-supplied frame timestamp is untrusted.
             const int64_t server_now = now_ms();
@@ -597,22 +679,25 @@ void Server::handle_router_frame(zmq::socket_t& router)
             log_match_record.severity = match.severity;
             log_match_record.created_at = server_now;
             store_->insert_log_match(log_match_record);
+            LOGF_INFO("Log match agent_id=%s indicator=%s severity=%s path=%s", log_id.c_str(),
+                      safe(match.indicator_name).c_str(), safe(match.severity).c_str(), safe(match.path).c_str());
 
             // Raise an alert on the named indicator so it shows up on the
             // dashboard. The pipeline applies maintenance, silences, severity
-            // validation, de-duplication and the webhook (#52).
-            alerts_->raise({agent_id, match.indicator_name, "green", match.severity,
-                            "Log match in " + match.path + ": " + match.matched_line.substr(0, 200), server_now, true});
+            // validation, de-duplication and the webhook (#52). The text was
+            // cleaned on ingest (#56) and is cut on a character boundary.
+            alerts_->raise(log_match_request(agent_id, match.indicator_name, match.severity, match.path,
+                                             match.matched_line, server_now));
         }
         catch (const std::exception& e)
         {
-            LOGF_WARNING("LOG_MATCH error for %s: %s", agent_id.c_str(), e.what());
+            LOGF_WARNING("LOG_MATCH error for %s: %s", log_id.c_str(), e.what());
         }
     }
     else
     {
         LOGF_DEBUG("Ignoring unsupported frame type=%u from agent_id=%s", static_cast<unsigned>(frame.type),
-                   agent_id.c_str());
+                   log_id.c_str());
     }
 }
 
@@ -711,13 +796,10 @@ void Server::handle_enrollment(zmq::socket_t& enroll)
         // and bounds before touching storage, the rate-limit maps or the
         // log. agent_id doubles as a routing identity and DB key, so its
         // charset is deliberately strict.
-        static constexpr std::size_t max_agent_id_len = 64;
         static constexpr std::size_t max_hostname_len = 255;
         static constexpr std::size_t max_platform_len = 64;
         static constexpr std::size_t max_enroll_token_len = 256;
-        if (req.agent_id.empty() || req.agent_id.size() > max_agent_id_len ||
-            req.agent_id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
-                std::string::npos)
+        if (!is_valid_agent_id(req.agent_id))
         {
             LOGF_WARNING("Enrollment rejected: invalid agent_id format length=%zu", req.agent_id.size());
             send_error("invalid agent_id");
@@ -743,6 +825,10 @@ void Server::handle_enrollment(zmq::socket_t& enroll)
             send_error("invalid enrollment token");
             return;
         }
+
+        // #56: hostname and platform end up in the store and in JSON.
+        text::sanitize_utf8_in_place(req.hostname);
+        text::sanitize_utf8_in_place(req.platform);
 
         // M-9: Validate z85 public key — must be exactly 40 chars, z85 alphabet only.
         static constexpr std::string_view z85_alphabet =
@@ -783,14 +869,10 @@ void Server::handle_enrollment(zmq::socket_t& enroll)
         constexpr int64_t rate_entry_ttl_ms = 60'000;
         const auto enroll_now = now_ms();
 
-        std::string peer_address = "unknown";
-        try
-        {
-            peer_address = msg.gets("Peer-Address");
-        }
-        catch (const zmq::error_t&)
-        {
-        }
+        const auto raw_peer_address = peer_address_of(msg);
+        const std::string peer_address = raw_peer_address.empty() ? "unknown" : raw_peer_address;
+        // Untrusted text until parsed: only a valid IP literal is stored.
+        const auto peer_ip = parse_peer_ip(raw_peer_address);
 
         for (auto it = enrollment_last_request_ms_.begin(); it != enrollment_last_request_ms_.end();)
             it = (enroll_now - it->second > rate_entry_ttl_ms) ? enrollment_last_request_ms_.erase(it) : std::next(it);
@@ -825,6 +907,19 @@ void Server::handle_enrollment(zmq::socket_t& enroll)
             approved = existing->approved;
             if (approved)
             {
+                // Issue #155: the approved key is the only one ZAP accepts for
+                // this agent. Answering "approved" to a different key would
+                // send the agent off to connect with a key that is refused for
+                // ever, so refuse it here. Replacing a key is an administrator
+                // action: delete the agent, then approve the new enrollment.
+                if (existing->curve_public_key_z85 != req.curve_public_key_z85)
+                {
+                    LOGF_WARNING("Enrollment refused: approved agent_id=%s presented a different public key",
+                                 req.agent_id.c_str());
+                    send_error("public key mismatch: this agent is approved with another key; an administrator "
+                               "must delete the agent before a new key can enroll");
+                    return;
+                }
                 // SEC-06: an approved agent re-enrolling is answered but
                 // nothing is updated. The record is authoritative; an
                 // unauthenticated request must not refresh last_seen (which
@@ -846,6 +941,8 @@ void Server::handle_enrollment(zmq::socket_t& enroll)
                 }
                 existing->hostname = req.hostname;
                 existing->platform = req.platform;
+                if (!peer_ip.empty())
+                    existing->ip_address = peer_ip;
                 store_->upsert_agent(*existing);
             }
         }
@@ -886,6 +983,7 @@ void Server::handle_enrollment(zmq::socket_t& enroll)
             rec.curve_public_key_z85 = req.curve_public_key_z85;
             rec.approved = false;
             rec.rejected = false;
+            rec.ip_address = peer_ip;
             rec.first_seen = now_ms();
             rec.last_seen = rec.first_seen;
             store_->upsert_agent(rec);
@@ -976,7 +1074,7 @@ void Server::dispatch_commands(zmq::socket_t& router)
             }
             dispatched_commands_[pc.cmd.command_id] = {static_cast<CommandType>(pc.cmd.command_type), now_ms(),
                                                        pc.agent_id};
-            LOGF_DEBUG("Dispatched command agent_id=%s command_id=%s type=%u", pc.agent_id.c_str(),
+            LOGF_DEBUG("Dispatched command agent_id=%s command_id=%s type=%u", safe(pc.agent_id).c_str(),
                        pc.cmd.command_id.c_str(), static_cast<unsigned>(pc.cmd.command_type));
         }
         catch (const zmq::error_t& e)
@@ -991,7 +1089,7 @@ void Server::dispatch_commands(zmq::socket_t& router)
         }
         catch (const std::exception& e)
         {
-            LOGF_ERROR("Failed to dispatch command to %s: %s", pc.agent_id.c_str(), e.what());
+            LOGF_ERROR("Failed to dispatch command to %s: %s", safe(pc.agent_id).c_str(), e.what());
         }
     }
 }

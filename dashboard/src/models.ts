@@ -8,6 +8,8 @@ export interface AgentRecord {
   hostname: string;
   platform: string;
   curve_public_key_z85: string;
+  /** Address the server saw the agent connect from (the NAT or proxy address when one sits between). */
+  ip_address?: string;
   approved: boolean;
   rejected: boolean;
   connected: boolean;
@@ -22,8 +24,12 @@ export interface AgentRecord {
   description: string;
   runbook_markdown: string;
   group_ids?: number[];
+  /** Version of the Configure-modal fields; sent back on save so a stale save is refused with 409. */
+  config_revision?: string;
   thresholds?: AgentThresholds;
   collector_config?: CollectorConfig;
+  /** The status engine's latest status per indicator (`cpu`, `memory`, `disk:<mount>`, `network:<iface>`, `process:<name>`). Absent on servers that predate it. */
+  indicator_status?: Record<string, string>;
 }
 
 export interface ServerSettings {
@@ -31,11 +37,17 @@ export interface ServerSettings {
   offline_after_seconds: number;
   escalation_timeout_seconds: number;
   metrics_retention_days: number;
+  /** Retention keys added with the status-engine lifecycle work; a server without it neither reports nor stores them. */
+  status_history_retention_days?: number;
+  alerts_retention_days?: number;
+  log_matches_retention_days?: number;
   reports_enabled: boolean;
   reports_schedule: 'daily' | 'weekly';
   reports_hour: number;
   reports_day_of_week: number;
   reports_webhook_url: string;
+  /** True when the server masked the webhook URLs because the caller is not a global admin. */
+  webhooks_masked?: boolean;
 }
 
 export interface IndicatorThresholds {
@@ -131,6 +143,8 @@ export interface AgentCollectorConfigUpdate {
   collector_config: CollectorConfig;
   group_ids?: number[];
   runbook_markdown?: string;
+  /** The agent's config_revision when the modal opened. */
+  config_revision?: string;
 }
 
 export interface GroupRecord {
@@ -168,6 +182,14 @@ export interface AlertRecord {
   escalated_at: number;
   runbook_url?: string;
   runbook_markdown?: string;
+}
+
+/** An indicator kind the server raises alerts on (GET /api/indicators). */
+export interface IndicatorKind {
+  name: string;
+  label: string;
+  /** What follows the colon in a per-item indicator ("mount point"); empty when the kind has none. */
+  qualifier: string;
 }
 
 export interface RunbookRecord {
@@ -270,6 +292,8 @@ export interface NetworkMetrics {
   ip_address: string;
   mac_address: string;
   is_up: boolean;
+  /** Absent when the agent or server predates the loopback flag. */
+  is_loopback?: boolean;
 }
 
 export interface SystemMetrics {
@@ -321,6 +345,7 @@ export interface DashboardAgent {
   uptime: string;
   group: string;
   groupIds: number[];
+  configRevision?: string;
   status: HealthColor;
   alertColor: HealthColor;
   components: ComponentHealth[];

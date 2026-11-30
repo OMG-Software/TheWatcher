@@ -15,9 +15,12 @@ dashboard/          React + TypeScript + Vite dashboard.
 docs/               Operator and developer documentation.
 integration_tests/  End-to-end server-agent lifecycle tests.
 plans/              dev-task-planner task plans.
-scripts/            Cross-platform build-environment setup scripts.
+scripts/            Cross-platform build-environment setup scripts and the
+                    RAII-lock checker (check_raii_locks.py).
 server/             Server runtime, API, storage, ZAP auth, config.
 server_tests/       Store, lifecycle, and ZAP tests.
+test_support/       Header-only helpers shared by the test suites (fixtures,
+                    free ports, timing, background calls).
 subprojects/        Meson wrap files and packagefile overlays for libsodium,
                     libzmq, libcbor, and WrapDB-tracked dependencies.
 ```
@@ -26,13 +29,13 @@ subprojects/        Meson wrap files and packagefile overlays for libsodium,
 
 ```bash
 meson compile -C builddir-release TheWatcherServer TheWatcherAgent
-meson test    -C builddir-release config_test
-meson test    -C builddir-release store_test
-meson test    -C builddir-release status_engine_test
-meson test    -C builddir-release server_lifecycle_test
-meson test    -C builddir-release zap_handler_test
-meson test    -C builddir-release server_agent_integration_test --print-errorlogs
-meson test    -C builddir-release --print-errorlogs
+meson test    -C builddir-release server_config
+meson test    -C builddir-release store
+meson test    -C builddir-release status_engine
+meson test    -C builddir-release server_lifecycle
+meson test    -C builddir-release zap_handler
+meson test    -C builddir-release server_agent_integration --print-errorlogs
+meson test    -C builddir-release --suite thewatcher --print-errorlogs
 ```
 
 The PostgreSQL store tests (`store_postgres_test`, built when libpq is found)
@@ -46,13 +49,17 @@ keyword/value form (`host=... dbname=...`) or URI form
 server option adds it through libpq's own parser, so both forms work. Point
 it at a disposable database: the tests create users, sessions and alerts.
 
+Names after `meson test -C <dir>` are Meson test names, not executable target
+names (`server_config`, not `config_test`). List them with
+`meson test -C builddir-release --list`.
+
 Dashboard:
 
 ```powershell
 cd dashboard
 npm.cmd install
 npm.cmd run build
-npm.cmd test
+npm.cmd test      # Vitest + jsdom + React Testing Library UI tests; see docs/dashboard.md
 ```
 
 ## Coding Standards
@@ -71,11 +78,53 @@ npm.cmd test
   directories and `*.test.ts(x)` files are excluded from duplication
   detection only (BDD scenarios repeat setup deliberately); keep shared
   setup in helpers when it carries logic.
+- Hold every lock through an RAII wrapper: `std::scoped_lock`,
+  `std::lock_guard`, `std::unique_lock`, `std::shared_lock` or a project RAII
+  type. Never call bare `lock()`, `unlock()`, `try_lock()`,
+  `lock_shared()` (and their variants), `std::lock`/`std::try_lock`, or an OS
+  lock function (`pthread_mutex_lock`, `EnterCriticalSection`,
+  `AcquireSRWLockExclusive`, ...). To wait for a lock that a `unique_lock`
+  could not take, construct a new `unique_lock` and move-assign it rather
+  than calling `lock()` on the old one; to release early, end the scope.
+  Only an exceptional case may break the rule, such as the inside of a
+  project RAII type, or `std::weak_ptr::lock()`, which is not a mutex.
+  Justify it on the same line or on a comment-only line directly above:
+  `// raii-lock-exception: <reason>`. `scripts/check_raii_locks.py` enforces
+  this. It runs as the `RAII locks` CI job and as the meson tests
+  `raii_locks_checker` (the checker's own tests) and `raii_locks` (the
+  source tree) in the `lint` suite. Run it locally with
+  `python3 scripts/check_raii_locks.py .`. It is a textual check: it blanks
+  comments and string literals, then matches the calls by name.
+- Release builds on Ubuntu turn on glibc's `_FORTIFY_SOURCE`, which marks
+  functions such as `system()` and `write()` `warn_unused_result`; with
+  `werror=true` an ignored result fails the build. Debug builds do not, so
+  use the result (assert on it, or attach it with Catch2's `UNSCOPED_INFO`)
+  and check warnings with a `--buildtype=release` build before pushing.
+- Save every source file as UTF-8. `vite build` rejects any other encoding,
+  and `dashboard/src/sourceEncoding.test.ts` fails the unit tests when a file
+  under `dashboard/src` is not valid UTF-8. It checks every file whatever its
+  extension and skips only binary assets (images, fonts, media); add a new
+  binary type to its `binaryAsset` list. On Windows, PowerShell 5.1's
+  `Set-Content` writes the ANSI code page unless you pass `-Encoding utf8`.
 - Keep top-level C++ namespace as `thewatcher`.
 - Prefer structured types in `common/metrics.hpp`, `common/protocol.hpp`, and
   `common/commands.hpp` over ad hoc strings.
 - Use BDD-style tests with `GIVEN`, `WHEN`, and `THEN`.
+- To check that a call such as `stop()` or `run()` returns within a deadline,
+  run it with `thewatcher::test::BackgroundCall` from
+  `test_support/background_call.hpp`, not `std::async`. It runs the call on a
+  `std::jthread` and rethrows the call's exception from `get()`. Destruction
+  joins the thread, so a test that stops waiting must first make the call
+  return.
 - Add tests before behavior changes.
+- Make test scratch directories with `ScopedTempDir`
+  (`test_support/temp_dir.hpp`). It creates a randomly named, owner-only
+  directory under `.tmp/` in the build directory and removes it afterwards.
+  Do not use the system temp directory: it is publicly writable, and
+  SonarCloud flags it (rule S5443). The one exception is
+  `private_directory_test`, which needs every ancestor of its scratch path
+  to pass the private-directory check, so it uses `%ProgramData%` on Windows
+  and the system temp directory elsewhere.
 - Update docs for every behavior or workflow change.
 - For security-sensitive changes, update [Threat Model](threat-model.md) with
   the affected asset, trust boundary, mitigation, and residual risk.
@@ -83,14 +132,72 @@ npm.cmd test
   change set.
 - Meson builds ZeroMQ and libsodium as local static subprojects from
   `subprojects/*.wrap` plus `subprojects/packagefiles/`; do not add vcpkg,
-  pkg-config, or system package assumptions for these dependencies.
+  pkg-config, or system package assumptions for these dependencies. The opt-in
+  `-Dsystem_zeromq=true` option is for packagers only.
+- `meson.build` owns the version. Keep `dashboard/package.json`,
+  `dashboard/package-lock.json`, `packaging/windows/TheWatcher.iss` and
+  `CHANGELOG.md` in step; the `version_consistency` test fails otherwise.
+- PostgreSQL support is controlled by `-Dpostgres=auto|enabled|disabled`; see
+  [Build Environment](build-environment.md#build-options).
 - Keep persistence/status tests on the lighter `server_store_lib` target when
   they do not need ZeroMQ. Use `server_lib` only for tests that exercise the
   full server runtime.
+- Test ports are assigned by the OS and held by the server from the moment it
+  binds them: start servers with `ServerFixture` / `ServerRunner`, or give a
+  `Server` `tcp://127.0.0.1:*` and an `ApiServer` port `0`, and read the actual
+  endpoints back (`Server::router_endpoint()`, `enrollment_endpoint()`,
+  `api_port()`, `ApiServer::port()`; valid once startup has succeeded). A
+  `ServerRunner` waits for startup and copies them into its `config`, so tests
+  read `runner.config.*` / `fx.config.*` as before. Do not probe a port, release
+  it and bind it later: another process, or on FreeBSD/OpenBSD an outgoing
+  connection, can take it in between. `free_zmq_endpoint()` / `free_http_port()`
+  in `test_support/net_helpers.hpp` still do that: the OS picks the port (no
+  fixed range, so BSD ephemeral ranges do not matter), but the port is released
+  before the caller binds it and is unique within one process only, so new
+  tests should not use them. A test that restarts a
+  server on the same port may rebind the explicit port it read back.
 - Keep `httplib` route callbacks self-contained. Shared authorization,
   session, and command helpers should live on `ApiServer` and callbacks should
   capture `this` or values, not references to stack-local helper lambdas from
   route setup.
+
+## PostgreSQL Tests
+
+The PostgreSQL store is built when Meson finds libpq (`libpq-dev` on
+Debian/Ubuntu). Two tests then exist besides the SQLite ones:
+
+- `store_postgres_suite` runs every scenario of `server_tests/store_test.cpp`
+  against a `PostgresStore`, each in its own throwaway schema, so the two
+  backends are held to one contract.
+- `store_postgres` has the PostgreSQL-only scenarios: migration of an old
+  schema, non-public schemas, nodes starting together, reconnection, rollback,
+  multi-node sharing.
+
+They need a server and a role that may create schemas in a database. Point them
+at it with `THEWATCHER_POSTGRES_TEST_DSN` (the default is
+`host=localhost dbname=thewatcher_test user=thewatcher_test
+password=thewatcher_test`). Tests create and drop their own `tw_test_*`
+schemas, so they are safe to re-run on a used database and never touch your
+data.
+
+```bash
+# one-off: a private cluster, no root or Docker needed
+P=/usr/lib/postgresql/16/bin
+$P/initdb -D ~/tw-pg/data -U postgres --auth=trust
+$P/pg_ctl -D ~/tw-pg/data -o "-p 55432 -k /tmp" -l ~/tw-pg/log start
+psql -h 127.0.0.1 -p 55432 -U postgres \
+  -c "CREATE USER thewatcher_test WITH PASSWORD 'thewatcher_test';" \
+  -c "CREATE DATABASE thewatcher_test OWNER thewatcher_test;"
+
+export THEWATCHER_POSTGRES_TEST_DSN="host=127.0.0.1 port=55432 dbname=thewatcher_test user=thewatcher_test password=thewatcher_test"
+meson test -C builddir-release store_postgres store_postgres_suite --print-errorlogs
+```
+
+With no reachable server the tests skip, loudly: Catch2 prints a `SKIP` with
+the connection error, and the executable exits with 77, which Meson reports as
+SKIP rather than OK. This holds for `store_postgres` and for `store_postgres_suite`, where every test skips and Catch2 itself would exit with 4 (a Meson FAIL); the test `main` translates that to 77. Set `THEWATCHER_REQUIRE_POSTGRES=1` to make an unreachable
+server a failure instead; CI does, so a broken PostgreSQL service cannot turn
+the job green. `meson.build` does not set the DSN, so whatever you export wins.
 
 ## Adding A New Collector End To End
 
@@ -190,7 +297,7 @@ usage, services, packages, or custom application health.
 
    ```powershell
    clang-format -i <changed-cpp-files>
-   meson test -C builddir-release collector_contract_test server_agent_integration_test --print-errorlogs
+   meson test -C builddir-release collector_contract server_agent_integration --print-errorlogs
    cd dashboard
    npm.cmd run build
    npm.cmd test

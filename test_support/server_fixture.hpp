@@ -78,6 +78,8 @@ public:
     explicit ServerFixture(const ServerFixtureOptions& options = {})
         : ScopedTempDir("thewatcher-server-test")
         , ServerRunner(make_config(ScopedTempDir::path(), options))
+        // The ServerRunner base has already waited for startup, so config.api_port
+        // is the port the API actually bound.
         , client("http://127.0.0.1:" + std::to_string(config.api_port))
     {
         client.set_connection_timeout(5, 0);
@@ -121,14 +123,14 @@ public:
 
     // Enrolls `agent_id` and approves it (optionally with a JSON request body).
     bool enroll_and_approve(const std::string& agent_id, const std::string& hostname = "enroll-test-host",
-                            const std::string& approve_body = "")
+                            const std::string& approve_body = R"({"group_ids":[]})")
     {
         return enroll_agent(agent_id, hostname) && approve(agent_id, approve_body);
     }
 
     // Approves `agent_id` through the API, sending `body` as JSON. Returns true only
     // when the server answers 200.
-    bool approve(const std::string& agent_id, const std::string& body = "")
+    bool approve(const std::string& agent_id, const std::string& body = R"({"group_ids":[]})")
     {
         auto res = client.Post("/api/agents/" + agent_id + "/approve", body, "application/json");
         return res && res->status == 200;
@@ -144,17 +146,18 @@ public:
     httplib::Client client;
 
 private:
-    // Builds a config with free ZMQ endpoints and HTTP port and a SQLite file in
-    // `dir`. Adds a CURVE keypair when options.curve is set, and the enrollment token.
+    // Builds a config with OS-assigned ZMQ endpoints and HTTP port (the runner
+    // reads the actual ones back into `config`) and a SQLite file in `dir`. Adds a CURVE keypair when options.curve is
+    // set, and the enrollment token.
     static thewatcher::server::ServerConfig make_config(const std::filesystem::path& dir,
                                                         const ServerFixtureOptions& options)
     {
         crypto::init();
         thewatcher::server::ServerConfig cfg;
-        cfg.bind_address = free_zmq_endpoint();
-        cfg.enrollment_address = free_zmq_endpoint();
+        cfg.bind_address = "tcp://127.0.0.1:*";
+        cfg.enrollment_address = "tcp://127.0.0.1:*";
         cfg.api_host = "127.0.0.1";
-        cfg.api_port = free_http_port();
+        cfg.api_port = 0;
         cfg.db_path = (dir / "thewatcher.db").string();
         if (options.curve)
         {

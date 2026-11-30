@@ -28,6 +28,13 @@ Responsibilities:
 - Bind the ZeroMQ ROUTER data socket on `bind_address`.
 - Bind the ZeroMQ REP enrollment socket on `enrollment_address`.
 - Start the HTTP REST API on `api_host:api_port`.
+- Log the endpoints and port actually bound (`ROUTER bound to ...`,
+  `Enrollment REP bound to ...`, `REST API on host:port`). They differ from the
+  configured values only when a ZeroMQ address ends in `:*` or the API port is
+  `0`, which asks the OS for a free port; the `Server` exposes them through
+  `router_endpoint()`, `enrollment_endpoint()` and `api_port()` once startup has
+  succeeded. These wildcard values are for tests; the config loader does not
+  treat them specially.
 - Persist agents and metrics through `Store`: `SqliteStore` (default) or `PostgresStore` (`DB_TYPE=postgres`).
 - Persist users, groups, sessions, status history, alerts, silences, views,
   runbooks, maintenance windows, log matches, and server settings.
@@ -164,13 +171,36 @@ Responsibilities:
   reject later approvals from a different server key.
 - Establish a ZeroMQ DEALER connection to the server data endpoint.
 - Collect metrics periodically and submit `METRICS` frames.
-- Send `HEARTBEAT` frames.
-- Send `CONFIG_REQUEST` after each metrics submission.
+- Send `HEARTBEAT` frames on their own timer, independent of the collection
+  interval, pause state and the metrics backlog.
+- Send `CONFIG_REQUEST` on connect and every 10 seconds, also while paused, so
+  dashboard changes reach the agent promptly.
 - Apply `CONFIG_UPDATE` responses.
 - Execute server commands such as pause, resume, restart collectors, status, and
   disconnect.
 
 The agent is always the side that establishes connections.
+
+### Agent threading and shutdown
+
+- The IO thread owns the DEALER socket. It never blocks: sends are
+  non-blocking, the socket only queues on completed connections
+  (`ZMQ_IMMEDIATE`), and the outbox lock is never held across a ZeroMQ call.
+- The outbox is bounded. Heartbeats, acks and config requests are sent before
+  metrics, and when the server is unreachable the oldest metrics are dropped.
+  ZeroMQ PING/PONG keepalive detects half-open connections.
+- The connection state follows the real handshake (socket monitor), not the
+  `connect()` call. The agent greets the server and requests its config as soon
+  as the handshake completes.
+- The collection thread is the only owner of the collectors. The IO thread
+  posts config changes, process-limit changes, restart and status requests to
+  it, and it applies them between collection passes. Restart and status
+  commands are acknowledged once the work is done.
+- One stop request, made at any time (signal, service stop, `DISCONNECT`),
+  stops enrollment and every thread; enrollment waits are interruptible, so
+  Ctrl-C returns within about a second even while awaiting approval.
+- A `DISCONNECT` command acknowledges, then makes the agent stop and the
+  process exit (the Windows service reports STOPPED).
 
 ## Common Protocol
 
@@ -183,12 +213,45 @@ common/metrics.hpp
 common/crypto.hpp
 common/logging.hpp
 common/windows_service.hpp
+common/signal_guard.hpp
+common/stop_relay.hpp
+common/zmq_retry.hpp
+common/log_settings.hpp
 ```
 
 Protocol frames are CBOR-encoded `thewatcher::proto::Frame` values (libcbor
 0.13.0). Each frame is a definite-length CBOR array of `[type, agent_id,
-timestamp_ms, payload]`. The payload is itself a CBOR-encoded buffer whose
-shape is determined by `FrameType`.
+timestamp_ms, payload, protocol_version]`. The payload is itself a CBOR-encoded
+buffer whose shape is determined by `FrameType`.
+
+### Protocol versioning and compatibility
+
+`proto::PROTOCOL_VERSION` (currently 2) travels in every frame. It covers the
+messages inside the payload too (enrollment, commands, metrics), because they
+are always carried in a frame. Version 1 is the legacy four-element frame that
+has no version field; a frame without one decodes as version 1.
+
+Rules for every decoder in `common/`:
+
+- Accept an array with **at least** the elements this build knows, never an
+  exact count. Read the known elements and ignore any trailing ones.
+- Optional elements added later (for example `NetworkMetrics.is_loopback`)
+  are read only when present and default sensibly when absent.
+- **Add new fields only by appending them** to the end of an array. Never
+  reorder, remove or change the type of an existing element. A change that
+  follows these rules is compatible in both directions and needs no version
+  bump: old peers ignore the new field, new peers default a missing one.
+- Bump `PROTOCOL_VERSION` only for an incompatible change. A decoder rejects a
+  frame whose version is newer than its own (`Unsupported protocol version`)
+  or is 0, so an incompatible peer fails with an explicit error instead of
+  misreading data.
+
+Compatibility with releases before 0.9.0: a 0.9.0 server reads frames and
+payloads from older agents (a frame without a version, a 12-element
+`NetworkMetrics`). Releases before 0.9.0 required exact array lengths, so they
+cannot read the five-element frames 0.9.0 agents send. This is a one-time
+break: **upgrade the server before the agents**. From 0.9.0 on, peers follow
+the rules above.
 
 Frame types:
 
@@ -237,8 +300,53 @@ see [Build Environment](build-environment.md)) both persist:
 - metric snapshots;
 - silences, saved views, runbooks, maintenance windows, and matched log lines.
 
-Schema migrations are implemented as additive `ALTER TABLE` calls guarded by
-column checks in `init_schema()` of each store.
+Schema migrations are additive and idempotent in both backends:
+`SqliteStore::init_schema()` adds missing columns after a column check;
+`PostgresStore::init_schema()` uses `ADD COLUMN IF NOT EXISTS` and
+`current_schema()`, so the store lives in whichever schema the connection's
+`search_path` selects (set it with `options=-csearch_path=myschema` in
+`POSTGRES_DSN`; the default is `public`). The PostgreSQL constructor runs the
+whole migration and the default-admin bootstrap in one transaction that holds
+`pg_advisory_xact_lock`, so server nodes starting together queue behind one
+another instead of racing, and a failed start leaves nothing half migrated.
+The lock is transaction-scoped on purpose: it also works behind pgBouncer in
+transaction pooling mode.
+
+### SQLite and PostgreSQL behave the same
+
+Both backends sit behind the `Store` interface and the same scenario list
+(`server_tests/store_test.cpp`) runs against each. Where they used to differ,
+the contract is now:
+
+| Behaviour | Both backends |
+| --- | --- |
+| `get_metrics_in_window` | Newest `limit` rows (default 2,880) in `[since, until]`, oldest first. |
+| Limit of 0 or less (`get_metrics`, `get_metrics_in_window`, `list_status_history`, `list_log_matches`) | Returns no rows. |
+| Status history, metrics, alerts, agents, silences, log matches, views, runbooks, maintenance windows | Ordered by the documented column, then by id (or agent id), so ties are deterministic. |
+| `list_groups`, `list_users` | Byte order of the name (PostgreSQL uses `COLLATE "C"`, not the database collation). |
+| `latest_metrics` | One row per agent; the later insert wins a timestamp tie; sorted by agent id. |
+| `create_session` with an existing token | Replaces that session. |
+| `prune_metrics_before` | Deletes in batches of 5,000 rows, using `metrics(timestamp_ms)`. |
+
+Differences that remain, by design: SQLite stores booleans as integers and
+uses `AUTOINCREMENT` ids; PostgreSQL uses `BOOLEAN`/`BIGSERIAL`. SQLite is a
+single file written by one process; PostgreSQL is shared by several server
+nodes, which is why multi-statement writes and the heartbeat alert insert are
+atomic on the database (not only under the in-process mutex).
+
+### PostgreSQL connection recovery
+
+`postgres::Connection` (`server/postgres_raii.hpp`) runs every statement
+through `exec`/`exec_params`. A connection found dead before a statement is
+reset (`PQreset`, three attempts, 100/200 ms apart) and the statement runs. If
+the connection dies during a `SELECT`, the `SELECT` is retried once on the new
+connection. A write that dies with the connection is not repeated, because it
+may already have been applied: it throws, and the next call reconnects. A
+connection lost inside a transaction is never reset mid-transaction; the call
+throws, the guard rolls back, and the next call reconnects. After a pgBouncer
+restart or failover the server therefore recovers by itself, with at most one
+failed write per outage. `PostgresStore::set_statement_hook` is a test seam (unset in production) that lets the tests cut the connection while a statement or transaction is in flight. Add `connect_timeout=5` to `POSTGRES_DSN` so a
+black-holed server does not stall a call for the OS default.
 
 ### Store threading and transactions
 
@@ -294,7 +402,9 @@ Files: `server/store_synchronized.hpp`, `server/sqlite_raii.hpp`,
   fixed time, and reads it after any wait for a lock and again after its last
   statement, just before the commit, so time spent waiting or running
   counts.
-- Insert-if-absent across server nodes (`insert_heartbeat_alert_if_absent`)
+- Insert-if-absent across server nodes (`insert_heartbeat_alert_if_absent`,
+  called by `AlertPipeline` for requests with `single_open_heartbeat`, which
+  skips the webhook when it returns 0)
   cannot rely on the in-process mutex. On PostgreSQL the check and the insert
   run in one transaction holding
   `pg_advisory_xact_lock(hashtext('thewatcher:heartbeat:<agent_id>'))`,
@@ -319,17 +429,17 @@ Files: `server/store_synchronized.hpp`, `server/sqlite_raii.hpp`,
 
 ## REST API
 
-Implemented in `server/api.cpp`.
-
-Important endpoints:
+Implemented in `server/api.cpp`. The complete route list with roles, request
+and response shapes, error codes and input limits is in [api.md](api.md); the
+table below is a summary of the main endpoints.
 
 | Endpoint | Purpose |
 | --- | --- |
 | `POST /api/login` | Create an authenticated session (the store keeps only the SHA-256 of its token). |
 | `POST /api/logout` | Delete the current session. |
 | `GET /api/session` | Return the current session. |
-| `GET /api/agents` | List approved agents and runtime state. |
-| `GET /api/pending-enrollments` | List pending enrollment records. |
+| `GET /api/agents` | List approved agents and runtime state, including `ip_address`. |
+| `GET /api/pending-enrollments` | List pending enrollment records, including `ip_address`. |
 | `POST /api/agents/:id/approve` | Approve enrollment, assign groups, and add the agent key to ZAP. |
 | `POST /api/agents/:id/reject` | Reject enrollment and remove the key from ZAP. |
 | `POST /api/agents/:id/groups` | Replace an approved agent's group memberships. |
@@ -338,6 +448,8 @@ Important endpoints:
 | `POST /api/groups` | Create a group. |
 | `GET /api/users` | List users. |
 | `POST /api/users` | Create a user with role and groups. |
+| `PUT /api/users/:id` | Change a user's role and/or groups (`{"role": ..., "group_ids": [...]}`; send only what changes). |
+| `PUT /api/users/:id/disable`, `PUT /api/users/:id/enable`, `DELETE /api/users/:id` | Disable, re-enable or delete a user. |
 | `PUT /api/users/:id/password` | Change a password; changing your own needs `current_password`, an admin reset of another user does not. |
 | `GET /api/alerts` | List active alerts. |
 | `GET /api/alerts/unacknowledged` | List active unacknowledged alerts. |
@@ -386,13 +498,19 @@ Every alert kind (metric transitions from `StatusEngine`, the offline-agent
 
 1. rejects a severity other than `yellow`, `amber` or `red`;
 2. skips the alert while the agent is in maintenance;
-3. skips it when a silence matches the agent and indicator;
+3. skips it when a silence matches the agent and indicator. This is the only
+   silence check: a rule for an indicator kind (`disk`) also covers its
+   per-item indicators (`disk:/`), see `indicators.hpp`;
 4. optionally de-duplicates: log-match and offline alerts are skipped while an
    unacknowledged alert with the same agent, indicator and severity is open,
    so 100 matching log lines leave one open alert (metric alerts are already
    limited to worsening transitions);
-5. attaches the matching runbook URL, stores the alert and queues the
-   `notifications.webhook_url` webhook.
+5. attaches the matching runbook URL through the one resolver,
+   `resolve_runbook_url` (`server/runbook.cpp`): the agent's own runbook beats a
+   generic one, an exact indicator beats its kind beats `*`, and a stored URL
+   that is not valid http(s) is skipped. It then stores the alert and queues the
+   `notifications.webhook_url` webhook, whose payload also carries the agent's
+   `runbook_markdown`.
 
 A new alert source builds an `AlertRequest` and calls `raise`; behaviour that
 applies to every alert (for example another notification channel or extra
@@ -478,3 +596,26 @@ Server REST API -> Dashboard
 ```
 
 The dashboard talks only to the server API. It never talks directly to agents.
+
+## Data-Plane Liveness And Session Binding
+
+- The ROUTER and each agent DEALER enable ZMTP heartbeats (10 s interval,
+  30 s timeout and TTL) and TCP keepalive (`common/zmq_liveness.hpp`), so a
+  peer that disappears without closing its connection is dropped within about
+  30 s. The ROUTER also enables `ZMQ_ROUTER_HANDOVER`, so a reconnecting agent
+  replaces a stale connection that still holds its routing id.
+- ZAP reports the user id `<agent_id>:<generation>:<z85 key>` for each CURVE
+  session. The generation is a number ZAP assigns to every fresh approval of a
+  key; removing the key and approving it again gives a new one. The key goes
+  last because the Z85 alphabet contains `:`. The server checks the key and
+  the generation against the agent's current record and ZAP on every frame, so
+  a session opened with a deleted, replaced or re-approved key is ignored,
+  even when the same key is approved again.
+- Every frame's `agent_id` must have the enrollment format (1 to 64 letters,
+  digits, `.`, `_` or `-`), also when CURVE is off; other frames are dropped
+  before any lookup or storage (`server/agent_id.hpp`).
+- An approved agent that enrolls with a different key gets a "public key
+  mismatch" refusal. To rotate a key, delete the agent and approve the new
+  enrollment; see `docs/threat-model.md`.
+- Invalid UTF-8 in agent-reported strings is replaced with U+FFFD on ingest
+  (`server/ingest_sanitize.hpp`).

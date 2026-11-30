@@ -3,15 +3,33 @@
 #include "common/collector_config.hpp"
 #include "common/metrics.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace thewatcher::server
 {
+
+// Rows returned by Store::get_metrics_in_window when the caller gives no limit:
+// 24 h of 30 s samples. The newest rows win, on every backend.
+inline constexpr int kMetricsWindowLimit = 2880;
+
+// Rows deleted per statement by prune_metrics_before.
+inline constexpr int kPruneBatchRows = 5000;
+
+// Thrown when a write violates a UNIQUE or PRIMARY KEY constraint (for example
+// a second user with the same name), so the API can answer 409 instead of
+// treating it as a server fault.
+class UniqueViolation : public std::runtime_error
+{
+public:
+    using std::runtime_error::runtime_error;
+};
 
 struct AgentRecord
 {
@@ -19,6 +37,9 @@ struct AgentRecord
     std::string hostname;
     std::string platform;
     std::string curve_public_key_z85;
+    // Address the server last saw this agent connect from (the TCP peer, so
+    // the NAT or proxy address when one sits in between). Empty until known.
+    std::string ip_address;
     bool approved = false;
     bool rejected = false;
     bool connected = false;
@@ -100,6 +121,14 @@ struct PasswordChangeResult
     int revoked = 0; // sessions revoked, meaningful for Changed
 };
 
+// The current status of one indicator of one agent (see Store::latest_indicator_status_all).
+struct IndicatorStatusRow
+{
+    std::string agent_id;
+    std::string indicator;
+    std::string new_status;
+};
+
 struct StatusHistoryRow
 {
     int64_t id = 0;
@@ -125,8 +154,33 @@ struct AlertRecord
     int64_t deleted_at = 0;
     std::string note;
     int64_t escalated_at = 0;
-    std::string runbook_url; // populated from runbooks table when alert is created
+    std::string runbook_url; // resolved from the runbooks table (see get_runbook) when the alert is created
     std::string runbook_markdown;
+};
+
+// Keyset cursor into the newest-first alert list (ORDER BY created_at DESC,
+// alert_id DESC): the position of the last alert a client has already seen.
+struct AlertCursor
+{
+    int64_t created_at = 0;
+    int64_t alert_id = 0;
+};
+
+// Filter for Store::query_alerts. Filtering, group visibility and paging are
+// done in the database so a request costs one query however many alerts exist.
+struct AlertQuery
+{
+    bool include_deleted = false;     // also return archived (soft-deleted) alerts
+    bool unacknowledged_only = false; // only alerts that nobody has acknowledged
+    int64_t visible_to_user_id = 0;   // > 0: only alerts of agents in this user's groups
+    std::vector<int64_t> alert_ids;   // non-empty: only these ids (unknown ids simply do not match)
+    int limit = 0;                    // <= 0: no limit
+    int64_t offset = 0;
+    // Only alerts strictly after this point in the list order, i.e.
+    // (created_at, alert_id) < (before->created_at, before->alert_id). Unlike
+    // offset it stays correct when alerts are added, acknowledged or archived
+    // between two requests.
+    std::optional<AlertCursor> before;
 };
 
 struct MaintenanceWindowRecord
@@ -195,6 +249,138 @@ struct ViewRecord
     int64_t created_at = 0;
 };
 
+// Returned by disable_user, delete_user and update_user_access when the change
+// would leave the system without an enabled global admin. Distinct from 0
+// (unknown or built-in user).
+constexpr int kLastGlobalAdmin = -1;
+
+// Returned when a scoped change targets a user the actor may not touch.
+constexpr int kOutOfScope = -2;
+
+// Who is acting, as far as the store must enforce it. A global admin passes the
+// default (unrestricted). A group admin passes restricted = true with their own
+// group ids, and the store re-reads the target's role and groups inside the
+// write transaction, so the check cannot go stale between a read and the write:
+//  - account actions (role change, disable, enable, delete) need a group-scoped
+//    target whose groups are all in group_ids;
+//  - a membership change needs a group-scoped target sharing a group with
+//    group_ids, may only assign groups from group_ids, and keeps the target's
+//    memberships outside group_ids.
+struct UserScope
+{
+    bool restricted = false;
+    std::vector<int64_t> group_ids;
+};
+
+// What a scoped change needs from the target (see UserScope).
+enum class ScopeKind
+{
+    Account,   // role change, disable, enable, delete
+    Membership // group membership edit
+};
+
+// The legacy role names (admin, operator, viewer) are the global roles.
+inline std::string normalized_role_name(const std::string& role)
+{
+    if (role == "admin")
+        return "global_admin";
+    if (role == "operator")
+        return "global_operator";
+    if (role == "viewer")
+        return "global_viewer";
+    return role;
+}
+
+inline bool is_global_role_name(const std::string& role)
+{
+    const auto normalized = normalized_role_name(role);
+    return normalized == "global_admin" || normalized == "global_operator" || normalized == "global_viewer";
+}
+
+// May a restricted scope act on a target with this role and these groups? An
+// unrestricted scope always may. Both stores call this with the target's state
+// read inside the write transaction.
+inline bool within_scope(const UserScope& scope, const std::string& target_role,
+                         const std::vector<int64_t>& target_groups, ScopeKind kind)
+{
+    if (!scope.restricted)
+        return true;
+    if (is_global_role_name(target_role))
+        return false;
+    const auto in_scope = [&](int64_t id) {
+        return std::find(scope.group_ids.begin(), scope.group_ids.end(), id) != scope.group_ids.end();
+    };
+    if (kind == ScopeKind::Membership)
+        return std::any_of(target_groups.begin(), target_groups.end(), in_scope);
+    return !target_groups.empty() && std::all_of(target_groups.begin(), target_groups.end(), in_scope);
+}
+
+// The target's new memberships for a scoped edit: the groups it holds outside
+// the scope stay, and `requested` replaces the ones inside it. `requested`
+// must already be a subset of the scope.
+inline std::vector<int64_t> merge_scoped_memberships(const UserScope& scope, const std::vector<int64_t>& current,
+                                                     const std::vector<int64_t>& requested)
+{
+    std::vector<int64_t> merged = requested;
+    for (const auto id : current)
+    {
+        if (std::find(scope.group_ids.begin(), scope.group_ids.end(), id) == scope.group_ids.end())
+            merged.push_back(id);
+    }
+    std::sort(merged.begin(), merged.end());
+    merged.erase(std::unique(merged.begin(), merged.end()), merged.end());
+    return merged;
+}
+
+// True when every id is in the scope.
+inline bool all_in_scope(const UserScope& scope, const std::vector<int64_t>& ids)
+{
+    return std::all_of(ids.begin(), ids.end(), [&](int64_t id) {
+        return std::find(scope.group_ids.begin(), scope.group_ids.end(), id) != scope.group_ids.end();
+    });
+}
+
+// What update_user_access should do once the target's current state is known.
+struct AccessPlan
+{
+    int verdict = 1;                            // 1 = go ahead, kOutOfScope = refuse
+    std::optional<std::string> role;            // set only when the role really changes
+    std::optional<std::vector<int64_t>> groups; // the final memberships to store
+};
+
+// Both stores call this inside the write transaction with the target's role and
+// groups read there, so the scope rules live in one place.
+inline AccessPlan plan_access_update(const UserScope& scope, const std::optional<std::string>& role,
+                                     const std::optional<std::vector<int64_t>>& group_ids,
+                                     const std::string& target_role, const std::vector<int64_t>& target_groups)
+{
+    AccessPlan plan;
+    // Re-sending the current role is not a role change.
+    if (role && normalized_role_name(*role) != normalized_role_name(target_role))
+        plan.role = role;
+    plan.groups = group_ids;
+    if (!scope.restricted)
+        return plan;
+
+    // A role change reaches every group of the user and may only pick a group
+    // role; a membership change only needs the target to share a group.
+    const bool allowed = plan.role ? !is_global_role_name(*plan.role) &&
+                                         within_scope(scope, target_role, target_groups, ScopeKind::Account)
+                                   : within_scope(scope, target_role, target_groups, ScopeKind::Membership);
+    if (!allowed || (group_ids && !all_in_scope(scope, *group_ids)))
+        plan.verdict = kOutOfScope;
+    else if (group_ids)
+        plan.groups = merge_scoped_memberships(scope, target_groups, *group_ids);
+    return plan;
+}
+
+// Keeping an admin role cannot remove the last admin, so only a demotion needs
+// the last-admin guard.
+inline bool keeps_admin_role(const std::string& role)
+{
+    return role == "global_admin" || role == "admin";
+}
+
 // Everything the configure-modal save changes on one agent. Applied by
 // Store::save_agent_configuration in a single transaction.
 struct AgentConfigUpdate
@@ -233,7 +419,18 @@ public:
     virtual std::vector<AgentRecord> list_approved_agents() = 0;
     virtual std::vector<AgentRecord> list_pending_agents() = 0;
     virtual void approve_agent(const std::string& agent_id) = 0;
-    virtual void reject_agent(const std::string& agent_id) = 0;
+    // Rejects a pending agent. Returns false, changing nothing, when the agent is
+    // unknown or not pending (already approved or rejected).
+    virtual bool reject_agent(const std::string& agent_id) = 0;
+    // Approves a pending agent and sets its groups in one transaction. Returns
+    // false, changing nothing, when the agent is unknown or no longer pending
+    // (already approved or rejected). Throws, changing nothing, when a group
+    // does not exist.
+    virtual bool approve_pending_agent(const std::string& agent_id, const std::vector<int64_t>& group_ids) = 0;
+    // Removes the agent and, in one transaction, everything keyed to its id
+    // without a foreign key: its silences, maintenance windows and agent-scoped
+    // runbooks, and its id in views. A re-enrolled agent with the same id then
+    // starts clean.
     virtual void delete_agent(const std::string& agent_id) = 0;
     virtual void mark_agents_offline_before(int64_t cutoff_ms) = 0;
     // Marks one agent disconnected. Used by the per-agent offline check (#46).
@@ -244,7 +441,9 @@ public:
     virtual void set_agent_collector_config(const std::string& agent_id, const CollectorConfig& config) = 0;
     // Narrow updates: each touches only the named columns, so it cannot
     // revert a concurrent change to any other column.
-    virtual void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected) = 0;
+    // `ip_address` is the peer address the frame came from; an empty one leaves the stored address alone.
+    virtual void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected,
+                             const std::string& ip_address = {}) = 0;
     virtual void set_agent_collection_interval(const std::string& agent_id, int seconds) = 0;
     virtual void set_agent_heartbeat_interval(const std::string& agent_id, int seconds) = 0;
     virtual void set_agent_process_limit(const std::string& agent_id, int limit) = 0;
@@ -257,6 +456,11 @@ public:
 
     virtual std::vector<GroupRecord> list_groups() = 0;
     virtual int64_t create_group(const std::string& name) = 0;
+    // Inserts the group and returns its id, or returns nothing when a group with
+    // this name already exists. One atomic statement, so two concurrent creators
+    // of the same name cannot both be told they inserted it. create_group stays
+    // idempotent for bootstrap.
+    virtual std::optional<int64_t> create_group_if_absent(const std::string& name) = 0;
     virtual std::vector<int64_t> get_agent_groups(const std::string& agent_id) = 0;
     virtual void set_agent_groups(const std::string& agent_id, const std::vector<int64_t>& group_ids) = 0;
     virtual std::optional<UserRecord> get_user_by_username(const std::string& username) = 0;
@@ -265,13 +469,21 @@ public:
                                 const std::string& role) = 0;
     virtual void set_user_groups(int64_t user_id, const std::vector<int64_t>& group_ids) = 0;
     virtual std::vector<int64_t> get_user_groups(int64_t user_id) = 0;
-    // disable_user/delete_user return the number of affected rows: 0 means
-    // the id was unknown or the built_in guard refused the change, which
-    // the API layer maps to 404.
-    virtual int disable_user(int64_t user_id) = 0;
-    // Returns the number of users re-enabled (0: unknown id).
-    virtual int enable_user(int64_t user_id) = 0;
-    virtual int delete_user(int64_t user_id) = 0;
+    // disable_user/enable_user/delete_user/update_user_access return the number
+    // of affected rows: 0 means the id was unknown or the built_in guard refused
+    // the change (the API layer maps that to 404), kOutOfScope means a
+    // restricted scope may not touch the target (403), and kLastGlobalAdmin means
+    // the change would leave no enabled global admin. The last-admin check
+    // runs inside the same statement or transaction as the write, so two
+    // concurrent requests cannot both pass it.
+    virtual int disable_user(int64_t user_id, const UserScope& scope = {}) = 0;
+    virtual int enable_user(int64_t user_id, const UserScope& scope = {}) = 0;
+    virtual int delete_user(int64_t user_id, const UserScope& scope = {}) = 0;
+    // Sets a user's role and/or group membership in one transaction; an empty
+    // optional leaves that part unchanged. The built-in user is refused (0).
+    virtual int update_user_access(int64_t user_id, const std::optional<std::string>& role,
+                                   const std::optional<std::vector<int64_t>>& group_ids,
+                                   const UserScope& scope = {}) = 0;
     virtual void update_user_password(int64_t user_id, const std::string& password_hash) = 0;
     virtual void create_session(const SessionRecord& session) = 0;
     // Returns the session for token, or nullopt when the token is unknown,
@@ -327,16 +539,20 @@ public:
     // change, revokes every leftover session of the user, in one transaction.
     // Returns the number of sessions revoked (0 for an already enabled user,
     // which is not an error), or nullopt when the user does not exist.
-    virtual std::optional<int> enable_user_and_revoke_sessions(int64_t user_id) = 0;
+    // With a restricted `scope`, a target outside it is reported as the value kOutOfScope
+    // (not as a session count); nullopt still means no such user.
+    virtual std::optional<int> enable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) = 0;
     // Disables the user and revokes all of their sessions as one atomic
     // operation, so re-enabling cannot revive old sessions. Returns the number
     // of users affected (0: unknown id or built-in; nothing is revoked then).
-    virtual int disable_user_and_revoke_sessions(int64_t user_id) = 0;
+    virtual int disable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) = 0;
 
     virtual void insert_metrics(const MetricsRow& row) = 0;
     virtual std::vector<MetricsRow> get_metrics(const std::string& agent_id, int limit = 100) = 0;
+    // The newest `limit` rows in [since_ms, until_ms], oldest first. A limit <= 0
+    // returns nothing (every backend; there is no "unlimited").
     virtual std::vector<MetricsRow> get_metrics_in_window(const std::string& agent_id, int64_t since_ms,
-                                                          int64_t until_ms) = 0;
+                                                          int64_t until_ms, int limit = kMetricsWindowLimit) = 0;
     virtual std::vector<MetricsRow> latest_metrics() = 0;
 
     virtual void insert_status_history(const StatusHistoryRow& row) = 0;
@@ -345,6 +561,9 @@ public:
     virtual std::vector<StatusHistoryRow> list_status_history(const std::string& agent_id, int limit = 100) = 0;
     // The newest status row of every indicator the agent has (one row each).
     virtual std::vector<StatusHistoryRow> latest_status_per_indicator(const std::string& agent_id) = 0;
+    // The newest status of every indicator of every agent, in one query, ordered by agent then indicator.
+    // status_history stores transitions, so a stable indicator's newest row can be arbitrarily old.
+    virtual std::vector<IndicatorStatusRow> latest_indicator_status_all() = 0;
     virtual std::optional<PendingStatusRecord> get_pending_status(const std::string& agent_id,
                                                                   const std::string& indicator) = 0;
     virtual void set_pending_status(const std::string& agent_id, const std::string& indicator,
@@ -352,10 +571,15 @@ public:
     virtual void clear_pending_status(const std::string& agent_id, const std::string& indicator) = 0;
     virtual int64_t insert_alert(const AlertRecord& alert) = 0;
     // Inserts `alert` only when the agent has no live (not deleted) Heartbeat
-    // alert, as one atomic statement. Returns whether a row was inserted.
-    virtual bool insert_heartbeat_alert_if_absent(const AlertRecord& alert) = 0;
+    // alert, as one atomic statement. Returns the new alert id, or 0 when a live
+    // Heartbeat alert already existed and nothing was inserted.
+    virtual int64_t insert_heartbeat_alert_if_absent(const AlertRecord& alert) = 0;
     virtual std::vector<AlertRecord> list_alerts(bool include_deleted = false) = 0;
     virtual std::vector<AlertRecord> list_unacknowledged_alerts() = 0;
+    // Newest first. runbook_markdown is filled from the alert's agent.
+    virtual std::vector<AlertRecord> query_alerts(const AlertQuery& query) = 0;
+    // Returns the alert with this id, archived or not, or nullopt.
+    virtual std::optional<AlertRecord> get_alert(int64_t alert_id) = 0;
     virtual void acknowledge_alert(int64_t alert_id, const std::string& username, int64_t acknowledged_at,
                                    const std::string& note = "") = 0;
     virtual void bulk_acknowledge_alerts(const std::vector<int64_t>& alert_ids, const std::string& username,
@@ -408,10 +632,18 @@ public:
     virtual std::vector<RunbookRecord> list_runbooks() = 0;
     virtual void delete_runbook(int64_t runbook_id) = 0;
     // Returns the best runbook for an alert on `agent_id`: only that agent's
-    // runbooks or generic ones (empty agent_id) match (SEC-11). Order: exact
-    // indicator > '*', then agent-specific > generic, then newest.
+    // runbooks or generic ones (empty agent_id) match (SEC-11). Precedence
+    // (#53): the agent's own runbook beats a generic one; within each, the exact
+    // indicator ("disk:/") beats its kind ("disk"), which beats '*'; then the
+    // newest wins.
     virtual std::optional<RunbookRecord> get_runbook(const std::string& agent_id, const std::string& indicator,
                                                      const std::string& status) = 0;
+    // Every runbook that matches, best first (same order as get_runbook, which
+    // returns the first). Lets the caller skip a stored URL that fails
+    // validation and fall back to the next match. The kind ("disk") only
+    // counts for the built-in kinds (indicators::is_known_kind).
+    virtual std::vector<RunbookRecord> get_runbook_candidates(const std::string& agent_id, const std::string& indicator,
+                                                              const std::string& status) = 0;
 };
 
 std::unique_ptr<Store> make_store(const std::string& db_type, const std::string& db_path_or_dsn);

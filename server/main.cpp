@@ -1,12 +1,15 @@
 #include "common/SingleLog.hpp"
 #include "common/crypto.hpp"
+#include "common/secure_file.hpp"
+#include "common/signal_guard.hpp"
+#include "common/stop_relay.hpp"
+#include "common/version.hpp"
 #include "common/windows_service.hpp"
 #include "config.hpp"
 #include "server.hpp"
 #include "startup_signal.hpp"
 
 #include <atomic>
-#include <csignal>
 #include <filesystem>
 #include <iostream>
 #include <memory>
@@ -17,12 +20,6 @@
 
 namespace
 {
-volatile std::sig_atomic_t g_stop = 0;
-void handle_signal(int)
-{
-    g_stop = 1;
-}
-
 std::filesystem::path log_path_for_config(const std::filesystem::path& config_path, const char* filename)
 {
     auto directory = config_path.has_parent_path() ? config_path.parent_path() : std::filesystem::current_path();
@@ -35,11 +32,14 @@ static void print_usage(const char* prog)
     std::cout << "Usage: " << prog << " [options]\n"
               << "Options:\n"
               << "  --config <path>   Config file path (default: platform-specific)\n"
+              << "  --log-level <l>   Log file level: trace, debug, info, notice, warning, error,\n"
+              << "                    critical or off (overrides LOG_LEVEL in the config)\n"
               << "  --genkey          Print a new CURVE keypair and exit\n"
               << "  --service         Run under Windows Service Control Manager\n"
               << "  --service-name <n> Service name (default: TheWatcherServer)\n"
               << "  --install-service Install the Windows service and exit\n"
               << "  --uninstall-service Remove the Windows service and exit\n"
+              << "  --version         Print the version and exit\n"
               << "  --help            Show this help\n";
 }
 
@@ -48,7 +48,12 @@ int main(int argc, char* argv[])
     namespace fs = std::filesystem;
     using namespace thewatcher::server;
 
+    // First, before any thread exists, so every later thread inherits the
+    // blocked SIGINT/SIGTERM mask (issue #84).
+    thewatcher::process::SignalGuard signals;
+
     std::string config_path;
+    std::string cli_log_level;
     std::string service_name = "TheWatcherServer";
     bool do_genkey = false;
     bool service_mode = false;
@@ -61,6 +66,16 @@ int main(int argc, char* argv[])
         if (arg == "--help" || arg == "-h")
         {
             print_usage(argv[0]);
+            return 0;
+        }
+        else if (arg == "--version")
+        {
+            std::cout << "TheWatcherServer " << thewatcher::kVersion << '\n';
+#ifdef HAVE_LIBPQ
+            std::cout << "PostgreSQL support: enabled\n";
+#else
+            std::cout << "PostgreSQL support: disabled\n";
+#endif
             return 0;
         }
         else if (arg == "--genkey")
@@ -83,6 +98,10 @@ int main(int argc, char* argv[])
         {
             service_name = argv[++i];
         }
+        else if (arg == "--log-level" && i + 1 < argc)
+        {
+            cli_log_level = argv[++i];
+        }
         else if (arg == "--config" && i + 1 < argc)
         {
             config_path = argv[++i];
@@ -104,11 +123,55 @@ int main(int argc, char* argv[])
         return 0;
     }
 
-    fs::path cfg_path = config_path.empty() ? ServerConfig::default_path() : fs::path(config_path);
+    // Removing the service needs no config: handle it before the config path is
+    // resolved or its directory validated, so a machine with a loose or missing
+    // config directory can still uninstall. Logs to the console only.
+    if (uninstall_service)
+    {
+        thewatcher::logging::SingleLog::GetInstance().SetConsoleLogLevel(thewatcher::logging::LogLevel::L_INFO);
+        return thewatcher::service::uninstall_windows_service(service_name);
+    }
+
+    fs::path cfg_path;
+    try
+    {
+        cfg_path = config_path.empty() ? ServerConfig::default_path() : fs::path(config_path);
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "Cannot choose a config path: " << e.what() << "\n";
+        return 1;
+    }
+    // The config holds the CURVE secret key and DB_PATH: refuse to start when
+    // another user could replace it (or create the directory first). A missing
+    // directory is created private. Runs before the log file is opened because
+    // the log lives in the same directory.
+    try
+    {
+        thewatcher::common::ensure_private_directory(cfg_path.has_parent_path() ? cfg_path.parent_path()
+                                                                                : fs::current_path());
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << e.what() << "\n";
+        return 1;
+    }
     auto log_path = log_path_for_config(cfg_path, "TheWatcherServer.log");
     auto& logger = thewatcher::logging::SingleLog::GetInstance();
     logger.SetConsoleLogLevel(thewatcher::logging::LogLevel::L_INFO);
-    logger.SetFileLogLevel(thewatcher::logging::LogLevel::L_TRACE);
+    // Defaults until the config is read; --log-level also applies from here on.
+    thewatcher::logging::LogSettings log_settings;
+    try
+    {
+        if (!cli_log_level.empty())
+            log_settings.set_level(cli_log_level);
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << e.what() << "\n";
+        return 1;
+    }
+    log_settings.apply(logger);
     logger.SetLogFilePath(log_path.string());
 
     if (install_service)
@@ -124,6 +187,11 @@ int main(int argc, char* argv[])
             service_args.push_back("--config");
             service_args.push_back(config_path);
         }
+        if (!cli_log_level.empty())
+        {
+            service_args.push_back("--log-level");
+            service_args.push_back(cli_log_level);
+        }
 
         return thewatcher::service::install_windows_service({
             service_name,
@@ -133,10 +201,6 @@ int main(int argc, char* argv[])
         });
     }
 
-    if (uninstall_service)
-    {
-        return thewatcher::service::uninstall_windows_service(service_name);
-    }
     LOG_FUNCTION_TRACE
     LOG_INFO("Starting TheWatcher Server");
     LOGF_INFO("Config: %s", cfg_path.string().c_str());
@@ -155,32 +219,40 @@ int main(int argc, char* argv[])
         return 1;
     }
 
+    // The config's log settings take effect now; --log-level still wins.
+    log_settings = config.log;
+    if (!cli_log_level.empty())
+        log_settings.set_level(cli_log_level);
+    log_settings.apply(logger);
+
     LOGF_INFO("Public key: %s", config.server_public_key.c_str());
     LOGF_DEBUG("Server bind=%s enrollment=%s api=%s:%d db_type=%s db_path=%s offline_after_seconds=%d",
                config.bind_address.c_str(), config.enrollment_address.c_str(), config.api_host.c_str(), config.api_port,
                config.db_type.c_str(), config.db_path.c_str(), config.offline_after_seconds);
-
-    std::signal(SIGINT, handle_signal);
-    std::signal(SIGTERM, handle_signal);
 
     try
     {
         if (service_mode)
         {
             LOGF_INFO("Starting Windows service mode as %s", service_name.c_str());
-            std::shared_ptr<Server> server;
+            // The SCM calls the stop callback on its own thread, possibly before
+            // the worker has built the server; the relay keeps that request.
+            thewatcher::process::StopRelay stop_relay;
             return thewatcher::service::run_windows_service(
                 service_name,
                 [&] {
                     LOG_DEBUG("Service worker constructing server");
-                    server = std::make_shared<Server>(std::move(config));
+                    Server service_server(std::move(config));
+                    // Detached again before service_server is destroyed.
+                    const auto attachment = stop_relay.attach_scoped([&] {
+                        service_server.stop();
+                    });
                     LOG_DEBUG("Service worker running server");
-                    server->run();
+                    service_server.run();
                 },
                 [&] {
                     LOG_DEBUG("Service stop callback received");
-                    if (server)
-                        server->stop();
+                    stop_relay.request_stop();
                 });
         }
 
@@ -218,8 +290,9 @@ int main(int argc, char* argv[])
         }
 
         LOG_INFO("Running. Press Ctrl+C to stop.");
-        while (!g_stop && !server_failed.load())
-            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        while (!server_failed.load() && !signals.wait_for(std::chrono::milliseconds(200)))
+        {
+        }
 
         if (server_failed.load())
         {
@@ -248,6 +321,9 @@ int main(int argc, char* argv[])
         LOG_INFO("Shutting down...");
         server.stop();
         srv_thread.join();
+        // A worker that died is a failure, whatever the supervisor does next.
+        if (server_failed.load())
+            return 1;
     }
     catch (const std::exception& e)
     {

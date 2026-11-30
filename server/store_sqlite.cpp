@@ -1,5 +1,6 @@
 #include "store_sqlite.hpp"
 
+#include "dsn_redaction.hpp"
 #include "session_token.hpp"
 #include "store_synchronized.hpp"
 
@@ -8,12 +9,16 @@
 #endif
 
 #include "common/SingleLog.hpp"
+#include "indicators.hpp"
+#include "view_config.hpp"
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cctype>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include <sodium.h>
 
@@ -29,7 +34,7 @@ namespace
         "memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,"
         "disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,"
         "network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,"
-        "collector_config_json,description,heartbeat_interval,runbook_markdown";
+        "collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address";
 
     using sqlite::check;
     using sqlite::step_row;
@@ -86,6 +91,7 @@ namespace
         r.description = text_col(s, 27);
         r.heartbeat_interval = sqlite3_column_int(s, 28);
         r.runbook_markdown = text_col(s, 29);
+        r.ip_address = text_col(s, 30);
         return r;
     }
 
@@ -149,7 +155,7 @@ namespace
                 text_col(s, 10),
                 sqlite3_column_int64(s, 11),
                 text_col(s, 12),
-                {}};
+                sqlite3_column_count(s) > 13 ? text_col(s, 13) : std::string{}};
     }
 
     MaintenanceWindowRecord row_to_maintenance_window(sqlite3_stmt* s)
@@ -266,7 +272,8 @@ void SqliteStore::init_schema()
             collector_config_json       TEXT NOT NULL DEFAULT '',
             description                 TEXT NOT NULL DEFAULT '',
             heartbeat_interval          INTEGER NOT NULL DEFAULT 5,
-            runbook_markdown            TEXT NOT NULL DEFAULT ''
+            runbook_markdown            TEXT NOT NULL DEFAULT '',
+            ip_address                  TEXT NOT NULL DEFAULT ''
         );
     )");
     add_column_if_missing("agents", "rejected", "ALTER TABLE agents ADD COLUMN rejected INTEGER NOT NULL DEFAULT 0;");
@@ -313,6 +320,7 @@ void SqliteStore::init_schema()
                           "ALTER TABLE agents ADD COLUMN heartbeat_interval INTEGER NOT NULL DEFAULT 5;");
     add_column_if_missing("agents", "runbook_markdown",
                           "ALTER TABLE agents ADD COLUMN runbook_markdown TEXT NOT NULL DEFAULT '';");
+    add_column_if_missing("agents", "ip_address", "ALTER TABLE agents ADD COLUMN ip_address TEXT NOT NULL DEFAULT '';");
     // Schema break in 0.3.0: metrics column changed from JSON TEXT to CBOR BLOB.
     // Existing 0.2.x dev databases drop and recreate the metrics table on first start.
     if (column_exists("metrics", "metrics_json") && !column_exists("metrics", "metrics_cbor"))
@@ -329,6 +337,8 @@ void SqliteStore::init_schema()
         );
     )");
     exec("CREATE INDEX IF NOT EXISTS idx_metrics_agent_ts ON metrics(agent_id, timestamp_ms DESC);");
+    // The retention prune filters on timestamp alone, across all agents.
+    exec("CREATE INDEX IF NOT EXISTS idx_metrics_ts ON metrics(timestamp_ms);");
     exec(R"(
         CREATE TABLE IF NOT EXISTS groups (
             group_id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -418,6 +428,13 @@ void SqliteStore::init_schema()
     add_column_if_missing("alerts", "escalated_at",
                           "ALTER TABLE alerts ADD COLUMN escalated_at INTEGER NOT NULL DEFAULT 0;");
     exec("CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(deleted_at, acknowledged_at, created_at DESC);");
+    // Indexes for the hot paths (#77): the offline/heartbeat alert lookups,
+    // the ON DELETE CASCADE from groups, and session expiry/revocation.
+    exec("CREATE INDEX IF NOT EXISTS idx_alerts_agent_indicator ON alerts(agent_id, indicator, deleted_at);");
+    exec("CREATE INDEX IF NOT EXISTS idx_agent_groups_group ON agent_groups(group_id);");
+    exec("CREATE INDEX IF NOT EXISTS idx_user_groups_group ON user_groups(group_id);");
+    exec("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);");
+    exec("CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);");
     exec(R"(
         CREATE TABLE IF NOT EXISTS maintenance_windows (
             window_id  INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -518,9 +535,40 @@ void SqliteStore::migrate_session_tokens()
         LOGF_NOTICE("Session tokens are now stored hashed: cleared %d session(s), users sign in again once", cleared);
 }
 
+// Views stored before group scoping keep their group only in config_json, with
+// group_id 0 in the column, so a filter on the column misses them. Copy the group
+// into the column once at startup; the column is then the single source of truth.
+void SqliteStore::backfill_view_groups()
+{
+    std::vector<std::pair<int64_t, int64_t>> fixes;
+    {
+        Stmt st;
+        check(sqlite3_prepare_v2(db_, "SELECT view_id,config_json FROM views WHERE group_id=0;", -1, &st.s, nullptr),
+              db_, "prepare backfill_view_groups");
+        while (sqlite3_step(st.s) == SQLITE_ROW)
+        {
+            const auto cfg = nlohmann::json::parse(text_col(st.s, 1), nullptr, false);
+            if (cfg.is_object() && cfg.contains("group_id") && cfg["group_id"].is_number_integer() &&
+                cfg["group_id"].get<int64_t>() > 0)
+                fixes.emplace_back(sqlite3_column_int64(st.s, 0), cfg["group_id"].get<int64_t>());
+        }
+    }
+    for (const auto& [view_id, group_id] : fixes)
+    {
+        Stmt up;
+        check(
+            sqlite3_prepare_v2(db_, "UPDATE views SET group_id=? WHERE view_id=? AND group_id=0;", -1, &up.s, nullptr),
+            db_, "prepare backfill_view_groups update");
+        sqlite3_bind_int64(up.s, 1, group_id);
+        sqlite3_bind_int64(up.s, 2, view_id);
+        check(sqlite3_step(up.s), db_, "step backfill_view_groups update");
+    }
+}
+
 void SqliteStore::bootstrap_defaults()
 {
     LOG_FUNCTION_TRACE
+    backfill_view_groups();
     const auto admin_group = create_group("Admins");
     Stmt st;
     check(sqlite3_prepare_v2(db_, "SELECT user_id FROM users WHERE username='thewatcher';", -1, &st.s, nullptr), db_,
@@ -541,8 +589,8 @@ void SqliteStore::upsert_agent(const AgentRecord& rec)
                rec.agent_id.c_str(), rec.approved ? 1 : 0, rec.rejected ? 1 : 0, rec.connected ? 1 : 0,
                rec.maintenance ? 1 : 0, rec.collection_interval, rec.process_limit);
     const char* sql = R"(
-        INSERT INTO agents(agent_id,hostname,platform,curve_public_key_z85,approved,rejected,connected,maintenance,maintenance_reason,maintenance_until,collection_interval,process_limit,first_seen,last_seen,cpu_warning_pct_of_avg,cpu_degraded_pct_of_avg,cpu_critical_pct_of_avg,memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,collector_config_json,description,heartbeat_interval,runbook_markdown)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        INSERT INTO agents(agent_id,hostname,platform,curve_public_key_z85,approved,rejected,connected,maintenance,maintenance_reason,maintenance_until,collection_interval,process_limit,first_seen,last_seen,cpu_warning_pct_of_avg,cpu_degraded_pct_of_avg,cpu_critical_pct_of_avg,memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(agent_id) DO UPDATE SET
             hostname=excluded.hostname,
             platform=excluded.platform,
@@ -556,6 +604,8 @@ void SqliteStore::upsert_agent(const AgentRecord& rec)
             collector_config_json=excluded.collector_config_json,
             heartbeat_interval=excluded.heartbeat_interval,
             runbook_markdown=excluded.runbook_markdown,
+            -- An update that carries no address keeps the last known one.
+            ip_address=CASE WHEN excluded.ip_address<>'' THEN excluded.ip_address ELSE agents.ip_address END,
             last_seen=excluded.last_seen;
     )";
     Stmt st;
@@ -591,6 +641,7 @@ void SqliteStore::upsert_agent(const AgentRecord& rec)
     sqlite3_bind_text(st.s, 28, rec.description.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(st.s, 29, rec.heartbeat_interval);
     sqlite3_bind_text(st.s, 30, rec.runbook_markdown.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st.s, 31, rec.ip_address.c_str(), -1, SQLITE_TRANSIENT);
     check(sqlite3_step(st.s), db_, "step upsert_agent");
 }
 
@@ -607,7 +658,7 @@ std::optional<AgentRecord> SqliteStore::get_agent(const std::string& agent_id)
 
 std::vector<AgentRecord> SqliteStore::list_agents()
 {
-    const auto sql = std::string("SELECT ") + AGENT_COLUMNS + " FROM agents ORDER BY last_seen DESC;";
+    const auto sql = std::string("SELECT ") + AGENT_COLUMNS + " FROM agents ORDER BY last_seen DESC,agent_id;";
     Stmt st;
     check(sqlite3_prepare_v2(db_, sql.c_str(), -1, &st.s, nullptr), db_, "prepare list_agents");
     std::vector<AgentRecord> out;
@@ -619,7 +670,7 @@ std::vector<AgentRecord> SqliteStore::list_agents()
 std::vector<AgentRecord> SqliteStore::list_approved_agents()
 {
     const auto sql = std::string("SELECT ") + AGENT_COLUMNS +
-                     " FROM agents WHERE approved=1 AND rejected=0 ORDER BY last_seen DESC;";
+                     " FROM agents WHERE approved=1 AND rejected=0 ORDER BY last_seen DESC,agent_id;";
     Stmt st;
     check(sqlite3_prepare_v2(db_, sql.c_str(), -1, &st.s, nullptr), db_, "prepare list_approved_agents");
     std::vector<AgentRecord> out;
@@ -631,7 +682,7 @@ std::vector<AgentRecord> SqliteStore::list_approved_agents()
 std::vector<AgentRecord> SqliteStore::list_pending_agents()
 {
     const auto sql = std::string("SELECT ") + AGENT_COLUMNS +
-                     " FROM agents WHERE approved=0 AND rejected=0 ORDER BY first_seen DESC;";
+                     " FROM agents WHERE approved=0 AND rejected=0 ORDER BY first_seen DESC,agent_id;";
     Stmt st;
     check(sqlite3_prepare_v2(db_, sql.c_str(), -1, &st.s, nullptr), db_, "prepare list_pending_agents");
     std::vector<AgentRecord> out;
@@ -649,22 +700,99 @@ void SqliteStore::approve_agent(const std::string& agent_id)
     check(sqlite3_step(st.s), db_, "step approve_agent");
 }
 
-void SqliteStore::reject_agent(const std::string& agent_id)
+bool SqliteStore::reject_agent(const std::string& agent_id)
 {
     Stmt st;
-    check(sqlite3_prepare_v2(db_, "UPDATE agents SET approved=0,rejected=1 WHERE agent_id=?;", -1, &st.s, nullptr), db_,
-          "prepare reject_agent");
+    check(sqlite3_prepare_v2(db_,
+                             "UPDATE agents SET approved=0,rejected=1 WHERE agent_id=? AND approved=0 AND rejected=0;",
+                             -1, &st.s, nullptr),
+          db_, "prepare reject_agent");
     sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT);
     check(sqlite3_step(st.s), db_, "step reject_agent");
+    return sqlite3_changes(db_) > 0;
+}
+
+bool SqliteStore::approve_pending_agent(const std::string& agent_id, const std::vector<int64_t>& group_ids)
+{
+    sqlite::Transaction tx(db_);
+    Stmt st;
+    check(sqlite3_prepare_v2(db_,
+                             "UPDATE agents SET approved=1,rejected=0 WHERE agent_id=? AND approved=0 AND rejected=0;",
+                             -1, &st.s, nullptr),
+          db_, "prepare approve_pending_agent");
+    sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT);
+    check(sqlite3_step(st.s), db_, "step approve_pending_agent");
+    if (sqlite3_changes(db_) == 0)
+        return false; // unknown, approved or rejected: the guard rolls back
+    replace_agent_groups(agent_id, group_ids);
+    tx.commit();
+    return true;
 }
 
 void SqliteStore::delete_agent(const std::string& agent_id)
 {
-    Stmt st;
-    check(sqlite3_prepare_v2(db_, "DELETE FROM agents WHERE agent_id=?;", -1, &st.s, nullptr), db_,
-          "prepare delete_agent");
-    sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT);
-    check(sqlite3_step(st.s), db_, "step delete_agent");
+    // Rolls back unless commit() ran, so a failure part-way leaves the agent
+    // and its silences, windows, runbooks and views all in place.
+    struct Transaction
+    {
+        explicit Transaction(SqliteStore& store)
+            : store_(store)
+        {
+            store_.exec("BEGIN IMMEDIATE;");
+        }
+        ~Transaction()
+        {
+            if (!committed_)
+                sqlite3_exec(store_.db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+        Transaction(const Transaction&) = delete;
+        Transaction& operator=(const Transaction&) = delete;
+        void commit()
+        {
+            store_.exec("COMMIT;");
+            committed_ = true;
+        }
+        SqliteStore& store_;
+        bool committed_ = false;
+    } tx(*this);
+
+    // silences, maintenance_windows and runbooks have no foreign key to agents.
+    for (const char* sql :
+         {"DELETE FROM silences WHERE agent_id=?;", "DELETE FROM maintenance_windows WHERE agent_id=?;",
+          "DELETE FROM runbooks WHERE agent_id=?;", "DELETE FROM agents WHERE agent_id=?;"})
+    {
+        Stmt st;
+        check(sqlite3_prepare_v2(db_, sql, -1, &st.s, nullptr), db_, "prepare delete_agent");
+        check(sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT), db_, "bind delete_agent");
+        check(sqlite3_step(st.s), db_, "step delete_agent");
+    }
+
+    // Views keep their agent ids inside config_json: drop the deleted id and
+    // rewrite the row. A config that cannot be decoded and mentions the id
+    // throws, which rolls the whole delete back (see remove_agent_from_view_config).
+    std::vector<std::pair<int64_t, std::string>> rewritten;
+    {
+        Stmt st;
+        check(sqlite3_prepare_v2(db_, "SELECT view_id,config_json FROM views;", -1, &st.s, nullptr), db_,
+              "prepare delete_agent views");
+        while (step_row(st.s, db_, "step delete_agent views"))
+        {
+            if (auto updated = remove_agent_from_view_config(text_col(st.s, 1), agent_id))
+                rewritten.emplace_back(sqlite3_column_int64(st.s, 0), std::move(*updated));
+        }
+    }
+    for (const auto& [view_id, config_json] : rewritten)
+    {
+        Stmt st;
+        check(sqlite3_prepare_v2(db_, "UPDATE views SET config_json=? WHERE view_id=?;", -1, &st.s, nullptr), db_,
+              "prepare delete_agent view update");
+        check(sqlite3_bind_text(st.s, 1, config_json.c_str(), -1, SQLITE_TRANSIENT), db_,
+              "bind delete_agent view update");
+        check(sqlite3_bind_int64(st.s, 2, view_id), db_, "bind delete_agent view id");
+        check(sqlite3_step(st.s), db_, "step delete_agent view update");
+    }
+
+    tx.commit();
 }
 
 void SqliteStore::mark_agents_offline_before(int64_t cutoff_ms)
@@ -753,14 +881,19 @@ void SqliteStore::set_agent_collector_config(const std::string& agent_id, const 
     check(sqlite3_step(st.s), db_, "step set_agent_collector_config");
 }
 
-void SqliteStore::touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected)
+void SqliteStore::touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected,
+                              const std::string& ip_address)
 {
     Stmt st;
-    check(sqlite3_prepare_v2(db_, "UPDATE agents SET last_seen=?,connected=? WHERE agent_id=?;", -1, &st.s, nullptr),
+    check(sqlite3_prepare_v2(db_,
+                             "UPDATE agents SET last_seen=?1,connected=?2,"
+                             "ip_address=CASE WHEN ?3<>'' THEN ?3 ELSE ip_address END WHERE agent_id=?4;",
+                             -1, &st.s, nullptr),
           db_, "prepare touch_agent");
     sqlite3_bind_int64(st.s, 1, last_seen_ms);
     sqlite3_bind_int(st.s, 2, connected ? 1 : 0);
-    sqlite3_bind_text(st.s, 3, agent_id.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st.s, 3, ip_address.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st.s, 4, agent_id.c_str(), -1, SQLITE_TRANSIENT);
     check(sqlite3_step(st.s), db_, "step touch_agent");
 }
 
@@ -855,6 +988,25 @@ int64_t SqliteStore::create_group(const std::string& name)
     throw std::runtime_error("group lookup failed after insert");
 }
 
+std::optional<int64_t> SqliteStore::create_group_if_absent(const std::string& name)
+{
+    // One statement answers for itself (no sqlite3_changes / last_insert_rowid,
+    // which are per connection and could belong to another thread's write):
+    // a row is the new id, no row means the name already exists (groups.name is UNIQUE).
+    Stmt st;
+    check(sqlite3_prepare_v2(db_, "INSERT INTO groups(name) VALUES(?) ON CONFLICT(name) DO NOTHING RETURNING group_id;",
+                             -1, &st.s, nullptr),
+          db_, "prepare create_group_if_absent");
+    check(sqlite3_bind_text(st.s, 1, name.c_str(), -1, SQLITE_TRANSIENT), db_, "bind create_group_if_absent");
+    if (!step_row(st.s, db_, "step create_group_if_absent"))
+        return std::nullopt;
+    const int64_t group_id = sqlite3_column_int64(st.s, 0);
+    // Step to completion so the insert is committed and the statement is finished.
+    if (step_row(st.s, db_, "finish create_group_if_absent"))
+        throw std::runtime_error("create_group_if_absent returned more than one row");
+    return group_id;
+}
+
 std::vector<int64_t> SqliteStore::get_agent_groups(const std::string& agent_id)
 {
     Stmt st;
@@ -934,24 +1086,54 @@ int64_t SqliteStore::create_user(const std::string& username, const std::string&
     return sqlite3_last_insert_rowid(db_);
 }
 
+namespace
+{
+    // Replaces a user's group rows. The caller owns the transaction.
+    void replace_user_groups(sqlite3* db, int64_t user_id, const std::vector<int64_t>& group_ids)
+    {
+        Stmt del;
+        check(sqlite3_prepare_v2(db, "DELETE FROM user_groups WHERE user_id=?;", -1, &del.s, nullptr), db,
+              "prepare delete user groups");
+        sqlite3_bind_int64(del.s, 1, user_id);
+        check(sqlite3_step(del.s), db, "step delete user groups");
+        for (auto group_id : group_ids)
+        {
+            Stmt ins;
+            check(sqlite3_prepare_v2(db, "INSERT OR IGNORE INTO user_groups(user_id,group_id) VALUES(?,?);", -1, &ins.s,
+                                     nullptr),
+                  db, "prepare insert user group");
+            sqlite3_bind_int64(ins.s, 1, user_id);
+            sqlite3_bind_int64(ins.s, 2, group_id);
+            check(sqlite3_step(ins.s), db, "step insert user group");
+        }
+    }
+
+    // SQL condition that is true when removing or demoting the row would leave
+    // no enabled global admin. Embedded in the same statement as the write so
+    // the check and the change are one atomic step.
+    // The legacy role name 'admin' still counts, for databases that predate the
+    // six-role model.
+    constexpr const char* WOULD_REMOVE_LAST_ADMIN =
+        "(role IN ('global_admin','admin') AND disabled=0 AND "
+        "(SELECT COUNT(*) FROM users WHERE role IN ('global_admin','admin') AND disabled=0) <= 1)";
+
+    // True when the user exists, is not built-in, and is the only enabled
+    // global admin. Used to tell a refused change from an unknown id.
+    bool is_last_global_admin(sqlite3* db, int64_t user_id)
+    {
+        const auto sql =
+            std::string("SELECT 1 FROM users WHERE user_id=? AND built_in=0 AND ") + WOULD_REMOVE_LAST_ADMIN + ";";
+        Stmt st;
+        check(sqlite3_prepare_v2(db, sql.c_str(), -1, &st.s, nullptr), db, "prepare is_last_global_admin");
+        sqlite3_bind_int64(st.s, 1, user_id);
+        return sqlite3_step(st.s) == SQLITE_ROW;
+    }
+} // namespace
+
 void SqliteStore::set_user_groups(int64_t user_id, const std::vector<int64_t>& group_ids)
 {
     sqlite::Transaction tx(db_);
-    Stmt del;
-    check(sqlite3_prepare_v2(db_, "DELETE FROM user_groups WHERE user_id=?;", -1, &del.s, nullptr), db_,
-          "prepare delete user groups");
-    sqlite3_bind_int64(del.s, 1, user_id);
-    check(sqlite3_step(del.s), db_, "step delete user groups");
-    for (auto group_id : group_ids)
-    {
-        Stmt ins;
-        check(sqlite3_prepare_v2(db_, "INSERT OR IGNORE INTO user_groups(user_id,group_id) VALUES(?,?);", -1, &ins.s,
-                                 nullptr),
-              db_, "prepare insert user group");
-        sqlite3_bind_int64(ins.s, 1, user_id);
-        sqlite3_bind_int64(ins.s, 2, group_id);
-        check(sqlite3_step(ins.s), db_, "step insert user group");
-    }
+    replace_user_groups(db_, user_id, group_ids);
     tx.commit();
 }
 
@@ -968,35 +1150,208 @@ std::vector<int64_t> SqliteStore::get_user_groups(int64_t user_id)
     return out;
 }
 
-int SqliteStore::disable_user(int64_t user_id)
+namespace
 {
-    Stmt st;
-    check(sqlite3_prepare_v2(db_, "UPDATE users SET disabled=1 WHERE user_id=? AND built_in=0;", -1, &st.s, nullptr),
-          db_, "prepare disable_user");
-    sqlite3_bind_int64(st.s, 1, user_id);
-    check(sqlite3_step(st.s), db_, "step disable_user");
-    // SEC-13/14: report affected rows so the API can reject no-ops.
-    return sqlite3_changes(db_);
+    // BEGIN IMMEDIATE ... COMMIT with rollback on any exit that did not commit.
+    class ImmediateTransaction
+    {
+    public:
+        explicit ImmediateTransaction(sqlite3* db)
+            : db_(db)
+        {
+            exec("BEGIN IMMEDIATE;", "begin immediate");
+            open_ = true;
+        }
+        ~ImmediateTransaction()
+        {
+            if (open_)
+                sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+        }
+        ImmediateTransaction(const ImmediateTransaction&) = delete;
+        ImmediateTransaction& operator=(const ImmediateTransaction&) = delete;
+
+        void commit()
+        {
+            exec("COMMIT;", "commit");
+            open_ = false;
+        }
+
+    private:
+        void exec(const char* sql, const char* ctx)
+        {
+            char* error = nullptr;
+            if (sqlite3_exec(db_, sql, nullptr, nullptr, &error) != SQLITE_OK)
+            {
+                const std::string message = error ? error : "unknown error";
+                sqlite3_free(error);
+                throw std::runtime_error(std::string(ctx) + ": " + message);
+            }
+        }
+
+        sqlite3* db_;
+        bool open_ = false;
+    };
+
+    struct TargetState
+    {
+        std::string role;
+        std::vector<int64_t> groups;
+    };
+
+    // The role and groups of a non-built-in user, or nullopt when the id is
+    // unknown or built-in. Called inside the write transaction.
+    std::optional<TargetState> read_target(sqlite3* db, int64_t user_id)
+    {
+        Stmt st;
+        check(sqlite3_prepare_v2(db, "SELECT role FROM users WHERE user_id=? AND built_in=0;", -1, &st.s, nullptr), db,
+              "prepare read_target");
+        sqlite3_bind_int64(st.s, 1, user_id);
+        if (sqlite3_step(st.s) != SQLITE_ROW)
+            return std::nullopt;
+        TargetState target;
+        target.role = text_col(st.s, 0);
+        Stmt groups;
+        check(sqlite3_prepare_v2(db, "SELECT group_id FROM user_groups WHERE user_id=? ORDER BY group_id;", -1,
+                                 &groups.s, nullptr),
+              db, "prepare read_target groups");
+        sqlite3_bind_int64(groups.s, 1, user_id);
+        while (sqlite3_step(groups.s) == SQLITE_ROW)
+            target.groups.push_back(sqlite3_column_int64(groups.s, 0));
+        return target;
+    }
+
+    // For a restricted actor: opens the write transaction and checks the scope
+    // against the target as it is now. Returns 1 to go ahead (always for an
+    // unrestricted actor, which keeps the single guarded statement), 0 for an
+    // unknown or built-in user, kOutOfScope otherwise.
+    int begin_account_change(sqlite3* db, std::optional<ImmediateTransaction>& tx, int64_t user_id,
+                             const UserScope& scope)
+    {
+        if (!scope.restricted)
+            return 1;
+        tx.emplace(db);
+        const auto target = read_target(db, user_id);
+        if (!target)
+            return 0;
+        return within_scope(scope, target->role, target->groups, ScopeKind::Account) ? 1 : kOutOfScope;
+    }
+} // namespace
+
+namespace
+{
+    bool user_row_exists(sqlite3* db, int64_t user_id); // defined below, with the session helpers
+
+    // Deletes every session of the user. A plain statement: the caller owns the transaction.
+    void delete_user_sessions(sqlite3* db, int64_t user_id)
+    {
+        Stmt st;
+        check(sqlite3_prepare_v2(db, "DELETE FROM sessions WHERE user_id=?;", -1, &st.s, nullptr), db,
+              "prepare delete_user_sessions");
+        sqlite3_bind_int64(st.s, 1, user_id);
+        check(sqlite3_step(st.s), db, "step delete_user_sessions");
+    }
+
+    // Disables the user as SqliteStore::disable_user documents and, when
+    // `revoke_sessions`, deletes the user's sessions in the same transaction
+    // (#145). A restricted actor's scope is checked inside the transaction that
+    // does the write; an unrestricted one gets a transaction only when there is a
+    // revocation to make atomic with the guarded UPDATE.
+    int disable_account(sqlite3* db, int64_t user_id, const UserScope& scope, bool revoke_sessions)
+    {
+        std::optional<ImmediateTransaction> tx;
+        if (const auto verdict = begin_account_change(db, tx, user_id, scope); verdict != 1)
+            return verdict;
+        if (revoke_sessions && !tx)
+            tx.emplace(db);
+        // The last-admin guard is part of the UPDATE, so it is atomic with the write.
+        const auto sql = std::string("UPDATE users SET disabled=1 WHERE user_id=? AND built_in=0 AND NOT ") +
+                         WOULD_REMOVE_LAST_ADMIN + ";";
+        Stmt st;
+        check(sqlite3_prepare_v2(db, sql.c_str(), -1, &st.s, nullptr), db, "prepare disable_user");
+        sqlite3_bind_int64(st.s, 1, user_id);
+        check(sqlite3_step(st.s), db, "step disable_user");
+        // SEC-13/14: report affected rows so the API can reject no-ops.
+        const auto changed = sqlite3_changes(db);
+        const auto result = changed == 0 && is_last_global_admin(db, user_id) ? kLastGlobalAdmin : changed;
+        if (changed > 0 && revoke_sessions)
+            delete_user_sessions(db, user_id);
+        if (tx)
+            tx->commit();
+        return result;
+    }
+} // namespace
+
+int SqliteStore::disable_user(int64_t user_id, const UserScope& scope)
+{
+    return disable_account(db_, user_id, scope, false);
 }
 
-int SqliteStore::enable_user(int64_t user_id)
+int SqliteStore::enable_user(int64_t user_id, const UserScope& scope)
 {
+    std::optional<ImmediateTransaction> tx;
+    if (const auto verdict = begin_account_change(db_, tx, user_id, scope); verdict != 1)
+        return verdict;
     Stmt st;
     check(sqlite3_prepare_v2(db_, "UPDATE users SET disabled=0 WHERE user_id=?;", -1, &st.s, nullptr), db_,
           "prepare enable_user");
     sqlite3_bind_int64(st.s, 1, user_id);
     check(sqlite3_step(st.s), db_, "step enable_user");
-    return sqlite3_changes(db_); // 0: no such user
+    const auto changed = sqlite3_changes(db_);
+    if (tx)
+        tx->commit();
+    return changed;
 }
 
-int SqliteStore::delete_user(int64_t user_id)
+int SqliteStore::delete_user(int64_t user_id, const UserScope& scope)
 {
+    std::optional<ImmediateTransaction> tx;
+    if (const auto verdict = begin_account_change(db_, tx, user_id, scope); verdict != 1)
+        return verdict;
+    const auto sql =
+        std::string("DELETE FROM users WHERE user_id=? AND built_in=0 AND NOT ") + WOULD_REMOVE_LAST_ADMIN + ";";
     Stmt st;
-    check(sqlite3_prepare_v2(db_, "DELETE FROM users WHERE user_id=? AND built_in=0;", -1, &st.s, nullptr), db_,
-          "prepare delete_user");
+    check(sqlite3_prepare_v2(db_, sql.c_str(), -1, &st.s, nullptr), db_, "prepare delete_user");
     sqlite3_bind_int64(st.s, 1, user_id);
     check(sqlite3_step(st.s), db_, "step delete_user");
-    return sqlite3_changes(db_);
+    const auto changed = sqlite3_changes(db_);
+    const auto result = changed == 0 && is_last_global_admin(db_, user_id) ? kLastGlobalAdmin : changed;
+    if (tx)
+        tx->commit();
+    return result;
+}
+
+int SqliteStore::update_user_access(int64_t user_id, const std::optional<std::string>& role,
+                                    const std::optional<std::vector<int64_t>>& group_ids, const UserScope& scope)
+{
+    ImmediateTransaction tx(db_);
+    // Everything below works on the target as it is now, inside the transaction.
+    const auto target = read_target(db_, user_id);
+    if (!target)
+        return 0;
+
+    const auto plan = plan_access_update(scope, role, group_ids, target->role, target->groups);
+    if (plan.verdict != 1)
+        return plan.verdict;
+
+    if (plan.role)
+    {
+        // Demoting is a removal as far as the guard is concerned; keeping an
+        // admin role cannot remove the last admin, so only demotions are guarded.
+        const bool keeps_admin = keeps_admin_role(*plan.role);
+        const auto sql = std::string("UPDATE users SET role=? WHERE user_id=? AND built_in=0") +
+                         (keeps_admin ? ";" : std::string(" AND NOT ") + WOULD_REMOVE_LAST_ADMIN + ";");
+        Stmt st;
+        check(sqlite3_prepare_v2(db_, sql.c_str(), -1, &st.s, nullptr), db_, "prepare update_user_access");
+        sqlite3_bind_text(st.s, 1, plan.role->c_str(), -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(st.s, 2, user_id);
+        check(sqlite3_step(st.s), db_, "step update_user_access");
+        if (sqlite3_changes(db_) == 0)
+            return is_last_global_admin(db_, user_id) ? kLastGlobalAdmin : 0;
+    }
+    if (plan.groups)
+        replace_user_groups(db_, user_id, *plan.groups);
+    tx.commit();
+    return 1;
 }
 
 void SqliteStore::update_user_password(int64_t user_id, const std::string& password_hash)
@@ -1218,9 +1573,14 @@ PasswordChangeResult SqliteStore::update_user_password_if_current_and_revoke_ses
     return {PasswordChangeResult::Status::Changed, revoked};
 }
 
-std::optional<int> SqliteStore::enable_user_and_revoke_sessions(int64_t user_id)
+std::optional<int> SqliteStore::enable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope)
 {
-    sqlite::Transaction tx(db_);
+    // One transaction covers the scope check, the enable and the revocation.
+    std::optional<ImmediateTransaction> tx;
+    if (const auto verdict = begin_account_change(db_, tx, user_id, scope); verdict != 1)
+        return verdict == 0 ? std::nullopt : std::optional<int>(verdict); // kOutOfScope is reported as a value
+    if (!tx)
+        tx.emplace(db_);
     int changed = 0;
     {
         // Only a disabled user changes, so a retried enable is not a transition.
@@ -1235,22 +1595,18 @@ std::optional<int> SqliteStore::enable_user_and_revoke_sessions(int64_t user_id)
     if (changed > 0)
     {
         const auto revoked = delete_sessions_for_user(user_id);
-        tx.commit();
+        tx->commit();
         return revoked;
     }
     if (!user_row_exists(db_, user_id))
         return std::nullopt;
+    tx->commit();
     return 0; // already enabled: success, nothing revoked, nothing written
 }
 
-int SqliteStore::disable_user_and_revoke_sessions(int64_t user_id)
+int SqliteStore::disable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope)
 {
-    sqlite::Transaction tx(db_);
-    const auto affected = disable_user(user_id);
-    if (affected > 0)
-        delete_sessions_for_user(user_id);
-    tx.commit();
-    return affected;
+    return disable_account(db_, user_id, scope, true);
 }
 
 void SqliteStore::insert_metrics(const MetricsRow& row)
@@ -1267,10 +1623,12 @@ void SqliteStore::insert_metrics(const MetricsRow& row)
 
 std::vector<MetricsRow> SqliteStore::get_metrics(const std::string& agent_id, int limit)
 {
+    if (limit <= 0)
+        return {}; // same on every backend: a non-positive limit returns nothing
     Stmt st;
     check(sqlite3_prepare_v2(db_,
                              "SELECT agent_id,timestamp_ms,metrics_cbor FROM metrics WHERE agent_id=? ORDER BY "
-                             "timestamp_ms DESC LIMIT ?;",
+                             "timestamp_ms DESC,id DESC LIMIT ?;",
                              -1, &st.s, nullptr),
           db_, "prepare get_metrics");
     sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -1282,18 +1640,25 @@ std::vector<MetricsRow> SqliteStore::get_metrics(const std::string& agent_id, in
 }
 
 std::vector<MetricsRow> SqliteStore::get_metrics_in_window(const std::string& agent_id, int64_t since_ms,
-                                                           int64_t until_ms)
+                                                           int64_t until_ms, int limit)
 {
+    if (limit <= 0)
+        return {};
+    // The newest `limit` rows (a baseline built from stale data is wrong),
+    // returned oldest first.
     Stmt st;
     check(sqlite3_prepare_v2(db_,
-                             "SELECT agent_id,timestamp_ms,metrics_cbor FROM metrics "
+                             "SELECT agent_id,timestamp_ms,metrics_cbor FROM ("
+                             "SELECT id,agent_id,timestamp_ms,metrics_cbor FROM metrics "
                              "WHERE agent_id=? AND timestamp_ms>=? AND timestamp_ms<=? "
-                             "ORDER BY timestamp_ms ASC LIMIT 2880;",
+                             "ORDER BY timestamp_ms DESC,id DESC LIMIT ?) "
+                             "ORDER BY timestamp_ms ASC,id ASC;",
                              -1, &st.s, nullptr),
           db_, "prepare get_metrics_in_window");
     sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(st.s, 2, since_ms);
     sqlite3_bind_int64(st.s, 3, until_ms);
+    sqlite3_bind_int(st.s, 4, limit);
     std::vector<MetricsRow> out;
     while (step_row(st.s, db_, __func__))
         out.push_back(row_to_metrics(st.s));
@@ -1308,6 +1673,9 @@ std::vector<MetricsRow> SqliteStore::latest_metrics()
         INNER JOIN (
             SELECT agent_id, MAX(timestamp_ms) AS ts FROM metrics GROUP BY agent_id
         ) latest ON m.agent_id = latest.agent_id AND m.timestamp_ms = latest.ts
+        -- Equal timestamps: keep only the newest insert, like PostgreSQL.
+        WHERE m.id = (SELECT MAX(m2.id) FROM metrics m2
+                      WHERE m2.agent_id = m.agent_id AND m2.timestamp_ms = m.timestamp_ms)
         ORDER BY m.agent_id;
     )";
     Stmt st;
@@ -1369,8 +1737,32 @@ std::vector<StatusHistoryRow> SqliteStore::latest_status_per_indicator(const std
     return out;
 }
 
+std::vector<IndicatorStatusRow> SqliteStore::latest_indicator_status_all()
+{
+    // MAX(id) is the newest row of each (agent, indicator): ids only grow, so no timestamp tie-break is needed.
+    Stmt st;
+    check(sqlite3_prepare_v2(db_,
+                             "SELECT agent_id,indicator,new_status FROM status_history WHERE id IN "
+                             "(SELECT MAX(id) FROM status_history GROUP BY agent_id, indicator) "
+                             "ORDER BY agent_id, indicator;",
+                             -1, &st.s, nullptr),
+          db_, "prepare latest_indicator_status_all");
+    std::vector<IndicatorStatusRow> out;
+    while (step_row(st.s, db_, __func__))
+    {
+        const auto text = [&](int col) {
+            const auto* value = reinterpret_cast<const char*>(sqlite3_column_text(st.s, col));
+            return value ? std::string(value) : std::string();
+        };
+        out.push_back({text(0), text(1), text(2)});
+    }
+    return out;
+}
+
 std::vector<StatusHistoryRow> SqliteStore::list_status_history(const std::string& agent_id, int limit)
 {
+    if (limit <= 0)
+        return {};
     Stmt st;
     check(sqlite3_prepare_v2(db_,
                              "SELECT id,agent_id,indicator,old_status,new_status,message,created_at FROM "
@@ -1453,7 +1845,7 @@ int64_t SqliteStore::insert_alert(const AlertRecord& alert)
     return sqlite3_last_insert_rowid(db_);
 }
 
-bool SqliteStore::insert_heartbeat_alert_if_absent(const AlertRecord& alert)
+int64_t SqliteStore::insert_heartbeat_alert_if_absent(const AlertRecord& alert)
 {
     // One statement, so the existence check and the insert cannot interleave
     // with another writer (or another server node on a shared database).
@@ -1478,7 +1870,7 @@ bool SqliteStore::insert_heartbeat_alert_if_absent(const AlertRecord& alert)
     sqlite3_bind_int64(st.s, 10, alert.escalated_at);
     sqlite3_bind_text(st.s, 11, alert.runbook_url.c_str(), -1, SQLITE_TRANSIENT);
     check(sqlite3_step(st.s), db_, "step insert_heartbeat_alert_if_absent");
-    return sqlite3_changes(db_) > 0;
+    return sqlite3_changes(db_) > 0 ? sqlite3_last_insert_rowid(db_) : 0;
 }
 
 std::vector<AlertRecord> SqliteStore::list_alerts(bool include_deleted)
@@ -1513,6 +1905,75 @@ std::vector<AlertRecord> SqliteStore::list_unacknowledged_alerts()
     while (step_row(st.s, db_, __func__))
         out.push_back(row_to_alert(st.s));
     return out;
+}
+
+namespace
+{
+    // Alert columns plus the agent's runbook, read by row_to_alert.
+    constexpr const char* ALERT_JOIN_SELECT =
+        "SELECT a.alert_id,a.agent_id,a.indicator,a.old_status,a.new_status,a.message,a.created_at,"
+        "a.acknowledged_by,a.acknowledged_at,a.deleted_at,a.note,a.escalated_at,a.runbook_url,"
+        "COALESCE(g.runbook_markdown,'') FROM alerts a LEFT JOIN agents g ON g.agent_id=a.agent_id";
+} // namespace
+
+std::vector<AlertRecord> SqliteStore::query_alerts(const AlertQuery& query)
+{
+    std::string sql = ALERT_JOIN_SELECT;
+    sql += " WHERE 1=1";
+    if (!query.include_deleted)
+        sql += " AND a.deleted_at=0";
+    if (query.unacknowledged_only)
+        sql += " AND a.acknowledged_at=0";
+    if (query.visible_to_user_id > 0)
+        sql += " AND a.agent_id IN (SELECT ag.agent_id FROM agent_groups ag JOIN user_groups ug ON "
+               "ug.group_id=ag.group_id WHERE ug.user_id=?)";
+    if (!query.alert_ids.empty())
+    {
+        sql += " AND a.alert_id IN (?";
+        for (std::size_t i = 1; i < query.alert_ids.size(); ++i)
+            sql += ",?";
+        sql += ")";
+    }
+    if (query.before)
+        sql += " AND (a.created_at,a.alert_id) < (?,?)";
+    sql += " ORDER BY a.created_at DESC,a.alert_id DESC";
+    // SQLite needs a LIMIT before OFFSET; -1 means unlimited.
+    if (query.limit > 0 || query.offset > 0)
+        sql += " LIMIT ? OFFSET ?";
+    sql += ";";
+
+    Stmt st;
+    check(sqlite3_prepare_v2(db_, sql.c_str(), -1, &st.s, nullptr), db_, "prepare query_alerts");
+    int bind = 1;
+    if (query.visible_to_user_id > 0)
+        sqlite3_bind_int64(st.s, bind++, query.visible_to_user_id);
+    for (const auto id : query.alert_ids)
+        sqlite3_bind_int64(st.s, bind++, id);
+    if (query.before)
+    {
+        sqlite3_bind_int64(st.s, bind++, query.before->created_at);
+        sqlite3_bind_int64(st.s, bind++, query.before->alert_id);
+    }
+    if (query.limit > 0 || query.offset > 0)
+    {
+        sqlite3_bind_int64(st.s, bind++, query.limit > 0 ? query.limit : -1);
+        sqlite3_bind_int64(st.s, bind++, query.offset);
+    }
+    std::vector<AlertRecord> out;
+    while (step_row(st.s, db_, "step query_alerts"))
+        out.push_back(row_to_alert(st.s));
+    return out;
+}
+
+std::optional<AlertRecord> SqliteStore::get_alert(int64_t alert_id)
+{
+    const std::string sql = std::string(ALERT_JOIN_SELECT) + " WHERE a.alert_id=?;";
+    Stmt st;
+    check(sqlite3_prepare_v2(db_, sql.c_str(), -1, &st.s, nullptr), db_, "prepare get_alert");
+    sqlite3_bind_int64(st.s, 1, alert_id);
+    if (step_row(st.s, db_, "step get_alert"))
+        return row_to_alert(st.s);
+    return std::nullopt;
 }
 
 void SqliteStore::acknowledge_alert(int64_t alert_id, const std::string& username, int64_t acknowledged_at,
@@ -1622,7 +2083,9 @@ bool SqliteStore::has_open_alert(const std::string& agent_id, const std::string&
     sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st.s, 2, indicator.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st.s, 3, new_status.c_str(), -1, SQLITE_TRANSIENT);
-    return sqlite3_step(st.s) == SQLITE_ROW;
+    // step_row throws on SQLITE_BUSY or any other error, so a failed read never
+    // looks like "no open alert" and lets the pipeline insert a duplicate.
+    return step_row(st.s, db_, __func__);
 }
 
 void SqliteStore::archive_heartbeat_alerts_for_agent(const std::string& agent_id, int64_t deleted_at)
@@ -1689,7 +2152,7 @@ std::vector<MaintenanceWindowRecord> SqliteStore::list_maintenance_windows()
     Stmt st;
     check(sqlite3_prepare_v2(db_,
                              "SELECT window_id,agent_id,start_ms,end_ms,reason,created_by,created_at FROM "
-                             "maintenance_windows ORDER BY start_ms DESC;",
+                             "maintenance_windows ORDER BY start_ms DESC,window_id DESC;",
                              -1, &st.s, nullptr),
           db_, "prepare list_maintenance_windows");
     std::vector<MaintenanceWindowRecord> out;
@@ -1710,11 +2173,12 @@ void SqliteStore::delete_maintenance_window(int64_t window_id)
 std::vector<MaintenanceWindowRecord> SqliteStore::active_maintenance_windows(int64_t now_ms)
 {
     Stmt st;
-    check(sqlite3_prepare_v2(db_,
-                             "SELECT window_id,agent_id,start_ms,end_ms,reason,created_by,created_at FROM "
-                             "maintenance_windows WHERE start_ms<=? AND end_ms>? ORDER BY start_ms DESC;",
-                             -1, &st.s, nullptr),
-          db_, "prepare active_maintenance_windows");
+    check(
+        sqlite3_prepare_v2(db_,
+                           "SELECT window_id,agent_id,start_ms,end_ms,reason,created_by,created_at FROM "
+                           "maintenance_windows WHERE start_ms<=? AND end_ms>? ORDER BY start_ms DESC,window_id DESC;",
+                           -1, &st.s, nullptr),
+        db_, "prepare active_maintenance_windows");
     sqlite3_bind_int64(st.s, 1, now_ms);
     sqlite3_bind_int64(st.s, 2, now_ms);
     std::vector<MaintenanceWindowRecord> out;
@@ -1786,7 +2250,7 @@ std::vector<SilenceRecord> SqliteStore::list_silences()
     Stmt st;
     check(sqlite3_prepare_v2(db_,
                              "SELECT silence_id,agent_id,indicator,reason,until_ms,created_by,created_at "
-                             "FROM silences ORDER BY created_at DESC;",
+                             "FROM silences ORDER BY created_at DESC,silence_id DESC;",
                              -1, &st.s, nullptr),
           db_, "prepare list_silences");
     std::vector<SilenceRecord> out;
@@ -1822,11 +2286,21 @@ bool SqliteStore::is_silenced(const std::string& agent_id, const std::string& in
 
 void SqliteStore::prune_metrics_before(int64_t cutoff_ms)
 {
-    Stmt st;
-    check(sqlite3_prepare_v2(db_, "DELETE FROM metrics WHERE timestamp_ms < ?;", -1, &st.s, nullptr), db_,
-          "prepare prune_metrics_before");
-    sqlite3_bind_int64(st.s, 1, cutoff_ms);
-    check(sqlite3_step(st.s), db_, "step prune_metrics_before");
+    // Batches keep each statement (and the WAL it writes) bounded on a large table.
+    for (;;)
+    {
+        Stmt st;
+        check(sqlite3_prepare_v2(db_,
+                                 "DELETE FROM metrics WHERE id IN "
+                                 "(SELECT id FROM metrics WHERE timestamp_ms < ? LIMIT ?);",
+                                 -1, &st.s, nullptr),
+              db_, "prepare prune_metrics_before");
+        sqlite3_bind_int64(st.s, 1, cutoff_ms);
+        sqlite3_bind_int(st.s, 2, kPruneBatchRows);
+        check(sqlite3_step(st.s), db_, "step prune_metrics_before");
+        if (sqlite3_changes(db_) < kPruneBatchRows)
+            return;
+    }
 }
 
 namespace
@@ -1892,10 +2366,12 @@ void SqliteStore::insert_log_match(const LogMatchRecord& rec)
 
 std::vector<LogMatchRecord> SqliteStore::list_log_matches(const std::string& agent_id, int limit)
 {
+    if (limit <= 0)
+        return {};
     Stmt st;
     check(sqlite3_prepare_v2(db_,
                              "SELECT match_id,agent_id,indicator_name,path,matched_line,severity,created_at "
-                             "FROM log_matches WHERE agent_id=? ORDER BY created_at DESC LIMIT ?;",
+                             "FROM log_matches WHERE agent_id=? ORDER BY created_at DESC,match_id DESC LIMIT ?;",
                              -1, &st.s, nullptr),
           db_, "prepare list_log_matches");
     sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT);
@@ -1997,7 +2473,7 @@ std::vector<ViewRecord> SqliteStore::list_views(int64_t user_id)
                              "FROM views v LEFT JOIN users u ON u.user_id=v.owner_user_id "
                              "WHERE ? <= 0 OR v.owner_user_id=? OR v.is_public=1 OR EXISTS ("
                              "SELECT 1 FROM user_groups ug WHERE ug.user_id=? AND ug.group_id=v.group_id) "
-                             "ORDER BY v.created_at ASC;",
+                             "ORDER BY v.created_at ASC,v.view_id ASC;",
                              -1, &st.s, nullptr),
           db_, "prepare list_views");
     sqlite3_bind_int64(st.s, 1, user_id);
@@ -2078,7 +2554,7 @@ std::vector<RunbookRecord> SqliteStore::list_runbooks()
     Stmt st;
     check(sqlite3_prepare_v2(db_,
                              "SELECT runbook_id,agent_id,indicator,status,url,markdown,notes,created_by,created_at "
-                             "FROM runbooks ORDER BY created_at ASC;",
+                             "FROM runbooks ORDER BY created_at ASC,runbook_id ASC;",
                              -1, &st.s, nullptr),
           db_, "prepare list_runbooks");
     std::vector<RunbookRecord> out;
@@ -2096,35 +2572,53 @@ void SqliteStore::delete_runbook(int64_t runbook_id)
     check(sqlite3_step(st.s), db_, "step delete_runbook");
 }
 
-std::optional<RunbookRecord> SqliteStore::get_runbook(const std::string& agent_id, const std::string& indicator,
-                                                      const std::string& status)
+std::vector<RunbookRecord> SqliteStore::get_runbook_candidates(const std::string& agent_id,
+                                                               const std::string& indicator, const std::string& status)
 {
     // SEC-11: only this agent's runbooks or generic ones (agent_id='') may be
-    // attached, so an alert never carries another agent's runbook URL. Prefer
-    // an exact indicator over '*', then an agent-specific runbook over a
-    // generic one, then the newest; limit to 1.
+    // attached, so an alert never carries another agent's runbook URL. An
+    // agent's own runbook beats a generic one (#53); within each, the exact
+    // indicator beats its kind ("disk" for "disk:/"), which beats '*'; then the
+    // newest wins. The kind only counts when it is a built-in kind, so a custom
+    // "Auth" runbook never matches "Auth:Failure". When there is no kind to
+    // match, the exact indicator is bound again (a harmless duplicate).
+    const auto kind = indicators::kind_of(indicator);
+    const auto kind_param = indicators::is_known_kind(kind) ? kind : indicator;
     Stmt st;
     check(sqlite3_prepare_v2(db_,
                              "SELECT runbook_id,agent_id,indicator,status,url,markdown,notes,created_by,created_at "
                              "FROM runbooks "
-                             "WHERE (agent_id=? OR agent_id='') AND (indicator=? OR indicator='*') AND status=? "
-                             "ORDER BY CASE WHEN indicator='*' THEN 1 ELSE 0 END, "
-                             "CASE WHEN agent_id='' THEN 1 ELSE 0 END, runbook_id DESC "
-                             "LIMIT 1;",
+                             "WHERE (agent_id=?1 OR agent_id='') AND (indicator=?2 OR indicator=?3 OR indicator='*') "
+                             "AND status=?4 "
+                             "ORDER BY CASE WHEN agent_id='' THEN 1 ELSE 0 END, "
+                             "CASE WHEN indicator=?2 THEN 0 WHEN indicator=?3 THEN 1 ELSE 2 END, runbook_id DESC;",
                              -1, &st.s, nullptr),
-          db_, "prepare get_runbook");
+          db_, "prepare get_runbook_candidates");
     sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st.s, 2, indicator.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(st.s, 3, status.c_str(), -1, SQLITE_TRANSIENT);
-    if (step_row(st.s, db_, __func__))
-        return row_to_runbook(st.s);
-    return std::nullopt;
+    sqlite3_bind_text(st.s, 3, kind_param.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(st.s, 4, status.c_str(), -1, SQLITE_TRANSIENT);
+    std::vector<RunbookRecord> out;
+    while (step_row(st.s, db_, __func__))
+        out.push_back(row_to_runbook(st.s));
+    return out;
+}
+
+std::optional<RunbookRecord> SqliteStore::get_runbook(const std::string& agent_id, const std::string& indicator,
+                                                      const std::string& status)
+{
+    auto candidates = get_runbook_candidates(agent_id, indicator, status);
+    if (candidates.empty())
+        return std::nullopt;
+    return std::move(candidates.front());
 }
 
 // The returned store is safe to share between threads (see SynchronizedStore).
 std::unique_ptr<Store> make_store(const std::string& db_type, const std::string& db_path_or_dsn)
 {
-    LOGF_DEBUG("Creating store db_type=%s target=%s", db_type.c_str(), db_path_or_dsn.c_str());
+    // The PostgreSQL target is a DSN that may carry a password: never log it raw.
+    const auto logged_target = db_type == "postgres" ? redact_dsn(db_path_or_dsn) : db_path_or_dsn;
+    LOGF_DEBUG("Creating store db_type=%s target=%s", db_type.c_str(), logged_target.c_str());
     if (db_type == "sqlite")
         return std::make_unique<SynchronizedStore>(std::make_unique<SqliteStore>(db_path_or_dsn));
 #ifdef HAVE_LIBPQ
