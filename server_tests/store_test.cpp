@@ -3858,3 +3858,123 @@ SCENARIO("latest_indicator_status_all returns the newest status of every indicat
         }
     }
 }
+
+SCENARIO("Session-revoking disable and enable honour the acting group admin's scope")
+{
+    GIVEN("a group admin's scope, a user inside it and a user outside it, each holding a session")
+    {
+        TestStoreHandle test_store;
+        Store& store = test_store.store();
+        const auto own_group = store.create_group("scope-own");
+        const auto other_group = store.create_group("scope-other");
+        const auto inside = store.create_user("scope-inside", "hash", "group_viewer");
+        const auto outside = store.create_user("scope-outside", "hash", "group_viewer");
+        store.set_user_groups(inside, {own_group});
+        store.set_user_groups(outside, {other_group});
+        const auto add_session = [&](int64_t user_id, const std::string& token) {
+            SessionRecord session;
+            session.token = token;
+            session.user_id = user_id;
+            session.created_at = 1000;
+            session.expires_at = 999'999'999'999LL;
+            store.create_session(session);
+        };
+        add_session(inside, "scope-inside-token");
+        add_session(outside, "scope-outside-token");
+        UserScope scope;
+        scope.restricted = true;
+        scope.group_ids = {own_group};
+
+        WHEN("the group admin disables the user outside their groups")
+        {
+            const auto result = store.disable_user_and_revoke_sessions(outside, scope);
+
+            THEN("the change is refused and that user keeps their session")
+            {
+                CHECK(result == kOutOfScope);
+                CHECK(store.get_session("scope-outside-token", 2000).has_value());
+            }
+        }
+
+        WHEN("the group admin disables the user inside their groups")
+        {
+            const auto result = store.disable_user_and_revoke_sessions(inside, scope);
+
+            THEN("the user is disabled and their session is gone, even after an enable")
+            {
+                CHECK(result == 1);
+                CHECK(store.get_user_by_username("scope-inside")->disabled);
+                REQUIRE(store.enable_user(inside) == 1);
+                CHECK_FALSE(store.get_session("scope-inside-token", 2000).has_value());
+            }
+        }
+
+        WHEN("the group admin enables a disabled user outside their groups")
+        {
+            REQUIRE(store.disable_user_and_revoke_sessions(outside) == 1);
+            const auto result = store.enable_user_and_revoke_sessions(outside, scope);
+
+            THEN("the change is reported as out of scope and the user stays disabled")
+            {
+                REQUIRE(result.has_value());
+                CHECK(*result == kOutOfScope);
+                CHECK(store.get_user_by_username("scope-outside")->disabled);
+            }
+        }
+
+        WHEN("the group admin enables a disabled user inside their groups, and the enable is retried")
+        {
+            REQUIRE(store.disable_user_and_revoke_sessions(inside) == 1);
+            const auto first = store.enable_user_and_revoke_sessions(inside, scope);
+            const auto retry = store.enable_user_and_revoke_sessions(inside, scope);
+
+            THEN("the user is enabled and the retry revokes nothing")
+            {
+                REQUIRE(first.has_value());
+                CHECK(*first == 0); // disabling already revoked the session, so nothing was left
+                REQUIRE(retry.has_value());
+                CHECK(*retry == 0);
+                CHECK_FALSE(store.get_user_by_username("scope-inside")->disabled);
+            }
+        }
+
+        WHEN("an unknown user is enabled under that scope")
+        {
+            THEN("the store reports no such user")
+            {
+                CHECK_FALSE(store.enable_user_and_revoke_sessions(987654, scope).has_value());
+            }
+        }
+    }
+}
+
+SCENARIO("touch_agent records the peer address only when the frame carried one")
+{
+    GIVEN("an enrolled agent with no known address")
+    {
+        TestStoreHandle test_store;
+        Store& store = test_store.store();
+        add_agent(store, "touch-ip");
+
+        WHEN("it is seen from a valid address")
+        {
+            store.touch_agent("touch-ip", 1000, true, "203.0.113.9");
+
+            THEN("the address is stored")
+            {
+                CHECK(store.get_agent("touch-ip")->ip_address == "203.0.113.9");
+            }
+
+            AND_WHEN("it is seen again without a readable address")
+            {
+                store.touch_agent("touch-ip", 2000, true);
+
+                THEN("the last known address is kept and last_seen still moves")
+                {
+                    CHECK(store.get_agent("touch-ip")->ip_address == "203.0.113.9");
+                    CHECK(store.get_agent("touch-ip")->last_seen == 2000);
+                }
+            }
+        }
+    }
+}
