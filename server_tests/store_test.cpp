@@ -3754,12 +3754,10 @@ SCENARIO("mark_agent_offline disconnects only the named agent")
                 REQUIRE(store.get_agent("agent-b")->connected);
             }
         }
-
-/
     }
 }
 
-/ ── Agent delete cascade (#146) ───────────────────────────────────────────────
+// ── Agent delete cascade (#146) ───────────────────────────────────────────────
 
 namespace
 {
