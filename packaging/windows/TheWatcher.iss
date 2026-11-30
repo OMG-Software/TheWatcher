@@ -17,7 +17,7 @@
 
 [Setup]
 #if Component == "server"
-AppId={{B0EA81D4-B2A5-4F11-8D68-0D282E9BE3C3}
+AppId={{B94E273C-BD27-4184-82A2-8F6726F6DE2E}
 AppName={#AppName} Server
 #else
 AppId={{0EDA80FF-F84A-44C5-B376-F3017E8EE1E6}
@@ -73,6 +73,9 @@ Name: "{group}\TheWatcher Dashboard"; Filename: "{app}\dashboard\index.html"; Ch
 const
   // The Z85 alphabet of common/crypto.hpp; a CURVE key is 40 of these.
   Z85Alphabet = '0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#';
+  // The AppId of the old installer that put the server and the agent in one
+  // package (see InitializeSetup). Neither new installer uses it.
+  LegacyAppId = '{B0EA81D4-B2A5-4F11-8D68-0D282E9BE3C3}';
   // Which service this installer owns. The code below only stops, registers,
   // restarts and reports on that one; the other is left alone.
 #if Component == "server"
@@ -599,6 +602,32 @@ procedure CurPageChanged(CurPageID: Integer);
 begin
   if (CurPageID = wpFinished) and (PostInstallFailureText <> '') then
     WizardForm.FinishedLabel.Caption := PostInstallFailureText;
+end;
+
+// True when the old combined installer's entry is registered. Both the 64-bit
+// and the 32-bit registry views are checked.
+function LegacyCombinedInstallExists(): Boolean;
+var
+  Key: String;
+begin
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\' + LegacyAppId + '_is1';
+  Result := RegKeyExists(HKLM64, Key) or RegKeyExists(HKLM32, Key);
+end;
+
+// Setup appends to the uninstall log of an install with the same identity, and
+// neither new installer reuses the old one, so an old combined install would
+// stay beside the new ones and all of them would manage the same services and
+// files. Refusing to run is safer than guessing. Uninstalling the old one
+// removes its services; the configuration under ProgramData is kept.
+function InitializeSetup(): Boolean;
+begin
+  Result := not LegacyCombinedInstallExists();
+  if not Result then
+    SuppressibleMsgBox('An older TheWatcher installation that contains both the server and the agent is installed. ' +
+                       'Uninstall it first (Settings > Apps > Installed apps), then run this installer again. ' +
+                       'Your configuration in ' + ExpandConstant('{commonappdata}\TheWatcher') + ' is kept. ' +
+                       'The services are not running after a reinstall: start them with sc.exe start <name>.',
+                       mbError, MB_OK, IDOK);
 end;
 
 // Called whenever Setup exits. If the install stopped after PrepareToInstall

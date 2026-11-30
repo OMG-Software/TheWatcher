@@ -25,6 +25,30 @@ import release_tool as tool  # noqa: E402  (path set up above)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 REAL_CATALOGUE = REPO_ROOT / "packaging" / "linux" / "distros.json"
 
+# Tests that run a shell script need a POSIX shell with extensionless scripts on
+# PATH. Linux and FreeBSD always have it; on Windows opt in with Git Bash.
+needs_posix_shell = unittest.skipIf(
+    sys.platform == "win32" and not os.environ.get("RELEASE_TOOL_SHELL_TESTS"),
+    "needs a POSIX shell; set RELEASE_TOOL_SHELL_TESTS=1 to run with Git Bash",
+)
+
+# A stand-in for the GitHub CLI: logs every call and answers the few the publish
+# script depends on. FAKE_LOOKUP chooses what a release lookup returns.
+FAKE_GH = """#!/bin/sh
+echo "$*" >> "$GH_LOG"
+case "$*" in
+  *commits/main*) echo "$FAKE_MAIN_SHA" ;;
+  *releases/tags/*)
+    case "$FAKE_LOOKUP" in
+      found) ;;
+      missing) echo "gh: Not Found (HTTP 404)" >&2; exit 1 ;;
+      *) echo "gh: Service Unavailable (HTTP 503)" >&2; exit 1 ;;
+    esac ;;
+  *git/ref/tags/*) exit 1 ;;
+esac
+exit 0
+"""
+
 
 def distro(**overrides):
     """A valid catalogue entry; tests override only what they care about."""
@@ -651,6 +675,23 @@ class GivenTheWindowsInstallerScript(unittest.TestCase):
                 )
                 self.assertNotIn("{app}\\" + other, sections)
 
+    # The identity of the old installer that installed server and agent together.
+    LEGACY_APP_ID = "B0EA81D4-B2A5-4F11-8D68-0D282E9BE3C3"
+
+    def test_when_either_installer_is_installed_then_it_never_reuses_the_legacy_combined_identity(self):
+        # Setup appends to the uninstall log of an install with the same AppId.
+        # An installer that reused the old identity would inherit the combined
+        # installer's agent steps and run them when only the server is removed.
+        for component in ("server", "agent"):
+            app_id = re.search(r"AppId=\{\{([0-9A-Fa-f-]{36})\}", self.variant(component)).group(1)
+            with self.subTest(component=component):
+                self.assertNotEqual(app_id.upper(), self.LEGACY_APP_ID)
+
+    def test_when_the_legacy_combined_install_is_present_then_setup_refuses_to_run(self):
+        self.assertIn("function InitializeSetup", self.TEXT)
+        self.assertIn("RegKeyExists", self.TEXT)
+        self.assertIn(f"'{{{self.LEGACY_APP_ID}}}'", self.TEXT)
+
     def test_when_both_installers_are_installed_then_each_has_its_own_identity(self):
         # Distinct AppIds and names let them install, upgrade and uninstall independently.
         ids, names = {}, {}
@@ -734,21 +775,95 @@ class GivenAnInstalledPackage(unittest.TestCase):
         self.assertIn("dashboard", result.stderr)
 
 
-class GivenTheReleaseScripts(unittest.TestCase):
-    def test_when_freebsd_is_packaged_then_server_and_agent_are_separate_packages(self):
-        script = (REPO_ROOT / "scripts" / "release" / "freebsd-package.sh").read_text(encoding="utf-8")
-        self.assertIn("for component in server agent", script)
-        self.assertIn("pkg create", script)
+@needs_posix_shell
+class GivenThePublishScript(unittest.TestCase):
+    """publish-release.sh run end to end against a fake `gh` that logs every call."""
+
+    @staticmethod
+    def index_of(calls, needle):
+        return next((i for i, call in enumerate(calls) if needle in call), None)
+
+    def publish(self, lookup, main_sha="a" * 40):
+        """Run the script; returns (completed process, the gh calls it made)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            bin_dir, assets, log = tmp / "bin", tmp / "assets", tmp / "gh.log"
+            bin_dir.mkdir()
+            assets.mkdir()
+            (assets / "thewatcher-agent-arch-x86_64.pkg.tar.zst").write_bytes(b"package")
+            fake_gh = bin_dir / "gh"
+            fake_gh.write_text(FAKE_GH, encoding="utf-8")
+            fake_gh.chmod(0o755)
+            # The script calls `python3`; make that the interpreter running these tests.
+            python3 = bin_dir / "python3"
+            python3.write_text(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n', encoding="utf-8")
+            python3.chmod(0o755)
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                GH_TOKEN="token",
+                GITHUB_REPOSITORY="o/r",
+                GITHUB_SHA="a" * 40,
+                RUN_URL="https://example.test/run/1",
+                VERSION="0.10.1",
+                ASSET_DIR=str(assets),
+                GH_LOG=str(log),
+                FAKE_MAIN_SHA=main_sha,
+                FAKE_LOOKUP=lookup,
+            )
+            result = subprocess.run(
+                ["sh", "scripts/release/publish-release.sh"],
+                cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+            )
+            calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+        return result, calls
+
+    def test_when_the_release_is_missing_then_the_tag_is_created_before_the_release(self):
+        result, calls = self.publish("missing")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        tag, create = self.index_of(calls, "git/refs"), self.index_of(calls, "release create")
+        self.assertIsNotNone(tag)
+        self.assertIsNotNone(create)
+        self.assertLess(tag, create)
+        self.assertIsNone(self.index_of(calls, "release upload"))
 
     def test_when_the_release_exists_then_assets_are_uploaded_before_the_tag_and_notes_change(self):
         # GitHub has no transactions. Moving the tag and rewriting the notes
         # only after the uploads means a failed upload never advertises a
         # build whose assets did not arrive.
-        text = (REPO_ROOT / "scripts" / "release" / "publish-release.sh").read_text(encoding="utf-8")
-        start = text.index("if gh release view")
-        update = text[start : text.index("\nelse\n", start)]
-        self.assertLess(update.index("gh release upload"), update.index("point_tag_at_commit"))
-        self.assertLess(update.index("gh release upload"), update.index("gh release edit"))
+        result, calls = self.publish("found")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        upload = self.index_of(calls, "release upload")
+        tag = self.index_of(calls, "git/refs")
+        edit = self.index_of(calls, "release edit")
+        for step in (upload, tag, edit):
+            self.assertIsNotNone(step)
+        self.assertLess(upload, tag)
+        self.assertLess(upload, edit)
+        self.assertIsNone(self.index_of(calls, "release create"))
+
+    def test_when_the_release_lookup_fails_for_a_reason_other_than_not_found_then_nothing_is_changed(self):
+        # `gh` exits 1 for every failure. A 5xx or a network error is not proof
+        # that the release is absent; treating it as absent would move the tag
+        # and then fail to create a release that already exists.
+        result, calls = self.publish("error")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("503", result.stderr)
+        for change in ("git/refs", "release create", "release upload", "release edit"):
+            with self.subTest(change=change):
+                self.assertIsNone(self.index_of(calls, change))
+
+    def test_when_main_has_moved_on_then_nothing_is_published(self):
+        result, calls = self.publish("found", main_sha="b" * 40)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(calls), 1, calls)  # only the look at main's head
+
+
+class GivenTheReleaseScripts(unittest.TestCase):
+    def test_when_freebsd_is_packaged_then_server_and_agent_are_separate_packages(self):
+        script = (REPO_ROOT / "scripts" / "release" / "freebsd-package.sh").read_text(encoding="utf-8")
+        self.assertIn("for component in server agent", script)
+        self.assertIn("pkg create", script)
 
     def test_when_a_script_downloads_then_curl_enforces_https(self):
         scripts = sorted((REPO_ROOT / "scripts" / "release").glob("*.sh"))

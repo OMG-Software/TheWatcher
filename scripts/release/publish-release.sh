@@ -29,6 +29,23 @@ if [ "${head_sha}" != "${GITHUB_SHA}" ]; then
     exit 0
 fi
 
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+
+# Does the release exist? `gh` exits 1 for every failure, so only a 404 means
+# "absent". Any other failure (a 5xx, the network, a rate limit) stops here,
+# before anything is written or moved: taking it for "absent" would move the tag
+# and then fail to create a release that already exists.
+if gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --silent 2>"${work}/lookup.err"; then
+    release_present=yes
+elif grep -q 'HTTP 404' "${work}/lookup.err"; then
+    release_present=no
+else
+    echo "Could not look up the ${TAG} release; nothing was changed:" >&2
+    cat "${work}/lookup.err" >&2
+    exit 1
+fi
+
 echo "Writing SHA256SUMS"
 ${tool} checksums "${ASSET_DIR}" >"${ASSET_DIR}/SHA256SUMS"
 
@@ -44,15 +61,13 @@ point_tag_at_commit() {
     fi
 }
 
-work="$(mktemp -d)"
-trap 'rm -rf "${work}"' EXIT
 notes="${work}/notes.md"
 ${tool} notes --version "${VERSION}" --sha "${GITHUB_SHA}" --run-url "${RUN_URL}" \
     --assets-dir "${ASSET_DIR}" >"${notes}"
 
 title="TheWatcher latest (${VERSION})"
 
-if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+if [ "${release_present}" = "yes" ]; then
     echo "Updating the ${TAG} release"
     # GitHub releases have no transactions, so the order limits the damage of a
     # failure: assets first, then the tag and notes, then cleanup. A failed

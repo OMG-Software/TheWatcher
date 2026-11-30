@@ -36,10 +36,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `agent` (the script refuses to compile without it). Each has its own
   identity, so they install, upgrade and uninstall independently, and each
   stops, registers and restarts only its own service. Server and agent are
-  separate packages on every platform. **Upgrade note:** uninstall the old
-  combined installer first; the new server installer reuses its identity, so it
-  would upgrade that entry in place but leave the old agent files and service
-  untracked.
+  separate packages on every platform. **Upgrade note:** neither installer
+  reuses the old combined installer's identity (Setup would append to its
+  uninstall log and a later server uninstall could replay the old agent
+  removal), and both refuse to run while that installation is present. Uninstall
+  it first, which removes both services and keeps the configuration, then
+  install the ones you need and start their services: a fresh install starts
+  nothing.
 
 ### Added
 

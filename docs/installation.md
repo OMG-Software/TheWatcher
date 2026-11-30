@@ -431,7 +431,8 @@ Prerequisites:
   include static dashboard files.
 - Install Inno Setup 6 on the packaging machine.
 
-Build both installers:
+Build both installers from the repository root (the path below is relative to
+it; if you built the dashboard, `cd ..` out of `dashboard` first):
 
 ```powershell
 foreach ($component in 'server', 'agent') {
@@ -443,10 +444,17 @@ foreach ($component in 'server', 'agent') {
 Each is written to `packaging\windows\dist\TheWatcher-<component>-<version>-windows.exe`.
 
 **Upgrading from the old combined installer.** Earlier versions had one
-installer for both. Uninstall that one first, then install the server and agent
-installers you need: the new server installer reuses its identity, so it would
-upgrade the old entry in place but leave the old agent files and service
-untracked.
+installer for both. Neither new installer reuses its identity, and both refuse
+to run while that installation is present, so uninstall it first (Settings,
+Apps, Installed apps). That removes both services and keeps the configuration
+in `C:\ProgramData\TheWatcher`. Then install the server and agent installers you
+need. A fresh install starts nothing, so afterwards start each service you
+installed, once its configuration is in place:
+
+```powershell
+sc.exe start TheWatcherServer
+sc.exe start TheWatcherAgent
+```
 
 The installers write application files under:
 
