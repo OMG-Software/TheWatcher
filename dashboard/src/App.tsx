@@ -23,7 +23,7 @@ import { SilencesPage } from './pages/SilencesPage';
 import { UsersPage } from './pages/UsersPage';
 import { ViewsPage } from './pages/ViewsPage';
 import type { SessionInfo } from './models';
-import { canOperate, isGlobal } from './permissions';
+import { canDeleteAgents, canEditWebhooks, canOperate, isGlobal } from './permissions';
 import { summaryCounts, toDisplayAlerts, type OverviewGroupFilter } from './status';
 import { NAV_ITEMS, accountTypeLabel, colorLabel, type DashboardView } from './uiLogic';
 
@@ -66,7 +66,7 @@ function Dashboard({
   const { agents, pending, groups, alerts, allAlerts, users, maintenanceWindows, silences, customViews, sectionErrors, loadedAt, error, loading, refresh } = useDashboardData();
   const { isBusy, runAction, clearFailure, context: failureState } = useRunAction(refresh);
   // The filter is only trusted once the views list is known: not while it is loading or failed.
-  const { activeViewId, setActiveViewId, view: activeView, resolved: viewResolved } = useActiveView(customViews, loadedAt !== null && !sectionErrors.views);
+  const { activeViewId, setActiveViewId, view: activeView, resolved: viewResolved, missingViewId, dismissMissingView } = useActiveView(customViews, loadedAt !== null && !sectionErrors.views);
 
   const counts = summaryCounts(agents);
   const displayAlerts = toDisplayAlerts(alerts, agents);
@@ -155,11 +155,20 @@ function Dashboard({
               ))}
             </div>
           ) : null}
+          {missingViewId != null ? (
+            <div className="banner" role="status">
+              View {missingViewId} was not found: it may have been deleted or you may not have access to it.
+              <button className="text-button banner-action" onClick={dismissMissingView}>Dismiss</button>
+            </div>
+          ) : null}
           {activeView ? (
             <div className="banner">
               Filtered to view: <strong>{activeView.name}</strong>
               <button className="text-button banner-action" onClick={() => setActiveViewId(null)}>Clear</button>
             </div>
+          ) : null}
+          {activeViewId != null && !activeView && sectionErrors.views ? (
+            <LoadFailed what="views" message={sectionErrors.views} onRetry={retry} />
           ) : null}
           {activeViewId != null && !activeView && sectionErrors.views ? (
             <div className="banner">
@@ -206,6 +215,7 @@ function Dashboard({
             isBusy={isBusy}
             groups={groups}
             onConfigure={setConfigAgentId}
+            canDelete={canDeleteAgents(session.role)}
             operator={operator}
             pending={global && operator ? pending : []}
             pendingLoadFailed={Boolean(sectionErrors.pending)}
@@ -252,7 +262,7 @@ function Dashboard({
           <UsersPage isBusy={isBusy} groups={groups} runAction={runAction} session={session} users={users} />
         </>
       ) : null}
-      {view === 'settings' ? <SettingsPage runAction={runAction} /> : null}
+      {view === 'settings' ? <SettingsPage canEditWebhooks={canEditWebhooks(session.role)} runAction={runAction} /> : null}
       <AppFooter />
     </ActionFailureContext.Provider>
   );

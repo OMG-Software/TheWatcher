@@ -570,13 +570,13 @@ void PostgresStore::migrate_session_tokens()
 {
     postgres::Transaction tx(conn_);
     const char* params[] = {session_tokens_hashed_setting};
-    Res marker(conn_.exec_params( "INSERT INTO server_settings(key,value) VALUES($1,'1') ON CONFLICT DO NOTHING;", 1,
-                            nullptr, params, nullptr, nullptr, 0));
+    Res marker(conn_.exec_params("INSERT INTO server_settings(key,value) VALUES($1,'1') ON CONFLICT DO NOTHING;", 1,
+                                 nullptr, params, nullptr, nullptr, 0));
     check_res(marker.r, "migrate_session_tokens marker");
     const char* inserted = PQcmdTuples(marker.r);
     if (inserted == nullptr || std::atoi(inserted) == 0)
         return; // already migrated: nothing was written, the guard rolls back
-    Res del(conn_.exec( "DELETE FROM sessions;"));
+    Res del(conn_.exec("DELETE FROM sessions;"));
     check_res(del.r, "migrate_session_tokens delete");
     const char* affected = PQcmdTuples(del.r);
     const int cleared = affected != nullptr ? std::atoi(affected) : 0;
@@ -585,9 +585,32 @@ void PostgresStore::migrate_session_tokens()
         LOGF_NOTICE("Session tokens are now stored hashed: cleared %d session(s), users sign in again once", cleared);
 }
 
+// Views stored before group scoping keep their group only in config_json, with
+// group_id 0 in the column, so a filter on the column misses them. Copy the group
+// into the column once at startup; the column is then the single source of truth.
+void PostgresStore::backfill_view_groups()
+{
+    Res res(conn_.exec("SELECT view_id,config_json FROM views WHERE group_id=0;"));
+    check_res(res.r, "backfill_view_groups");
+    for (int i = 0; i < PQntuples(res.r); ++i)
+    {
+        const auto cfg = nlohmann::json::parse(col(res.r, i, 1), nullptr, false);
+        if (!cfg.is_object() || !cfg.contains("group_id") || !cfg["group_id"].is_number_integer() ||
+            cfg["group_id"].get<int64_t>() <= 0)
+            continue;
+        const auto p_group = s(cfg["group_id"].get<int64_t>());
+        const auto p_view = s(col_int64(res.r, i, 0));
+        const char* params[] = {p_group.c_str(), p_view.c_str()};
+        Res up(conn_.exec_params("UPDATE views SET group_id=$1 WHERE view_id=$2 AND group_id=0;", 2, nullptr, params,
+                                 nullptr, nullptr, 0));
+        check_res(up.r, "backfill_view_groups update");
+    }
+}
+
 void PostgresStore::bootstrap_defaults()
 {
     LOG_FUNCTION_TRACE
+    backfill_view_groups();
     // Runs inside the constructor's migration transaction, so no other node can
     // bootstrap at the same time and a failure leaves no half-created admin.
     // create_group is idempotent via INSERT ... ON CONFLICT
@@ -696,7 +719,7 @@ void PostgresStore::upsert_agent(const AgentRecord& rec)
             ip_address=CASE WHEN EXCLUDED.ip_address<>'' THEN EXCLUDED.ip_address ELSE agents.ip_address END,
             last_seen=EXCLUDED.last_seen;
     )",
-                         31, nullptr, params, nullptr, nullptr, 0));
+                              31, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "upsert_agent");
 }
 
@@ -765,12 +788,29 @@ void PostgresStore::approve_agent(const std::string& agent_id)
     check_res(res.r, "approve_agent");
 }
 
-void PostgresStore::reject_agent(const std::string& agent_id)
+bool PostgresStore::reject_agent(const std::string& agent_id)
 {
     const char* params[] = {agent_id.c_str()};
-    Res res(conn_.exec_params("UPDATE agents SET approved=FALSE,rejected=TRUE WHERE agent_id=$1;", 1, nullptr, params,
-                              nullptr, nullptr, 0));
+    Res res(conn_.exec_params(
+        "UPDATE agents SET approved=FALSE,rejected=TRUE WHERE agent_id=$1 AND approved=FALSE AND rejected=FALSE;", 1,
+        nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "reject_agent");
+    return std::string(PQcmdTuples(res.r)) != "0";
+}
+
+bool PostgresStore::approve_pending_agent(const std::string& agent_id, const std::vector<int64_t>& group_ids)
+{
+    postgres::Transaction tx(conn_);
+    const char* params[] = {agent_id.c_str()};
+    Res res(conn_.exec_params(
+        "UPDATE agents SET approved=TRUE,rejected=FALSE WHERE agent_id=$1 AND approved=FALSE AND rejected=FALSE;", 1,
+        nullptr, params, nullptr, nullptr, 0));
+    check_res(res.r, "approve_pending_agent");
+    if (std::string(PQcmdTuples(res.r)) == "0")
+        return false; // unknown, approved or rejected: the guard rolls back
+    replace_agent_groups(agent_id, group_ids);
+    tx.commit();
+    return true;
 }
 
 void PostgresStore::delete_agent(const std::string& agent_id)
@@ -793,8 +833,8 @@ void PostgresStore::mark_agents_offline_before(int64_t cutoff_ms)
 void PostgresStore::mark_agent_offline(const std::string& agent_id)
 {
     const char* params[] = {agent_id.c_str()};
-    Res res(conn_.exec_params( "UPDATE agents SET connected=FALSE WHERE agent_id=$1;", 1, nullptr, params, nullptr,
-                         nullptr, 0));
+    Res res(conn_.exec_params("UPDATE agents SET connected=FALSE WHERE agent_id=$1;", 1, nullptr, params, nullptr,
+                              nullptr, 0));
     check_res(res.r, "mark_agent_offline");
 }
 
@@ -968,8 +1008,8 @@ void PostgresStore::replace_agent_groups(const std::string& agent_id, const std:
     // the first inserted, so the result is always one of the requested sets.
     // The caller holds the transaction that keeps the lock until commit.
     const char* lock_params[] = {agent_id.c_str()};
-    Res lock(conn_.exec_params( "SELECT 1 FROM agents WHERE agent_id=$1 FOR UPDATE;", 1, nullptr, lock_params, nullptr,
-                          nullptr, 0));
+    Res lock(conn_.exec_params("SELECT 1 FROM agents WHERE agent_id=$1 FOR UPDATE;", 1, nullptr, lock_params, nullptr,
+                               nullptr, 0));
     check_res(lock.r, "set_agent_groups lock");
     const char* del_params[] = {agent_id.c_str()};
     Res del(
@@ -1037,8 +1077,8 @@ void PostgresStore::set_user_groups(int64_t user_id, const std::vector<int64_t>&
     const auto p_uid = s(user_id);
     // Lock the parent row first, for the reason given in replace_agent_groups.
     const char* lock_params[] = {p_uid.c_str()};
-    Res lock(conn_.exec_params( "SELECT 1 FROM users WHERE user_id=$1::bigint FOR UPDATE;", 1, nullptr, lock_params,
-                          nullptr, nullptr, 0));
+    Res lock(conn_.exec_params("SELECT 1 FROM users WHERE user_id=$1::bigint FOR UPDATE;", 1, nullptr, lock_params,
+                               nullptr, nullptr, 0));
     check_res(lock.r, "set_user_groups lock");
     const char* del_params[] = {p_uid.c_str()};
     Res del(
@@ -1129,15 +1169,15 @@ namespace
     {
         const auto p = s(user_id);
         const char* params[] = {p.c_str()};
-        Res user(conn.exec_params( "SELECT role FROM users WHERE user_id=$1 AND built_in=FALSE FOR UPDATE;", 1,
-                              nullptr, params, nullptr, nullptr, 0));
+        Res user(conn.exec_params("SELECT role FROM users WHERE user_id=$1 AND built_in=FALSE FOR UPDATE;", 1, nullptr,
+                                  params, nullptr, nullptr, 0));
         check_res(user.r, "read_target");
         if (PQntuples(user.r) == 0)
             return std::nullopt;
         TargetState target;
         target.role = col(user.r, 0, 0);
-        Res groups(conn.exec_params( "SELECT group_id FROM user_groups WHERE user_id=$1 ORDER BY group_id FOR UPDATE;",
-                                1, nullptr, params, nullptr, nullptr, 0));
+        Res groups(conn.exec_params("SELECT group_id FROM user_groups WHERE user_id=$1 ORDER BY group_id FOR UPDATE;",
+                                    1, nullptr, params, nullptr, nullptr, 0));
         check_res(groups.r, "read_target groups");
         for (int i = 0; i < PQntuples(groups.r); ++i)
             target.groups.push_back(col_int64(groups.r, i, 0));
@@ -1165,7 +1205,7 @@ namespace
         const char* params[] = {p.c_str()};
         const auto sql =
             std::string("SELECT 1 FROM users WHERE user_id=$1 AND built_in=FALSE AND ") + WOULD_REMOVE_LAST_ADMIN + ";";
-        Res res(conn.exec_params( sql.c_str(), 1, nullptr, params, nullptr, nullptr, 0));
+        Res res(conn.exec_params(sql.c_str(), 1, nullptr, params, nullptr, nullptr, 0));
         check_res(res.r, "is_last_global_admin");
         return PQntuples(res.r) > 0;
     }
@@ -1258,7 +1298,7 @@ int PostgresStore::update_user_access(int64_t user_id, const std::optional<std::
         const auto sql = std::string("UPDATE users SET role=$1 WHERE user_id=$2 AND built_in=FALSE") +
                          (keeps_admin ? ";" : std::string(" AND NOT ") + WOULD_REMOVE_LAST_ADMIN + ";");
         const char* params[] = {plan.role->c_str(), p_uid.c_str()};
-        Res res(conn_.exec_params( sql.c_str(), 2, nullptr, params, nullptr, nullptr, 0));
+        Res res(conn_.exec_params(sql.c_str(), 2, nullptr, params, nullptr, nullptr, 0));
         check_res(res.r, "update_user_access role");
         if (affected_rows(res.r) == 0)
             return is_last_global_admin(conn_, user_id) ? kLastGlobalAdmin : 0;
@@ -1266,16 +1306,15 @@ int PostgresStore::update_user_access(int64_t user_id, const std::optional<std::
     if (plan.groups)
     {
         const char* del_params[] = {p_uid.c_str()};
-        Res del(conn_.exec_params( "DELETE FROM user_groups WHERE user_id=$1;", 1, nullptr, del_params, nullptr,
-                             nullptr, 0));
+        Res del(conn_.exec_params("DELETE FROM user_groups WHERE user_id=$1;", 1, nullptr, del_params, nullptr, nullptr,
+                                  0));
         check_res(del.r, "update_user_access delete groups");
         for (const auto group_id : *plan.groups)
         {
             const auto p_gid = s(group_id);
             const char* params[] = {p_uid.c_str(), p_gid.c_str()};
-            Res ins(conn_.exec_params(
-                                 "INSERT INTO user_groups(user_id,group_id) VALUES($1,$2) ON CONFLICT DO NOTHING;", 2,
-                                 nullptr, params, nullptr, nullptr, 0));
+            Res ins(conn_.exec_params("INSERT INTO user_groups(user_id,group_id) VALUES($1,$2) ON CONFLICT DO NOTHING;",
+                                      2, nullptr, params, nullptr, nullptr, 0));
             check_res(ins.r, "update_user_access insert group");
         }
     }
@@ -1349,8 +1388,8 @@ int PostgresStore::delete_sessions_for_user(int64_t user_id, const std::string& 
     const auto p_uid = s(user_id);
     const auto kept_hash = hash_kept_session_token(keep_token);
     const char* params[] = {p_uid.c_str(), kept_hash.c_str()};
-    Res res(conn_.exec_params( "DELETE FROM sessions WHERE user_id=$1 AND token<>$2;", 2, nullptr, params, nullptr,
-                         nullptr, 0));
+    Res res(conn_.exec_params("DELETE FROM sessions WHERE user_id=$1 AND token<>$2;", 2, nullptr, params, nullptr,
+                              nullptr, 0));
     check_res(res.r, "delete_sessions_for_user");
     const char* affected = PQcmdTuples(res.r);
     return affected != nullptr ? std::atoi(affected) : 0;
@@ -1364,10 +1403,9 @@ int PostgresStore::delete_expired_sessions(int64_t now_ms)
     // change holds the caller's session FOR SHARE while it deletes the user's
     // other sessions) is left for a later purge instead of waited for, so the
     // purge can never hold some of a user's rows while waiting on another.
-    Res res(conn_.exec_params(
-                         "DELETE FROM sessions WHERE token IN "
-                         "(SELECT token FROM sessions WHERE expires_at<=$1::bigint FOR UPDATE SKIP LOCKED);",
-                         1, nullptr, params, nullptr, nullptr, 0));
+    Res res(conn_.exec_params("DELETE FROM sessions WHERE token IN "
+                              "(SELECT token FROM sessions WHERE expires_at<=$1::bigint FOR UPDATE SKIP LOCKED);",
+                              1, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "delete_expired_sessions");
     const char* affected = PQcmdTuples(res.r);
     return affected != nullptr ? std::atoi(affected) : 0;
@@ -1390,13 +1428,12 @@ bool PostgresStore::create_session_if_credentials_current(const SessionRecord& s
     // row (and inserts nothing), while a login that wins commits before the
     // change's UPDATE can proceed. The change then deletes the sessions in a
     // later statement, with a fresh snapshot that sees this row.
-    Res res(conn_.exec_params(
-                         "WITH u AS (SELECT user_id FROM users "
-                         "WHERE user_id=$2::bigint AND password_hash=$5 AND disabled=FALSE FOR SHARE) "
-                         "INSERT INTO sessions(token,user_id,created_at,expires_at) "
-                         "SELECT $1::text,user_id,$3::bigint,$4::bigint FROM u "
-                         "ON CONFLICT DO NOTHING;",
-                         5, nullptr, params, nullptr, nullptr, 0));
+    Res res(conn_.exec_params("WITH u AS (SELECT user_id FROM users "
+                              "WHERE user_id=$2::bigint AND password_hash=$5 AND disabled=FALSE FOR SHARE) "
+                              "INSERT INTO sessions(token,user_id,created_at,expires_at) "
+                              "SELECT $1::text,user_id,$3::bigint,$4::bigint FROM u "
+                              "ON CONFLICT DO NOTHING;",
+                              5, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "create_session_if_credentials_current");
     const char* affected = PQcmdTuples(res.r);
     return affected != nullptr && std::atoi(affected) > 0;
@@ -1412,8 +1449,8 @@ std::optional<int> PostgresStore::update_user_password_and_revoke_sessions(int64
     // row lock, so it sees every session a concurrent login committed first.
     postgres::Transaction tx(conn_);
     const char* upd_params[] = {password_hash.c_str(), p_uid.c_str()};
-    Res upd(conn_.exec_params( "UPDATE users SET password_hash=$1 WHERE user_id=$2::bigint;", 2, nullptr, upd_params,
-                         nullptr, nullptr, 0));
+    Res upd(conn_.exec_params("UPDATE users SET password_hash=$1 WHERE user_id=$2::bigint;", 2, nullptr, upd_params,
+                              nullptr, nullptr, 0));
     check_res(upd.r, "update_user_password_and_revoke_sessions update");
     const char* changed = PQcmdTuples(upd.r);
     if (changed == nullptr || std::atoi(changed) == 0)
@@ -1423,8 +1460,8 @@ std::optional<int> PostgresStore::update_user_password_and_revoke_sessions(int64
     }
     const auto kept_hash = hash_kept_session_token(keep_token);
     const char* del_params[] = {p_uid.c_str(), kept_hash.c_str()};
-    Res del(conn_.exec_params( "DELETE FROM sessions WHERE user_id=$1::bigint AND token<>$2;", 2, nullptr, del_params,
-                         nullptr, nullptr, 0));
+    Res del(conn_.exec_params("DELETE FROM sessions WHERE user_id=$1::bigint AND token<>$2;", 2, nullptr, del_params,
+                              nullptr, nullptr, 0));
     check_res(del.r, "update_user_password_and_revoke_sessions delete");
     const char* affected = PQcmdTuples(del.r);
     const int revoked = affected != nullptr ? std::atoi(affected) : 0;
@@ -1453,13 +1490,12 @@ PasswordChangeResult PostgresStore::update_user_password_if_current_and_revoke_s
     // applies, so an expired session cannot finish a change either.
     const char* upd_params[] = {new_hash.c_str(), p_uid.c_str(), expected_hash.c_str(), caller_hash.c_str(),
                                 p_now.c_str()};
-    Res upd(conn_.exec_params(
-                         "UPDATE users SET password_hash=$1 "
-                         "WHERE user_id=$2::bigint AND password_hash=$3 AND disabled=FALSE "
-                         "AND EXISTS (SELECT 1 FROM sessions "
-                         "WHERE sessions.token=$4 AND sessions.user_id=users.user_id "
-                         "AND sessions.expires_at>$5::bigint);",
-                         5, nullptr, upd_params, nullptr, nullptr, 0));
+    Res upd(conn_.exec_params("UPDATE users SET password_hash=$1 "
+                              "WHERE user_id=$2::bigint AND password_hash=$3 AND disabled=FALSE "
+                              "AND EXISTS (SELECT 1 FROM sessions "
+                              "WHERE sessions.token=$4 AND sessions.user_id=users.user_id "
+                              "AND sessions.expires_at>$5::bigint);",
+                              5, nullptr, upd_params, nullptr, nullptr, 0));
     check_res(upd.r, "update_user_password_if_current update");
     const char* changed = PQcmdTuples(upd.r);
     if (changed == nullptr || std::atoi(changed) == 0)
@@ -1468,8 +1504,8 @@ PasswordChangeResult PostgresStore::update_user_password_if_current_and_revoke_s
         // before an ended session, because an admin reset also revokes the
         // caller's session and the conflict is the more useful answer.
         const char* stored_params[] = {p_uid.c_str()};
-        Res stored(conn_.exec_params( "SELECT password_hash FROM users WHERE user_id=$1::bigint;", 1, nullptr,
-                                stored_params, nullptr, nullptr, 0));
+        Res stored(conn_.exec_params("SELECT password_hash FROM users WHERE user_id=$1::bigint;", 1, nullptr,
+                                     stored_params, nullptr, nullptr, 0));
         check_res(stored.r, "update_user_password_if_current stored hash");
         if (PQntuples(stored.r) == 0)
             return {PasswordChangeResult::Status::UserNotFound, 0};
@@ -1489,15 +1525,15 @@ PasswordChangeResult PostgresStore::update_user_password_if_current_and_revoke_s
     // pair of these can deadlock. The lock also keeps expires_at fixed, so it
     // is read here and compared with the clock just before the commit.
     const char* lock_params[] = {caller_hash.c_str(), p_uid.c_str()};
-    Res lock(conn_.exec_params( "SELECT expires_at FROM sessions WHERE token=$1 AND user_id=$2::bigint FOR SHARE;", 2,
-                          nullptr, lock_params, nullptr, nullptr, 0));
+    Res lock(conn_.exec_params("SELECT expires_at FROM sessions WHERE token=$1 AND user_id=$2::bigint FOR SHARE;", 2,
+                               nullptr, lock_params, nullptr, nullptr, 0));
     check_res(lock.r, "update_user_password_if_current lock session");
     if (PQntuples(lock.r) == 0)
         return {PasswordChangeResult::Status::SessionEnded, 0}; // the guard rolls back the UPDATE
     const int64_t caller_expires_at = std::stoll(PQgetvalue(lock.r, 0, 0));
     const char* del_params[] = {p_uid.c_str(), caller_hash.c_str()};
-    Res del(conn_.exec_params( "DELETE FROM sessions WHERE user_id=$1::bigint AND token<>$2;", 2, nullptr, del_params,
-                         nullptr, nullptr, 0));
+    Res del(conn_.exec_params("DELETE FROM sessions WHERE user_id=$1::bigint AND token<>$2;", 2, nullptr, del_params,
+                              nullptr, nullptr, 0));
     check_res(del.r, "update_user_password_if_current delete");
     // Final check, after every statement that could wait: the caller's
     // session must still be valid now (expires_at > now, as get_session
@@ -1551,8 +1587,9 @@ int PostgresStore::disable_user_and_revoke_sessions(int64_t user_id, const UserS
     UserAdminTransaction tx(conn_);
     if (const auto verdict = account_scope_verdict(conn_, user_id, scope); verdict != 1)
         return verdict;
-    const auto sql = std::string("UPDATE users SET disabled=TRUE WHERE user_id=$1::bigint AND built_in=FALSE AND NOT ") +
-                     WOULD_REMOVE_LAST_ADMIN + ";";
+    const auto sql =
+        std::string("UPDATE users SET disabled=TRUE WHERE user_id=$1::bigint AND built_in=FALSE AND NOT ") +
+        WOULD_REMOVE_LAST_ADMIN + ";";
     Res upd(conn_.exec_params(sql.c_str(), 1, nullptr, params, nullptr, nullptr, 0));
     check_res(upd.r, "disable_user_and_revoke_sessions update");
     auto affected = affected_rows(upd.r);
@@ -1679,10 +1716,9 @@ void PostgresStore::prune_status_history_before(int64_t cutoff_ms)
     // The newest row per indicator is the indicator's current state: keep it.
     const auto p = s(cutoff_ms);
     const char* params[] = {p.c_str()};
-    Res res(conn_.exec_params(
-                         "DELETE FROM status_history WHERE created_at<$1 AND id NOT IN "
-                         "(SELECT MAX(id) FROM status_history GROUP BY agent_id, indicator);",
-                         1, nullptr, params, nullptr, nullptr, 0));
+    Res res(conn_.exec_params("DELETE FROM status_history WHERE created_at<$1 AND id NOT IN "
+                              "(SELECT MAX(id) FROM status_history GROUP BY agent_id, indicator);",
+                              1, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "prune_status_history_before");
 }
 
@@ -1691,8 +1727,8 @@ void PostgresStore::prune_alerts_before(int64_t cutoff_ms)
     // Open alerts (not acknowledged, not soft-deleted) are never pruned.
     const auto p = s(cutoff_ms);
     const char* params[] = {p.c_str()};
-    Res res(conn_.exec_params( "DELETE FROM alerts WHERE created_at<$1 AND (acknowledged_at>0 OR deleted_at>0);", 1,
-                         nullptr, params, nullptr, nullptr, 0));
+    Res res(conn_.exec_params("DELETE FROM alerts WHERE created_at<$1 AND (acknowledged_at>0 OR deleted_at>0);", 1,
+                              nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "prune_alerts_before");
 }
 
@@ -1700,8 +1736,7 @@ void PostgresStore::prune_log_matches_before(int64_t cutoff_ms)
 {
     const auto p = s(cutoff_ms);
     const char* params[] = {p.c_str()};
-    Res res(
-        conn_.exec_params( "DELETE FROM log_matches WHERE created_at<$1;", 1, nullptr, params, nullptr, nullptr, 0));
+    Res res(conn_.exec_params("DELETE FROM log_matches WHERE created_at<$1;", 1, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "prune_log_matches_before");
 }
 
@@ -1709,7 +1744,7 @@ void PostgresStore::prune_silences_before(int64_t cutoff_ms)
 {
     const auto p = s(cutoff_ms);
     const char* params[] = {p.c_str()};
-    Res res(conn_.exec_params( "DELETE FROM silences WHERE until_ms<$1;", 1, nullptr, params, nullptr, nullptr, 0));
+    Res res(conn_.exec_params("DELETE FROM silences WHERE until_ms<$1;", 1, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "prune_silences_before");
 }
 
@@ -1717,8 +1752,8 @@ void PostgresStore::prune_maintenance_windows_before(int64_t cutoff_ms)
 {
     const auto p = s(cutoff_ms);
     const char* params[] = {p.c_str()};
-    Res res(conn_.exec_params( "DELETE FROM maintenance_windows WHERE end_ms<$1;", 1, nullptr, params, nullptr,
-                         nullptr, 0));
+    Res res(
+        conn_.exec_params("DELETE FROM maintenance_windows WHERE end_ms<$1;", 1, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "prune_maintenance_windows_before");
 }
 
@@ -1765,11 +1800,11 @@ std::optional<StatusHistoryRow> PostgresStore::latest_status_for_indicator(const
 std::vector<StatusHistoryRow> PostgresStore::latest_status_per_indicator(const std::string& agent_id)
 {
     const char* params[] = {agent_id.c_str()};
-    Res res(conn_.exec_params(
-                         "SELECT id,agent_id,indicator,old_status,new_status,message,created_at FROM status_history "
-                         "WHERE agent_id=$1 AND id IN (SELECT MAX(id) FROM status_history WHERE agent_id=$1 "
-                         "GROUP BY indicator);",
-                         1, nullptr, params, nullptr, nullptr, 0));
+    Res res(
+        conn_.exec_params("SELECT id,agent_id,indicator,old_status,new_status,message,created_at FROM status_history "
+                          "WHERE agent_id=$1 AND id IN (SELECT MAX(id) FROM status_history WHERE agent_id=$1 "
+                          "GROUP BY indicator);",
+                          1, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "latest_status_per_indicator");
     std::vector<StatusHistoryRow> out;
     for (int i = 0; i < PQntuples(res.r); ++i)
@@ -1781,9 +1816,9 @@ std::vector<StatusHistoryRow> PostgresStore::latest_status_per_indicator(const s
 std::vector<IndicatorStatusRow> PostgresStore::latest_indicator_status_all()
 {
     // MAX(id) is the newest row of each (agent, indicator); "C" collation keeps the order the same as SQLite's.
-    Res res(conn_.exec( "SELECT agent_id,indicator,new_status FROM status_history WHERE id IN "
-                          "(SELECT MAX(id) FROM status_history GROUP BY agent_id, indicator) "
-                          "ORDER BY agent_id COLLATE \"C\", indicator COLLATE \"C\";"));
+    Res res(conn_.exec("SELECT agent_id,indicator,new_status FROM status_history WHERE id IN "
+                       "(SELECT MAX(id) FROM status_history GROUP BY agent_id, indicator) "
+                       "ORDER BY agent_id COLLATE \"C\", indicator COLLATE \"C\";"));
     check_res(res.r, "latest_indicator_status_all");
     std::vector<IndicatorStatusRow> out;
     for (int i = 0; i < PQntuples(res.r); ++i)
@@ -2029,10 +2064,9 @@ bool PostgresStore::has_open_alert(const std::string& agent_id, const std::strin
                                    const std::string& new_status)
 {
     const char* params[] = {agent_id.c_str(), indicator.c_str(), new_status.c_str()};
-    Res res(conn_.exec_params(
-                         "SELECT 1 FROM alerts WHERE agent_id=$1 AND indicator=$2 AND new_status=$3 "
-                         "AND deleted_at=0 AND acknowledged_at=0 LIMIT 1;",
-                         3, nullptr, params, nullptr, nullptr, 0));
+    Res res(conn_.exec_params("SELECT 1 FROM alerts WHERE agent_id=$1 AND indicator=$2 AND new_status=$3 "
+                              "AND deleted_at=0 AND acknowledged_at=0 LIMIT 1;",
+                              3, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "has_open_alert");
     return PQntuples(res.r) > 0;
 }
@@ -2384,14 +2418,14 @@ std::vector<RunbookRecord> PostgresStore::get_runbook_candidates(const std::stri
     const auto kind = indicators::kind_of(indicator);
     const auto kind_param = indicators::is_known_kind(kind) ? kind : indicator;
     const char* params[] = {agent_id.c_str(), indicator.c_str(), kind_param.c_str(), status.c_str()};
-    Res res(conn_.exec_params( R"(
+    Res res(conn_.exec_params(R"(
         SELECT runbook_id,agent_id,indicator,status,url,markdown,notes,created_by,created_at
         FROM runbooks
         WHERE (agent_id=$1 OR agent_id='') AND (indicator=$2 OR indicator=$3 OR indicator='*') AND status=$4
         ORDER BY CASE WHEN agent_id='' THEN 1 ELSE 0 END,
                  CASE WHEN indicator=$2 THEN 0 WHEN indicator=$3 THEN 1 ELSE 2 END, runbook_id DESC;
     )",
-                         4, nullptr, params, nullptr, nullptr, 0));
+                              4, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "get_runbook_candidates");
     std::vector<RunbookRecord> out;
     for (int i = 0; i < PQntuples(res.r); ++i)

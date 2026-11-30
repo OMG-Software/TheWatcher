@@ -532,9 +532,40 @@ void SqliteStore::migrate_session_tokens()
         LOGF_NOTICE("Session tokens are now stored hashed: cleared %d session(s), users sign in again once", cleared);
 }
 
+// Views stored before group scoping keep their group only in config_json, with
+// group_id 0 in the column, so a filter on the column misses them. Copy the group
+// into the column once at startup; the column is then the single source of truth.
+void SqliteStore::backfill_view_groups()
+{
+    std::vector<std::pair<int64_t, int64_t>> fixes;
+    {
+        Stmt st;
+        check(sqlite3_prepare_v2(db_, "SELECT view_id,config_json FROM views WHERE group_id=0;", -1, &st.s, nullptr),
+              db_, "prepare backfill_view_groups");
+        while (sqlite3_step(st.s) == SQLITE_ROW)
+        {
+            const auto cfg = nlohmann::json::parse(text_col(st.s, 1), nullptr, false);
+            if (cfg.is_object() && cfg.contains("group_id") && cfg["group_id"].is_number_integer() &&
+                cfg["group_id"].get<int64_t>() > 0)
+                fixes.emplace_back(sqlite3_column_int64(st.s, 0), cfg["group_id"].get<int64_t>());
+        }
+    }
+    for (const auto& [view_id, group_id] : fixes)
+    {
+        Stmt up;
+        check(
+            sqlite3_prepare_v2(db_, "UPDATE views SET group_id=? WHERE view_id=? AND group_id=0;", -1, &up.s, nullptr),
+            db_, "prepare backfill_view_groups update");
+        sqlite3_bind_int64(up.s, 1, group_id);
+        sqlite3_bind_int64(up.s, 2, view_id);
+        check(sqlite3_step(up.s), db_, "step backfill_view_groups update");
+    }
+}
+
 void SqliteStore::bootstrap_defaults()
 {
     LOG_FUNCTION_TRACE
+    backfill_view_groups();
     const auto admin_group = create_group("Admins");
     Stmt st;
     check(sqlite3_prepare_v2(db_, "SELECT user_id FROM users WHERE username='thewatcher';", -1, &st.s, nullptr), db_,
@@ -666,13 +697,33 @@ void SqliteStore::approve_agent(const std::string& agent_id)
     check(sqlite3_step(st.s), db_, "step approve_agent");
 }
 
-void SqliteStore::reject_agent(const std::string& agent_id)
+bool SqliteStore::reject_agent(const std::string& agent_id)
 {
     Stmt st;
-    check(sqlite3_prepare_v2(db_, "UPDATE agents SET approved=0,rejected=1 WHERE agent_id=?;", -1, &st.s, nullptr), db_,
-          "prepare reject_agent");
+    check(sqlite3_prepare_v2(db_,
+                             "UPDATE agents SET approved=0,rejected=1 WHERE agent_id=? AND approved=0 AND rejected=0;",
+                             -1, &st.s, nullptr),
+          db_, "prepare reject_agent");
     sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT);
     check(sqlite3_step(st.s), db_, "step reject_agent");
+    return sqlite3_changes(db_) > 0;
+}
+
+bool SqliteStore::approve_pending_agent(const std::string& agent_id, const std::vector<int64_t>& group_ids)
+{
+    sqlite::Transaction tx(db_);
+    Stmt st;
+    check(sqlite3_prepare_v2(db_,
+                             "UPDATE agents SET approved=1,rejected=0 WHERE agent_id=? AND approved=0 AND rejected=0;",
+                             -1, &st.s, nullptr),
+          db_, "prepare approve_pending_agent");
+    sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT);
+    check(sqlite3_step(st.s), db_, "step approve_pending_agent");
+    if (sqlite3_changes(db_) == 0)
+        return false; // unknown, approved or rejected: the guard rolls back
+    replace_agent_groups(agent_id, group_ids);
+    tx.commit();
+    return true;
 }
 
 void SqliteStore::delete_agent(const std::string& agent_id)

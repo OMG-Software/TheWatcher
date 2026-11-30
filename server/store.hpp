@@ -384,7 +384,14 @@ public:
     virtual std::vector<AgentRecord> list_approved_agents() = 0;
     virtual std::vector<AgentRecord> list_pending_agents() = 0;
     virtual void approve_agent(const std::string& agent_id) = 0;
-    virtual void reject_agent(const std::string& agent_id) = 0;
+    // Rejects a pending agent. Returns false, changing nothing, when the agent is
+    // unknown or not pending (already approved or rejected).
+    virtual bool reject_agent(const std::string& agent_id) = 0;
+    // Approves a pending agent and sets its groups in one transaction. Returns
+    // false, changing nothing, when the agent is unknown or no longer pending
+    // (already approved or rejected). Throws, changing nothing, when a group
+    // does not exist.
+    virtual bool approve_pending_agent(const std::string& agent_id, const std::vector<int64_t>& group_ids) = 0;
     virtual void delete_agent(const std::string& agent_id) = 0;
     virtual void mark_agents_offline_before(int64_t cutoff_ms) = 0;
     // Marks one agent disconnected. Used by the per-agent offline check (#46).
@@ -396,7 +403,8 @@ public:
     // Narrow updates: each touches only the named columns, so it cannot
     // revert a concurrent change to any other column.
     // `ip_address` is the peer address the frame came from; an empty one leaves the stored address alone.
-    virtual void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected, const std::string& ip_address = {}) = 0;
+    virtual void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected,
+                             const std::string& ip_address = {}) = 0;
     virtual void set_agent_collection_interval(const std::string& agent_id, int seconds) = 0;
     virtual void set_agent_heartbeat_interval(const std::string& agent_id, int seconds) = 0;
     virtual void set_agent_process_limit(const std::string& agent_id, int limit) = 0;

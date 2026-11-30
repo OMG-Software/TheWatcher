@@ -22,7 +22,8 @@ public:
     std::vector<AgentRecord> list_approved_agents() override;
     std::vector<AgentRecord> list_pending_agents() override;
     void approve_agent(const std::string& agent_id) override;
-    void reject_agent(const std::string& agent_id) override;
+    bool reject_agent(const std::string& agent_id) override;
+    bool approve_pending_agent(const std::string& agent_id, const std::vector<int64_t>& group_ids) override;
     void delete_agent(const std::string& agent_id) override;
     void mark_agents_offline_before(int64_t cutoff_ms) override;
     void mark_agent_offline(const std::string& agent_id) override;
@@ -30,7 +31,8 @@ public:
                                int64_t until_ms) override;
     void set_agent_thresholds(const AgentRecord& rec) override;
     void set_agent_collector_config(const std::string& agent_id, const CollectorConfig& config) override;
-    void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected, const std::string& ip_address = {}) override;
+    void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected,
+                     const std::string& ip_address = {}) override;
     void set_agent_collection_interval(const std::string& agent_id, int seconds) override;
     void set_agent_heartbeat_interval(const std::string& agent_id, int seconds) override;
     void set_agent_process_limit(const std::string& agent_id, int limit) override;
@@ -149,6 +151,7 @@ private:
     // session_tokens_hashed_setting.
     void migrate_session_tokens();
     void bootstrap_defaults();
+    void backfill_view_groups();
 
     sqlite::Connection db_; // owned handle: closed even if the constructor throws
 };

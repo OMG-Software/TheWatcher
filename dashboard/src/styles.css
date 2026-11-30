@@ -1595,3 +1595,9 @@ select:focus-visible {
   opacity: 1;
   transform: translateX(-50%) translateY(0);
 }
+
+.form-note {
+  color: var(--muted, #8b95a5);
+  font-size: 0.85rem;
+  margin: 0.5rem 0;
+}

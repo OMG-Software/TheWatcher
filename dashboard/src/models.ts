@@ -24,6 +24,8 @@ export interface AgentRecord {
   description: string;
   runbook_markdown: string;
   group_ids?: number[];
+  /** Version of the Configure-modal fields; sent back on save so a stale save is refused with 409. */
+  config_revision?: string;
   thresholds?: AgentThresholds;
   collector_config?: CollectorConfig;
   /** The status engine's latest status per indicator (`cpu`, `memory`, `disk:<mount>`, `network:<iface>`, `process:<name>`). Absent on servers that predate it. */
@@ -44,6 +46,8 @@ export interface ServerSettings {
   reports_hour: number;
   reports_day_of_week: number;
   reports_webhook_url: string;
+  /** True when the server masked the webhook URLs because the caller is not a global admin. */
+  webhooks_masked?: boolean;
 }
 
 export interface IndicatorThresholds {
@@ -139,6 +143,8 @@ export interface AgentCollectorConfigUpdate {
   collector_config: CollectorConfig;
   group_ids?: number[];
   runbook_markdown?: string;
+  /** The agent's config_revision when the modal opened. */
+  config_revision?: string;
 }
 
 export interface GroupRecord {
@@ -339,6 +345,7 @@ export interface DashboardAgent {
   uptime: string;
   group: string;
   groupIds: number[];
+  configRevision?: string;
   status: HealthColor;
   alertColor: HealthColor;
   components: ComponentHealth[];

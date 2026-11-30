@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { canEditMembership, canManageAccount, canManageGroups, canManageUsers, canOperate, isGlobal } from './permissions';
+import { canDeleteAgents, canEditMembership, canEditWebhooks, canManageAccount, canManageGroups, canManageUsers, canOperate, isGlobal } from './permissions';
 import type { UserRole } from './models';
 
 const ALL_ROLES: UserRole[] = ['global_admin', 'global_operator', 'global_viewer', 'group_admin', 'group_operator', 'group_viewer'];
@@ -53,5 +53,15 @@ describe('GIVEN the account management rules', () => {
   it('WHEN the session is not an admin THEN nothing qualifies', () => {
     expect(canManageAccount('group_operator', [1], viewerInA)).toBe(false);
     expect(canEditMembership('global_operator', [1], viewerInA)).toBe(false);
+  });
+});
+
+describe('GIVEN the agent delete and webhook helpers', () => {
+  it('WHEN canDeleteAgents is asked THEN only admins qualify', () => {
+    expect(rolesWhere(canDeleteAgents)).toEqual(['global_admin', 'group_admin']);
+  });
+
+  it('WHEN canEditWebhooks is asked THEN only the global admin qualifies', () => {
+    expect(rolesWhere(canEditWebhooks)).toEqual(['global_admin']);
   });
 });

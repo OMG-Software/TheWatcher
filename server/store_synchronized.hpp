@@ -81,10 +81,16 @@ public:
         return inner_->approve_agent(agent_id);
     }
 
-    void reject_agent(const std::string& agent_id) override
+    bool reject_agent(const std::string& agent_id) override
     {
         const auto lock = lock_for_call(__func__);
         return inner_->reject_agent(agent_id);
+    }
+
+    bool approve_pending_agent(const std::string& agent_id, const std::vector<int64_t>& group_ids) override
+    {
+        const auto lock = lock_for_call(__func__);
+        return inner_->approve_pending_agent(agent_id, group_ids);
     }
 
     void delete_agent(const std::string& agent_id) override
@@ -124,7 +130,8 @@ public:
         return inner_->set_agent_collector_config(agent_id, config);
     }
 
-    void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected, const std::string& ip_address = {}) override
+    void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected,
+                     const std::string& ip_address = {}) override
     {
         const auto lock = lock_for_call(__func__);
         return inner_->touch_agent(agent_id, last_seen_ms, connected, ip_address);

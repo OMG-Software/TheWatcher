@@ -17,9 +17,20 @@ const RETENTION_FIELDS: { key: RetentionKey; label: string; min: number; max: nu
   { key: 'log_matches_retention_days', label: 'Log matches retention (days)', min: 1, max: 3650, help: 'Log matches older than this are deleted.' },
 ];
 
+/** The settings without the two webhook URLs, so a save by a non-admin cannot touch them. */
+function withoutWebhooks(settings: ServerSettings): Partial<ServerSettings> {
+  const rest: Partial<ServerSettings> = { ...settings };
+  delete rest.webhook_url;
+  delete rest.reports_webhook_url;
+  delete rest.webhooks_masked;
+  return rest;
+}
+
 export function SettingsPage({
+  canEditWebhooks,
   runAction,
 }: {
+  canEditWebhooks: boolean;
   runAction: RunAction;
 }) {
   // Settings come from the server only. If they cannot be loaded there is no form at
@@ -30,6 +41,8 @@ export function SettingsPage({
   const [edits, setEdits] = React.useState<Partial<ServerSettings>>({});
   const [saving, setSaving] = React.useState(false); // the form is locked while a save runs, so nothing typed meanwhile is lost
   const draft = saved ? { ...saved, ...edits } : null;
+  // Only a global admin gets real webhook URLs. Everyone else sees them masked, read-only, and never sends them back.
+  const webhooksEditable = canEditWebhooks && !saved?.webhooks_masked;
   const setField = <K extends keyof ServerSettings>(key: K, value: ServerSettings[K]) => setEdits((current) => ({ ...current, [key]: value }));
 
   return (
@@ -44,7 +57,7 @@ export function SettingsPage({
           onSubmit={(event) => {
             event.preventDefault();
             setSaving(true);
-            void runAction('settings:save', () => updateSettings(draft), { inline: true })
+            void runAction('settings:save', () => updateSettings(webhooksEditable ? draft : withoutWebhooks(draft)), { inline: true })
               .then(async (ok) => {
                 if (!ok) return; // keep the edits so the user can fix and retry
                 // Drop the edits only once the reload shows the saved values; if the reload failed,
@@ -60,7 +73,8 @@ export function SettingsPage({
                 Webhook URL
                 <input
                   placeholder="https://hooks.example.com/…"
-                  type="url"
+                  readOnly={!webhooksEditable}
+                  type={webhooksEditable ? 'url' : 'text'}
                   value={draft.webhook_url}
                   onChange={(e) => setField('webhook_url', e.target.value)}
                 />
@@ -160,12 +174,14 @@ export function SettingsPage({
                 Report webhook URL
                 <input
                   placeholder="https://hooks.example.com/…"
-                  type="url"
+                  readOnly={!webhooksEditable}
+                  type={webhooksEditable ? 'url' : 'text'}
                   value={draft.reports_webhook_url}
                   onChange={(e) => setField('reports_webhook_url', e.target.value)}
                 />
               </label>
             </div>
+            {!webhooksEditable ? <p className="form-note">Webhook URLs are masked and can only be changed by a global admin.</p> : null}
             <ActionError actionKey="settings:save" />
             <ActionError actionKey="reports:send" />
             <div className="button-row">

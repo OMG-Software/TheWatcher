@@ -24,8 +24,9 @@ namespace
 AlertRequest log_match_request(const std::string& agent_id, const std::string& indicator, const std::string& severity,
                                const std::string& path, const std::string& matched_line, int64_t now_ms)
 {
-    return {agent_id, indicator, "green", severity, "Log match in " + path + ": " + text::truncate_utf8(matched_line, 200),
-            now_ms,   true};
+    return {
+        agent_id, indicator, "green", severity, "Log match in " + path + ": " + text::truncate_utf8(matched_line, 200),
+        now_ms,   true};
 }
 
 bool is_alert_silenced(Store& store, const std::string& agent_id, const std::string& indicator, int64_t now_ms)
