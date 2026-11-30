@@ -1,0 +1,169 @@
+# Rolling Release
+
+Every push to `main` publishes a build of the server and agent to the
+**`latest`** release on GitHub. It is a pre-release, so GitHub's "Latest" badge
+stays free for versioned releases. The tag `latest` always points at the
+commit that was built, and the release's assets are replaced on each run.
+
+Download URLs are stable because asset names carry no version:
+
+```text
+https://github.com/OMG-Software/TheWatcher/releases/download/latest/<asset>
+```
+
+The version is in the package metadata (`0.10.1` plus the workflow run number
+as the package release, `0.10.1_<run>` on FreeBSD, so a newer build always
+upgrades an older one) and in the release notes.
+
+## Assets
+
+Server and agent are separate packages on every platform. The agent is the
+"client": install it on each monitored host. The server packages also carry
+the dashboard bundle.
+
+| Platform | Assets (`<arch>` is `x86_64` or `aarch64`) |
+| --- | --- |
+| Debian 12 | `thewatcher-{server,agent}-debian-12-<arch>.deb` |
+| Ubuntu 22.04 | `thewatcher-{server,agent}-ubuntu-22.04-<arch>.deb` |
+| Ubuntu 24.04 | `thewatcher-{server,agent}-ubuntu-24.04-<arch>.deb` |
+| Fedora 43 | `thewatcher-{server,agent}-fedora-43-<arch>.rpm` |
+| Rocky Linux 9 (RHEL 9 family) | `thewatcher-{server,agent}-rocky-9-<arch>.rpm` |
+| openSUSE Tumbleweed | `thewatcher-{server,agent}-opensuse-tumbleweed-<arch>.rpm` |
+| Alpine 3.22 | `thewatcher-{server,agent}-alpine-3.22-<arch>.apk` |
+| Arch Linux (`x86_64` only) | `thewatcher-{server,agent}-arch-x86_64.pkg.tar.zst` |
+| FreeBSD 14 | `thewatcher-{server,agent}-freebsd-14-amd64.pkg` |
+| Windows (`x86_64`) | `thewatcher-installer-windows-x86_64.exe` (both, as services), `thewatcher-{server,agent}-windows-x86_64.zip` |
+| All | `SHA256SUMS` |
+
+Pick the package built for your distro and CPU. Each Linux package is built
+natively on that distro, so it links that distro's libraries.
+
+Verify a download:
+
+```bash
+sha256sum -c SHA256SUMS --ignore-missing
+```
+
+## Installing
+
+The packages are not signed, so each package manager needs to be told to accept
+a local file. Replace the file name with the asset you downloaded.
+
+```bash
+# Debian, Ubuntu
+sudo apt install ./thewatcher-agent-debian-12-x86_64.deb
+
+# Fedora, Rocky Linux
+sudo dnf install ./thewatcher-agent-fedora-43-x86_64.rpm
+
+# openSUSE
+sudo zypper install --allow-unsigned-rpm ./thewatcher-agent-opensuse-tumbleweed-x86_64.rpm
+
+# Alpine
+sudo apk add --allow-untrusted ./thewatcher-agent-alpine-3.22-x86_64.apk
+
+# Arch
+sudo pacman -U ./thewatcher-agent-arch-x86_64.pkg.tar.zst
+
+# FreeBSD
+sudo pkg add ./thewatcher-agent-freebsd-14-amd64.pkg
+```
+
+Package managers install the dependencies listed in the package (the C++
+runtime and, for the server on Linux, `libpq`).
+
+## What is in the packages
+
+| Item | Linux | FreeBSD |
+| --- | --- | --- |
+| Server binary | `/usr/bin/TheWatcherServer` | `/usr/local/bin/TheWatcherServer` |
+| Agent binary | `/usr/bin/TheWatcherAgent` | `/usr/local/bin/TheWatcherAgent` |
+| Dashboard bundle (server package) | `/usr/share/thewatcher/dashboard` | `/usr/local/share/thewatcher/dashboard` |
+| Licence | `/usr/share/doc/thewatcher-<component>/` | `/usr/local/share/doc/thewatcher-<component>/` |
+
+Not included yet:
+
+- **Service units.** There are no systemd, OpenRC or rc.d files and no service
+  user. Run the binaries under your own supervisor, as described in
+  [Installation](installation.md#linux-and-bsd). Windows has `--install-service`.
+- **Configuration.** Create the config files yourself; see
+  [Configuration](configuration.md).
+- **Signatures.** Packages and `SHA256SUMS` are unsigned.
+
+Database support differs by platform. The Linux server is built with
+PostgreSQL support and depends on `libpq`; the build fails if it does not link
+it. The Windows and FreeBSD servers are SQLite-only, as in CI. Build from
+source for PostgreSQL there.
+
+## How the pipeline works
+
+`.github/workflows/release.yml` runs on pushes to `main`, on manual dispatch,
+and on pull requests that touch the release machinery. Only `main` publishes.
+
+1. **prepare** runs the tooling tests, reads the version from `meson.build`,
+   and expands `packaging/linux/distros.json` into the build matrix.
+2. **dashboard** builds `dashboard/dist` once.
+3. **linux** (one job per distro and architecture) builds and runs the full
+   `meson test` inside that distro's container with
+   `scripts/release/linux-build.sh`, packages with a pinned, checksum-verified
+   [nfpm](https://nfpm.goreleaser.com), then installs the packages into a clean
+   container of the same distro and checks that both binaries report the
+   project version. `aarch64` jobs run natively on Arm runners.
+4. **windows** builds and tests with `meson-build.cmd`, zips each component and
+   builds the Inno Setup installer from `packaging/windows/TheWatcher.iss`.
+5. **freebsd** builds and tests in a FreeBSD 14 VM with `meson-build-bsd.sh`
+   and creates the `.pkg` files with `pkg create`.
+6. **publish** needs every job above. It writes `SHA256SUMS`, moves the `latest`
+   tag, creates or edits the pre-release, uploads the assets and deletes
+   assets the new build no longer produces. If `main` has moved on since the
+   run started, it publishes nothing, so re-running an old run cannot roll
+   `latest` back.
+
+The workflow token is read-only everywhere except the publish job. Runs on
+`main` are serialised, and a running publish is never cancelled.
+
+Linux release builds pass `-Dwerror=false`. `ci.yml` keeps warnings as errors
+on one compiler; rolling distros ship newer compilers whose new warnings must
+not block a release. They still appear in the job log.
+
+## Repository settings it relies on
+
+- **Immutable releases must be off.** The `latest` release is edited and its
+  tag moved on every run.
+- **Tag rules must let the workflow update `latest`.** A ruleset that blocks
+  updating or deleting tags will make the publish job fail.
+- GitHub-hosted Arm runners are used for `aarch64`; they are free for public
+  repositories.
+
+## Adding or changing a distro
+
+Edit `packaging/linux/distros.json`; nothing else needs to change.
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Name used in asset names. Lowercase letters, digits, `.`, `-`. |
+| `image` | Container image the build and the install test run in. |
+| `format` | `deb`, `rpm`, `apk` or `archlinux`. |
+| `arches` | `x86_64`, `aarch64`, or both. |
+| `depends` | Runtime package names for both packages, in that distro's naming. |
+| `server_depends` | Extra runtime packages for the server (`libpq`). |
+| `install_cmd` | Non-interactive command that installs `/pkgs/*` in a clean container. |
+
+The distro must be supported by `scripts/setup-build-env-linux.sh`, which
+installs its toolchain. openSUSE Leap 15.x is not used: its `python3` is 3.6,
+too old for the Meson that script installs.
+
+To change the nfpm version, update `NFPM_VERSION` and both tarball checksums in
+`scripts/release/install-nfpm.sh` together; the values are in the release's
+`checksums.txt`.
+
+## Checking changes locally
+
+```bash
+python3 scripts/release/release_tool_test.py       # or: meson test --suite release
+actionlint .github/workflows/release.yml
+```
+
+The container, nfpm and FreeBSD steps only run on GitHub. A pull request that
+changes the release machinery runs the whole build (without publishing) for
+that reason.

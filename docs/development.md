@@ -338,6 +338,30 @@ Current dependencies pulled in via `subprojects/*.wrap`:
 - `cppzmq`, `sqlite3`, `nlohmann_json`, `cpp-httplib`, `catch2-with-main`
   (WrapDB).
 
+## Rolling Release Pipeline
+
+`.github/workflows/release.yml` publishes the rolling `latest` release on every
+push to `main` (see [Rolling Release](releases.md)). The workflow stays thin;
+the logic lives in `scripts/release/`:
+
+- `release_tool.py` holds everything testable without a runner: the version
+  reader, the Linux build matrix, asset names, nfpm and FreeBSD package
+  manifests, checksums and release notes. It uses only the Python standard
+  library.
+- `release_tool_test.py` covers it in GIVEN / WHEN / THEN style, including the
+  safety properties of `release.yml` (read-only token outside the publish job,
+  publish only from `main`, no `pull_request_target`). Run it with
+  `meson test --suite release`.
+- The `*.sh` scripts run inside the distro containers, the FreeBSD VM or the
+  publish job. They cannot run on a Windows workstation; a pull request that
+  touches `.github/workflows/release.yml`, `packaging/` or `scripts/release/`
+  runs the full build on GitHub, without publishing, so they are exercised
+  before they reach `main`.
+- `packaging/linux/distros.json` is the one place that lists Linux distros.
+
+Write the failing test in `release_tool_test.py` first, then change
+`release_tool.py`, and lint workflow edits with `actionlint`.
+
 ## Release Checklist
 
 1. Add or update BDD tests.

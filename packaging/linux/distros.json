@@ -1,0 +1,77 @@
+{
+  "description": "Linux distributions the rolling release is built for. scripts/release/release_tool.py validates this file and expands it into the workflow's build matrix and each package's nfpm configuration. Add a distro by adding an entry; see docs/releases.md.",
+  "distros": [
+    {
+      "id": "debian-12",
+      "image": "docker.io/library/debian:12",
+      "format": "deb",
+      "arches": ["x86_64", "aarch64"],
+      "depends": ["libc6", "libstdc++6", "libgcc-s1"],
+      "server_depends": ["libpq5"],
+      "install_cmd": "apt-get update && apt-get install -y /pkgs/*.deb"
+    },
+    {
+      "id": "ubuntu-22.04",
+      "image": "docker.io/library/ubuntu:22.04",
+      "format": "deb",
+      "arches": ["x86_64", "aarch64"],
+      "depends": ["libc6", "libstdc++6", "libgcc-s1"],
+      "server_depends": ["libpq5"],
+      "install_cmd": "apt-get update && apt-get install -y /pkgs/*.deb"
+    },
+    {
+      "id": "ubuntu-24.04",
+      "image": "docker.io/library/ubuntu:24.04",
+      "format": "deb",
+      "arches": ["x86_64", "aarch64"],
+      "depends": ["libc6", "libstdc++6", "libgcc-s1"],
+      "server_depends": ["libpq5"],
+      "install_cmd": "apt-get update && apt-get install -y /pkgs/*.deb"
+    },
+    {
+      "id": "fedora-43",
+      "image": "registry.fedoraproject.org/fedora:43",
+      "format": "rpm",
+      "arches": ["x86_64", "aarch64"],
+      "depends": ["libstdc++", "libgcc"],
+      "server_depends": ["libpq"],
+      "install_cmd": "dnf install -y /pkgs/*.rpm"
+    },
+    {
+      "id": "rocky-9",
+      "image": "quay.io/rockylinux/rockylinux:9",
+      "format": "rpm",
+      "arches": ["x86_64", "aarch64"],
+      "depends": ["libstdc++", "libgcc"],
+      "server_depends": ["libpq"],
+      "install_cmd": "dnf install -y /pkgs/*.rpm"
+    },
+    {
+      "id": "opensuse-tumbleweed",
+      "image": "registry.opensuse.org/opensuse/tumbleweed:latest",
+      "format": "rpm",
+      "arches": ["x86_64", "aarch64"],
+      "depends": ["libstdc++6", "libgcc_s1"],
+      "server_depends": ["libpq5"],
+      "install_cmd": "zypper --non-interactive install --allow-unsigned-rpm /pkgs/*.rpm"
+    },
+    {
+      "id": "alpine-3.22",
+      "image": "docker.io/library/alpine:3.22",
+      "format": "apk",
+      "arches": ["x86_64", "aarch64"],
+      "depends": ["libstdc++", "libgcc"],
+      "server_depends": ["libpq"],
+      "install_cmd": "apk add --no-cache --allow-untrusted /pkgs/*.apk"
+    },
+    {
+      "id": "arch",
+      "image": "docker.io/library/archlinux:latest",
+      "format": "archlinux",
+      "arches": ["x86_64"],
+      "depends": ["gcc-libs"],
+      "server_depends": ["postgresql-libs"],
+      "install_cmd": "pacman -Sy --noconfirm && pacman -U --noconfirm /pkgs/*.pkg.tar.zst"
+    }
+  ]
+}

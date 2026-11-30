@@ -5,6 +5,35 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-11-30
+
+### Added
+
+- A rolling `latest` release. Every push to `main` runs
+  `.github/workflows/release.yml`, which builds and tests the server and agent
+  and publishes them to the `latest` GitHub pre-release: native packages for
+  Debian 12, Ubuntu 22.04 and 24.04 (`.deb`), Fedora 43, Rocky Linux 9 and
+  openSUSE Tumbleweed (`.rpm`), Alpine 3.22 (`.apk`) and Arch Linux
+  (`.pkg.tar.zst`) on `x86_64` and `aarch64` (Arch: `x86_64` only); FreeBSD 14
+  `.pkg` files; and Windows zips plus the Inno Setup installer. The server
+  packages include the dashboard bundle. Each Linux package is installed in a
+  clean container of its own distro before it is published, and the release
+  carries a `SHA256SUMS` file. Pull requests that change the release machinery
+  run the same build without publishing. See `docs/releases.md`.
+- `packaging/linux/distros.json` lists the Linux distros, their package
+  formats and their runtime dependencies. `scripts/release/release_tool.py`
+  turns it into the build matrix and the package configurations, and has
+  tests (`meson test --suite release`) that also check the workflow keeps a
+  read-only token outside its publish job.
+- **Linux releases include PostgreSQL support.** The release build fails if the
+  Linux server binary does not link `libpq`, and the server packages depend on
+  it. The Windows and FreeBSD servers remain SQLite-only.
+
+### Known limits
+
+- The packages are unsigned and ship no service units (systemd, OpenRC, rc.d);
+  see `docs/releases.md`.
+
 ## [0.10.0] - 2026-11-30
 
 ### Security

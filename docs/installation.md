@@ -96,6 +96,14 @@ password: look_at_me
 Change this account immediately after initial setup once user-editing controls
 are available for your deployment process.
 
+## Prebuilt Packages
+
+Every push to `main` publishes server and agent packages for Windows, FreeBSD
+and the major Linux distros to the rolling `latest` release on GitHub. Use them
+instead of building from source. [Rolling Release](releases.md) lists the
+assets, the install command for each package manager, and what the packages do
+not include yet (service units, signatures).
+
 ## Linux And BSD Dashboard Publishing
 
 Build the dashboard on the host that will publish it:
@@ -445,6 +453,10 @@ Linux and BSD builds use the same Meson targets. Run the binaries in
 foreground mode under a host supervisor such as systemd, rc.d, or another
 service manager. The Windows service flags intentionally return an
 explanatory error outside Windows.
+
+The [rolling-release packages](releases.md) install the binaries and the
+dashboard bundle but no service unit, so the supervisor definition is yours to
+write.
 
 Typical config paths:
 

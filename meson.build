@@ -1,7 +1,7 @@
 project(
   'thewatcher',
   ['c', 'cpp'],
-  version: '0.10.0',
+  version: '0.10.1',
   default_options: [
     'cpp_std=c++20',
     'default_library=static',
@@ -196,6 +196,14 @@ test('raii_locks_checker', lint_python,
 test('raii_locks', lint_python,
   args: [files('scripts/check_raii_locks.py'), meson.project_source_root()],
   suite: 'lint',
+)
+
+# Rolling-release tooling (docs/releases.md): the helper the release workflow
+# calls, plus the safety properties of .github/workflows/release.yml. Run on
+# its own with `meson test --suite release`.
+test('release_tool', lint_python,
+  args: [files('scripts/release/release_tool_test.py')],
+  suite: 'release',
 )
 
 # Repository-level checks. Both run under `meson test --suite thewatcher`.

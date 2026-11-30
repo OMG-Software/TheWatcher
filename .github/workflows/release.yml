@@ -1,0 +1,338 @@
+name: Release
+
+# Rolling "latest" release. Every push to main builds, tests and packages the
+# server and agent for Windows, FreeBSD and the Linux distros listed in
+# packaging/linux/distros.json, then moves the `latest` tag to that commit and
+# replaces the assets of the `latest` pre-release. Pull requests that touch the
+# release machinery run the same build but never publish. See docs/releases.md.
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/**
+      - scripts/release/**
+      - scripts/setup-build-env-linux.sh
+  workflow_dispatch:
+
+# Least privilege: every job only reads the repository. The publish job alone
+# raises its own token scope.
+permissions:
+  contents: read
+
+# Publishes are serialised so `latest` always ends on the newest commit, and a
+# running publish is never cancelled half way. Pull request builds are
+# disposable, so a new push to a PR cancels the previous run.
+concurrency:
+  group: release-${{ github.ref == 'refs/heads/main' && 'main' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+
+  # ── Plan ───────────────────────────────────────────────────────────────────
+  # Runs the release tooling's own tests first, so a broken catalogue or script
+  # fails here in seconds instead of after the long builds.
+  prepare:
+    name: Plan release
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      matrix: ${{ steps.meta.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test the release tooling
+        run: python3 scripts/release/release_tool_test.py
+
+      - name: Read the version and build the Linux matrix
+        id: meta
+        run: |
+          {
+            echo "version=$(python3 scripts/release/release_tool.py version --meson-build meson.build)"
+            echo "matrix=$(python3 scripts/release/release_tool.py matrix --catalogue packaging/linux/distros.json)"
+          } >> "$GITHUB_OUTPUT"
+
+  # ── Dashboard ──────────────────────────────────────────────────────────────
+  # Built once and shipped inside every server package.
+  dashboard:
+    name: Dashboard bundle
+    needs: prepare
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          # dashboard/package.json requires ^22.12.0 || ^24.0.0 || >=26.0.0.
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: dashboard/package-lock.json
+
+      - name: Build the dashboard
+        working-directory: dashboard
+        run: |
+          npm ci
+          npm run build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dashboard-dist
+          path: dashboard/dist/
+          if-no-files-found: error
+
+  # ── Linux ──────────────────────────────────────────────────────────────────
+  # One job per distro and architecture. Each distro is built natively in its
+  # own container (so the package links that distro's libraries), packaged
+  # with nfpm, then installed into a clean container of the same distro.
+  # `docker run` is used instead of a job-level `container:` because JS actions
+  # such as checkout cannot run in Alpine, Arch or openSUSE images.
+  linux:
+    name: ${{ matrix.distro }} ${{ matrix.arch }}
+    needs: [prepare, dashboard]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      RELEASE: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Meson subproject downloads
+        uses: actions/cache@v4
+        with:
+          path: subprojects/packagecache
+          key: meson-wrap-release-${{ hashFiles('subprojects/*.wrap') }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dashboard-dist
+          path: dashboard/dist
+
+      # --network host: the tests then see the runner's loopback exactly as
+      # they do in ci.yml, instead of a container network.
+      - name: Build and test in ${{ matrix.image }}
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          docker run --rm --network host \
+            --volume "$GITHUB_WORKSPACE:/work" --workdir /work \
+            --env HOST_UID="$(id -u)" --env HOST_GID="$(id -g)" \
+            "$IMAGE" sh scripts/release/linux-build.sh
+
+      - name: Install nfpm
+        run: |
+          sh scripts/release/install-nfpm.sh "$RUNNER_TEMP/bin"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Package ${{ matrix.format }} files
+        env:
+          DISTRO: ${{ matrix.distro }}
+          ARCH: ${{ matrix.arch }}
+          FORMAT: ${{ matrix.format }}
+          EXT: ${{ matrix.ext }}
+        run: |
+          mkdir -p release-out
+          for component in server agent; do
+            python3 scripts/release/release_tool.py nfpm-config \
+              --catalogue packaging/linux/distros.json \
+              --component "$component" --distro "$DISTRO" --arch "$ARCH" \
+              --version "$VERSION" --release "$RELEASE" \
+              --stage-dir release-stage --dashboard-dir dashboard/dist \
+              --license-file LICENSE > "nfpm-$component.yaml"
+            asset="$(python3 scripts/release/release_tool.py asset-name \
+              --component "$component" --platform "$DISTRO" --arch "$ARCH" --ext "$EXT")"
+            nfpm package --config "nfpm-$component.yaml" --packager "$FORMAT" \
+              --target "release-out/$asset"
+          done
+          ls -l release-out
+
+      - name: Install the packages in a clean ${{ matrix.distro }} container
+        env:
+          IMAGE: ${{ matrix.image }}
+          INSTALL_CMD: ${{ matrix.install_cmd }}
+        run: |
+          docker run --rm --network host \
+            --volume "$PWD/release-out:/pkgs:ro" \
+            --volume "$PWD/scripts/release:/release:ro" \
+            --env INSTALL_CMD --env EXPECTED_VERSION="$VERSION" \
+            "$IMAGE" sh /release/smoke-install.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-${{ matrix.distro }}-${{ matrix.arch }}
+          path: release-out/
+          if-no-files-found: error
+
+      - name: Archive Meson logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meson-logs-${{ matrix.distro }}-${{ matrix.arch }}
+          path: builddir-release/meson-logs/
+          if-no-files-found: ignore
+
+  # ── Windows ────────────────────────────────────────────────────────────────
+  windows:
+    name: Windows x86_64
+    needs: [prepare, dashboard]
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Puts cl.exe, link.exe, and Windows SDK headers on PATH.
+      - name: Set up MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: amd64
+
+      - name: Install Meson and Ninja
+        run: pip install meson ninja
+
+      - name: Cache Meson subproject downloads
+        uses: actions/cache@v4
+        with:
+          path: subprojects/packagecache
+          key: meson-wrap-release-windows-${{ hashFiles('subprojects/*.wrap') }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dashboard-dist
+          path: dashboard/dist
+
+      - name: Build and test (meson-build.cmd)
+        run: .\meson-build.cmd
+        shell: cmd
+
+      # Two zips (server with the dashboard, agent alone) and the Inno Setup
+      # installer that installs both as services.
+      - name: Package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tool = 'scripts/release/release_tool.py'
+          New-Item -ItemType Directory -Force release-out | Out-Null
+
+          $binaries = [ordered]@{ server = 'TheWatcherServer'; agent = 'TheWatcherAgent' }
+          foreach ($component in $binaries.Keys) {
+            $stage = "release-stage/$component"
+            New-Item -ItemType Directory -Force $stage | Out-Null
+            Copy-Item "builddir-release/$component/$($binaries[$component]).exe" $stage
+            Copy-Item LICENSE $stage
+            if ($component -eq 'server') {
+              Copy-Item dashboard/dist "$stage/dashboard" -Recurse
+            }
+            $asset = python $tool asset-name --component $component --platform windows --arch x86_64 --ext zip
+            if ($LASTEXITCODE -ne 0) { throw "asset-name failed for $component" }
+            Compress-Archive -Path "$stage/*" -DestinationPath "release-out/$asset"
+          }
+
+          # The runner image may not ship Inno Setup.
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw 'choco install innosetup failed' }
+          }
+          # TheWatcher.iss reads the version from this variable.
+          $env:THEWATCHER_VERSION = $env:VERSION
+          & $iscc packaging\windows\TheWatcher.iss
+          if ($LASTEXITCODE -ne 0) { throw 'ISCC failed' }
+
+          $installer = python $tool asset-name --component installer --platform windows --arch x86_64 --ext exe
+          if ($LASTEXITCODE -ne 0) { throw 'asset-name failed for the installer' }
+          Move-Item "packaging/windows/dist/TheWatcher-$env:VERSION-windows.exe" "release-out/$installer"
+          Get-ChildItem release-out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-out/
+          if-no-files-found: error
+
+  # ── FreeBSD ────────────────────────────────────────────────────────────────
+  freebsd:
+    name: FreeBSD 14 amd64
+    needs: [prepare, dashboard]
+    # The FreeBSD VM runs on top of an Ubuntu host via vmactions.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: dashboard-dist
+          path: dashboard/dist
+
+      - name: Cache Meson subproject downloads
+        uses: actions/cache@v4
+        with:
+          path: subprojects/packagecache
+          key: meson-wrap-release-freebsd-${{ hashFiles('subprojects/*.wrap') }}
+
+      # The VM has no outbound network; see the script for why.
+      - name: Pre-fetch wrap source archives
+        run: bash scripts/release/prefetch-wraps.sh
+
+      - name: Build, test and package on FreeBSD 14
+        uses: vmactions/freebsd-vm@v1
+        env:
+          THEWATCHER_VERSION: ${{ needs.prepare.outputs.version }}
+          THEWATCHER_RELEASE: ${{ github.run_number }}
+        with:
+          release: '14.2'
+          usesh: true
+          envs: 'THEWATCHER_VERSION THEWATCHER_RELEASE'
+          # rsync the checked-out workspace (including subprojects/packagecache
+          # and the dashboard bundle) into the VM, and the packages back out.
+          sync: rsync
+          copyback: true
+          prepare: |
+            pkg install -y cmake ninja meson pkgconf python3
+          run: |
+            set -e
+            sh ./meson-build-bsd.sh
+            sh scripts/release/freebsd-package.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-freebsd
+          path: release-out/
+          if-no-files-found: error
+
+  # ── Publish ────────────────────────────────────────────────────────────────
+  # Only pushes to main (and manual runs of main) publish. Pull requests and
+  # other branches stop after the builds above.
+  publish:
+    name: Publish latest
+    needs: [prepare, linux, windows, freebsd]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # No credentials are left in .git: the script talks to the GitHub API only.
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Publish the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ASSET_DIR: release-assets
+        run: sh scripts/release/publish-release.sh

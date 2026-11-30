@@ -1,0 +1,431 @@
+#!/usr/bin/env python3
+"""Behaviour tests for release_tool.py, the rolling-release helper.
+
+Run directly (python3 scripts/release/release_tool_test.py) or through
+`meson test --suite release`. Each test is one GIVEN / WHEN / THEN case.
+"""
+
+import hashlib
+import io
+import json
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import release_tool as tool  # noqa: E402  (path set up above)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+REAL_CATALOGUE = REPO_ROOT / "packaging" / "linux" / "distros.json"
+
+
+def distro(**overrides):
+    """A valid catalogue entry; tests override only what they care about."""
+    entry = {
+        "id": "debian-12",
+        "image": "docker.io/library/debian:12",
+        "format": "deb",
+        "arches": ["x86_64", "aarch64"],
+        "depends": ["libc6", "libstdc++6"],
+        "server_depends": ["libpq5"],
+        "install_cmd": "apt-get update && apt-get install -y /pkgs/*.deb",
+    }
+    entry.update(overrides)
+    return entry
+
+
+def run_cli(*argv):
+    """(exit code, stdout, stderr) of one release_tool command line."""
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = tool.main(list(argv))
+    return code, out.getvalue(), err.getvalue()
+
+
+def make_tree(root, files):
+    """Create {relative path: bytes} under root and return root."""
+    for rel, data in files.items():
+        path = Path(root) / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+    return Path(root)
+
+
+class GivenAMesonBuildFile(unittest.TestCase):
+    MESON = (
+        "project(\n"
+        "  'thewatcher',\n"
+        "  ['c', 'cpp'],\n"
+        "  version: '1.2.3',\n"
+        "  default_options: [\n"
+        "    'cpp_std=c++20',\n"
+        "    'libcbor:warning_level=0',\n"
+        "  ],\n"
+        ")\n"
+        "dependency('x', version: '9.9.9')\n"
+    )
+
+    def test_when_the_version_is_read_then_the_project_version_is_returned(self):
+        self.assertEqual(tool.read_project_version(self.MESON), "1.2.3")
+
+    def test_when_there_is_no_project_version_then_value_error_is_raised(self):
+        with self.assertRaises(ValueError):
+            tool.read_project_version("project('thewatcher', 'cpp')\n")
+
+    def test_when_the_real_file_is_read_then_it_matches_the_dashboard_package(self):
+        real = tool.read_project_version((REPO_ROOT / "meson.build").read_text(encoding="utf-8"))
+        package = json.loads((REPO_ROOT / "dashboard" / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(real, package["version"])
+
+
+class GivenADistroCatalogue(unittest.TestCase):
+    def test_when_a_distro_lists_two_arches_then_each_gets_its_own_runner(self):
+        entries = tool.linux_matrix([distro()])
+        by_arch = {e["arch"]: e["runner"] for e in entries}
+        self.assertEqual(by_arch, {"x86_64": "ubuntu-24.04", "aarch64": "ubuntu-24.04-arm"})
+
+    def test_when_a_distro_is_limited_to_x86_64_then_no_aarch64_entry_exists(self):
+        entries = tool.linux_matrix([distro(id="arch", format="archlinux", arches=["x86_64"])])
+        self.assertEqual([e["arch"] for e in entries], ["x86_64"])
+
+    def test_when_expanded_then_an_entry_carries_what_the_workflow_needs(self):
+        (entry,) = tool.linux_matrix([distro(arches=["x86_64"])])
+        self.assertEqual(entry["distro"], "debian-12")
+        self.assertEqual(entry["image"], "docker.io/library/debian:12")
+        self.assertEqual(entry["format"], "deb")
+        self.assertIn("apt-get install", entry["install_cmd"])
+
+    def test_when_two_distros_share_an_id_then_validation_fails(self):
+        with self.assertRaises(ValueError):
+            tool.validate_distros([distro(), distro()])
+
+    def test_when_an_id_is_unsafe_in_a_file_name_then_validation_fails(self):
+        for bad in ("Debian 12", "../x", "deb/12", ""):
+            with self.subTest(id=bad), self.assertRaises(ValueError):
+                tool.validate_distros([distro(id=bad)])
+
+    def test_when_the_format_is_unknown_then_validation_fails(self):
+        with self.assertRaises(ValueError):
+            tool.validate_distros([distro(format="snap")])
+
+    def test_when_the_architecture_is_unknown_then_validation_fails(self):
+        with self.assertRaises(ValueError):
+            tool.validate_distros([distro(arches=["riscv64"])])
+
+    def test_when_a_required_field_is_missing_then_validation_fails(self):
+        entry = distro()
+        del entry["install_cmd"]
+        with self.assertRaises(ValueError):
+            tool.validate_distros([entry])
+
+    def test_when_the_real_catalogue_is_loaded_then_every_package_format_is_covered(self):
+        distros = tool.load_distros(REAL_CATALOGUE)
+        self.assertEqual({d["format"] for d in distros}, {"deb", "rpm", "apk", "archlinux"})
+
+    def test_when_the_real_catalogue_is_expanded_then_both_architectures_are_built(self):
+        entries = tool.linux_matrix(tool.load_distros(REAL_CATALOGUE))
+        self.assertEqual({e["arch"] for e in entries}, {"x86_64", "aarch64"})
+
+    def test_when_the_real_catalogue_is_loaded_then_the_major_families_are_present(self):
+        ids = {d["id"] for d in tool.load_distros(REAL_CATALOGUE)}
+        for family in ("debian", "ubuntu", "fedora", "rocky", "opensuse", "alpine", "arch"):
+            self.assertTrue(any(i.startswith(family) for i in ids), family)
+
+
+class GivenAssetNaming(unittest.TestCase):
+    def test_when_a_distro_package_is_named_then_it_carries_distro_and_arch(self):
+        name = tool.asset_name("server", "debian-12", "x86_64", "deb")
+        self.assertEqual(name, "thewatcher-server-debian-12-x86_64.deb")
+
+    def test_when_an_arch_package_uses_a_compound_extension_then_it_is_kept(self):
+        name = tool.asset_name("agent", "arch", "x86_64", "pkg.tar.zst")
+        self.assertEqual(name, "thewatcher-agent-arch-x86_64.pkg.tar.zst")
+
+    def test_when_the_component_is_unknown_then_value_error_is_raised(self):
+        with self.assertRaises(ValueError):
+            tool.asset_name("dashboard", "debian-12", "x86_64", "deb")
+
+    def test_when_a_part_could_escape_the_file_name_then_value_error_is_raised(self):
+        with self.assertRaises(ValueError):
+            tool.asset_name("server", "../etc", "x86_64", "deb")
+
+    def test_when_a_format_is_given_then_its_extension_is_known(self):
+        self.assertEqual(tool.FORMAT_EXTENSIONS["archlinux"], "pkg.tar.zst")
+        self.assertEqual(tool.FORMAT_EXTENSIONS["deb"], "deb")
+
+
+class GivenFilesToChecksum(unittest.TestCase):
+    def test_when_checksummed_then_each_line_is_sha256sum_format_sorted_by_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_tree(tmp, {"b.deb": b"bbb", "a.rpm": b"aaa"})
+            text = tool.checksum_lines(sorted(root.iterdir()))
+        expected = (
+            f"{hashlib.sha256(b'aaa').hexdigest()}  a.rpm\n"
+            f"{hashlib.sha256(b'bbb').hexdigest()}  b.deb\n"
+        )
+        self.assertEqual(text, expected)
+
+    def test_when_the_checksum_file_is_among_the_inputs_then_it_is_not_listed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_tree(tmp, {"a.rpm": b"aaa", "SHA256SUMS": b"old"})
+            text = tool.checksum_lines(sorted(root.iterdir()))
+        self.assertNotIn("SHA256SUMS", text)
+        self.assertIn("a.rpm", text)
+
+
+class GivenAPreviousReleaseWithAssets(unittest.TestCase):
+    def test_when_stale_assets_are_computed_then_only_dropped_names_are_returned(self):
+        stale = tool.stale_assets(["a", "b", "old-distro.deb"], ["a", "b", "c"])
+        self.assertEqual(stale, ["old-distro.deb"])
+
+    def test_when_nothing_changed_then_nothing_is_stale(self):
+        self.assertEqual(tool.stale_assets(["a", "b"], ["b", "a"]), [])
+
+    def test_when_there_was_no_previous_release_then_nothing_is_stale(self):
+        self.assertEqual(tool.stale_assets([], ["a"]), [])
+
+
+class GivenAServerPackageForADistro(unittest.TestCase):
+    def render(self, component, d=None, arch="x86_64", release="7"):
+        return json.loads(
+            tool.render_nfpm_config(
+                component=component,
+                distro=d or distro(),
+                arch=arch,
+                version="0.10.1",
+                release=release,
+                stage_dir="/stage",
+                dashboard_dir="/dash",
+                license_file="/repo/LICENSE",
+            )
+        )
+
+    def destinations(self, config):
+        return {c["dst"]: c for c in config["contents"]}
+
+    def test_when_rendered_then_the_binary_and_dashboard_are_installed_where_documented(self):
+        dst = self.destinations(self.render("server"))
+        self.assertEqual(dst["/usr/bin/TheWatcherServer"]["src"], "/stage/TheWatcherServer")
+        self.assertEqual(dst["/usr/share/thewatcher/dashboard"]["src"], "/dash")
+        self.assertEqual(dst["/usr/share/thewatcher/dashboard"]["type"], "tree")
+
+    def test_when_rendered_then_the_licence_is_shipped(self):
+        dst = self.destinations(self.render("server"))
+        self.assertEqual(dst["/usr/share/doc/thewatcher-server/copyright"]["src"], "/repo/LICENSE")
+
+    def test_when_rendered_then_package_identity_is_name_version_release(self):
+        config = self.render("server")
+        self.assertEqual(config["name"], "thewatcher-server")
+        self.assertEqual(config["version"], "0.10.1")
+        self.assertEqual(config["release"], "7")
+        self.assertEqual(config["platform"], "linux")
+
+    def test_when_rendered_then_the_server_depends_on_the_distro_libraries_and_libpq(self):
+        config = self.render("server")
+        self.assertEqual(config["depends"], ["libc6", "libstdc++6", "libpq5"])
+
+    def test_when_the_arch_is_aarch64_then_nfpm_gets_arm64(self):
+        self.assertEqual(self.render("server", arch="aarch64")["arch"], "arm64")
+
+    def test_when_the_arch_is_x86_64_then_nfpm_gets_amd64(self):
+        self.assertEqual(self.render("server", arch="x86_64")["arch"], "amd64")
+
+    def test_when_the_arch_is_unknown_then_value_error_is_raised(self):
+        with self.assertRaises(ValueError):
+            self.render("server", arch="riscv64")
+
+    def test_when_the_component_is_unknown_then_value_error_is_raised(self):
+        with self.assertRaises(ValueError):
+            self.render("dashboard")
+
+
+class GivenAnAgentPackageForADistro(unittest.TestCase):
+    def render(self):
+        return json.loads(
+            tool.render_nfpm_config(
+                component="agent",
+                distro=distro(),
+                arch="x86_64",
+                version="0.10.1",
+                release="7",
+                stage_dir="/stage",
+                dashboard_dir="/dash",
+                license_file="/repo/LICENSE",
+            )
+        )
+
+    def test_when_rendered_then_it_installs_the_agent_binary(self):
+        dst = {c["dst"]: c for c in self.render()["contents"]}
+        self.assertEqual(dst["/usr/bin/TheWatcherAgent"]["src"], "/stage/TheWatcherAgent")
+
+    def test_when_rendered_then_it_has_no_dashboard_content(self):
+        for content in self.render()["contents"]:
+            self.assertNotIn("dashboard", content["dst"])
+
+    def test_when_rendered_then_it_does_not_depend_on_libpq(self):
+        self.assertEqual(self.render()["depends"], ["libc6", "libstdc++6"])
+
+
+class GivenReleaseNotes(unittest.TestCase):
+    def test_when_rendered_then_they_identify_the_build_and_list_every_asset(self):
+        notes = tool.render_release_notes(
+            version="0.10.1",
+            sha="0123456789abcdef0123456789abcdef01234567",
+            run_url="https://github.com/o/r/actions/runs/42",
+            assets=["thewatcher-agent-arch-x86_64.pkg.tar.zst", "SHA256SUMS"],
+        )
+        for needle in (
+            "0.10.1",
+            "0123456",
+            "https://github.com/o/r/actions/runs/42",
+            "thewatcher-agent-arch-x86_64.pkg.tar.zst",
+            "SHA256SUMS",
+        ):
+            self.assertIn(needle, notes)
+
+    def test_when_rendered_then_the_full_sha_is_not_truncated_into_a_wrong_ref(self):
+        notes = tool.render_release_notes("1.0.0", "a" * 40, "u", [])
+        self.assertIn("a" * 40, notes)
+        self.assertIn("rolling", notes.lower())
+
+
+class GivenAStagedFreeBSDTree(unittest.TestCase):
+    def test_when_the_manifest_is_rendered_then_every_file_is_listed_with_its_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_tree(
+                tmp,
+                {
+                    "usr/local/bin/TheWatcherServer": b"binary",
+                    "usr/local/share/thewatcher/dashboard/index.html": b"<html>",
+                },
+            )
+            manifest = json.loads(
+                tool.render_freebsd_manifest(
+                    component="server", version="0.10.1", release="7", stage_dir=tmp, abi="FreeBSD:14:amd64"
+                )
+            )
+        self.assertEqual(
+            manifest["files"],
+            {
+                "/usr/local/bin/TheWatcherServer": hashlib.sha256(b"binary").hexdigest(),
+                "/usr/local/share/thewatcher/dashboard/index.html": hashlib.sha256(b"<html>").hexdigest(),
+            },
+        )
+        self.assertEqual(manifest["flatsize"], len(b"binary") + len(b"<html>"))
+
+    def test_when_rendered_then_identity_follows_freebsd_conventions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_tree(tmp, {"usr/local/bin/TheWatcherAgent": b"x"})
+            manifest = json.loads(
+                tool.render_freebsd_manifest("agent", "0.10.1", "7", tmp, "FreeBSD:14:amd64")
+            )
+        self.assertEqual(manifest["name"], "thewatcher-agent")
+        self.assertEqual(manifest["version"], "0.10.1_7")
+        self.assertEqual(manifest["prefix"], "/usr/local")
+        self.assertEqual(manifest["abi"], "FreeBSD:14:amd64")
+        self.assertEqual(manifest["origin"], "sysutils/thewatcher-agent")
+
+    def test_when_the_stage_is_empty_then_value_error_is_raised(self):
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
+            tool.render_freebsd_manifest("agent", "0.10.1", "7", tmp, "FreeBSD:14:amd64")
+
+
+class GivenTheCommandLine(unittest.TestCase):
+    def test_when_the_matrix_command_runs_then_stdout_is_a_fromjson_include_list(self):
+        code, out, _ = run_cli("matrix", "--catalogue", str(REAL_CATALOGUE))
+        self.assertEqual(code, 0)
+        include = json.loads(out)["include"]
+        self.assertGreater(len(include), 0)
+        self.assertTrue(all({"distro", "image", "format", "arch", "runner", "install_cmd"} <= e.keys() for e in include))
+
+    def test_when_the_version_command_runs_then_the_meson_version_is_printed(self):
+        code, out, _ = run_cli("version", "--meson-build", str(REPO_ROOT / "meson.build"))
+        self.assertEqual(code, 0)
+        self.assertRegex(out.strip(), r"^\d+\.\d+\.\d+$")
+
+    def test_when_the_asset_name_command_runs_then_the_name_is_printed(self):
+        code, out, _ = run_cli(
+            "asset-name", "--component", "server", "--platform", "windows", "--arch", "x86_64", "--ext", "zip"
+        )
+        self.assertEqual((code, out.strip()), (0, "thewatcher-server-windows-x86_64.zip"))
+
+    def test_when_the_checksums_command_runs_then_the_directory_is_summed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_tree(tmp, {"a.deb": b"a"})
+            code, out, _ = run_cli("checksums", tmp)
+        self.assertEqual(code, 0)
+        self.assertEqual(out, f"{hashlib.sha256(b'a').hexdigest()}  a.deb\n")
+
+    def test_when_the_stale_assets_command_runs_then_dropped_names_are_printed_one_per_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_tree(tmp, {"new.deb": b"n"})
+            existing = Path(tmp) / "existing.txt"
+            existing.write_text("new.deb\nold.rpm\n", encoding="utf-8")
+            code, out, _ = run_cli("stale-assets", "--existing", str(existing), "--new-dir", tmp)
+        self.assertEqual(code, 0)
+        # existing.txt itself sits in --new-dir here, so it is "new"; only old.rpm is stale.
+        self.assertEqual(out.split(), ["old.rpm"])
+
+    def test_when_the_command_is_unknown_then_the_exit_code_is_2(self):
+        code, _, err = run_cli("bogus")
+        self.assertEqual(code, 2)
+        self.assertTrue(err)
+
+    def test_when_input_is_invalid_then_the_exit_code_is_2_with_a_message(self):
+        code, _, err = run_cli(
+            "asset-name", "--component", "dashboard", "--platform", "windows", "--arch", "x86_64", "--ext", "zip"
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("component", err)
+
+
+class GivenTheReleaseWorkflow(unittest.TestCase):
+    """Safety properties of release.yml. The stdlib has no YAML parser, so these
+    look at the text; the workflow keeps one job per two-space-indented key."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    def job_text(self, name):
+        """The text of one top-level job: from '  <name>:' to the next job."""
+        lines = self.text.splitlines()
+        start = next(i for i, line in enumerate(lines) if line == f"  {name}:")
+        end = next(
+            (i for i in range(start + 1, len(lines)) if lines[i][:3] != "   " and lines[i].strip() and not lines[i].startswith("  #")),
+            len(lines),
+        )
+        return "\n".join(lines[start:end])
+
+    def test_when_the_token_scope_is_read_then_the_workflow_default_is_read_only(self):
+        self.assertRegex(self.text, r"(?m)^permissions:\n  contents: read\n")
+
+    def test_when_write_access_is_granted_then_only_the_publish_job_has_it(self):
+        self.assertEqual(self.text.count("contents: write"), 1)
+        self.assertIn("contents: write", self.job_text("publish"))
+
+    def test_when_the_publish_job_is_scheduled_then_it_runs_only_for_pushes_to_main(self):
+        publish = self.job_text("publish")
+        self.assertIn("refs/heads/main", publish)
+        self.assertIn("github.event_name != 'pull_request'", publish)
+
+    def test_when_the_workflow_is_triggered_then_untrusted_pr_code_never_gets_a_write_token(self):
+        self.assertNotIn("pull_request_target", self.text)
+
+    def test_when_tags_move_then_the_workflow_does_not_retrigger_itself(self):
+        self.assertNotRegex(self.text, r"(?m)^\s+tags:")
+
+    def test_when_runs_overlap_then_a_concurrency_group_serialises_them(self):
+        self.assertRegex(self.text, r"(?m)^concurrency:\n  group: ")
+
+    def test_when_the_release_is_published_then_every_build_job_must_have_succeeded(self):
+        needs = self.job_text("publish")
+        for job in ("prepare", "linux", "windows", "freebsd"):
+            self.assertIn(job, needs.split("steps:")[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

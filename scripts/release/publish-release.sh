@@ -1,0 +1,74 @@
+#!/bin/sh
+# Move the `latest` tag to this commit and replace the assets of the `latest`
+# pre-release. Called by the publish job of .github/workflows/release.yml.
+#
+# Environment (all required):
+#   GH_TOKEN            token with contents: write (the workflow's GITHUB_TOKEN)
+#   GITHUB_REPOSITORY   owner/name
+#   GITHUB_SHA          the commit that was built
+#   RUN_URL             link to the workflow run, shown in the release notes
+#   VERSION             project version (from meson.build)
+#   ASSET_DIR           directory holding every file to publish
+#
+# The release is created on the first run and edited afterwards, so people
+# watching releases are not re-notified on every push. Everything goes through
+# the GitHub API, so no checkout credentials are needed.
+
+set -eu
+
+: "${GH_TOKEN:?}" "${GITHUB_REPOSITORY:?}" "${GITHUB_SHA:?}"
+: "${RUN_URL:?}" "${VERSION:?}" "${ASSET_DIR:?}"
+
+TAG="latest"
+tool="python3 scripts/release/release_tool.py"
+
+# A manual re-run of an old workflow run must not roll `latest` back.
+head_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
+if [ "${head_sha}" != "${GITHUB_SHA}" ]; then
+    echo "main has moved on (${head_sha}); not publishing ${GITHUB_SHA}."
+    exit 0
+fi
+
+echo "Writing SHA256SUMS"
+${tool} checksums "${ASSET_DIR}" >"${ASSET_DIR}/SHA256SUMS"
+
+echo "Moving tag ${TAG} to ${GITHUB_SHA}"
+if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+    gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+        -f sha="${GITHUB_SHA}" -F force=true >/dev/null
+else
+    gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+        -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" >/dev/null
+fi
+
+work="$(mktemp -d)"
+trap 'rm -rf "${work}"' EXIT
+notes="${work}/notes.md"
+${tool} notes --version "${VERSION}" --sha "${GITHUB_SHA}" --run-url "${RUN_URL}" \
+    --assets-dir "${ASSET_DIR}" >"${notes}"
+
+title="TheWatcher latest (${VERSION})"
+
+if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+    echo "Updating the ${TAG} release"
+    # --latest=false keeps GitHub's "Latest" badge for versioned releases.
+    gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" \
+        --title "${title}" --notes-file "${notes}" --prerelease --latest=false
+    gh release upload "${TAG}" "${ASSET_DIR}"/* --repo "${GITHUB_REPOSITORY}" --clobber
+
+    # Remove assets this build no longer produces (for example a dropped distro).
+    # Read from files, not a pipe: POSIX sh has no pipefail, and a failure of
+    # the tool on the left of a pipe would go unnoticed.
+    gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets --jq '.assets[].name' >"${work}/existing.txt"
+    ${tool} stale-assets --existing "${work}/existing.txt" --new-dir "${ASSET_DIR}" >"${work}/stale.txt"
+    while IFS= read -r stale; do
+        echo "Deleting stale asset ${stale}"
+        gh release delete-asset "${TAG}" "${stale}" --repo "${GITHUB_REPOSITORY}" --yes
+    done <"${work}/stale.txt"
+else
+    echo "Creating the ${TAG} release"
+    gh release create "${TAG}" "${ASSET_DIR}"/* --repo "${GITHUB_REPOSITORY}" \
+        --title "${title}" --notes-file "${notes}" --prerelease --latest=false --verify-tag
+fi
+
+echo "Published ${TAG}: ${RUN_URL}"
