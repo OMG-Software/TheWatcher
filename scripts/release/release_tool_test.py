@@ -8,7 +8,9 @@ Run directly (python3 scripts/release/release_tool_test.py) or through
 import hashlib
 import io
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -115,6 +117,20 @@ class GivenADistroCatalogue(unittest.TestCase):
     def test_when_the_architecture_is_unknown_then_validation_fails(self):
         with self.assertRaises(ValueError):
             tool.validate_distros([distro(arches=["riscv64"])])
+
+    def test_when_a_dependency_field_is_a_bare_string_then_validation_fails(self):
+        # A string is iterable, so every character would otherwise pass as a
+        # package name and nfpm would be told to depend on "l", "i", "b", ...
+        for field in ("depends", "server_depends"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                tool.validate_distros([distro(**{field: "libc6"})])
+
+    def test_when_a_dependency_list_is_empty_then_validation_passes(self):
+        tool.validate_distros([distro(depends=[], server_depends=[])])
+
+    def test_when_arches_is_a_bare_string_then_validation_fails(self):
+        with self.assertRaises(ValueError):
+            tool.validate_distros([distro(arches="x86_64")])
 
     def test_when_a_required_field_is_missing_then_validation_fails(self):
         entry = distro()
@@ -436,6 +452,13 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
             with self.subTest(action=action):
                 self.assertRegex(ref, r"^[0-9a-f]{40}$")
 
+    def test_when_the_windows_job_packages_then_it_bundles_the_msvc_runtime_from_the_toolchain(self):
+        # The binaries are built with /MD, so they import vcruntime140.dll and
+        # msvcp140.dll; a clean Windows machine does not have them.
+        windows = self.job_text("windows")
+        self.assertIn("VCToolsRedistDir", windows)
+        self.assertIn("Microsoft.VC*.CRT", windows)
+
     def test_when_npm_installs_dependencies_then_lifecycle_scripts_are_disabled(self):
         # No dependency's install script may run: the dashboard bundle ships
         # inside every published server package.
@@ -469,7 +492,90 @@ class GivenTheLinuxSetupScript(unittest.TestCase):
         self.assertLess(body.index("crb"), body.index("powertools"))
 
 
+class GivenTheWindowsInstaller(unittest.TestCase):
+    def test_when_the_installer_is_compiled_then_it_installs_the_runtime_beside_the_server_and_the_agent(self):
+        iss = (REPO_ROOT / "packaging" / "windows" / "TheWatcher.iss").read_text(encoding="utf-8")
+        for folder in (r"{app}\server", r"{app}\agent"):
+            with self.subTest(folder=folder):
+                self.assertRegex(
+                    iss,
+                    r'Source:\s*"[^"]*release-stage\\crt\\\*\.dll";\s*DestDir:\s*"' + re.escape(folder) + '"',
+                )
+
+
+@unittest.skipIf(
+    sys.platform == "win32" and not os.environ.get("RELEASE_TOOL_SHELL_TESTS"),
+    "needs a POSIX shell that resolves extensionless scripts; set RELEASE_TOOL_SHELL_TESTS=1 to run with Git Bash",
+)
+class GivenAnInstalledPackage(unittest.TestCase):
+    """smoke-install.sh runs in a clean distro container after the packages are
+    installed. Here INSTALL_CMD is a no-op and the binaries are fakes. Skipped
+    on Windows unless RELEASE_TOOL_SHELL_TESTS=1 (Linux and FreeBSD always run it)."""
+
+    SCRIPT = REPO_ROOT / "scripts" / "release" / "smoke-install.sh"
+
+    def run_smoke(self, reported, expected="0.10.1"):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            for name in ("TheWatcherServer", "TheWatcherAgent"):
+                fake = bin_dir / name
+                fake.write_text(f"#!/bin/sh\necho '{name} {reported}'\n", encoding="utf-8")
+                fake.chmod(0o755)
+            index = Path(tmp) / "index.html"
+            index.write_text("<html>", encoding="utf-8")
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                INSTALL_CMD="true",
+                EXPECTED_VERSION=expected,
+                DASHBOARD_INDEX=str(index),
+            )
+            return subprocess.run(["sh", str(self.SCRIPT)], env=env, capture_output=True, text=True, check=False)
+
+    def test_when_both_binaries_report_the_expected_version_then_the_smoke_test_passes(self):
+        result = self.run_smoke("0.10.1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_when_a_binary_reports_a_longer_version_with_the_same_prefix_then_it_fails(self):
+        # 0.10.10 must not satisfy an expected 0.10.1.
+        result = self.run_smoke("0.10.10")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("expected version 0.10.1", result.stderr)
+
+    def test_when_a_binary_reports_a_different_version_then_it_fails(self):
+        self.assertNotEqual(self.run_smoke("0.9.0").returncode, 0)
+
+    def test_when_the_dashboard_bundle_is_missing_then_it_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp)
+            for name in ("TheWatcherServer", "TheWatcherAgent"):
+                fake = bin_dir / name
+                fake.write_text(f"#!/bin/sh\necho '{name} 0.10.1'\n", encoding="utf-8")
+                fake.chmod(0o755)
+            env = dict(
+                os.environ,
+                PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+                INSTALL_CMD="true",
+                EXPECTED_VERSION="0.10.1",
+                DASHBOARD_INDEX=str(bin_dir / "no-such-index.html"),
+            )
+            result = subprocess.run(["sh", str(self.SCRIPT)], env=env, capture_output=True, text=True, check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("dashboard", result.stderr)
+
+
 class GivenTheReleaseScripts(unittest.TestCase):
+    def test_when_the_release_exists_then_assets_are_uploaded_before_the_tag_and_notes_change(self):
+        # GitHub has no transactions. Moving the tag and rewriting the notes
+        # only after the uploads means a failed upload never advertises a
+        # build whose assets did not arrive.
+        text = (REPO_ROOT / "scripts" / "release" / "publish-release.sh").read_text(encoding="utf-8")
+        start = text.index("if gh release view")
+        update = text[start : text.index("\nelse\n", start)]
+        self.assertLess(update.index("gh release upload"), update.index("point_tag_at_commit"))
+        self.assertLess(update.index("gh release upload"), update.index("gh release edit"))
+
     def test_when_a_script_downloads_then_curl_enforces_https(self):
         scripts = sorted((REPO_ROOT / "scripts" / "release").glob("*.sh"))
         self.assertTrue(scripts)

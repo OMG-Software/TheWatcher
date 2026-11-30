@@ -22,6 +22,12 @@ WizardStyle=modern
 Source: "..\..\builddir-release\server\TheWatcherServer.exe"; DestDir: "{app}\server"; Flags: ignoreversion
 Source: "..\..\builddir-release\agent\TheWatcherAgent.exe"; DestDir: "{app}\agent"; Flags: ignoreversion
 Source: "..\..\dashboard\dist\*"; DestDir: "{app}\dashboard"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
+; The binaries are built with /MD, so they need the Visual C++ runtime. The
+; release workflow stages the toolchain's redistributable DLLs in
+; release-stage\crt and they are installed beside each executable (app-local
+; deployment). Absent in a local build, hence skipifsourcedoesntexist.
+Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\server"; Flags: ignoreversion skipifsourcedoesntexist
+Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\agent"; Flags: ignoreversion skipifsourcedoesntexist
 
 [Dirs]
 ; SEC-45: the config directory holds SERVER_SECRET_KEY, the Postgres DSN and

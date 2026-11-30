@@ -81,10 +81,14 @@ def validate_distros(distros):
         seen.add(distro_id)
         if entry["format"] not in FORMAT_EXTENSIONS:
             raise ValueError(f"distro {distro_id!r}: unknown package format {entry['format']!r}")
-        if not entry["arches"] or any(arch not in ARCHES for arch in entry["arches"]):
-            raise ValueError(f"distro {distro_id!r}: arches must be a non-empty subset of {sorted(ARCHES)}")
+        arches = entry["arches"]
+        if not isinstance(arches, list) or not arches or any(arch not in ARCHES for arch in arches):
+            raise ValueError(f"distro {distro_id!r}: arches must be a non-empty list from {sorted(ARCHES)}")
         for field in ("depends", "server_depends"):
-            if not all(isinstance(dep, str) and dep for dep in entry[field]):
+            deps = entry[field]
+            # A bare string is iterable, so without the list check every
+            # character of "libc6" would pass as a package name.
+            if not isinstance(deps, list) or not all(isinstance(dep, str) and dep for dep in deps):
                 raise ValueError(f"distro {distro_id!r}: '{field}' must be a list of package names")
 
 

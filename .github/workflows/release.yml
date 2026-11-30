@@ -223,11 +223,25 @@ jobs:
           $tool = 'scripts/release/release_tool.py'
           New-Item -ItemType Directory -Force release-out | Out-Null
 
+          # The binaries are built with /MD, so they import vcruntime140.dll,
+          # msvcp140.dll and friends, which a clean Windows machine lacks. Ship
+          # the toolchain's redistributable copies next to each executable
+          # (app-local deployment; the Universal CRT is part of Windows 10+).
+          # msvc-dev-cmd exports VCToolsRedistDir from the Visual Studio
+          # environment that built the binaries.
+          if (-not $env:VCToolsRedistDir) { throw 'VCToolsRedistDir is not set; cannot find the MSVC runtime' }
+          $crt = Get-ChildItem (Join-Path $env:VCToolsRedistDir 'x64') -Directory -Filter 'Microsoft.VC*.CRT' |
+            Select-Object -First 1
+          if (-not $crt) { throw "No Microsoft.VC*.CRT folder under $env:VCToolsRedistDir" }
+          New-Item -ItemType Directory -Force release-stage/crt | Out-Null
+          Copy-Item "$($crt.FullName)/*.dll" release-stage/crt
+
           $binaries = [ordered]@{ server = 'TheWatcherServer'; agent = 'TheWatcherAgent' }
           foreach ($component in $binaries.Keys) {
             $stage = "release-stage/$component"
             New-Item -ItemType Directory -Force $stage | Out-Null
             Copy-Item "builddir-release/$component/$($binaries[$component]).exe" $stage
+            Copy-Item release-stage/crt/*.dll $stage
             Copy-Item LICENSE $stage
             if ($component -eq 'server') {
               Copy-Item dashboard/dist "$stage/dashboard" -Recurse

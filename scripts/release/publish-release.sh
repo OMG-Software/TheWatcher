@@ -32,14 +32,17 @@ fi
 echo "Writing SHA256SUMS"
 ${tool} checksums "${ASSET_DIR}" >"${ASSET_DIR}/SHA256SUMS"
 
-echo "Moving tag ${TAG} to ${GITHUB_SHA}"
-if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
-    gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
-        -f sha="${GITHUB_SHA}" -F force=true >/dev/null
-else
-    gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-        -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" >/dev/null
-fi
+# Point the `latest` tag at the built commit, creating it on the first run.
+point_tag_at_commit() {
+    echo "Moving tag ${TAG} to ${GITHUB_SHA}"
+    if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" >/dev/null 2>&1; then
+        gh api --method PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+            -f sha="${GITHUB_SHA}" -F force=true >/dev/null
+    else
+        gh api --method POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" >/dev/null
+    fi
+}
 
 work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
@@ -51,10 +54,17 @@ title="TheWatcher latest (${VERSION})"
 
 if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
     echo "Updating the ${TAG} release"
+    # GitHub releases have no transactions, so the order limits the damage of a
+    # failure: assets first, then the tag and notes, then cleanup. A failed
+    # upload never advertises a build whose assets did not arrive. What it can
+    # still do is leave the one asset being replaced missing (--clobber deletes
+    # it just before uploading its replacement); the next run on main
+    # republishes every asset, and so does re-running this job.
+    gh release upload "${TAG}" "${ASSET_DIR}"/* --repo "${GITHUB_REPOSITORY}" --clobber
+    point_tag_at_commit
     # --latest=false keeps GitHub's "Latest" badge for versioned releases.
     gh release edit "${TAG}" --repo "${GITHUB_REPOSITORY}" \
         --title "${title}" --notes-file "${notes}" --prerelease --latest=false
-    gh release upload "${TAG}" "${ASSET_DIR}"/* --repo "${GITHUB_REPOSITORY}" --clobber
 
     # Remove assets this build no longer produces (for example a dropped distro).
     # Read from files, not a pipe: POSIX sh has no pipefail, and a failure of
@@ -67,6 +77,9 @@ if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
     done <"${work}/stale.txt"
 else
     echo "Creating the ${TAG} release"
+    # First run (or the release was deleted): nothing to preserve. The tag must
+    # exist before --verify-tag will accept it.
+    point_tag_at_commit
     gh release create "${TAG}" "${ASSET_DIR}"/* --repo "${GITHUB_REPOSITORY}" \
         --title "${title}" --notes-file "${notes}" --prerelease --latest=false --verify-tag
 fi

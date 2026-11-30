@@ -37,6 +37,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   are pinned to commit SHAs, the dashboard is installed with
   `npm ci --ignore-scripts`, and downloads accept HTTPS only (including
   redirects). Tests fail if any of these regress.
+- The Windows binaries use the shared Visual C++ runtime, which a clean machine
+  lacks. The release zips and the Inno Setup installer now ship the runtime
+  DLLs next to the server and agent (`TheWatcher.iss` installs them when the
+  release workflow has staged them).
 - **Linux releases include PostgreSQL support.** The release build fails if the
   Linux server binary does not link `libpq`, and the server packages depend on
   it. The Windows and FreeBSD servers remain SQLite-only.

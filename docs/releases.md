@@ -38,6 +38,13 @@ the dashboard bundle.
 Pick the package built for your distro and CPU. Each Linux package is built
 natively on that distro, so it links that distro's libraries.
 
+The Windows binaries are built with the shared Visual C++ runtime (`/MD`). Both
+zips and the installer therefore carry the runtime DLLs (`vcruntime140.dll`,
+`msvcp140.dll` and friends, copied from the build toolchain's redistributable
+folder) next to each executable, so no separate Visual C++ Redistributable is
+needed. Windows 10 or later is required, because the Universal CRT is part of
+the operating system.
+
 Verify a download:
 
 ```bash
@@ -109,15 +116,19 @@ and on pull requests that touch the release machinery. Only `main` publishes.
    [nfpm](https://nfpm.goreleaser.com), then installs the packages into a clean
    container of the same distro and checks that both binaries report the
    project version. `aarch64` jobs run natively on Arm runners.
-4. **windows** builds and tests with `meson-build.cmd`, zips each component and
-   builds the Inno Setup installer from `packaging/windows/TheWatcher.iss`.
+4. **windows** builds and tests with `meson-build.cmd`, stages the MSVC runtime
+   DLLs, zips each component and builds the Inno Setup installer from
+   `packaging/windows/TheWatcher.iss`.
 5. **freebsd** builds and tests in a FreeBSD 14 VM with `meson-build-bsd.sh`
    and creates the `.pkg` files with `pkg create`.
-6. **publish** needs every job above. It writes `SHA256SUMS`, moves the `latest`
-   tag, creates or edits the pre-release, uploads the assets and deletes
-   assets the new build no longer produces. If `main` has moved on since the
-   run started, it publishes nothing, so re-running an old run cannot roll
-   `latest` back.
+6. **publish** needs every job above. It writes `SHA256SUMS`, uploads the
+   assets, and only then moves the `latest` tag and rewrites the release notes,
+   so a failed upload never advertises a build whose assets did not arrive.
+   Last, it deletes assets the new build no longer produces. If `main` has
+   moved on since the run started, it publishes nothing, so re-running an old
+   run cannot roll `latest` back. GitHub releases have no transactions: if an
+   upload fails part way, the asset being replaced can be missing until the
+   next run on `main` (or a re-run of the job) republishes everything.
 
 The workflow token is read-only everywhere except the publish job. Runs on
 `main` are serialised, and a running publish is never cancelled.
