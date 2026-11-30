@@ -380,6 +380,10 @@ SCENARIO("Server config LOG_* keys control the log level and rotation (issue #99
         THEN("loading fails with a clear error instead of silently logging at the wrong level")
         {
             REQUIRE_THROWS_AS(ServerConfig::load_or_create(path), std::invalid_argument);
+        }
+    }
+}
+
 
 namespace
 {

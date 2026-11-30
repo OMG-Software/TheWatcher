@@ -3755,7 +3755,11 @@ SCENARIO("mark_agent_offline disconnects only the named agent")
             }
         }
 
-// ── Agent delete cascade (#146) ───────────────────────────────────────────────
+/
+    }
+}
+
+/ ── Agent delete cascade (#146) ───────────────────────────────────────────────
 
 namespace
 {
