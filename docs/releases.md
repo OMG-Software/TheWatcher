@@ -126,9 +126,12 @@ and on pull requests that touch the release machinery. Only `main` publishes.
    so a failed upload never advertises a build whose assets did not arrive.
    Last, it deletes assets the new build no longer produces. If `main` has
    moved on since the run started, it publishes nothing, so re-running an old
-   run cannot roll `latest` back. GitHub releases have no transactions: if an
-   upload fails part way, the asset being replaced can be missing until the
-   next run on `main` (or a re-run of the job) republishes everything.
+   run cannot roll `latest` back. GitHub releases have no transactions: an
+   upload that fails part way can leave a mix of old and new assets, with the
+   one being replaced missing, while the tag and notes still describe the
+   previous build. The next run on `main` republishes everything; re-running
+   the failed job does too, but only while its commit is still the tip of
+   `main`.
 
 The workflow token is read-only everywhere except the publish job. Runs on
 `main` are serialised, and a running publish is never cancelled.

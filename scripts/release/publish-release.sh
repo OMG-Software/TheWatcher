@@ -57,9 +57,11 @@ if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
     # GitHub releases have no transactions, so the order limits the damage of a
     # failure: assets first, then the tag and notes, then cleanup. A failed
     # upload never advertises a build whose assets did not arrive. What it can
-    # still do is leave the one asset being replaced missing (--clobber deletes
-    # it just before uploading its replacement); the next run on main
-    # republishes every asset, and so does re-running this job.
+    # still do is leave a mix of old and new assets, with the one being
+    # replaced missing (--clobber deletes it just before uploading its
+    # replacement), while the tag and notes still describe the previous build.
+    # The next run on main republishes every asset; re-running this job does
+    # too, while its commit is still the tip of main.
     gh release upload "${TAG}" "${ASSET_DIR}"/* --repo "${GITHUB_REPOSITORY}" --clobber
     point_tag_at_commit
     # --latest=false keeps GitHub's "Latest" badge for versioned releases.
