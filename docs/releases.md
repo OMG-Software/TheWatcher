@@ -157,6 +157,13 @@ To change the nfpm version, update `NFPM_VERSION` and both tarball checksums in
 `scripts/release/install-nfpm.sh` together; the values are in the release's
 `checksums.txt`.
 
+Third-party actions (`ilammy/msvc-dev-cmd`, `vmactions/freebsd-vm`) are pinned
+to a full commit SHA with the release tag in a trailing comment, so their
+owners cannot change what runs with the workflow's token. To update one,
+resolve the new tag to its commit and replace both. Downloads use HTTPS only,
+and the dashboard is installed with `npm ci --ignore-scripts`. The tests in
+`release_tool_test.py` fail if any of these regress.
+
 ## Checking changes locally
 
 ```bash

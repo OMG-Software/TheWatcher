@@ -25,6 +25,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   turns it into the build matrix and the package configurations, and has
   tests (`meson test --suite release`) that also check the workflow keeps a
   read-only token outside its publish job.
+- The release workflow is hardened as SonarCloud requires: third-party actions
+  are pinned to commit SHAs, the dashboard is installed with
+  `npm ci --ignore-scripts`, and downloads accept HTTPS only (including
+  redirects). Tests fail if any of these regress.
 - **Linux releases include PostgreSQL support.** The release build fails if the
   Linux server binary does not link `libpq`, and the server packages depend on
   it. The Windows and FreeBSD servers remain SQLite-only.

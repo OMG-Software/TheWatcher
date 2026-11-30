@@ -24,13 +24,15 @@ field() { awk -v key="$1" '$1==key && $2=="="{print $3; exit}' "$2"; }
 fetch() {
     local name="$1" label="$2" url="$3" file="$4" hash="$5"
     local dest="${cache}/${file}"
-    if [ -f "${dest}" ]; then
+    if [[ -f "${dest}" ]]; then
         echo "[${name}] cache hit: ${dest}"
     else
         echo "[${name}] fetching ${label} ${url}"
-        curl -fL --retry 3 --output "${dest}" "${url}"
+        # Every wrap URL is HTTPS; refuse to follow a redirect to anything else.
+        curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL --retry 3 \
+            --output "${dest}" "${url}"
     fi
-    if [ -n "${hash}" ]; then
+    if [[ -n "${hash}" ]]; then
         echo "${hash}  ${dest}" | sha256sum -c -
     fi
 }
@@ -39,13 +41,13 @@ for wrap in subprojects/*.wrap; do
     name="$(basename "${wrap}" .wrap)"
 
     src_url="$(field source_url "${wrap}")"
-    if [ -n "${src_url}" ]; then
+    if [[ -n "${src_url}" ]]; then
         fetch "${name}" source "${src_url}" \
             "$(field source_filename "${wrap}")" "$(field source_hash "${wrap}")"
     fi
 
     patch_url="$(field patch_url "${wrap}")"
-    if [ -n "${patch_url}" ]; then
+    if [[ -n "${patch_url}" ]]; then
         fetch "${name}" patch "${patch_url}" \
             "$(field patch_filename "${wrap}")" "$(field patch_hash "${wrap}")"
     fi

@@ -8,6 +8,7 @@ Run directly (python3 scripts/release/release_tool_test.py) or through
 import hashlib
 import io
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -425,6 +426,38 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
         needs = self.job_text("publish")
         for job in ("prepare", "linux", "windows", "freebsd"):
             self.assertIn(job, needs.split("steps:")[0])
+
+    def test_when_a_third_party_action_is_used_then_it_is_pinned_to_a_full_commit_sha(self):
+        # A moving tag lets the action's owner change what runs with our token.
+        # GitHub's own actions/* are exempt, as in SonarCloud's rule S7637.
+        for action, ref in re.findall(r"uses:\s+([\w.-]+/[\w./-]+)@(\S+)", self.text):
+            if action.split("/")[0] in ("actions", "github"):
+                continue
+            with self.subTest(action=action):
+                self.assertRegex(ref, r"^[0-9a-f]{40}$")
+
+    def test_when_npm_installs_dependencies_then_lifecycle_scripts_are_disabled(self):
+        # No dependency's install script may run: the dashboard bundle ships
+        # inside every published server package.
+        installs = [line for line in self.text.splitlines() if re.search(r"\bnpm (ci|install)\b", line)]
+        self.assertTrue(installs)
+        for line in installs:
+            self.assertIn("--ignore-scripts", line)
+
+
+class GivenTheReleaseScripts(unittest.TestCase):
+    def test_when_a_script_downloads_then_curl_enforces_https(self):
+        scripts = sorted((REPO_ROOT / "scripts" / "release").glob("*.sh"))
+        self.assertTrue(scripts)
+        for script in scripts:
+            # Join backslash continuations so a wrapped curl is one command.
+            text = re.sub(r"\\\n\s*", " ", script.read_text(encoding="utf-8"))
+            for line in text.splitlines():
+                if line.lstrip().startswith("#") or not re.search(r"(^|\s)curl\s", line):
+                    continue
+                with self.subTest(script=script.name, command=line.strip()):
+                    self.assertIn("--proto '=https'", line)
+                    self.assertIn("--proto-redir '=https'", line)
 
 
 if __name__ == "__main__":

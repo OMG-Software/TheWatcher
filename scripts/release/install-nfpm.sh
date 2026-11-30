@@ -34,7 +34,9 @@ work="$(mktemp -d)"
 trap 'rm -rf "${work}"' EXIT
 
 url="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}/nfpm_${NFPM_VERSION}_${asset}.tar.gz"
-curl -fsSL --retry 3 --output "${work}/nfpm.tar.gz" "${url}"
+# HTTPS only, including after redirects (GitHub redirects downloads to its CDN).
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 3 \
+    --output "${work}/nfpm.tar.gz" "${url}"
 
 # Verify before extracting anything from the archive.
 printf '%s  %s\n' "${expected}" "${work}/nfpm.tar.gz" | sha256sum -c -
