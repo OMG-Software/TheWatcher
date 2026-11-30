@@ -492,6 +492,47 @@ class GivenTheLinuxSetupScript(unittest.TestCase):
         self.assertLess(body.index("crb"), body.index("powertools"))
 
 
+@unittest.skipIf(
+    sys.platform == "win32" and not os.environ.get("RELEASE_TOOL_SHELL_TESTS"),
+    "needs bash; set RELEASE_TOOL_SHELL_TESTS=1 to run with Git Bash",
+)
+class GivenTheRhelPackageInstaller(unittest.TestCase):
+    """install_packages_rhel from the real setup script, run with a stub `dnf`
+    that only records what it is asked to install."""
+
+    def packages_requested(self, curl_installed):
+        function = GivenTheLinuxSetupScript.function_body("install_packages_rhel") + "\n}\n"
+        harness = f"""
+SKIP_NODE=1; SUDO=""; DISTRO_ID=rocky
+has_cmd() {{ case "$1" in dnf) return 0 ;; curl) return {0 if curl_installed else 1} ;; *) return 1 ;; esac; }}
+enable_rhel_build_repo() {{ :; }}
+log_warn() {{ :; }}
+die() {{ echo "$*" >&2; exit 1; }}
+dnf() {{ echo "$*"; }}
+{function}
+install_packages_rhel
+"""
+        # The script goes in on stdin, as bytes, not as `bash -c "..."` or text:
+        # on Windows the command-line quoting mangles the many double quotes in
+        # a long script, and text mode would turn every \n into \r\n.
+        result = subprocess.run(["bash"], input=harness.encode("utf-8"), capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        return result.stdout.decode("utf-8").split()
+
+    def test_when_curl_is_already_installed_then_the_conflicting_curl_package_is_not_requested(self):
+        # Container images ship curl-minimal, and `dnf install curl` fails with
+        # "package curl-minimal conflicts with curl".
+        self.assertNotIn("curl", self.packages_requested(curl_installed=True))
+
+    def test_when_curl_is_missing_then_it_is_requested(self):
+        self.assertIn("curl", self.packages_requested(curl_installed=False))
+
+    def test_when_installing_then_the_build_toolchain_is_always_requested(self):
+        requested = self.packages_requested(curl_installed=True)
+        for package in ("gcc-c++", "cmake", "ninja-build", "python3-pip", "libpq-devel"):
+            self.assertIn(package, requested)
+
+
 class GivenTheWindowsInstaller(unittest.TestCase):
     def test_when_the_installer_is_compiled_then_it_installs_the_runtime_beside_the_server_and_the_agent(self):
         iss = (REPO_ROOT / "packaging" / "windows" / "TheWatcher.iss").read_text(encoding="utf-8")

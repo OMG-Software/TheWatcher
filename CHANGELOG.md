@@ -14,6 +14,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   CodeReady Builder repository (`crb` on 9, `powertools` on 8), which is
   disabled by default. The script now enables that repository first. It still
   warns on RHEL, where the repository comes from `subscription-manager`.
+- The same script failed on Rocky, Alma and CentOS Stream container images with
+  `package curl-minimal conflicts with curl`: those images ship `curl-minimal`,
+  so asking `dnf` for `curl` cannot succeed. It now requests `curl` only when no
+  `curl` is installed.
 
 ### Added
 

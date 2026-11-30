@@ -162,12 +162,21 @@ install_packages_rhel() {
     else
         die "Neither dnf nor yum is available."
     fi
-    $PKG gcc gcc-c++ clang lld \
-        git pkgconfig \
-        autoconf automake libtool make cmake ninja-build \
-        unzip zip curl ca-certificates \
-        python3 python3-pip \
+    local -a packages=(
+        gcc gcc-c++ clang lld
+        git pkgconfig
+        autoconf automake libtool make cmake ninja-build
+        unzip zip ca-certificates
+        python3 python3-pip
         gawk
+    )
+    # Container images ship curl-minimal, which conflicts with the full curl
+    # package ("package curl-minimal conflicts with curl"). Any working curl is
+    # enough, so ask for the package only when there is none.
+    if ! has_cmd curl; then
+        packages+=(curl)
+    fi
+    $PKG "${packages[@]}"
     $PKG libpq-devel || log_warn "libpq-devel unavailable; the server will build without PostgreSQL."
     $PKG pipx || log_warn "pipx package unavailable; will fall back to a managed venv for meson/ninja."
     if [ "$SKIP_NODE" -eq 0 ]; then
