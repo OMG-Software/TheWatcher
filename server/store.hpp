@@ -487,7 +487,9 @@ public:
     // change, revokes every leftover session of the user, in one transaction.
     // Returns the number of sessions revoked (0 for an already enabled user,
     // which is not an error), or nullopt when the user does not exist.
-    virtual std::optional<int> enable_user_and_revoke_sessions(int64_t user_id) = 0;
+    // With a restricted `scope`, a target outside it is reported as the value kOutOfScope
+    // (not as a session count); nullopt still means no such user.
+    virtual std::optional<int> enable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) = 0;
     // Disables the user and revokes all of their sessions as one atomic
     // operation, so re-enabling cannot revive old sessions. Returns the number
     // of users affected (0: unknown id or built-in; nothing is revoked then).

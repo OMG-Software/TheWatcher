@@ -3190,7 +3190,13 @@ void ApiServer::setup_routes()
     // PUT /api/users/:id/enable — re-enable a user account
     http_->Put("/api/users/:id/enable",
                user_account_action("Enabled", "user_enable", [this](int64_t id, const UserScope& scope) {
-                   return store_.enable_user(id, scope);
+                   // Defence in depth (#145): disabling already revoked the sessions, so this drops any
+                   // leftover only on a real disabled-to-enabled change, in the same transaction. A retried
+                   // enable of an enabled user succeeds and must not sign out sessions created since.
+                   const auto revoked = store_.enable_user_and_revoke_sessions(id, scope);
+                   if (!revoked)
+                       return 0; // no such user
+                   return *revoked == kOutOfScope ? kOutOfScope : 1;
                }));
 
     // DELETE /api/users/:id — delete a user (not built-in)

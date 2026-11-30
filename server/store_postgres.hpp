@@ -84,7 +84,7 @@ public:
                                                                              const std::string& new_hash,
                                                                              const std::string& caller_token,
                                                                              const WallClock& clock) override;
-    std::optional<int> enable_user_and_revoke_sessions(int64_t user_id) override;
+    std::optional<int> enable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) override;
     int disable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) override;
 
     void insert_metrics(const MetricsRow& row) override;

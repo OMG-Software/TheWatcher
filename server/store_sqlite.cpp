@@ -1158,28 +1158,18 @@ int SqliteStore::disable_user(int64_t user_id, const UserScope& scope)
 
 int SqliteStore::enable_user(int64_t user_id, const UserScope& scope)
 {
-    // One transaction covers the scope check, the enable and the revocation.
     std::optional<ImmediateTransaction> tx;
     if (const auto verdict = begin_account_change(db_, tx, user_id, scope); verdict != 1)
         return verdict;
-    if (!tx)
-        tx.emplace(db_);
-    int changed = 0;
-    {
-        // Only a disabled user changes, so a retried enable is not a transition and signs nobody out.
-        Stmt st;
-        check(sqlite3_prepare_v2(db_, "UPDATE users SET disabled=0 WHERE user_id=? AND disabled<>0;", -1, &st.s,
-                                 nullptr),
-              db_, "prepare enable_user");
-        sqlite3_bind_int64(st.s, 1, user_id);
-        check(sqlite3_step(st.s), db_, "step enable_user");
-        changed = sqlite3_changes(db_);
-    }
-    if (changed > 0)
-        delete_user_sessions(db_, user_id); // defence in depth: disabling already revoked them
-    const bool found = changed > 0 || user_row_exists(db_, user_id); // an already enabled user is a success
-    tx->commit();
-    return found ? 1 : 0;
+    Stmt st;
+    check(sqlite3_prepare_v2(db_, "UPDATE users SET disabled=0 WHERE user_id=?;", -1, &st.s, nullptr), db_,
+          "prepare enable_user");
+    sqlite3_bind_int64(st.s, 1, user_id);
+    check(sqlite3_step(st.s), db_, "step enable_user");
+    const auto changed = sqlite3_changes(db_);
+    if (tx)
+        tx->commit();
+    return changed;
 }
 
 int SqliteStore::delete_user(int64_t user_id, const UserScope& scope)
@@ -1453,9 +1443,14 @@ PasswordChangeResult SqliteStore::update_user_password_if_current_and_revoke_ses
     return {PasswordChangeResult::Status::Changed, revoked};
 }
 
-std::optional<int> SqliteStore::enable_user_and_revoke_sessions(int64_t user_id)
+std::optional<int> SqliteStore::enable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope)
 {
-    sqlite::Transaction tx(db_);
+    // One transaction covers the scope check, the enable and the revocation.
+    std::optional<ImmediateTransaction> tx;
+    if (const auto verdict = begin_account_change(db_, tx, user_id, scope); verdict != 1)
+        return verdict == 0 ? std::nullopt : std::optional<int>(verdict); // kOutOfScope is reported as a value
+    if (!tx)
+        tx.emplace(db_);
     int changed = 0;
     {
         // Only a disabled user changes, so a retried enable is not a transition.
@@ -1470,11 +1465,12 @@ std::optional<int> SqliteStore::enable_user_and_revoke_sessions(int64_t user_id)
     if (changed > 0)
     {
         const auto revoked = delete_sessions_for_user(user_id);
-        tx.commit();
+        tx->commit();
         return revoked;
     }
     if (!user_row_exists(db_, user_id))
         return std::nullopt;
+    tx->commit();
     return 0; // already enabled: success, nothing revoked, nothing written
 }
 

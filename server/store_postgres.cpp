@@ -1201,24 +1201,12 @@ int PostgresStore::enable_user(int64_t user_id, const UserScope& scope)
     UserAdminTransaction tx(conn_);
     if (const auto verdict = account_scope_verdict(conn_, user_id, scope); verdict != 1)
         return verdict;
-    // Only a disabled user changes, so a retried enable is not a transition and signs nobody out.
-    Res upd(conn_.exec_params("UPDATE users SET disabled=FALSE WHERE user_id=$1::bigint AND disabled=TRUE;", 1, nullptr,
-                              params, nullptr, nullptr, 0));
-    check_res(upd.r, "enable_user");
-    if (affected_rows(upd.r) > 0)
-    {
-        // Defence in depth: disabling already revoked the sessions, so this drops only leftovers.
-        Res del(conn_.exec_params("DELETE FROM sessions WHERE user_id=$1::bigint;", 1, nullptr, params, nullptr,
-                                  nullptr, 0));
-        check_res(del.r, "enable_user delete sessions");
-        tx.commit();
-        return 1;
-    }
-    Res exists(conn_.exec_params("SELECT 1 FROM users WHERE user_id=$1::bigint;", 1, nullptr, params, nullptr, nullptr, 0));
-    check_res(exists.r, "enable_user exists");
-    const int found = PQntuples(exists.r) > 0 ? 1 : 0; // already enabled: success, nothing written
+    Res res(conn_.exec_params("UPDATE users SET disabled=FALSE WHERE user_id=$1;", 1, nullptr, params, nullptr, nullptr,
+                              0));
+    check_res(res.r, "enable_user");
+    const auto changed = affected_rows(res.r);
     tx.commit();
-    return found;
+    return changed;
 }
 
 // Deletes a non-built-in user. Returns the affected row count, so 0 means an
@@ -1522,31 +1510,34 @@ PasswordChangeResult PostgresStore::update_user_password_if_current_and_revoke_s
     return {PasswordChangeResult::Status::Changed, revoked};
 }
 
-std::optional<int> PostgresStore::enable_user_and_revoke_sessions(int64_t user_id)
+std::optional<int> PostgresStore::enable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope)
 {
     const auto p_uid = s(user_id);
-    postgres::Transaction tx(conn_);
+    // Advisory lock and scope check first, as in enable_user; then the users row and the sessions rows, in the
+    // order every other session-revoking change uses.
+    UserAdminTransaction tx(conn_);
+    if (const auto verdict = account_scope_verdict(conn_, user_id, scope); verdict != 1)
+        return verdict == 0 ? std::nullopt : std::optional<int>(verdict); // kOutOfScope is reported as a value
     const char* params[] = {p_uid.c_str()};
     // Only a disabled user changes, so a retried enable is not a transition.
-    Res upd(conn_.exec_params( "UPDATE users SET disabled=FALSE WHERE user_id=$1::bigint AND disabled=TRUE;", 1,
-                         nullptr, params, nullptr, nullptr, 0));
+    Res upd(conn_.exec_params("UPDATE users SET disabled=FALSE WHERE user_id=$1::bigint AND disabled=TRUE;", 1, nullptr,
+                              params, nullptr, nullptr, 0));
     check_res(upd.r, "enable_user_and_revoke_sessions update");
-    const char* changed = PQcmdTuples(upd.r);
-    if (changed != nullptr && std::atoi(changed) > 0)
+    if (affected_rows(upd.r) > 0)
     {
-        Res del(conn_.exec_params( "DELETE FROM sessions WHERE user_id=$1::bigint;", 1, nullptr, params, nullptr,
-                             nullptr, 0));
+        Res del(conn_.exec_params("DELETE FROM sessions WHERE user_id=$1::bigint;", 1, nullptr, params, nullptr,
+                                  nullptr, 0));
         check_res(del.r, "enable_user_and_revoke_sessions delete");
-        const char* affected = PQcmdTuples(del.r);
-        const int revoked = affected != nullptr ? std::atoi(affected) : 0;
+        const int revoked = affected_rows(del.r);
         tx.commit();
         return revoked;
     }
     Res exists(
-        conn_.exec_params( "SELECT 1 FROM users WHERE user_id=$1::bigint;", 1, nullptr, params, nullptr, nullptr, 0));
+        conn_.exec_params("SELECT 1 FROM users WHERE user_id=$1::bigint;", 1, nullptr, params, nullptr, nullptr, 0));
     check_res(exists.r, "enable_user_and_revoke_sessions exists");
     if (PQntuples(exists.r) == 0)
         return std::nullopt;
+    tx.commit();
     return 0; // already enabled: success, nothing revoked, nothing written
 }
 

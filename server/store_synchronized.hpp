@@ -293,10 +293,10 @@ public:
                                                                            caller_token, clock);
     }
 
-    std::optional<int> enable_user_and_revoke_sessions(int64_t user_id) override
+    std::optional<int> enable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) override
     {
         const auto lock = lock_for_call(__func__);
-        return inner_->enable_user_and_revoke_sessions(user_id);
+        return inner_->enable_user_and_revoke_sessions(user_id, scope);
     }
 
     int disable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) override
