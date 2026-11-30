@@ -341,7 +341,7 @@ SCENARIO("ApiServer::stop returns promptly when called right after start (issue 
         zmq::context_t ctx{1};
         auto store = thewatcher::server::make_store("sqlite", ":memory:");
         thewatcher::server::ZapHandler zap{ctx};
-        ApiServer api(*store, zap, "127.0.0.1", free_http_port());
+        ApiServer api(*store, zap, "127.0.0.1", 0); // 0: the OS picks a free port
         api.start();
 
         WHEN("stop() is called before the accept loop has had time to run")
@@ -421,7 +421,7 @@ SCENARIO("ApiServer::stop without start is harmless (issue #50)")
         zmq::context_t ctx{1};
         auto store = thewatcher::server::make_store("sqlite", ":memory:");
         thewatcher::server::ZapHandler zap{ctx};
-        ApiServer api(*store, zap, "127.0.0.1", free_http_port());
+        ApiServer api(*store, zap, "127.0.0.1", 0); // 0: the OS picks a free port
 
         WHEN("stop() is called")
         {

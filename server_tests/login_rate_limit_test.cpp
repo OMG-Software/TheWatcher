@@ -449,7 +449,7 @@ SCENARIO("Unknown and disabled usernames cost as much as a wrong password")
         auto disabled = fx.client.Put("/api/users/" + std::to_string(user_id) + "/disable", "", "application/json");
         REQUIRE(disabled);
         REQUIRE(disabled->status == 200);
-        httplib::Client anon("http://127.0.0.1:" + std::to_string(fx.port));
+        httplib::Client anon("http://127.0.0.1:" + std::to_string(fx.api.port()));
         anon.set_read_timeout(10, 0);
 
         // Median login time of three failures, each from its own forwarded
@@ -512,7 +512,7 @@ SCENARIO("Concurrent login attempts cannot exceed the failure limit")
             for (int i = 0; i < attempts; ++i)
             {
                 threads.emplace_back([&] {
-                    httplib::Client client("http://127.0.0.1:" + std::to_string(fx.port));
+                    httplib::Client client("http://127.0.0.1:" + std::to_string(fx.api.port()));
                     client.set_read_timeout(30, 0);
                     auto res = client.Post("/api/login",
                                            json{
@@ -745,7 +745,7 @@ SCENARIO("A login that outlives its throttle window cannot release a newer windo
         {
             int slow_status = 0;
             std::thread slow([&] {
-                httplib::Client client("http://127.0.0.1:" + std::to_string(fx.port));
+                httplib::Client client("http://127.0.0.1:" + std::to_string(fx.api.port()));
                 client.set_read_timeout(30, 0);
                 // No Catch2 assertions off the main thread.
                 auto res = client.Post("/api/login",
