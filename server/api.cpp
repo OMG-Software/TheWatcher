@@ -6,7 +6,9 @@
 #include "common/agent_limits.hpp"
 #include "common/log_pattern.hpp"
 #include "common/protocol.hpp"
+#include "indicators.hpp"
 #include "report_generator.hpp"
+#include "runbook.hpp"
 
 #include <nlohmann/json.hpp>
 
@@ -22,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 
 #include <httplib.h>
@@ -577,6 +580,7 @@ namespace
             {"hostname",             a.hostname                          },
             {"platform",             a.platform                          },
             {"curve_public_key_z85", a.curve_public_key_z85              },
+            {"ip_address",           a.ip_address                        },
             {"approved",             a.approved                          },
             {"rejected",             a.rejected                          },
             {"connected",            a.connected                         },
@@ -1160,6 +1164,53 @@ namespace
         return groups;
     }
 
+    // ── User management scope (issue #64) ─────────────────────────────────────
+    // A global admin manages every user. A group admin manages only the users
+    // of their own groups, and never a user who holds a global role.
+
+    std::optional<UserRecord> find_user_by_id(Store& store, int64_t user_id)
+    {
+        for (auto& user : store.list_users())
+        {
+            if (user.user_id == user_id)
+                return std::move(user);
+        }
+        return std::nullopt;
+    }
+
+    // What the store must enforce for this session: nothing for a global admin,
+    // the session's own groups for a group admin. The store re-reads the target
+    // inside the write transaction, so the API does no scope check of its own.
+    UserScope scope_for(Store& store, const SessionRecord& session)
+    {
+        UserScope scope;
+        if (normalize_role(session.role) != "global_admin")
+        {
+            scope.restricted = true;
+            scope.group_ids = store.get_user_groups(session.user_id);
+        }
+        return scope;
+    }
+
+    // The answer for a store result that means "refused": writes the response
+    // and returns true for kOutOfScope and kLastGlobalAdmin.
+    bool write_refusal(int result, httplib::Response& res)
+    {
+        if (result == kOutOfScope)
+        {
+            res.status = 403;
+            res.set_content(R"({"error":"user is outside the user's groups"})", "application/json");
+            return true;
+        }
+        if (result == kLastGlobalAdmin)
+        {
+            res.status = 409;
+            res.set_content(R"({"error":"cannot remove or demote the last global admin"})", "application/json");
+            return true;
+        }
+        return false;
+    }
+
     bool group_visible_to_session(Store& store, const SessionRecord& session, int64_t group_id)
     {
         if (is_global_role(session.role))
@@ -1168,6 +1219,101 @@ namespace
             return false;
         return user_group_set(store, session.user_id).contains(group_id);
     }
+
+    // Visibility of a view, evaluated here and nowhere else (not in SQL):
+    //  - global roles see every view;
+    //  - a grouped view (group_id > 0) is visible to the members of that group;
+    //  - an ungrouped view (group_id 0, which includes views that predate group
+    //    scoping) is visible to its owner, and to every signed-in user when it
+    //    is public.
+    // is_public has no effect on a grouped view: group membership decides.
+    bool view_visible_to_session(Store& store, const SessionRecord& session, const ViewRecord& view)
+    {
+        if (is_global_role(session.role))
+            return true;
+        if (view.group_id > 0)
+            return user_group_set(store, session.user_id).contains(view.group_id);
+        return view.is_public || view.owner_user_id == session.user_id;
+    }
+
+    // Who may edit or delete a view. The caller already holds an operator
+    // role, so a non-global session here is a group admin or group operator:
+    // they manage views of their own groups whoever wrote them, and views they
+    // own. Public ungrouped views stay with their owner and global operators.
+    bool can_modify_view(Store& store, const SessionRecord& session, const ViewRecord& view)
+    {
+        if (is_global_role(session.role))
+            return true;
+        if (!view_visible_to_session(store, session, view))
+            return false;
+        return view.owner_user_id == session.user_id || view.group_id > 0;
+    }
+
+    // Reads a JSON array of group ids; anything else is the caller's mistake.
+    std::vector<int64_t> parse_group_ids(const json& value)
+    {
+        if (!value.is_array())
+            throw validation::ValidationError("group_ids must be an array of group ids");
+        std::vector<int64_t> ids;
+        for (const auto& item : value)
+        {
+            if (!item.is_number_integer())
+                throw validation::ValidationError("group_ids must be an array of group ids");
+            ids.push_back(item.get<int64_t>());
+        }
+        return ids;
+    }
+
+    // A version of everything the Configure modal saves, so a save made from
+    // a stale snapshot can be refused (issue #112). It is a hash of the saved
+    // fields rather than a stored counter: liveness updates (last_seen,
+    // connected) must not count as a conflicting edit.
+    std::string agent_config_revision(const AgentRecord& rec, std::vector<int64_t> group_ids)
+    {
+        std::sort(group_ids.begin(), group_ids.end());
+        const json fields = {
+            {"collection_interval", rec.collection_interval},
+            {"heartbeat_interval",  rec.heartbeat_interval },
+            {"process_limit",       rec.process_limit      },
+            {"collector_config",    rec.collector_config   },
+            {"runbook_markdown",    rec.runbook_markdown   },
+            {"group_ids",           group_ids              },
+        };
+        const auto text = fields.dump(-1, ' ', false, json::error_handler_t::replace);
+        std::array<unsigned char, crypto_hash_sha256_BYTES> digest{};
+        crypto_hash_sha256(digest.data(), reinterpret_cast<const unsigned char*>(text.data()), text.size());
+        std::array<char, crypto_hash_sha256_BYTES * 2 + 1> hex{};
+        sodium_bin2hex(hex.data(), hex.size(), digest.data(), digest.size());
+        return hex.data();
+    }
+
+    // Webhook URLs usually carry a secret in the path or query, so only a
+    // global admin sees or changes them. The mask keeps scheme and host (and
+    // port) and drops credentials, path and query: "https://hooks.slack.com/…".
+    // An empty URL stays empty.
+    std::string mask_webhook_url(const std::string& url)
+    {
+        if (url.empty())
+            return url;
+        const auto scheme_end = url.find("://");
+        if (scheme_end == std::string::npos)
+            return "\xE2\x80\xA6";
+        const auto authority_start = scheme_end + 3;
+        const auto authority_end = url.find_first_of("/?#", authority_start);
+        auto authority = url.substr(
+            authority_start, authority_end == std::string::npos ? std::string::npos : authority_end - authority_start);
+        if (const auto at = authority.rfind('@'); at != std::string::npos)
+            authority.erase(0, at + 1);
+        return url.substr(0, authority_start) + authority + "/\xE2\x80\xA6";
+    }
+
+    // The two settings that hold a webhook URL: request key and store key.
+    constexpr std::array<std::pair<std::string_view, std::string_view>, 2> webhook_settings = {
+        {
+         {"webhook_url", "notifications.webhook_url"},
+         {"reports_webhook_url", "reports.webhook_url"},
+         }
+    };
 
     // Serialises body as the response. Issue #147: invalid UTF-8 already in
     // the database (for example a note cut by an older version) is replaced
@@ -2122,7 +2268,7 @@ void ApiServer::setup_routes()
                   });
 
     http_->Get("/api/pending-enrollments", [this](const httplib::Request& req, httplib::Response& res) {
-        auto session = require_role(req, res, "operator");
+        auto session = require_role(req, res, "viewer");
         if (!session)
             return;
         if (!is_global_role(session->role))
@@ -2148,6 +2294,14 @@ void ApiServer::setup_routes()
         try
         {
             auto agents = store_.list_approved_agents();
+            std::unordered_map<std::string, json> indicator_statuses; // agent_id -> {indicator: status}
+            for (const auto& row : store_.latest_indicator_status_all())
+            {
+                auto& per_agent = indicator_statuses[row.agent_id];
+                if (!per_agent.is_object())
+                    per_agent = json::object();
+                per_agent[row.indicator] = row.new_status;
+            }
             LOGF_TRACE("GET /api/agents returned %zu agent(s)", agents.size());
             json arr = json::array();
             for (auto& a : agents)
@@ -2155,7 +2309,17 @@ void ApiServer::setup_routes()
                 if (!can_access_agent(*session, a.agent_id))
                     continue;
                 auto item = agent_to_json(a);
-                item["group_ids"] = store_.get_agent_groups(a.agent_id);
+                const auto group_ids = store_.get_agent_groups(a.agent_id);
+                item["group_ids"] = group_ids;
+                item["config_revision"] = agent_config_revision(a, group_ids);
+                // The status engine's verdict per indicator (issue #114), so the
+                // dashboard shows what alerting acted on instead of re-deriving it.
+                // The newest row of each indicator is its current status however
+                // long ago it changed; the map is read once for the whole list.
+                json indicator_status = json::object();
+                if (const auto found = indicator_statuses.find(a.agent_id); found != indicator_statuses.end())
+                    indicator_status = found->second;
+                item["indicator_status"] = std::move(indicator_status);
                 arr.push_back(item);
             }
             set_json(res, arr);
@@ -2190,40 +2354,24 @@ void ApiServer::setup_routes()
                     send_error(res, 404, "agent not found");
                     return;
                 }
-                // Validate the whole request before approving anything, so a bad
-                // body cannot leave the agent approved with no group assignment.
-                std::vector<int64_t> group_ids;
-                if (!req.body.empty())
+                // Validate everything before changing anything (issue #63). The
+                // body must name the groups explicitly: [] means "no group",
+                // visible to global roles only. There is no default group.
+                const auto body = parse_json_body(req);
+                if (!body.is_object() || !body.contains("group_ids"))
+                    throw validation::ValidationError("group_ids is required (use [] for no group)");
+                const auto group_ids = parse_group_ids(body.at("group_ids"));
+                require_valid(
+                    validation::check_count("group_ids", group_ids.size(), validation::limits::max_group_ids));
+                if (const auto missing = first_missing_group(group_ids))
                 {
-                    try
-                    {
-                        auto body = parse_json_body(req);
-                        if (!body.is_object())
-                            throw validation::ValidationError("body must be a JSON object");
-                        if (body.contains("group_ids"))
-                            group_ids = body["group_ids"].get<std::vector<int64_t>>();
-                    }
-                    catch (const validation::ValidationError& e)
-                    {
-                        send_error(res, 400, e.what());
-                        return;
-                    }
-                    catch (const json::exception& e)
-                    {
-                        send_error(res, 400, std::string("invalid request body: ") + e.what());
-                        return;
-                    }
-                    if (const auto error =
-                            validation::check_count("group_ids", group_ids.size(), validation::limits::max_group_ids))
-                    {
-                        send_error(res, 400, *error);
-                        return;
-                    }
-                    if (const auto missing = first_missing_group(group_ids))
-                    {
-                        send_error(res, 404, "group " + std::to_string(*missing) + " not found");
-                        return;
-                    }
+                    send_error(res, 404, "group " + std::to_string(*missing) + " not found");
+                    return;
+                }
+                if (pending->approved || pending->rejected)
+                {
+                    send_error(res, 409, "agent is not pending");
+                    return;
                 }
                 // A CURVE key may be bound to one approved agent only: approving a
                 // second record with the same key would rebind it in ZAP and cut
@@ -2245,37 +2393,25 @@ void ApiServer::setup_routes()
                         }
                     }
                 }
-                LOGF_INFO("Approving agent id=%s", id.c_str());
-                store_.approve_agent(id);
-                if (group_ids.empty())
+                LOGF_INFO("Approving agent id=%s group_count=%zu", id.c_str(), group_ids.size());
+                // Approval and group membership are one store transaction; false
+                // means another request approved or rejected the agent first.
+                if (!store_.approve_pending_agent(id, group_ids))
                 {
-                    auto groups = store_.list_groups();
-                    for (const auto& group : groups)
-                    {
-                        if (group.name == "Admins")
-                        {
-                            group_ids.push_back(group.group_id);
-                            break;
-                        }
-                    }
+                    send_error(res, 409, "agent is not pending");
+                    return;
                 }
-                store_.set_agent_groups(id, group_ids);
-                auto rec = store_.get_agent(id);
-                if (rec)
-                {
-                    // SEC-04: bind the key to the agent it belongs to so ZAP can
-                    // report the authenticated identity for the data plane.
-                    zap_.add_key(rec->curve_public_key_z85, rec->agent_id);
-                    LOGF_DEBUG("Approved agent key added to ZAP id=%s", id.c_str());
-                }
+                // SEC-04: bind the key to the agent it belongs to so ZAP can
+                // report the authenticated identity for the data plane.
+                zap_.add_key(pending->curve_public_key_z85, pending->agent_id);
+                LOGF_DEBUG("Approved agent key added to ZAP id=%s", id.c_str());
                 set_json(res, json{
                                   {"ok", true}
                 });
             }
             catch (const std::exception& e)
             {
-                LOGF_WARNING("POST /api/agents/:id/approve failed: %s", e.what());
-                send_internal_error(res);
+                respond_to_exception(req, res, e);
             }
         });
 
@@ -2295,16 +2431,21 @@ void ApiServer::setup_routes()
         try
         {
             auto id = req.path_params.at("id");
-            auto rec = store_.get_agent(id);
-            if (!rec)
+            if (!store_.get_agent(id))
             {
                 send_error(res, 404, "agent not found");
                 return;
             }
             LOGF_INFO("Rejecting agent id=%s", id.c_str());
-            zap_.remove_key(rec->curve_public_key_z85);
-            LOGF_DEBUG("Rejected agent key removed from ZAP id=%s", id.c_str());
-            store_.reject_agent(id);
+            // Only a pending agent can be rejected, and the store decides that
+            // atomically. A pending agent has no ZAP key yet (approval adds it),
+            // so there is nothing to remove; removing it here could cut off an
+            // approved agent that shares the key.
+            if (!store_.reject_agent(id))
+            {
+                send_error(res, 409, "agent is not pending");
+                return;
+            }
             set_json(res, json{
                               {"ok", true}
             });
@@ -2364,20 +2505,24 @@ void ApiServer::setup_routes()
         try
         {
             auto id = req.path_params.at("id");
-            auto session = require_agent_access(req, res, "operator", id);
+            // Admins only: deleting a host also revokes its key and erases its
+            // history. This is also how an approved agent is revoked.
+            auto session = require_agent_access(req, res, "admin", id);
             if (!session)
                 return;
-            LOGF_INFO("Deleting agent id=%s", id.c_str());
             const auto rec = store_.get_agent(id);
+            if (!rec)
+            {
+                send_error(res, 404, "agent not found");
+                return;
+            }
+            LOGF_INFO("Deleting agent id=%s", id.c_str());
             // The store removes the agent in one transaction; only once that has
             // committed is its key taken out of ZAP. A failed delete (rolled back)
             // leaves the agent and its key as they were.
             store_.delete_agent(id);
-            if (rec)
-            {
-                zap_.remove_key(rec->curve_public_key_z85);
-                LOGF_DEBUG("Deleted agent key removed from ZAP id=%s", id.c_str());
-            }
+            zap_.remove_key(rec->curve_public_key_z85);
+            LOGF_DEBUG("Deleted agent key removed from ZAP id=%s", id.c_str());
             set_json(res, json{
                               {"ok", true}
             });
@@ -2647,6 +2792,9 @@ void ApiServer::setup_routes()
             if (!session)
                 return;
 
+            // Held from the revision check to the write, so two saves that
+            // carry the same revision cannot both pass the check (issue #112).
+            std::lock_guard<std::mutex> config_lock(config_mutex_);
             auto rec = store_.get_agent(id);
             if (!rec)
             {
@@ -2693,18 +2841,54 @@ void ApiServer::setup_routes()
                 return;
             }
 
-            std::vector<int64_t> group_ids;
+            const auto current_groups = store_.get_agent_groups(id);
+            // Issue #112: refuse a save made from a stale snapshot. A request
+            // without config_revision is applied unconditionally. Checked before
+            // the membership rule below, so an operator whose modal is out of date
+            // gets the conflict, not a permission error for a change they did not make.
+            if (body.contains("config_revision") &&
+                body.at("config_revision").get<std::string>() != agent_config_revision(*rec, current_groups))
+            {
+                res.status = 409;
+                set_json(res, json{
+                                  {"error", "this agent's configuration was changed by someone else; reload it and "
+                                            "apply your edits again"}
+                });
+                return;
+            }
+
+            // Issue #62: group changes are explicit and validated. Only global
+            // roles change an agent's groups; a group user may resubmit the
+            // current list (the modal always sends it) but not alter it.
+            std::optional<std::vector<int64_t>> new_groups;
             if (body.contains("group_ids"))
             {
-                group_ids = body.at("group_ids").get<std::vector<int64_t>>();
+                auto requested = parse_group_ids(body.at("group_ids"));
                 require_valid(
-                    validation::check_count("group_ids", group_ids.size(), validation::limits::max_group_ids));
-                // The write below applies group_ids only for global roles, so only they are checked.
-                if (const auto missing =
-                        is_global_role(session->role) ? first_missing_group(group_ids) : std::optional<int64_t>{})
+                    validation::check_count("group_ids", requested.size(), validation::limits::max_group_ids));
+                if (const auto missing = first_missing_group(requested))
                 {
                     send_error(res, 404, "group " + std::to_string(*missing) + " not found");
                     return;
+                }
+                if (is_global_role(session->role))
+                    new_groups = requested;
+                else
+                {
+                    auto sorted_requested = requested;
+                    auto sorted_current = current_groups;
+                    std::sort(sorted_requested.begin(), sorted_requested.end());
+                    sorted_requested.erase(std::unique(sorted_requested.begin(), sorted_requested.end()),
+                                           sorted_requested.end());
+                    std::sort(sorted_current.begin(), sorted_current.end());
+                    if (sorted_requested != sorted_current)
+                    {
+                        res.status = 403;
+                        set_json(res, json{
+                                          {"error", "only global users can change an agent's groups"}
+                        });
+                        return;
+                    }
                 }
             }
 
@@ -2722,9 +2906,7 @@ void ApiServer::setup_routes()
                 require_valid(validation::check_text("runbook_markdown", markdown, validation::limits::markdown_bytes));
                 update.runbook_markdown = std::move(markdown);
             }
-            // group_ids was parsed and its groups checked above; only global roles may assign them.
-            if (body.contains("group_ids") && is_global_role(session->role))
-                update.group_ids = std::move(group_ids);
+            update.group_ids = std::move(new_groups);
             // One transaction: a failed group assignment must not leave the
             // intervals, config and runbook half-saved (#72).
             if (!store_.save_agent_configuration(id, update))
@@ -2910,7 +3092,8 @@ void ApiServer::setup_routes()
         json arr = json::array();
         for (const auto& w : windows)
         {
-            if (is_global_role(session->role) || (w.agent_id != "*" && can_access_agent(*session, w.agent_id)))
+            // A "*" window covers every agent, so group users see it too (read-only).
+            if (is_global_role(session->role) || w.agent_id == "*" || can_access_agent(*session, w.agent_id))
                 arr.push_back(maintenance_window_to_json(w));
         }
         set_json(res, arr);
@@ -3063,6 +3246,9 @@ void ApiServer::setup_routes()
             const auto body = parse_json_body(req);
             const auto markdown = body.value("markdown", std::string(""));
             require_valid(validation::check_text("markdown", markdown, validation::limits::markdown_bytes));
+            // Same lock as the Configure save, which writes the runbook from a
+            // record it read earlier: without it that save could revert this one.
+            std::lock_guard<std::mutex> config_lock(config_mutex_);
             store_.set_agent_runbook(id, markdown);
             LOGF_INFO("Set agent runbook agent_id=%s by=%s", id.c_str(), session->username.c_str());
             set_json(res, json{
@@ -3087,6 +3273,7 @@ void ApiServer::setup_routes()
             });
             return;
         }
+        const bool admin = normalize_role(session->role) == "global_admin";
         json out = json::object();
         out["webhook_url"] = store_.get_setting("notifications.webhook_url", "");
         // A corrupt stored value falls back to the default instead of failing the page.
@@ -3103,6 +3290,13 @@ void ApiServer::setup_routes()
         out["reports_hour"] = report_schedule.hour;
         out["reports_day_of_week"] = report_schedule.day_of_week;
         out["reports_webhook_url"] = store_.get_setting("reports.webhook_url", "");
+        // Other global roles see the URLs masked, and the client is told so.
+        out["webhooks_masked"] = !admin;
+        if (!admin)
+        {
+            for (const auto& [field, ignored] : webhook_settings)
+                out[std::string(field)] = mask_webhook_url(out.at(std::string(field)).get<std::string>());
+        }
         set_json(res, out);
     });
 
@@ -3122,17 +3316,38 @@ void ApiServer::setup_routes()
         try
         {
             const auto body = parse_json_body(req);
+            // Webhook URLs. The masked form (what GET shows non-admins) and an
+            // omitted field mean "unchanged", so the placeholder is never saved
+            // over a real URL. A global admin may send a new URL; for anyone
+            // else every other value is a 403 and is never compared with the
+            // stored URL, so the answer cannot be used to guess the secret.
+            // Checked before anything is written.
+            const bool admin = normalize_role(session->role) == "global_admin";
+            std::vector<std::pair<std::string, std::string>> webhook_writes;
+            for (const auto& [field, setting] : webhook_settings)
+            {
+                if (!body.contains(std::string(field)))
+                    continue;
+                const auto value = body.at(std::string(field)).get<std::string>();
+                const auto stored = store_.get_setting(std::string(setting), "");
+                if (value == mask_webhook_url(stored))
+                    continue;
+                if (!admin)
+                {
+                    res.status = 403;
+                    set_json(res, json{
+                                      {"error", "only a global admin can change webhook URLs"}
+                    });
+                    return;
+                }
+                if (value != stored)
+                    webhook_writes.emplace_back(std::string(setting), value);
+            }
             // Issue #147: a truncated URL is a different URL, so an oversize one
             // is rejected. Checked before any setting is written, so this
             // rejection does not leave earlier fields of the request applied.
-            for (const char* field : {"webhook_url", "reports_webhook_url"})
-            {
-                if (body.contains(field))
-                    require_valid(validation::check_text(field, body.at(field).get<std::string>(),
-                                                         validation::limits::url_bytes));
-            }
-            if (body.contains("webhook_url"))
-                store_.set_setting("notifications.webhook_url", body.at("webhook_url").get<std::string>());
+            for (const auto& [setting, value] : webhook_writes)
+                require_valid(validation::check_text("webhook URL", value, validation::limits::url_bytes));
             if (body.contains("offline_after_seconds"))
             {
                 const auto v = json_integer(body.at("offline_after_seconds"), "offline_after_seconds");
@@ -3187,8 +3402,8 @@ void ApiServer::setup_routes()
                     throw validation::ValidationError("reports_day_of_week must be between 0 and 6");
                 store_.set_setting("reports.day_of_week", std::to_string(v));
             }
-            if (body.contains("reports_webhook_url"))
-                store_.set_setting("reports.webhook_url", body.at("reports_webhook_url").get<std::string>());
+            for (const auto& [setting, value] : webhook_writes)
+                store_.set_setting(setting, value);
             set_json(res, json{
                               {"ok", true}
             });
@@ -3224,12 +3439,18 @@ void ApiServer::setup_routes()
         set_json(res, out);
     });
 
-    // PUT /api/users/:id/disable — disable a user account (admin only, not built-in)
-    http_->Put("/api/users/:id/disable", [this](const httplib::Request& req, httplib::Response& res) {
+    // PUT /api/users/:id — change a user's role and/or group membership (issue #64).
+    // A global admin may set any role and any groups. A group admin may only
+    // act on group-scoped users who share one of their groups: roles are limited
+    // to group roles, a role change needs every group of the target to be the
+    // admin's own, and the groups field replaces only the target's membership
+    // of the admin's own groups. Sessions need no revocation: they hold only the
+    // user id, so the next request already sees the new role and groups.
+    http_->Put("/api/users/:id", [this, first_missing_group](const httplib::Request& req, httplib::Response& res) {
         auto session = require_role(req, res, "viewer");
         if (!session)
             return;
-        if (normalize_role(session->role) != "global_admin")
+        if (!can_administer_users(session->role))
         {
             res.status = 403;
             set_json(res, json{
@@ -3243,19 +3464,57 @@ void ApiServer::setup_routes()
             if (!parsed_id)
                 return;
             const auto user_id = *parsed_id;
-            const auto affected = store_.disable_user_and_revoke_sessions(user_id);
-            if (affected == 0)
+            const auto body = parse_json_body(req);
+            if (!body.is_object())
+                throw validation::ValidationError("request body must be a JSON object");
+
+            const auto target = find_user_by_id(store_, user_id);
+            if (!target)
             {
-                // SEC-14: unknown id or the built_in guard refused the change;
-                // a silent {"ok":true} hid both cases.
-                res.status = 404;
-                set_json(res, json{
-                                  {"error", "user not found or built-in"}
-                });
+                send_error(res, 404, "user not found");
                 return;
             }
-            LOGF_INFO("Disabled user user_id=%lld", static_cast<long long>(user_id));
-            audit("user_disable", "success", session->username, client_ip(req), "user_id=" + std::to_string(user_id));
+            if (target->built_in)
+            {
+                send_error(res, 409, "the built-in user cannot be modified");
+                return;
+            }
+
+            std::optional<std::string> role;
+            if (body.contains("role"))
+            {
+                role = normalize_role(body.at("role").get<std::string>());
+                if (!is_valid_role(*role))
+                    throw validation::ValidationError("invalid role");
+            }
+            std::optional<std::vector<int64_t>> group_ids;
+            if (body.contains("group_ids"))
+            {
+                group_ids = parse_group_ids(body.at("group_ids"));
+                require_valid(
+                    validation::check_count("group_ids", group_ids->size(), validation::limits::max_group_ids));
+                if (const auto missing = first_missing_group(*group_ids))
+                {
+                    send_error(res, 404, "group " + std::to_string(*missing) + " not found");
+                    return;
+                }
+            }
+            if (!body.contains("role") && !body.contains("group_ids"))
+                throw validation::ValidationError("role or group_ids is required");
+
+            // The scope check, the merge of a group admin's memberships and the
+            // write all happen in one store transaction.
+            const auto changed = store_.update_user_access(user_id, role, group_ids, scope_for(store_, *session));
+            if (write_refusal(changed, res))
+                return;
+            if (changed == 0)
+            {
+                send_error(res, 404, "user not found or built-in");
+                return;
+            }
+            LOGF_INFO("Updated user access user_id=%lld by=%s role_changed=%d groups_changed=%d",
+                      static_cast<long long>(user_id), session->username.c_str(), role ? 1 : 0, group_ids ? 1 : 0);
+            audit("user_update", "success", session->username, client_ip(req), "user_id=" + std::to_string(user_id));
             set_json(res, json{
                               {"ok", true}
             });
@@ -3266,93 +3525,82 @@ void ApiServer::setup_routes()
         }
     });
 
-    // PUT /api/users/:id/enable — re-enable a user account (admin only)
-    http_->Put("/api/users/:id/enable", [this](const httplib::Request& req, httplib::Response& res) {
-        auto session = require_role(req, res, "viewer");
-        if (!session)
-            return;
-        if (normalize_role(session->role) != "global_admin")
-        {
-            res.status = 403;
-            set_json(res, json{
-                              {"error", "permission denied"}
-            });
-            return;
-        }
-        try
-        {
-            const auto parsed_id = path_id(req, res);
-            if (!parsed_id)
+    // Disable, enable and delete share one handler shape (issue #64): a global
+    // admin may act on anyone, a group admin on users wholly inside their own
+    // groups. The scope check runs inside the store write; the built-in user
+    // and the last global admin are refused there too. `operation` returns the
+    // store's row count or one of its refusal codes. Disabling also revokes the
+    // user's sessions in the same transaction (#145), and enabling drops leftover
+    // sessions only on a real disabled-to-enabled change; deleting needs neither,
+    // since the sessions table cascades on user delete.
+    const auto user_account_action = [this](const char* past_tense, const char* audit_event, auto operation) {
+        return [this, past_tense, audit_event, operation](const httplib::Request& req, httplib::Response& res) {
+            auto session = require_role(req, res, "viewer");
+            if (!session)
                 return;
-            const auto user_id = *parsed_id;
-            // Defence in depth: disabling already revoked the sessions, so drop
-            // any leftover only on a real disabled-to-enabled change, in the
-            // same transaction. A retried enable of an enabled user succeeds
-            // and must not sign out sessions created since.
-            const auto enabled = store_.enable_user_and_revoke_sessions(user_id);
-            if (!enabled)
+            if (!can_administer_users(session->role))
             {
-                res.status = 404;
+                res.status = 403;
                 set_json(res, json{
-                                  {"error", "user not found"}
+                                  {"error", "permission denied"}
                 });
                 return;
             }
-            LOGF_INFO("Enabled user user_id=%lld", static_cast<long long>(user_id));
-            audit("user_enable", "success", session->username, client_ip(req), "user_id=" + std::to_string(user_id));
-            set_json(res, json{
-                              {"ok", true}
-            });
-        }
-        catch (const std::exception& e)
-        {
-            respond_to_exception(req, res, e);
-        }
-    });
+            try
+            {
+                const auto parsed_id = path_id(req, res);
+                if (!parsed_id)
+                    return;
+                const auto user_id = *parsed_id;
+                const auto affected = operation(user_id, scope_for(store_, *session));
+                if (write_refusal(affected, res))
+                    return;
+                if (affected == 0)
+                {
+                    // SEC-14: unknown id or the built_in guard refused the change;
+                    // a silent {"ok":true} hid both cases.
+                    res.status = 404;
+                    set_json(res, json{
+                                      {"error", "user not found or built-in"}
+                    });
+                    return;
+                }
+                LOGF_INFO("%s user user_id=%lld", past_tense, static_cast<long long>(user_id));
+                audit(audit_event, "success", session->username, client_ip(req), "user_id=" + std::to_string(user_id));
+                set_json(res, json{
+                                  {"ok", true}
+                });
+            }
+            catch (const std::exception& e)
+            {
+                respond_to_exception(req, res, e);
+            }
+        };
+    };
 
-    // DELETE /api/users/:id — delete a user (admin only, not built-in)
-    http_->Delete("/api/users/:id", [this](const httplib::Request& req, httplib::Response& res) {
-        auto session = require_role(req, res, "viewer");
-        if (!session)
-            return;
-        if (normalize_role(session->role) != "global_admin")
-        {
-            res.status = 403;
-            set_json(res, json{
-                              {"error", "permission denied"}
-            });
-            return;
-        }
-        try
-        {
-            const auto parsed_id = path_id(req, res);
-            if (!parsed_id)
-                return;
-            const auto user_id = *parsed_id;
-            const auto affected = store_.delete_user(user_id);
-            if (affected == 0)
-            {
-                // SEC-14: unknown id or the built_in guard refused the change.
-                res.status = 404;
-                set_json(res, json{
-                                  {"error", "user not found or built-in"}
-                });
-                return;
-            }
-            LOGF_INFO("Deleted user user_id=%lld", static_cast<long long>(user_id));
-            // The sessions table cascades on user delete (FK in both stores), so no
-            // separate revocation is needed and a cleanup failure cannot turn a
-            // committed delete into an error response.
-            audit("user_delete", "success", session->username, client_ip(req), "user_id=" + std::to_string(user_id));
-            set_json(res, json{
-                              {"ok", true}
-            });
-        }
-        catch (const std::exception& e)
-        {
-            respond_to_exception(req, res, e);
-        }
-    });
+    // PUT /api/users/:id/disable — disable a user account (not built-in)
+    http_->Put("/api/users/:id/disable",
+               user_account_action("Disabled", "user_disable", [this](int64_t id, const UserScope& scope) {
+                   return store_.disable_user_and_revoke_sessions(id, scope);
+               }));
+
+    // PUT /api/users/:id/enable — re-enable a user account
+    http_->Put("/api/users/:id/enable",
+               user_account_action("Enabled", "user_enable", [this](int64_t id, const UserScope& scope) {
+                   // Defence in depth (#145): disabling already revoked the sessions, so this drops any
+                   // leftover only on a real disabled-to-enabled change, in the same transaction. A retried
+                   // enable of an enabled user succeeds and must not sign out sessions created since.
+                   const auto revoked = store_.enable_user_and_revoke_sessions(id, scope);
+                   if (!revoked)
+                       return 0; // no such user
+                   return *revoked == kOutOfScope ? kOutOfScope : 1;
+               }));
+
+    // DELETE /api/users/:id — delete a user (not built-in)
+    http_->Delete("/api/users/:id",
+                  user_account_action("Deleted", "user_delete", [this](int64_t id, const UserScope& scope) {
+                      return store_.delete_user(id, scope);
+                  }));
 
     // PUT /api/users/:id/password — change a user's password (admin changes any, user changes own)
     http_->Put("/api/users/:id/password", [this](const httplib::Request& req, httplib::Response& res) {
@@ -3365,6 +3613,17 @@ void ApiServer::setup_routes()
             if (!parsed_id)
                 return;
             const auto user_id = *parsed_id;
+            // Permission first, so a non-admin learns nothing about which ids
+            // exist: they may only change their own password.
+            const bool admin = normalize_role(session->role) == "global_admin";
+            if (!admin && user_id != session->user_id)
+            {
+                res.status = 403;
+                set_json(res, json{
+                                  {"error", "forbidden"}
+                });
+                return;
+            }
             const auto target_user = [&]() -> std::optional<UserRecord> {
                 for (const auto& u : store_.list_users())
                     if (u.user_id == user_id)
@@ -3374,15 +3633,6 @@ void ApiServer::setup_routes()
             if (!target_user)
             {
                 send_error(res, 404, "user not found");
-                return;
-            }
-            // Non-admins can only change their own password
-            if (normalize_role(session->role) != "global_admin" && target_user->username != session->username)
-            {
-                res.status = 403;
-                set_json(res, json{
-                                  {"error", "forbidden"}
-                });
                 return;
             }
             if (!is_json_content_type(req))
@@ -3522,7 +3772,7 @@ void ApiServer::setup_routes()
 
     // GET /api/silences — list active and future silence rules (operator+)
     http_->Get("/api/silences", [this](const httplib::Request& req, httplib::Response& res) {
-        auto session = require_role(req, res, "operator");
+        auto session = require_role(req, res, "viewer");
         if (!session)
             return;
         auto silences = store_.list_silences();
@@ -3531,6 +3781,24 @@ void ApiServer::setup_routes()
         {
             if (is_global_role(session->role) || (s.agent_id != "*" && can_access_agent(*session, s.agent_id)))
                 arr.push_back(silence_to_json(s));
+        }
+        set_json(res, arr);
+    });
+
+    // GET /api/indicators — the indicator kinds alerts are raised on (viewer+).
+    // A silence or runbook for a kind ("disk") also covers its per-item
+    // indicators ("disk:/"); the dashboard builds its pickers from this list.
+    http_->Get("/api/indicators", [this](const httplib::Request& req, httplib::Response& res) {
+        if (!require_role(req, res, "viewer"))
+            return;
+        json arr = json::array();
+        for (const auto& kind : indicators::kinds())
+        {
+            arr.push_back(json{
+                {"name",      std::string(kind.name)     },
+                {"label",     std::string(kind.label)    },
+                {"qualifier", std::string(kind.qualifier)}
+            });
         }
         set_json(res, arr);
     });
@@ -3553,7 +3821,10 @@ void ApiServer::setup_routes()
             const auto body = parse_json_body(req);
             SilenceRecord rec;
             rec.agent_id = body.value("agent_id", std::string("*"));
-            rec.indicator = body.value("indicator", std::string("*"));
+            // Store the engine's spelling so the rule matches real alerts.
+            rec.indicator = indicators::canonical(body.value("indicator", std::string("*")));
+            if (rec.indicator.empty() || rec.indicator.size() > 256)
+                throw validation::ValidationError("indicator must be 1 to 256 characters");
             rec.reason = body.value("reason", std::string(""));
             if (!is_global_role(session->role))
             {
@@ -3703,19 +3974,51 @@ void ApiServer::setup_routes()
                 validation::check_text("agent_ids entry", agent_id, validation::limits::agent_id_bytes, true));
     };
 
-    // GET /api/views — list views accessible to current user (own + public)
-    http_->Get("/api/views", [this, view_to_json](const httplib::Request& req, httplib::Response& res) {
+
+    // A view as the session may see it: group-scoped users only get the agent
+    // ids they can access themselves (issue #163), so a view never reveals an
+    // agent of another group.
+    auto view_for_session = [this, view_to_json](const SessionRecord& session, const ViewRecord& v) -> json {
+        auto out = view_to_json(v);
+        if (!is_global_role(session.role))
+        {
+            json visible_ids = json::array();
+            for (const auto& agent_id : v.agent_ids)
+            {
+                if (can_access_agent(session, agent_id))
+                    visible_ids.push_back(agent_id);
+            }
+            out["agent_ids"] = std::move(visible_ids);
+        }
+        return out;
+    };
+
+    // Checks the group a view is being given. Global operators may use group 0
+    // (no group) or any group (whether it exists is answered 404 by
+    // view_references_exist); group users only their own groups.
+    auto require_assignable_view_group = [this](const SessionRecord& session, int64_t group_id) {
+        if (group_id < 0)
+            throw validation::ValidationError("group_id must not be negative");
+        if (is_global_role(session.role))
+            return;
+        const auto groups = store_.get_user_groups(session.user_id);
+        if (std::find(groups.begin(), groups.end(), group_id) == groups.end())
+            throw validation::ValidationError("view group is outside the user's groups");
+    };
+
+    // GET /api/views — the views this session may see (see view_visible_to_session)
+
+    http_->Get("/api/views", [this, view_for_session](const httplib::Request& req, httplib::Response& res) {
         try
         {
             auto session = require_role(req, res, "viewer");
             if (!session)
                 return;
-            auto rows = store_.list_views(is_global_role(session->role) ? 0 : session->user_id);
             json arr = json::array();
-            for (const auto& v : rows)
+            for (const auto& v : store_.list_views(0))
             {
-                if (group_visible_to_session(store_, *session, v.group_id))
-                    arr.push_back(view_to_json(v));
+                if (view_visible_to_session(store_, *session, v))
+                    arr.push_back(view_for_session(*session, v));
             }
             set_json(res, arr);
         }
@@ -3730,8 +4033,9 @@ void ApiServer::setup_routes()
     });
 
     // POST /api/views — create a view (operator+)
-    http_->Post("/api/views", [this, view_to_json, validate_view_name, validate_view_agents,
-                               view_references_exist](const httplib::Request& req, httplib::Response& res) {
+    http_->Post("/api/views", [this, view_for_session, require_assignable_view_group, validate_view_name,
+                               validate_view_agents, view_references_exist](const httplib::Request& req,
+                                                                            httplib::Response& res) {
         try
         {
             auto session = require_role(req, res, "operator");
@@ -3743,12 +4047,7 @@ void ApiServer::setup_routes()
             rec.owner_user_id = session->user_id;
             rec.is_public = body.value("is_public", false);
             rec.group_id = body.value("group_id", static_cast<int64_t>(0));
-            if (!is_global_role(session->role))
-            {
-                const auto groups = store_.get_user_groups(session->user_id);
-                if (std::find(groups.begin(), groups.end(), rec.group_id) == groups.end())
-                    throw validation::ValidationError("view group is outside the user's groups");
-            }
+            require_assignable_view_group(*session, rec.group_id);
             if (body.contains("agent_ids"))
             {
                 if (!body["agent_ids"].is_array())
@@ -3773,7 +4072,7 @@ void ApiServer::setup_routes()
             rec.view_id = id;
             rec.owner_username = session->username;
             res.status = 201;
-            set_json(res, view_to_json(rec));
+            set_json(res, view_for_session(*session, rec));
         }
         catch (const std::exception& e)
         {
@@ -3782,7 +4081,7 @@ void ApiServer::setup_routes()
     });
 
     // GET /api/views/:id
-    http_->Get("/api/views/:id", [this, view_to_json](const httplib::Request& req, httplib::Response& res) {
+    http_->Get("/api/views/:id", [this, view_for_session](const httplib::Request& req, httplib::Response& res) {
         try
         {
             auto session = require_role(req, res, "viewer");
@@ -3800,7 +4099,7 @@ void ApiServer::setup_routes()
                 });
                 return;
             }
-            if (!group_visible_to_session(store_, *session, v->group_id))
+            if (!view_visible_to_session(store_, *session, *v))
             {
                 res.status = 403;
                 set_json(res, json{
@@ -3808,7 +4107,7 @@ void ApiServer::setup_routes()
                 });
                 return;
             }
-            set_json(res, view_to_json(*v));
+            set_json(res, view_for_session(*session, *v));
         }
         catch (const std::exception& e)
         {
@@ -3816,9 +4115,10 @@ void ApiServer::setup_routes()
         }
     });
 
-    // PUT /api/views/:id — update (owner or admin)
-    http_->Put("/api/views/:id", [this, view_to_json, validate_view_name, validate_view_agents,
-                                  view_references_exist](const httplib::Request& req, httplib::Response& res) {
+    // PUT /api/views/:id — update (see can_modify_view)
+    http_->Put("/api/views/:id", [this, view_for_session, require_assignable_view_group, validate_view_name,
+                                  validate_view_agents, view_references_exist](const httplib::Request& req,
+                                                                               httplib::Response& res) {
         try
         {
             auto session = require_role(req, res, "operator");
@@ -3837,7 +4137,7 @@ void ApiServer::setup_routes()
                 });
                 return;
             }
-            if (existing->owner_user_id != session->user_id && !is_global_role(session->role))
+            if (!can_modify_view(store_, *session, *existing))
             {
                 res.status = 403;
                 set_json(res, json{
@@ -3849,34 +4149,42 @@ void ApiServer::setup_routes()
             const auto stored_agent_ids = existing->agent_ids;
             existing->name = body.value("name", existing->name);
             existing->is_public = body.value("is_public", existing->is_public);
-            existing->group_id = body.value("group_id", existing->group_id);
-            if (!is_global_role(session->role))
-            {
-                const auto groups = store_.get_user_groups(session->user_id);
-                if (std::find(groups.begin(), groups.end(), existing->group_id) == groups.end())
-                    throw validation::ValidationError("view group is outside the user's groups");
-            }
+            // Only a changed group is checked, so a group user can keep editing
+            // a legacy ungrouped view they own without being able to create one.
+            const auto new_group = body.value("group_id", existing->group_id);
+            if (new_group != existing->group_id)
+                require_assignable_view_group(*session, new_group);
+            existing->group_id = new_group;
             if (body.contains("agent_ids"))
             {
                 if (!body["agent_ids"].is_array())
                     throw validation::ValidationError("agent_ids must be an array of agent ids");
-                existing->agent_ids = body["agent_ids"].get<std::vector<std::string>>();
+                auto requested = body["agent_ids"].get<std::vector<std::string>>();
+                // Only what the request supplies is validated: a rename must not fail on a
+                // legacy agent list it did not touch.
+                validate_view_agents(requested);
+                // SEC-11: a view may only reference agents its editor can see.
+                if (!is_global_role(session->role))
+                {
+                    for (const auto& agent_id : requested)
+                    {
+                        if (!can_access_agent(*session, agent_id))
+                            throw validation::ValidationError("view references an agent outside your access");
+                    }
+                    // The editor was never shown the agents they cannot access
+                    // (issue #163), so their list cannot mean "remove these":
+                    // keep them.
+                    for (const auto& agent_id : existing->agent_ids)
+                    {
+                        if (!can_access_agent(*session, agent_id) &&
+                            std::find(requested.begin(), requested.end(), agent_id) == requested.end())
+                            requested.push_back(agent_id);
+                    }
+                }
+                existing->agent_ids = std::move(requested);
             }
-            // Only what the request supplies is validated: a rename must not fail on a
-            // legacy agent list it did not touch.
             if (body.contains("name"))
                 validate_view_name(existing->name);
-            if (body.contains("agent_ids"))
-                validate_view_agents(existing->agent_ids);
-            // SEC-11: a view may only reference agents its editor can see.
-            if (!is_global_role(session->role))
-            {
-                for (const auto& agent_id : existing->agent_ids)
-                {
-                    if (!can_access_agent(*session, agent_id))
-                        throw validation::ValidationError("view references an agent outside your access");
-                }
-            }
             // Only references the request adds are checked, so a view that still holds
             // an old stale id can be renamed or re-saved with it.
             std::vector<std::string> added_agent_ids;
@@ -3891,7 +4199,7 @@ void ApiServer::setup_routes()
             if (!view_references_exist(res, added_agent_ids, body.contains("group_id") ? existing->group_id : 0))
                 return;
             store_.update_view(*existing);
-            set_json(res, view_to_json(*existing));
+            set_json(res, view_for_session(*session, *existing));
         }
         catch (const std::exception& e)
         {
@@ -3899,7 +4207,7 @@ void ApiServer::setup_routes()
         }
     });
 
-    // DELETE /api/views/:id — owner or admin
+    // DELETE /api/views/:id — see can_modify_view
     http_->Delete("/api/views/:id", [this](const httplib::Request& req, httplib::Response& res) {
         try
         {
@@ -3919,7 +4227,7 @@ void ApiServer::setup_routes()
                 });
                 return;
             }
-            if (existing->owner_user_id != session->user_id && !is_global_role(session->role))
+            if (!can_modify_view(store_, *session, *existing))
             {
                 res.status = 403;
                 set_json(res, json{
@@ -3966,21 +4274,15 @@ void ApiServer::setup_routes()
         }
     });
 
-    // POST /api/runbooks — create a runbook (admin only)
-    http_->Post("/api/runbooks", [this, check_body_agent](const httplib::Request& req, httplib::Response& res) {
+    // POST /api/runbooks — create a runbook link. A global runbook (no
+    // agent_id) needs a global admin; one scoped to an agent needs an operator
+    // who can access that agent.
+    http_->Post("/api/runbooks", [this](const httplib::Request& req, httplib::Response& res) {
         try
         {
-            auto session = require_role(req, res, "viewer");
+            auto session = require_role(req, res, "operator");
             if (!session)
                 return;
-            if (normalize_role(session->role) != "global_admin")
-            {
-                res.status = 403;
-                set_json(res, json{
-                                  {"error", "permission denied"}
-                });
-                return;
-            }
             if (!is_json_content_type(req))
             {
                 res.status = 415;
@@ -3994,20 +4296,48 @@ void ApiServer::setup_routes()
             // SEC-11: an optional agent_id scopes the runbook to one agent;
             // it is only shown to sessions that can see that agent.
             rec.agent_id = body.value("agent_id", std::string(""));
-            rec.indicator = body.value("indicator", std::string("*"));
+            if (rec.agent_id.empty())
+            {
+                if (normalize_role(session->role) != "global_admin")
+                {
+                    res.status = 403;
+                    set_json(res, json{
+                                      {"error", "permission denied"}
+                    });
+                    return;
+                }
+            }
+            else
+            {
+                if (!store_.get_agent(rec.agent_id))
+                {
+                    res.status = 404;
+                    set_json(res, json{
+                                      {"error", "agent not found"}
+                    });
+                    return;
+                }
+                if (!can_access_agent(*session, rec.agent_id))
+                {
+                    res.status = 403;
+                    set_json(res, json{
+                                      {"error", "agent is outside the user's groups"}
+                    });
+                    return;
+                }
+            }
+            rec.indicator = indicators::canonical(body.value("indicator", std::string("*")));
             rec.status = body.at("status").get<std::string>();
             rec.url = body.at("url").get<std::string>();
             rec.notes = body.value("notes", std::string(""));
             rec.created_by = session->username;
             rec.created_at = now_ms();
-            // An empty agent_id is a generic runbook; otherwise the agent must exist.
-            if (!rec.agent_id.empty() && !check_body_agent(res, rec.agent_id, false))
-                return;
             require_valid(validation::check_text("indicator", rec.indicator, validation::limits::name_bytes, true));
             require_valid(validation::check_text("url", rec.url, validation::limits::url_bytes, true));
             require_valid(validation::check_text("notes", rec.notes, validation::limits::note_bytes));
-            if (rec.url.rfind("https://", 0) != 0 && rec.url.rfind("http://", 0) != 0)
-                throw validation::ValidationError("url must start with https:// or http://");
+            if (!is_valid_runbook_url(rec.url))
+                throw validation::ValidationError(
+                    "url must be an http:// or https:// URL without spaces, at most 2048 bytes");
             if (rec.status != "yellow" && rec.status != "amber" && rec.status != "red")
                 throw validation::ValidationError("status must be yellow, amber, or red");
             const auto id = store_.create_runbook(rec);
@@ -4021,14 +4351,34 @@ void ApiServer::setup_routes()
         }
     });
 
-    // DELETE /api/runbooks/:id — delete a runbook (admin only)
+    // DELETE /api/runbooks/:id — delete a runbook. Same permissions as creating
+    // it: global admin for a global runbook, an operator with access to the
+    // agent for an agent-scoped one.
     http_->Delete("/api/runbooks/:id", [this](const httplib::Request& req, httplib::Response& res) {
         try
         {
-            auto session = require_role(req, res, "viewer");
+            auto session = require_role(req, res, "operator");
             if (!session)
                 return;
-            if (normalize_role(session->role) != "global_admin")
+            const auto parsed_id = path_id(req, res);
+            if (!parsed_id)
+                return;
+            const auto id = *parsed_id;
+            const auto rows = store_.list_runbooks();
+            const auto it = std::find_if(rows.begin(), rows.end(), [id](const RunbookRecord& r) {
+                return r.runbook_id == id;
+            });
+            if (it == rows.end())
+            {
+                res.status = 404;
+                set_json(res, json{
+                                  {"error", "runbook not found"}
+                });
+                return;
+            }
+            const bool allowed = it->agent_id.empty() ? normalize_role(session->role) == "global_admin"
+                                                      : can_access_agent(*session, it->agent_id);
+            if (!allowed)
             {
                 res.status = 403;
                 set_json(res, json{
@@ -4036,18 +4386,7 @@ void ApiServer::setup_routes()
                 });
                 return;
             }
-            const auto parsed_id = path_id(req, res);
-            if (!parsed_id)
-                return;
-            const auto runbooks = store_.list_runbooks();
-            if (std::none_of(runbooks.begin(), runbooks.end(), [&](const RunbookRecord& r) {
-                    return r.runbook_id == *parsed_id;
-                }))
-            {
-                send_error(res, 404, "runbook not found");
-                return;
-            }
-            store_.delete_runbook(*parsed_id);
+            store_.delete_runbook(id);
             set_json(res, json{
                               {"ok", true}
             });

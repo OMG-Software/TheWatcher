@@ -1,33 +1,43 @@
 import React from 'react';
 import { Plus, Trash2 } from 'lucide-react';
-import { createSilence, deleteSilence } from '../api';
+import { createSilence, deleteSilence, fetchIndicatorKinds } from '../api';
+import { ActionError } from '../components/ActionError';
 import { ActionButton } from '../components/ActionButton';
+import { LoadFailed } from '../components/LoadFailed';
+import { usePolling } from '../hooks/usePolling';
+import { useNow } from '../hooks/useNow';
 import type { RunAction } from '../hooks/useRunAction';
 import type { DashboardAgent, SilenceRecord } from '../models';
 
 export function SilencesPage({
   agents,
-  busyAction,
   global,
+  isBusy,
+  loadFailed = false,
   operator,
   runAction,
   silences,
 }: {
   agents: DashboardAgent[];
-  busyAction: string | null;
   global: boolean;
+  isBusy: (key: string) => boolean;
+  loadFailed?: boolean;
   operator: boolean;
   runAction: RunAction;
   silences: SilenceRecord[];
 }) {
-  const [agentId, setAgentId] = React.useState('*');
+  const [agentChoice, setAgentId] = React.useState('*');
+  // A group user cannot target "all agents", so fall back to their first agent.
+  const agentId = !global && agentChoice === '*' && agents.length > 0 ? agents[0].id : agentChoice;
   const [indicator, setIndicator] = React.useState('*');
+  const [qualifier, setQualifier] = React.useState('');
+  // The indicator names come from the server, which is what raises the alerts.
+  const kinds = usePolling(fetchIndicatorKinds);
+  const kindList = kinds.data ?? [];
+  const selectedKind = kindList.find((kind) => kind.name === indicator);
   const [reason, setReason] = React.useState('');
   const [hours, setHours] = React.useState(1);
-
-  React.useEffect(() => {
-    if (!global && agentId === '*' && agents.length > 0) setAgentId(agents[0].id);
-  }, [agentId, agents, global]);
+  const now = useNow();
 
   return (
     <main className="table-wrap management-wrap">
@@ -38,8 +48,9 @@ export function SilencesPage({
           onSubmit={(event) => {
             event.preventDefault();
             const untilMs = Date.now() + hours * 3_600_000;
-            void runAction('silence:create', () => createSilence(agentId, indicator, reason, untilMs)).then(() => {
-              setReason('');
+            void runAction('silence:create', () => createSilence(agentId, qualifier.trim() && selectedKind?.qualifier ? `${indicator}:${qualifier.trim()}` : indicator, reason, untilMs), { inline: true }).then((saved) => {
+              // Keep what the user typed when the save failed.
+              if (saved) setReason('');
             });
           }}
         >
@@ -55,16 +66,19 @@ export function SilencesPage({
             </label>
             <label>
               Indicator
-              <select value={indicator} onChange={(e) => setIndicator(e.target.value)}>
+              <select value={indicator} onChange={(e) => { setIndicator(e.target.value); setQualifier(''); }}>
                 <option value="*">All indicators</option>
-                <option value="cpu">cpu</option>
-                <option value="memory">memory</option>
-                <option value="disk">disk</option>
-                <option value="network">network</option>
-                <option value="processes">processes</option>
-                <option value="heartbeat">heartbeat</option>
+                {kindList.map((kind) => (
+                  <option key={kind.name} value={kind.name}>{kind.name}</option>
+                ))}
               </select>
             </label>
+            {selectedKind?.qualifier ? (
+              <label>
+                {`${selectedKind.qualifier.charAt(0).toUpperCase()}${selectedKind.qualifier.slice(1)} (optional, blank for all)`}
+                <input value={qualifier} onChange={(e) => setQualifier(e.target.value)} />
+              </label>
+            ) : null}
             <label>
               Duration (hours)
               <input min={1} max={168} step={1} type="number" value={hours} onChange={(e) => setHours(Number(e.target.value))} />
@@ -74,8 +88,10 @@ export function SilencesPage({
               <input placeholder="Planned maintenance…" value={reason} onChange={(e) => setReason(e.target.value)} />
             </label>
           </div>
+          {kinds.error ? <LoadFailed what="indicator names" message={kinds.error} onRetry={() => void kinds.refresh()} stale={kinds.data !== null} /> : null}
+          <ActionError actionKey="silence:create" />
           <div className="button-row">
-            <button className="text-button" disabled={busyAction !== null} type="submit">
+            <button className="text-button" disabled={isBusy('silence:create')} type="submit">
               <Plus size={14} /> Add Silence Rule
             </button>
           </div>
@@ -94,12 +110,12 @@ export function SilencesPage({
             </tr>
           </thead>
           <tbody>
-            {silences.length === 0 ? (
+            {silences.length === 0 && !loadFailed ? (
               <tr><td colSpan={operator ? 6 : 5} className="uptime">No active silence rules.</td></tr>
             ) : null}
             {silences.map((s) => {
               const agent = agents.find((a) => a.id === s.agent_id);
-              const expired = s.until_ms <= Date.now();
+              const expired = s.until_ms <= now;
               return (
                 <tr key={s.silence_id} className={expired ? 'row-muted' : ''}>
                   <td>{s.agent_id === '*' ? 'All agents' : (agent?.name || s.agent_id)}</td>
@@ -110,7 +126,7 @@ export function SilencesPage({
                   {operator ? (
                     <td>
                       <ActionButton
-                        busy={busyAction === `silence:delete:${s.silence_id}`}
+                        busy={isBusy(`silence:delete:${s.silence_id}`)}
                         danger
                         icon={<Trash2 size={14} />}
                         label="Delete"

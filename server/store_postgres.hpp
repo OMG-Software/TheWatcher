@@ -35,7 +35,8 @@ public:
     std::vector<AgentRecord> list_approved_agents() override;
     std::vector<AgentRecord> list_pending_agents() override;
     void approve_agent(const std::string& agent_id) override;
-    void reject_agent(const std::string& agent_id) override;
+    bool reject_agent(const std::string& agent_id) override;
+    bool approve_pending_agent(const std::string& agent_id, const std::vector<int64_t>& group_ids) override;
     void delete_agent(const std::string& agent_id) override;
     void mark_agents_offline_before(int64_t cutoff_ms) override;
     void mark_agent_offline(const std::string& agent_id) override;
@@ -43,7 +44,8 @@ public:
                                int64_t until_ms) override;
     void set_agent_thresholds(const AgentRecord& rec) override;
     void set_agent_collector_config(const std::string& agent_id, const CollectorConfig& config) override;
-    void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected) override;
+    void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected,
+                     const std::string& ip_address = {}) override;
     void set_agent_collection_interval(const std::string& agent_id, int seconds) override;
     void set_agent_heartbeat_interval(const std::string& agent_id, int seconds) override;
     void set_agent_process_limit(const std::string& agent_id, int limit) override;
@@ -62,11 +64,13 @@ public:
     std::vector<int64_t> get_user_groups(int64_t user_id) override;
     // SEC-14: built-in users are never changed. Returns the affected row
     // count, so 0 means an unknown id or a built-in user. Throws on SQL error.
-    int disable_user(int64_t user_id) override;
-    int enable_user(int64_t user_id) override;
+    int disable_user(int64_t user_id, const UserScope& scope = {}) override;
+    int enable_user(int64_t user_id, const UserScope& scope = {}) override;
     // SEC-14: built-in users are never deleted. Returns the affected row
     // count, so 0 means an unknown id or a built-in user. Throws on SQL error.
-    int delete_user(int64_t user_id) override;
+    int delete_user(int64_t user_id, const UserScope& scope = {}) override;
+    int update_user_access(int64_t user_id, const std::optional<std::string>& role,
+                           const std::optional<std::vector<int64_t>>& group_ids, const UserScope& scope = {}) override;
     void update_user_password(int64_t user_id, const std::string& password_hash) override;
     void create_session(const SessionRecord& session) override;
     // Returns the session only while it is unexpired and its user is enabled;
@@ -83,8 +87,8 @@ public:
                                                                              const std::string& new_hash,
                                                                              const std::string& caller_token,
                                                                              const WallClock& clock) override;
-    std::optional<int> enable_user_and_revoke_sessions(int64_t user_id) override;
-    int disable_user_and_revoke_sessions(int64_t user_id) override;
+    std::optional<int> enable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) override;
+    int disable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) override;
 
     void insert_metrics(const MetricsRow& row) override;
     std::vector<MetricsRow> get_metrics(const std::string& agent_id, int limit) override;
@@ -97,6 +101,7 @@ public:
                                                                 const std::string& indicator) override;
     std::vector<StatusHistoryRow> list_status_history(const std::string& agent_id, int limit) override;
     std::vector<StatusHistoryRow> latest_status_per_indicator(const std::string& agent_id) override;
+    std::vector<IndicatorStatusRow> latest_indicator_status_all() override;
     std::optional<PendingStatusRecord> get_pending_status(const std::string& agent_id,
                                                           const std::string& indicator) override;
     void set_pending_status(const std::string& agent_id, const std::string& indicator, const std::string& target_status,
@@ -152,6 +157,8 @@ public:
     void delete_runbook(int64_t runbook_id) override;
     std::optional<RunbookRecord> get_runbook(const std::string& agent_id, const std::string& indicator,
                                              const std::string& status) override;
+    std::vector<RunbookRecord> get_runbook_candidates(const std::string& agent_id, const std::string& indicator,
+                                                      const std::string& status) override;
 
 private:
     void exec(const char* sql);
@@ -168,6 +175,7 @@ private:
     // session_tokens_hashed_setting.
     void migrate_session_tokens();
     void bootstrap_defaults();
+    void backfill_view_groups();
 
     postgres::Connection conn_; // owned handle: closed even if the constructor throws
 };

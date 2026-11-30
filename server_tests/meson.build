@@ -24,6 +24,14 @@ status_engine_test = executable(
 )
 test('status_engine', status_engine_test)
 
+runbook_indicator_test = executable(
+  'runbook_indicator_test',
+  ['runbook_indicator_test.cpp'],
+  include_directories: root_inc,
+  dependencies: [server_store_dep, catch2_dep, cbor_dep, sqlite_dep, platform_deps],
+)
+test('runbook_indicator', runbook_indicator_test)
+
 webhook_security_test = executable(
   'webhook_security_test',
   ['webhook_security_test.cpp'],
@@ -141,6 +149,15 @@ api_validation_test = executable(
 )
 test('api_validation', api_validation_test, is_parallel: false)
 
+api_authorization_test = executable(
+  'api_authorization_test',
+  ['api_access_test.cpp', 'api_authorization_matrix_test.cpp'],
+  include_directories: root_inc,
+  dependencies: [server_dep, common_dep, catch2_dep, http_dep, cppzmq_dep, sqlite_dep, sodium_dep, platform_deps],
+)
+# Runs about 10 s alone and builds one server per role; leave headroom for a loaded CI host.
+test('api_authorization', api_authorization_test, is_parallel: false, timeout: 120)
+
 store_user_guard_test = executable(
   'store_user_guard_test',
   ['store_user_guard_test.cpp'],
@@ -245,3 +262,20 @@ view_config_test = executable(
   dependencies: [catch2_dep, json_dep, platform_deps],
 )
 test('view_config', view_config_test)
+
+user_management_test = executable(
+  'user_management_test',
+  ['user_management_test.cpp'],
+  include_directories: root_inc,
+  dependencies: [server_dep, common_dep, catch2_dep, http_dep, cppzmq_dep, sqlite_dep, sodium_dep, platform_deps],
+)
+# Each leaf of the file-backed scenarios reopens a database, which is slow under WSL.
+test('user_management', user_management_test, timeout: 120, is_parallel: false)
+
+peer_address_test = executable(
+  'peer_address_test',
+  ['peer_address_test.cpp'],
+  include_directories: root_inc,
+  dependencies: [server_dep, common_dep, catch2_dep, http_dep, cppzmq_dep, sqlite_dep, sodium_dep, platform_deps],
+)
+test('peer_address', peer_address_test, is_parallel: false)

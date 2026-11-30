@@ -134,6 +134,42 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `TheWatcherServer.conf` the server then trusted. Hand-made installs with loose
   permissions must fix them (the installer already does) or pass `--config` with
   a private path; see `docs/configuration.md` (#58).
+- A group admin's scope over a user (role change, disable, enable, delete,
+  membership edit) is now checked inside the store's write transaction instead
+  of by a separate read in the API, so a user moved out of the admin's groups
+  during the request cannot be changed and concurrent memberships are not
+  overwritten (#64). The PostgreSQL user-admin transaction now rolls back when
+  `COMMIT` fails instead of leaving the shared connection in an aborted
+  transaction.
+- The last enabled global admin can no longer be disabled, deleted or demoted;
+  the API answers 409. The check is part of the store write (one statement on
+  SQLite, an advisory-locked transaction on PostgreSQL), so concurrent requests
+  cannot both pass it (#64).
+- A global operator's `PUT /api/settings` is no longer a way to test guesses at a
+  webhook URL: any webhook value other than the masked form is a 403 without
+  being compared to the stored URL.
+- **Behaviour change:** `DELETE /api/agents/:id` is admins only: a global admin
+  for any agent, a group admin for agents of their own groups. Global and group
+  operators get 403 (it was open to every operator) and the dashboard no longer
+  shows them Delete. Since reject now applies to pending agents only, deleting
+  is how an approved agent is revoked, and a global operator can no longer do
+  that.
+- **Behaviour change:** webhook URLs in `/api/settings` are admin-only. A global
+  operator gets them masked (`https://host/…`, with `webhooks_masked: true`) and
+  a `PUT` that changes either URL is a 403 with nothing written; the masked
+  value sent back is ignored for every role. The Settings page shows them
+  read-only to operators.
+- `PUT /api/users/:id/password` checks permission before looking the user up:
+  a non-admin gets 403 for any id but their own, so user ids can no longer be
+  probed. A global admin gets 404 (was 400) for an unknown id.
+- Views no longer reveal agent ids from other groups: group-scoped users
+  only receive the agent ids they can access, in the list, in a single view
+  and in create/update replies (#163).
+- Agent approval is validated first and written in one transaction. It must
+  name its groups (`group_ids`, `[]` for none); the old fallback to a group
+  literally named "Admins" is gone. Unknown agent is 404, an agent that is not
+  pending is 409, a bad or unknown group is 400, and in each case nothing is
+  changed (#63).
 - The agent no longer trusts the server key in an enrollment reply: it must
   be 40 Z85 characters decoding to a 32-byte key, and the config writer
   refuses any value containing CR or LF. Before, a crafted key could inject
@@ -416,6 +452,66 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   range, `DB_TYPE`, a Postgres DSN, and a complete, matching CURVE keypair.
   Unknown keys log a warning. The Windows default path no longer reads an
   uninitialised buffer if the shell call fails (#58).
+- Silences on `disk`, `network` and `process` never matched real alerts, which
+  are named `disk:<mount>`, `network:<interface>` and `process:<name>`. A
+  silence on a kind now covers all its indicators, indicator names live in one
+  header (`server/indicators.hpp`) that a test checks against the status engine,
+  and the old `heartbeat` and `processes` spellings still match (#151).
+- Runbook URLs are validated (http and https only) when created and again before
+  they are attached to an alert, so `javascript:` links cannot be stored or
+  rendered. The check parses the scheme and authority (host, optional port, no
+  userinfo) instead of matching a prefix (#11).
+- A stored runbook URL that fails validation no longer hides a valid lower-
+  precedence runbook, and a custom indicator such as `Auth` no longer matches
+  `Auth:Failure` (only built-in kinds match by prefix) (#53).
+- Offline (`Heartbeat`) and log-match alerts now get their runbook link; webhook
+  delivery for them is #52 (#53). The alert pipeline resolves the link for
+  every alert with the same precedence and URL validation, applies silences by
+  indicator kind in its single silence check, and the webhook payload carries
+  the agent's `runbook_markdown`.
+
+- Dashboard: `ActionButton`, `AgentConfigModal` and `StatusHistoryModal` held
+  Windows-1252 bytes for "…" and "—", which `vite build` rejects as invalid
+  UTF-8. They are UTF-8 again, and a new test fails whenever any file under
+  `dashboard/src` is not valid UTF-8, whatever its extension, since vitest
+  decodes such files without complaint. Only binary assets (images, fonts,
+  media) are skipped.
+- `POST /api/alerts/:id/ack` and `DELETE /api/alerts/:id` answer 404 for an id
+  that does not exist (archived alerts count as existing) and keep 403 for an
+  alert of another group.
+- A Configure save with a stale revision gets 409 even when its membership list
+  is out of date; a runbook edit takes the Configure lock so it cannot be
+  reverted by a save that read the agent earlier.
+- Views written before group scoping have their group copied from the view
+  config into the group column at startup, so the store's list finds them for
+  the group's members (SQLite and PostgreSQL).
+- Dashboard: a bookmarked view with a failed views load shows Retry on
+  Monitoring, an agent id such as `constructor` can no longer break approval,
+  and renaming a group operator's ungrouped view keeps it ungrouped.
+- `POST /api/agents/:id/reject` answers 404 for an unknown agent and 409 for an
+  agent that is not pending, instead of 200. It no longer removes a ZAP key
+  (a pending agent has none). `Store::reject_agent` now returns whether it
+  rejected the agent.
+- Group-scoped users can see and open public and ungrouped views, including
+  their own. View visibility is decided in the API only, and legacy views whose
+  group is stored only in the view config are matched too (#60).
+- Group admins and operators can edit and delete the views of their own groups
+  (#61).
+- The Configure save no longer drops `group_ids` silently: a group user who
+  changes an agent's groups gets a 403, unknown group ids are a 400 (also for
+  `POST /api/agents/:id/groups`, which answers 404 for an unknown agent), and
+  the config, the runbook and the groups are saved in one transaction (#62).
+- The Configure modal no longer overwrites a concurrent edit: saves carry the
+  `config_revision` the modal opened with and a stale one is refused with 409.
+  The Group control is now a set of checkboxes, so extra memberships survive an
+  edit (#112).
+- A global viewer can read pending enrollments and silences, and group users
+  see all-agents (`*`) maintenance windows, read only (#66).
+- The Pending Enrollments list has a group picker (default: no group)
+  instead of always approving into the first group, and a `#view-N` bookmark to
+  a missing view is cleared with a notice (#63, #60).
+- The role x route policy is documented in `docs/authorization.md` and
+  enforced by a table-driven test over every route (#71).
 - All alerts now go through one pipeline that applies maintenance, silences,
   severity validation, de-duplication, the runbook link and the webhook.
   Log-match alerts no longer fire during maintenance, offline and log-match
@@ -760,6 +856,177 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     test case is skipped, and the PostgreSQL test `main` maps that to 77.
     `THEWATCHER_REQUIRE_POSTGRES=1` still turns it into a failure (#82).
 
+- Dashboard: errors are no longer lost or disguised. API errors keep the
+  HTTP status and the server's message (`ApiError`); a failed action shows
+  that message (page banner, or inline in the form or dialog that started
+  it) on every page (#104). A failed load is shown as "could not load", never
+  as "no data" or an all-clear: a failed required load replaces the page with
+  an error and Retry, a failed section (alerts, silences, maintenance, users,
+  views, pending enrollments) is flagged and keeps its last good data (#105).
+- Dashboard: a 401 from any call returns to the login screen with a "session
+  expired" notice and stops polling; the login page warns when it is served
+  over plain HTTP, where the `Secure` session cookie is dropped (#106).
+- Dashboard: polling skips a tick while a request is in flight, ignores
+  responses that a newer request overtook, and pauses while the tab is
+  hidden. The archived-alerts list polls on its own timer instead of
+  re-fetching on every dashboard poll (#107).
+- Dashboard: Settings no longer falls back to built-in defaults when loading
+  fails, so Save cannot overwrite the real settings; it shows an error and
+  Retry instead (#108).
+- Dashboard: forms and dialogs (silence, maintenance, group, user, view,
+  password, acknowledge, settings, runbook) keep their input and stay open
+  when a save fails (#166).
+- Dashboard: review fixes for the error handling. A slow startup session probe
+  can no longer overwrite a newer sign-in; an overtaken older load can no
+  longer become the snapshot a failed section falls back to; a failed refresh
+  after a successful change no longer reports the change as failed (and so
+  cannot invite a duplicate); metric history and log matches load and fail
+  independently; Settings is locked while a save runs; acknowledge, agent
+  configuration, password and view dialogs cannot be dismissed while saving
+  and drop their old error on close; the groups load failure is flagged on
+  Monitoring and Views; and the runbooks page shows "Loading" instead of "No
+  runbooks configured." before its first load; a failed reload after a successful
+  change is now actually reported (`refresh()` returns the load error); modal
+  backdrops are marked `role="presentation"` (#104, #105, #106, #166).
+- Dashboard: an action stays busy until its post-action refresh has settled, so
+  a control cannot repeat a create or acknowledge while the result loads;
+  `refresh()` coalesces into at most one in-flight request plus one queued
+  follow-up instead of starting concurrent requests; and a failed settings
+  reload after a successful save keeps the saved values visible with a warning
+  (#104, #105).
+- Dashboard: overlapping actions no longer clear each other's busy state;
+  `runAction` refuses a key that is already running (no second request) and
+  `useRunAction` gains `isBusy(key)` (#104, #105).
+- Dashboard review fixes: Show archived no longer reads as an empty list while
+  loading or after a failed load ("No alerts." only for a loaded empty list;
+  a failed load says "Archived alerts are unavailable."), and a successful
+  alert action reloads the archived list and drops a request that started
+  before it; every page uses the per-key `isBusy(key)` instead of
+  `busyAction`, so the view editor's Cancel stays disabled while its own save
+  runs even if another action starts; a 401 from a request that started under
+  an earlier session no longer signs out a newer one; a saved change whose
+  refresh failed is no longer labelled "Action failed"; an inline failure whose
+  form has closed or unmounted is shown in the page banner instead of being
+  lost; and Settings tracks only the fields the user changed, so a reload
+  cannot be overridden by untouched values (#187).
+- **Behaviour change:** signing out keeps the user signed in until the server
+  confirms. A 401 counts as signed out; any other failure shows "Sign out
+  failed, and your session is still active" with Try again, instead of
+  clearing the screen while the session cookie may still be valid (#187).
+- Dashboard: `usePolling` aborts the in-flight request on cleanup, unmount and
+  when polling is disabled, passing an `AbortSignal` to the fetcher (an abort is
+  never shown as an error, a late response is still ignored, and a fetcher
+  that ignores the signal still works); it also gains `reload()` to replace an
+  out-of-date request. The API functions the polling callers use take an
+  optional `signal` (#187, #190).
+
+- Dashboard: errors are no longer lost or disguised. API errors keep the
+  HTTP status and the server's message (`ApiError`); a failed action shows
+  that message (page banner, or inline in the form or dialog that started
+  it) on every page (#104). A failed load is shown as "could not load", never
+  as "no data" or an all-clear: a failed required load replaces the page with
+  an error and Retry, a failed section (alerts, silences, maintenance, users,
+  views, pending enrollments) is flagged and keeps its last good data (#105).
+- Dashboard: a 401 from any call returns to the login screen with a "session
+  expired" notice and stops polling; the login page warns when it is served
+  over plain HTTP, where the `Secure` session cookie is dropped (#106).
+- Dashboard: polling skips a tick while a request is in flight, ignores
+  responses that a newer request overtook, and pauses while the tab is
+  hidden. The archived-alerts list polls on its own timer instead of
+  re-fetching on every dashboard poll (#107).
+- Dashboard: Settings no longer falls back to built-in defaults when loading
+  fails, so Save cannot overwrite the real settings; it shows an error and
+  Retry instead (#108).
+- Dashboard: forms and dialogs (silence, maintenance, group, user, view,
+  password, acknowledge, settings, runbook) keep their input and stay open
+  when a save fails (#166).
+- Dashboard: review fixes for the error handling. A slow startup session probe
+  can no longer overwrite a newer sign-in; an overtaken older load can no
+  longer become the snapshot a failed section falls back to; a failed refresh
+  after a successful change no longer reports the change as failed (and so
+  cannot invite a duplicate); metric history and log matches load and fail
+  independently; Settings is locked while a save runs; acknowledge, agent
+  configuration, password and view dialogs cannot be dismissed while saving
+  and drop their old error on close; the groups load failure is flagged on
+  Monitoring and Views; and the runbooks page shows "Loading" instead of "No
+  runbooks configured." before its first load; a failed reload after a successful
+  change is now actually reported (`refresh()` returns the load error); modal
+  backdrops are marked `role="presentation"` (#104, #105, #106, #166).
+- Dashboard: an action stays busy until its post-action refresh has settled, so
+  a control cannot repeat a create or acknowledge while the result loads;
+  `refresh()` coalesces into at most one in-flight request plus one queued
+  follow-up instead of starting concurrent requests; and a failed settings
+  reload after a successful save keeps the saved values visible with a warning
+  (#104, #105).
+- Dashboard: overlapping actions no longer clear each other's busy state;
+  `runAction` refuses a key that is already running (no second request) and
+  `useRunAction` gains `isBusy(key)` (#104, #105).
+- Dashboard review fixes: Show archived no longer reads as an empty list while
+  loading or after a failed load ("No alerts." only for a loaded empty list;
+  a failed load says "Archived alerts are unavailable."), and a successful
+  alert action reloads the archived list and drops a request that started
+  before it; every page uses the per-key `isBusy(key)` instead of
+  `busyAction`, so the view editor's Cancel stays disabled while its own save
+  runs even if another action starts; a 401 from a request that started under
+  an earlier session no longer signs out a newer one; a saved change whose
+  refresh failed is no longer labelled "Action failed"; an inline failure whose
+  form has closed or unmounted is shown in the page banner instead of being
+  lost; and Settings tracks only the fields the user changed, so a reload
+  cannot be overridden by untouched values (#187).
+- **Behaviour change:** signing out keeps the user signed in until the server
+  confirms. A 401 counts as signed out; any other failure shows "Sign out
+  failed, and your session is still active" with Try again, instead of
+  clearing the screen while the session cookie may still be valid (#187).
+- Dashboard: `usePolling` aborts the in-flight request on cleanup, unmount and
+  when polling is disabled, passing an `AbortSignal` to the fetcher (an abort is
+  never shown as an error, a late response is still ignored, and a fetcher
+  that ignores the signal still works); it also gains `reload()` to replace an
+  out-of-date request. The API functions the polling callers use take an
+  optional `signal` (#187, #190).
+
+- Dashboard: destructive actions (delete agent, user, view, maintenance
+  window; bulk archive) now ask for confirmation in a dialog that names the
+  target (#109).
+- Dashboard: Alerts bulk actions only count and act on alerts that are on
+  screen, and the agent filter lists agents that only have archived alerts
+  (#110).
+- Dashboard: an expanded Monitoring row refreshes its metric history and log
+  matches on the poll interval, with cancellation and per-part errors (#111).
+  Archived alerts no longer refetch on every render; the polling hook fixed
+  that earlier.
+- Dashboard: clicking a component status dot no longer expands or collapses
+  its row; hidden alerts are dropped from the Alerts selection instead of
+  returning when the filter is cleared; and collapsing a Monitoring row aborts
+  its in-flight history and log requests (`fetchMetricHistory` and
+  `fetchLogMatches` take an optional `signal`) (#190).
+- Dashboard: runbooks render numbered lists, inline code, bold, italic, line
+  breaks and links with parentheses in the URL, still without injecting HTML
+  (#113).
+- Dashboard: health shows the status engine's verdict instead of classifying
+  the latest sample, so a one-sample spike is not red when no alert is raised;
+  an offline host reads Offline in the row as in the counter (#114).
+- Dashboard: accessibility: a shared accessible dialog, keyboard row
+  expansion, status in words on component dots, labelled icon buttons and
+  selects, `aria-current` tabs, visible focus, `autocomplete` on login, and an
+  accessible info tooltip replacing `title=` help (#115).
+- Dashboard: every dialog, the Configure modal included, is now a native
+  `<dialog>` opened with `showModal()`. It replaces the clickable backdrop `div`
+  and `role="dialog"` panel that Sonar flagged (S6848). The browser makes the
+  page behind it inert, so the scripted Tab trap is gone. Escape, backdrop click
+  and focus in and back work as before, and the look is unchanged
+  (`::backdrop`). A backdrop click now needs both the press and the release
+  outside the dialog, so dragging a text selection out of a dialog no longer
+  closes it. Escape inside an open info tip no longer also closes the dialog
+  in a real browser.
+- Dashboard: a view filter whose view was deleted or is not visible is dropped
+  instead of showing an empty fleet (#165).
+- Dashboard: components with nothing monitored (no disks, interfaces or process
+  watches) no longer hold a healthy host in Warning (#167).
+- Dashboard: the maintenance button no longer sends a hard-coded reason; the
+  operator can enter one (optional).
+- Dashboard: time is read through a clock hook, not during render, and the
+  `react-hooks` warnings in the files touched are fixed.
+
 ### Changed
 
 - `SynchronizedStore` forwarders take the store's lock through
@@ -787,6 +1054,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The default server config path on FreeBSD, OpenBSD, NetBSD and DragonFly is
   `/usr/local/etc/thewatcher/TheWatcherServer.conf`; an existing
   `/etc/thewatcher` config is still used when the new file is absent (#58).
+- Alert runbook links now follow a documented precedence: an agent's own
+  runbook beats a global one, and within each the exact indicator beats its
+  kind (`disk` for `disk:/`), which beats `*`. Alerts and webhook payloads carry
+  the matched `runbook_url`, and webhook payloads also carry the agent's
+  `runbook_markdown`. Operators can create and delete runbook links for agents in
+  their groups; global links stay admin-only. The runbooks table is kept as the
+  link store, so existing rows keep working (#53, #11).
+- The dashboard has a Runbooks page, shows an alert's runbook link, and builds
+  the Silences indicator picker from the new `GET /api/indicators` (#53, #11, #151).
+
+
+### Changed
+
+- **Behaviour change:** `POST /api/agents/:id/approve` now requires a JSON body
+  with `group_ids` (use `[]` for no group). A request without it is a 400.
+  `GET /api/agents` returns a `config_revision` per agent and
+  `POST /api/agents/:id/collector_config` accepts it back (#63, #112).
+- `GET /api/silences` and `GET /api/pending-enrollments` need a viewer role
+  rather than an operator (#66).
 - Documentation: PostgreSQL is documented as an implemented backend selected
   with `DB_TYPE=postgres` / `POSTGRES_DSN` (build-time support required), the
   HA guide uses the real `TheWatcherServer.conf` KEY=VALUE format with its
@@ -889,6 +1175,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `--suite timing` as a separate informational step (#122). Selecting by
   suite replaces filtering `meson test --list` output, whose name format
   changed in Meson 1.11 and let the test back into the blocking step.
+- Users can be edited: `PUT /api/users/:id` changes a user's role and/or groups,
+  and the Users page has an Edit dialog. Group admins can now edit, disable,
+  enable and delete the users of their own groups (group-scoped users only; a
+  change to a user who is also in another group is limited to the admin's own
+  groups). The Password button now follows the server rule (global admin or the
+  user) (#64).
+- The agent IP address (the peer address the server saw, not necessarily the
+  agent's own behind a NAT or proxy) is stored on the agent record, with a
+  migration for SQLite and PostgreSQL, refreshed on every data-plane frame and
+  at enrollment, returned as `ip_address` by `/api/agents` and
+  `/api/pending-enrollments`, and shown on the Monitoring, Agents and Pending
+  pages (#65).
 - Dashboard: ESLint (flat config, `typescript-eslint`, `react-hooks`) with
   `npm run lint`, and a `dashboard` CI job running
   `npm ci --ignore-scripts` (no package install scripts), lint, build, tests
@@ -911,6 +1209,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   visibly (meson exit code 77); `THEWATCHER_REQUIRE_POSTGRES=1`, set in CI,
   turns an unreachable server into a failure. `meson.build` no longer
   overrides `THEWATCHER_POSTGRES_TEST_DSN` (#82, part of #12).
+- Dashboard UI behaviour tests with React Testing Library and jsdom (exact
+  devDependency versions): role gating, action and load errors, 401 to login,
+  polling guard and hidden-tab pause, Settings after a failed load, and forms
+  after a failed save (#118).
+- `GET /api/agents` returns `indicator_status`, the status engine's latest
+  status per indicator (the newest row of each, however long ago it
+  changed), so the dashboard can show what alerting acted on (#114). Adds
+  `Store::latest_indicator_status_all`, which reads it for all agents in one
+  query (`MAX(id)` per agent and indicator).
+- Dashboard Settings: status history, alerts and log matches retention fields
+  (shown disabled and not sent until the server supports them, #174), and a notice when an Alerts list
+  reaches the server's 1000-alert cap.
 
 - `docs/api.md`: a reference for every REST route (role, request and response
   shapes, error codes, limits, paging). The README index now lists it, the

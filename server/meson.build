@@ -3,6 +3,7 @@
 libpq_dep = dependency('libpq', required: get_option('postgres'), static: false)
 
 server_store_sources = [
+  'runbook.cpp',
   'alert_pipeline.cpp',
   'notification_worker.cpp',
   'offline_alerts.cpp',

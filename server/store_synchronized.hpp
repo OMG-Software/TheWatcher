@@ -81,10 +81,16 @@ public:
         return inner_->approve_agent(agent_id);
     }
 
-    void reject_agent(const std::string& agent_id) override
+    bool reject_agent(const std::string& agent_id) override
     {
         const auto lock = lock_for_call(__func__);
         return inner_->reject_agent(agent_id);
+    }
+
+    bool approve_pending_agent(const std::string& agent_id, const std::vector<int64_t>& group_ids) override
+    {
+        const auto lock = lock_for_call(__func__);
+        return inner_->approve_pending_agent(agent_id, group_ids);
     }
 
     void delete_agent(const std::string& agent_id) override
@@ -124,10 +130,11 @@ public:
         return inner_->set_agent_collector_config(agent_id, config);
     }
 
-    void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected) override
+    void touch_agent(const std::string& agent_id, int64_t last_seen_ms, bool connected,
+                     const std::string& ip_address = {}) override
     {
         const auto lock = lock_for_call(__func__);
-        return inner_->touch_agent(agent_id, last_seen_ms, connected);
+        return inner_->touch_agent(agent_id, last_seen_ms, connected, ip_address);
     }
 
     void set_agent_collection_interval(const std::string& agent_id, int seconds) override
@@ -214,22 +221,29 @@ public:
         return inner_->get_user_groups(user_id);
     }
 
-    int disable_user(int64_t user_id) override
+    int disable_user(int64_t user_id, const UserScope& scope = {}) override
     {
         const auto lock = lock_for_call(__func__);
-        return inner_->disable_user(user_id);
+        return inner_->disable_user(user_id, scope);
     }
 
-    int enable_user(int64_t user_id) override
+    int enable_user(int64_t user_id, const UserScope& scope = {}) override
     {
         const auto lock = lock_for_call(__func__);
-        return inner_->enable_user(user_id);
+        return inner_->enable_user(user_id, scope);
     }
 
-    int delete_user(int64_t user_id) override
+    int delete_user(int64_t user_id, const UserScope& scope = {}) override
     {
         const auto lock = lock_for_call(__func__);
-        return inner_->delete_user(user_id);
+        return inner_->delete_user(user_id, scope);
+    }
+
+    int update_user_access(int64_t user_id, const std::optional<std::string>& role,
+                           const std::optional<std::vector<int64_t>>& group_ids, const UserScope& scope = {}) override
+    {
+        const auto lock = lock_for_call(__func__);
+        return inner_->update_user_access(user_id, role, group_ids, scope);
     }
 
     void update_user_password(int64_t user_id, const std::string& password_hash) override
@@ -292,16 +306,16 @@ public:
                                                                            caller_token, clock);
     }
 
-    std::optional<int> enable_user_and_revoke_sessions(int64_t user_id) override
+    std::optional<int> enable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) override
     {
         const auto lock = lock_for_call(__func__);
-        return inner_->enable_user_and_revoke_sessions(user_id);
+        return inner_->enable_user_and_revoke_sessions(user_id, scope);
     }
 
-    int disable_user_and_revoke_sessions(int64_t user_id) override
+    int disable_user_and_revoke_sessions(int64_t user_id, const UserScope& scope = {}) override
     {
         const auto lock = lock_for_call(__func__);
-        return inner_->disable_user_and_revoke_sessions(user_id);
+        return inner_->disable_user_and_revoke_sessions(user_id, scope);
     }
 
     void insert_metrics(const MetricsRow& row) override
@@ -339,6 +353,12 @@ public:
     {
         const auto lock = lock_for_call(__func__);
         return inner_->latest_status_per_indicator(agent_id);
+    }
+
+    std::vector<IndicatorStatusRow> latest_indicator_status_all() override
+    {
+        const auto lock = lock_for_call(__func__);
+        return inner_->latest_indicator_status_all();
     }
 
     std::optional<StatusHistoryRow> latest_status_for_indicator(const std::string& agent_id,
@@ -646,6 +666,13 @@ public:
     {
         const auto lock = lock_for_call(__func__);
         return inner_->get_runbook(agent_id, indicator, status);
+    }
+
+    std::vector<RunbookRecord> get_runbook_candidates(const std::string& agent_id, const std::string& indicator,
+                                                      const std::string& status) override
+    {
+        const auto lock = lock_for_call(__func__);
+        return inner_->get_runbook_candidates(agent_id, indicator, status);
     }
 
 private:

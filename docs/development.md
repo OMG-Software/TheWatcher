@@ -59,7 +59,7 @@ Dashboard:
 cd dashboard
 npm.cmd install
 npm.cmd run build
-npm.cmd test
+npm.cmd test      # Vitest + jsdom + React Testing Library UI tests; see docs/dashboard.md
 ```
 
 ## Coding Standards
@@ -100,6 +100,12 @@ npm.cmd test
   `werror=true` an ignored result fails the build. Debug builds do not, so
   use the result (assert on it, or attach it with Catch2's `UNSCOPED_INFO`)
   and check warnings with a `--buildtype=release` build before pushing.
+- Save every source file as UTF-8. `vite build` rejects any other encoding,
+  and `dashboard/src/sourceEncoding.test.ts` fails the unit tests when a file
+  under `dashboard/src` is not valid UTF-8. It checks every file whatever its
+  extension and skips only binary assets (images, fonts, media); add a new
+  binary type to its `binaryAsset` list. On Windows, PowerShell 5.1's
+  `Set-Content` writes the ANSI code page unless you pass `-Encoding utf8`.
 - Keep top-level C++ namespace as `thewatcher`.
 - Prefer structured types in `common/metrics.hpp`, `common/protocol.hpp`, and
   `common/commands.hpp` over ad hoc strings.

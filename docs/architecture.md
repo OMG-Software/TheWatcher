@@ -438,8 +438,8 @@ table below is a summary of the main endpoints.
 | `POST /api/login` | Create an authenticated session (the store keeps only the SHA-256 of its token). |
 | `POST /api/logout` | Delete the current session. |
 | `GET /api/session` | Return the current session. |
-| `GET /api/agents` | List approved agents and runtime state. |
-| `GET /api/pending-enrollments` | List pending enrollment records. |
+| `GET /api/agents` | List approved agents and runtime state, including `ip_address`. |
+| `GET /api/pending-enrollments` | List pending enrollment records, including `ip_address`. |
 | `POST /api/agents/:id/approve` | Approve enrollment, assign groups, and add the agent key to ZAP. |
 | `POST /api/agents/:id/reject` | Reject enrollment and remove the key from ZAP. |
 | `POST /api/agents/:id/groups` | Replace an approved agent's group memberships. |
@@ -448,6 +448,8 @@ table below is a summary of the main endpoints.
 | `POST /api/groups` | Create a group. |
 | `GET /api/users` | List users. |
 | `POST /api/users` | Create a user with role and groups. |
+| `PUT /api/users/:id` | Change a user's role and/or groups (`{"role": ..., "group_ids": [...]}`; send only what changes). |
+| `PUT /api/users/:id/disable`, `PUT /api/users/:id/enable`, `DELETE /api/users/:id` | Disable, re-enable or delete a user. |
 | `PUT /api/users/:id/password` | Change a password; changing your own needs `current_password`, an admin reset of another user does not. |
 | `GET /api/alerts` | List active alerts. |
 | `GET /api/alerts/unacknowledged` | List active unacknowledged alerts. |
@@ -496,13 +498,19 @@ Every alert kind (metric transitions from `StatusEngine`, the offline-agent
 
 1. rejects a severity other than `yellow`, `amber` or `red`;
 2. skips the alert while the agent is in maintenance;
-3. skips it when a silence matches the agent and indicator;
+3. skips it when a silence matches the agent and indicator. This is the only
+   silence check: a rule for an indicator kind (`disk`) also covers its
+   per-item indicators (`disk:/`), see `indicators.hpp`;
 4. optionally de-duplicates: log-match and offline alerts are skipped while an
    unacknowledged alert with the same agent, indicator and severity is open,
    so 100 matching log lines leave one open alert (metric alerts are already
    limited to worsening transitions);
-5. attaches the matching runbook URL, stores the alert and queues the
-   `notifications.webhook_url` webhook.
+5. attaches the matching runbook URL through the one resolver,
+   `resolve_runbook_url` (`server/runbook.cpp`): the agent's own runbook beats a
+   generic one, an exact indicator beats its kind beats `*`, and a stored URL
+   that is not valid http(s) is skipped. It then stores the alert and queues the
+   `notifications.webhook_url` webhook, whose payload also carries the agent's
+   `runbook_markdown`.
 
 A new alert source builds an `AlertRequest` and calls `raise`; behaviour that
 applies to every alert (for example another notification channel or extra

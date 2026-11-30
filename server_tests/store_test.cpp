@@ -4246,3 +4246,460 @@ SCENARIO("SqliteStore::create_group_if_absent answers correctly under concurrent
 #endif // THEWATCHER_STORE_TEST_POSTGRES
     }
 }
+
+SCENARIO("get_runbook_candidates lists every match best first and only uses built-in kinds")
+{
+    GIVEN("agent, global, kind, exact and wildcard runbooks plus a custom 'Auth' runbook")
+    {
+        TestStoreHandle test_store;
+        Store& store = test_store.store();
+        auto add = [&](const std::string& agent, const std::string& indicator, const std::string& url) {
+            RunbookRecord rb;
+            rb.agent_id = agent;
+            rb.indicator = indicator;
+            rb.status = "red";
+            rb.url = url;
+            rb.created_at = 1000;
+            store.create_runbook(rb);
+        };
+        add("", "*", "https://w/global-any");
+        add("", "disk", "https://w/global-disk");
+        add("a1", "disk:/", "https://w/agent-exact");
+        add("", "Auth", "https://w/auth");
+
+        WHEN("the candidates for agent a1 and disk:/ are requested")
+        {
+            const auto found = store.get_runbook_candidates("a1", "disk:/", "red");
+
+            THEN("they are ordered agent exact, global kind, global wildcard")
+            {
+                REQUIRE(found.size() == 3);
+                CHECK(found[0].url == "https://w/agent-exact");
+                CHECK(found[1].url == "https://w/global-disk");
+                CHECK(found[2].url == "https://w/global-any");
+                CHECK(store.get_runbook("a1", "disk:/", "red")->url == "https://w/agent-exact");
+            }
+        }
+
+        WHEN("the candidates for the alert indicator Auth:Failure are requested")
+        {
+            const auto found = store.get_runbook_candidates("a1", "Auth:Failure", "red");
+
+            THEN("the custom Auth runbook is not among them")
+            {
+                REQUIRE(found.size() == 1);
+                CHECK(found[0].url == "https://w/global-any");
+            }
+        }
+    }
+}
+
+SCENARIO("latest_indicator_status_all returns the newest status of every indicator of every agent in one call")
+{
+    TestStoreHandle test_store;
+    Store& store = test_store.store();
+
+    GIVEN("two agents with several transitions, one indicator that has not changed for a long time")
+    {
+        const auto add = [&](const std::string& agent, const std::string& indicator, const std::string& to,
+                             int64_t at) {
+            StatusHistoryRow row;
+            row.agent_id = agent;
+            row.indicator = indicator;
+            row.old_status = "grey";
+            row.new_status = to;
+            row.created_at = at;
+            store.insert_status_history(row);
+        };
+        for (const auto* id : {"agent-a", "agent-b"})
+        {
+            AgentRecord rec;
+            rec.agent_id = id;
+            rec.hostname = id;
+            store.upsert_agent(rec);
+        }
+        add("agent-b", "cpu", "green", 10);
+        add("agent-a", "disk:/", "green", 1); // old, and never changed again
+        add("agent-a", "cpu", "yellow", 2000);
+        add("agent-a", "cpu", "red", 3000);
+        add("agent-a", "cpu", "green", 1500); // a later insert with an earlier timestamp is still the newest row
+
+        WHEN("the latest statuses of all agents are read")
+        {
+            const auto rows = store.latest_indicator_status_all();
+
+            THEN("there is one row per agent and indicator, ordered by agent then indicator")
+            {
+                REQUIRE(rows.size() == 3);
+                REQUIRE(rows[0].agent_id == "agent-a");
+                REQUIRE(rows[0].indicator == "cpu");
+                REQUIRE(rows[0].new_status == "green");
+                REQUIRE(rows[1].agent_id == "agent-a");
+                REQUIRE(rows[1].indicator == "disk:/");
+                REQUIRE(rows[1].new_status == "green");
+                REQUIRE(rows[2].agent_id == "agent-b");
+                REQUIRE(rows[2].indicator == "cpu");
+            }
+        }
+    }
+
+    GIVEN("no status history")
+    {
+        THEN("the result is empty")
+        {
+            REQUIRE(store.latest_indicator_status_all().empty());
+        }
+    }
+}
+
+SCENARIO("Session-revoking disable and enable honour the acting group admin's scope")
+{
+    GIVEN("a group admin's scope, a user inside it and a user outside it, each holding a session")
+    {
+        TestStoreHandle test_store;
+        Store& store = test_store.store();
+        const auto own_group = store.create_group("scope-own");
+        const auto other_group = store.create_group("scope-other");
+        const auto inside = store.create_user("scope-inside", "hash", "group_viewer");
+        const auto outside = store.create_user("scope-outside", "hash", "group_viewer");
+        store.set_user_groups(inside, {own_group});
+        store.set_user_groups(outside, {other_group});
+        const auto add_session = [&](int64_t user_id, const std::string& token) {
+            SessionRecord session;
+            session.token = token;
+            session.user_id = user_id;
+            session.created_at = 1000;
+            session.expires_at = 999'999'999'999LL;
+            store.create_session(session);
+        };
+        add_session(inside, "scope-inside-token");
+        add_session(outside, "scope-outside-token");
+        UserScope scope;
+        scope.restricted = true;
+        scope.group_ids = {own_group};
+
+        WHEN("the group admin disables the user outside their groups")
+        {
+            const auto result = store.disable_user_and_revoke_sessions(outside, scope);
+
+            THEN("the change is refused and that user keeps their session")
+            {
+                CHECK(result == kOutOfScope);
+                CHECK(store.get_session("scope-outside-token", 2000).has_value());
+            }
+        }
+
+        WHEN("the group admin disables the user inside their groups")
+        {
+            const auto result = store.disable_user_and_revoke_sessions(inside, scope);
+
+            THEN("the user is disabled and their session is gone, even after an enable")
+            {
+                CHECK(result == 1);
+                CHECK(store.get_user_by_username("scope-inside")->disabled);
+                REQUIRE(store.enable_user(inside) == 1);
+                CHECK_FALSE(store.get_session("scope-inside-token", 2000).has_value());
+            }
+        }
+
+        WHEN("the group admin enables a disabled user outside their groups")
+        {
+            REQUIRE(store.disable_user_and_revoke_sessions(outside) == 1);
+            const auto result = store.enable_user_and_revoke_sessions(outside, scope);
+
+            THEN("the change is reported as out of scope and the user stays disabled")
+            {
+                REQUIRE(result.has_value());
+                CHECK(*result == kOutOfScope);
+                CHECK(store.get_user_by_username("scope-outside")->disabled);
+            }
+        }
+
+        WHEN("the group admin enables a disabled user inside their groups, and the enable is retried")
+        {
+            REQUIRE(store.disable_user_and_revoke_sessions(inside) == 1);
+            const auto first = store.enable_user_and_revoke_sessions(inside, scope);
+            const auto retry = store.enable_user_and_revoke_sessions(inside, scope);
+
+            THEN("the user is enabled and the retry revokes nothing")
+            {
+                REQUIRE(first.has_value());
+                CHECK(*first == 0); // disabling already revoked the session, so nothing was left
+                REQUIRE(retry.has_value());
+                CHECK(*retry == 0);
+                CHECK_FALSE(store.get_user_by_username("scope-inside")->disabled);
+            }
+        }
+
+        WHEN("an unknown user is enabled under that scope")
+        {
+            THEN("the store reports no such user")
+            {
+                CHECK_FALSE(store.enable_user_and_revoke_sessions(987654, scope).has_value());
+            }
+        }
+    }
+}
+
+SCENARIO("touch_agent records the peer address only when the frame carried one")
+{
+    GIVEN("an enrolled agent with no known address")
+    {
+        TestStoreHandle test_store;
+        Store& store = test_store.store();
+        add_agent(store, "touch-ip");
+
+        WHEN("it is seen from a valid address")
+        {
+            store.touch_agent("touch-ip", 1000, true, "203.0.113.9");
+
+            THEN("the address is stored")
+            {
+                CHECK(store.get_agent("touch-ip")->ip_address == "203.0.113.9");
+            }
+
+            AND_WHEN("it is seen again without a readable address")
+            {
+                store.touch_agent("touch-ip", 2000, true);
+
+                THEN("the last known address is kept and last_seen still moves")
+                {
+                    CHECK(store.get_agent("touch-ip")->ip_address == "203.0.113.9");
+                    CHECK(store.get_agent("touch-ip")->last_seen == 2000);
+                }
+            }
+        }
+    }
+}
+
+// ── Approval and configuration saves are single transactions (#63, #62, #112) ─
+
+SCENARIO("A pending agent is approved together with its groups, or not at all")
+{
+    GIVEN("a store with a pending agent and two groups")
+    {
+        TestStoreHandle test_store;
+        Store& store = test_store.store();
+        const auto prod = store.create_group("Prod");
+        const auto dev = store.create_group("Dev");
+        AgentRecord rec;
+        rec.agent_id = "pending-agent";
+        rec.first_seen = 1;
+        store.upsert_agent(rec);
+
+        WHEN("it is approved into Dev")
+        {
+            const auto approved = store.approve_pending_agent("pending-agent", {dev});
+
+            THEN("it is approved and belongs to Dev only")
+            {
+                REQUIRE(approved);
+                REQUIRE(store.get_agent("pending-agent")->approved);
+                REQUIRE(store.get_agent_groups("pending-agent") == std::vector<int64_t>{dev});
+            }
+        }
+
+        WHEN("it is approved with a group that does not exist")
+        {
+            THEN("the call throws and the agent is still pending with no groups")
+            {
+                REQUIRE_THROWS(store.approve_pending_agent("pending-agent", {dev, 9999}));
+                REQUIRE_FALSE(store.get_agent("pending-agent")->approved);
+                REQUIRE(store.get_agent_groups("pending-agent").empty());
+            }
+        }
+
+        WHEN("it is approved twice")
+        {
+            REQUIRE(store.approve_pending_agent("pending-agent", {dev}));
+
+            THEN("the second approval reports false and leaves the groups alone")
+            {
+                REQUIRE_FALSE(store.approve_pending_agent("pending-agent", {prod}));
+                REQUIRE(store.get_agent_groups("pending-agent") == std::vector<int64_t>{dev});
+            }
+        }
+
+        WHEN("it was rejected first")
+        {
+            store.reject_agent("pending-agent");
+
+            THEN("approval reports false and the agent stays rejected")
+            {
+                REQUIRE_FALSE(store.approve_pending_agent("pending-agent", {dev}));
+                REQUIRE(store.get_agent("pending-agent")->rejected);
+                REQUIRE_FALSE(store.get_agent("pending-agent")->approved);
+            }
+        }
+
+        THEN("an unknown agent reports false")
+        {
+            REQUIRE_FALSE(store.approve_pending_agent("nobody", {dev}));
+        }
+    }
+}
+
+SCENARIO("An agent configuration save writes the config and groups in one transaction")
+{
+    GIVEN("an approved agent in two groups")
+    {
+        TestStoreHandle test_store;
+        Store& store = test_store.store();
+        const auto a = store.create_group("A");
+        const auto b = store.create_group("B");
+        AgentRecord rec;
+        rec.agent_id = "agent-1";
+        rec.approved = true;
+        rec.connected = true;
+        rec.last_seen = 1234;
+        rec.collection_interval = 30;
+        store.upsert_agent(rec);
+        store.set_agent_groups("agent-1", {a, b});
+
+        auto edited = *store.get_agent("agent-1");
+        edited.collection_interval = 60;
+        edited.heartbeat_interval = 7;
+        edited.process_limit = 9;
+        edited.runbook_markdown = "restart the service";
+        edited.collector_config.cpu_readings = 4;
+        // A stale copy of fields the modal does not own must not be written back.
+        edited.last_seen = 1;
+        edited.connected = false;
+        const auto to_update = [&edited](std::optional<std::vector<int64_t>> groups) {
+            AgentConfigUpdate update;
+            update.collection_interval = edited.collection_interval;
+            update.heartbeat_interval = edited.heartbeat_interval;
+            update.process_limit = edited.process_limit;
+            update.collector_config = edited.collector_config;
+            update.runbook_markdown = edited.runbook_markdown;
+            update.group_ids = std::move(groups);
+            return update;
+        };
+
+        WHEN("it is saved without a group list")
+        {
+            REQUIRE(store.save_agent_configuration("agent-1", to_update(std::nullopt)));
+
+            THEN("the edited fields are stored and the groups and liveness fields are untouched")
+            {
+                const auto got = *store.get_agent("agent-1");
+                REQUIRE(got.collection_interval == 60);
+                REQUIRE(got.heartbeat_interval == 7);
+                REQUIRE(got.process_limit == 9);
+                REQUIRE(got.runbook_markdown == "restart the service");
+                REQUIRE(got.collector_config.cpu_readings == 4);
+                REQUIRE(got.last_seen == 1234);
+                REQUIRE(got.connected);
+                REQUIRE(store.get_agent_groups("agent-1") == std::vector<int64_t>{a, b});
+            }
+        }
+
+        WHEN("it is saved with a new group list")
+        {
+            REQUIRE(store.save_agent_configuration("agent-1", to_update(std::vector<int64_t>{b})));
+
+            THEN("both the config and the groups change")
+            {
+                REQUIRE(store.get_agent("agent-1")->collection_interval == 60);
+                REQUIRE(store.get_agent_groups("agent-1") == std::vector<int64_t>{b});
+            }
+        }
+
+        WHEN("it is saved with a group that does not exist")
+        {
+            THEN("nothing changes")
+            {
+                REQUIRE_THROWS(store.save_agent_configuration("agent-1", to_update(std::vector<int64_t>{a, 9999})));
+                REQUIRE(store.get_agent("agent-1")->collection_interval == 30);
+                REQUIRE(store.get_agent_groups("agent-1") == std::vector<int64_t>{a, b});
+            }
+        }
+    }
+}
+
+SCENARIO("reject_agent reports whether it rejected a pending agent")
+{
+    GIVEN("a pending agent and an approved agent")
+    {
+        TestStoreHandle test_store;
+        Store& store = test_store.store();
+        AgentRecord pending;
+        pending.agent_id = "pending";
+        store.upsert_agent(pending);
+        AgentRecord approved;
+        approved.agent_id = "approved";
+        approved.approved = true;
+        store.upsert_agent(approved);
+
+        THEN("rejecting the pending agent returns true and sets rejected")
+        {
+            REQUIRE(store.reject_agent("pending"));
+            REQUIRE(store.get_agent("pending")->rejected);
+            AND_THEN("rejecting it again returns false")
+            {
+                REQUIRE_FALSE(store.reject_agent("pending"));
+            }
+        }
+
+        THEN("rejecting the approved agent returns false and changes nothing")
+        {
+            REQUIRE_FALSE(store.reject_agent("approved"));
+            REQUIRE(store.get_agent("approved")->approved);
+            REQUIRE_FALSE(store.get_agent("approved")->rejected);
+        }
+
+        THEN("rejecting an unknown agent returns false")
+        {
+            REQUIRE_FALSE(store.reject_agent("nobody"));
+        }
+    }
+}
+
+#ifndef THEWATCHER_STORE_TEST_POSTGRES // reopening a database file is SQLite-specific
+
+SCENARIO("A legacy view whose group is only in its config is listed to that group's members")
+{
+    GIVEN("a stored view with group_id 0 in its column and group A in its config, then the store is reopened")
+    {
+        const auto path = unique_store_path("legacy-view-group.db");
+        int64_t member_id = 0;
+        int64_t outsider_id = 0;
+        {
+            SqliteStore store(path.string());
+            const auto group_a = store.create_group("A");
+            member_id = store.create_user("member", "hash", "group_viewer");
+            store.set_user_groups(member_id, {group_a});
+            outsider_id = store.create_user("outsider", "hash", "group_viewer");
+            ViewRecord view;
+            view.name = "legacy";
+            view.owner_user_id = 1;
+            view.group_id = group_a;
+            view.created_at = 1;
+            store.create_view(view);
+        }
+        {
+            // Simulate a row written before group scoping: the column is 0, the group lives in the config.
+            sqlite3* db = nullptr;
+            REQUIRE(sqlite3_open(path.string().c_str(), &db) == SQLITE_OK);
+            REQUIRE(sqlite3_exec(db, "UPDATE views SET group_id=0;", nullptr, nullptr, nullptr) == SQLITE_OK);
+            sqlite3_close(db);
+        }
+
+        WHEN("the store is opened again")
+        {
+            SqliteStore store(path.string());
+
+            THEN("the group member's list includes the view and an outsider's does not")
+            {
+                REQUIRE(store.list_views(member_id).size() == 1);
+                REQUIRE(store.list_views(outsider_id).empty());
+                AND_THEN("the column now carries the group")
+                {
+                    REQUIRE(store.list_views(member_id).front().group_id > 0);
+                }
+            }
+        }
+    }
+}
+
+#endif // THEWATCHER_STORE_TEST_POSTGRES

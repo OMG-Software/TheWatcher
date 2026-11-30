@@ -14,9 +14,9 @@ Current capabilities:
   persist);
 - monitoring view of agent health and latest metrics;
 - approved-agent-only monitoring;
-- pending enrollment approval/rejection on the Agents page (an approved agent
-  is currently assigned to the first group in the group list, or to no group
-  when none exist; there is no group picker yet);
+- pending enrollment approval/rejection on the Agents page (each pending row
+  has a group picker; approving with "No group (global users only)" is valid
+  and assigns no group);
 - hostname-based alert notifications, alert acknowledgement (with a note) and
   archive workflow;
 - custom Views, Silences, Maintenance windows and Settings pages;
@@ -36,9 +36,10 @@ dashboard/src/main.tsx          entry point: mounts <App/>
 dashboard/src/App.tsx           app shell: session gate, top bar, summary cards, page routing
 dashboard/src/pages/            one file per page (Monitoring, Views, Agents, Alerts,
                                 Silences, Maintenance, Users, Runbooks, Settings, Login)
-dashboard/src/components/       shared components and modals (ActionButton, StatusDot,
+dashboard/src/components/       shared components and modals (Modal, ActionButton, StatusDot,
                                 AgentConfigModal, AcknowledgeModal, RunbookModal, ...)
-dashboard/src/hooks/            data loading and polling, action runner, session, active view
+dashboard/src/hooks/            usePolling, useDashboardData, useRunAction, useSession, useActiveView
+dashboard/src/testing/          fake REST server and native-dialog model for UI tests
 dashboard/src/permissions.ts    role helpers: isGlobal, canOperate, canManageUsers, canManageGroups
 dashboard/src/api.ts            REST client
 dashboard/src/models.ts         API row types
@@ -55,6 +56,9 @@ Roles decide which controls are shown (the server enforces every permission):
 | `canOperate` | admins and operators, global or group |
 | `canManageUsers` | `global_admin`, `group_admin` |
 | `canManageGroups` | `global_admin` |
+| `canEditMembership(role, ownGroupIds, user)` | global admin for any user but the built-in one; group admin for group-scoped users who share one of their groups |
+| `canManageAccount(role, ownGroupIds, user)` | same as `canEditMembership`, but a group admin needs every group of the user to be their own |
+| `canChangePassword(role, isSelf)` | global admin, or the user themselves (the server's rule) |
 
 ## Linting
 
@@ -101,6 +105,101 @@ separately (for example behind a reverse proxy that also forwards `/api` to the
 server) over HTTPS, because the session cookie is `Secure`. Set
 `VITE_API_BASE_URL` at build time if the API lives on another origin.
 
+## Errors, session expiry and polling
+
+- **API errors.** `api.ts` throws `ApiError` (HTTP `status` plus the server's
+  `{"error": "..."}` message, or the status line when there is no body).
+  `errorMessage(err, fallback)` turns any caught value into text.
+- **Failed actions.** `runAction(key, fn, { inline })` resolves `true`/`false`.
+  A failure shows the server's message in a dismissible banner under the
+  summary cards, or, with `{ inline: true }`, next to the form or dialog that
+  started it via `<ActionError actionKey="...">`. Forms and dialogs clear or
+  close only when `runAction` resolves `true`, so input survives a failed save.
+  `true` means the mutation itself succeeded: if the refresh afterwards fails,
+  that is reported in the page banner ("Saved, but the dashboard could not be
+  refreshed"), never as a failed action, so a retry cannot duplicate the change.
+  The failure carries a `kind`: `action` (the change failed; the banner reads
+  "Action failed: ...") or `refresh` (the change was saved; the banner shows
+  only its own "Saved, but ..." message, with no "Action failed" prefix).
+  An inline failure needs a form to show it: each `<ActionError>` registers
+  itself while it is on screen, and when none is on screen for the failing key
+  (the user navigated away or closed the form before the failure arrived, or
+  closes it afterwards) the page banner shows the failure instead of dropping
+  it. Per-control busy state uses `isBusy(key)`, which the pages receive as
+  `isBusy`; a control must never use `busyAction` (only the latest running key)
+  to decide whether its own action is still running, or Cancel could close an
+  editor whose save is still in flight.
+  A dialog or form with a Cancel (acknowledge, agent configuration, password,
+  view editor) cannot be dismissed while its request runs, because the failure
+  would have nowhere to show, and it drops its own failure when closed, so
+  reopening it does not show an old error (`clear(key)` from
+  `ActionFailureContext`). Settings disables its form while a save runs, so
+  nothing typed meanwhile is lost.
+- **Failed loads are not "no data".** If the first load of the required data
+  fails, the page is replaced by "Could not load dashboard data" with Retry. If
+  a later refresh fails, the old data stays under a "Could not refresh" banner.
+  Optional sections (alerts, silences, maintenance windows, users, views,
+  pending enrollments, groups) load independently: a 403 means the role may not
+  see them (empty); any other failure is flagged and the last good data is kept.
+  A failed group list is flagged on every page that uses groups (Monitoring,
+  Views, Agents, Users). A page that loads for itself (runbooks, settings,
+  archived alerts) shows "Loading..." until its first request settles, never
+  its empty state. The Monitoring detail row loads metric history and log
+  matches independently, each with its own error.
+  Settings shows an error instead of a form when it cannot load, so defaults can
+  never be saved over the real settings.
+- **Session expiry.** Any API call that returns 401 (except the login and
+  session probes) tells `useSession`, which returns to the login screen with
+  "Your session expired" and unmounts the dashboard, which stops all polling.
+  Each request remembers the session it started under (a counter in `api.ts`
+  that `useSession` advances on every sign-in, expiry and sign-out); a 401 from
+  a request that started under an earlier session is ignored, so a slow
+  request from a previous session cannot sign out a newer one.
+- **Signing out.** The user stays signed in until the server confirms
+  (`POST /api/logout`), because the session cookie survives a failed request
+  and a reload would restore the session. A 401 answer means the session was
+  already gone and counts as signed out. Any other failure keeps the dashboard
+  open and shows "Sign out failed, and your session is still active: ..." with
+  Try again and Dismiss. The Log out button is disabled while the request runs.
+  The login page warns when served over plain HTTP from a non-local host: the
+  session cookie is `Secure`, so the browser drops it there.
+- **Polling.** `usePolling(fetcher, { intervalMs, enabled })` keeps at most one
+  request in flight and skips a tick while one runs. `refresh()` during an
+  in-flight request queues exactly one follow-up load, which starts when the
+  current one settles (the running one may predate the change that prompted the
+  refresh); further `refresh()` calls share that follow-up. Disabling or
+  unmounting aborts the in-flight request (its result is ignored even if the
+  fetcher did not honour the abort) and drops the queued follow-up. The
+  poll pauses while the tab is hidden and refreshes as soon as it is visible
+  again. `useDashboardData` polls every 5 s with it. `refresh()` resolves to
+  the load error message of a load that started after the call (null on
+  success) and never rejects. `runAction` tracks every running action by key: a
+  key that is already running is refused (resolves `false`, no request), and
+  finishing removes only its own key. `isBusy(key)` tells whether one runs;
+  `busyAction` is the most recently started running key, kept for
+  compatibility. `runAction` stays busy until the mutation and
+  its refresh have both settled, so a control guarded by `busyAction` cannot
+  repeat the change while the result loads, and it uses the refresh result to
+  report a failed post-action refresh. An optional `merge(next, previous)`
+  combines an accepted result with the previous data and never sees a stale
+  one; `useDashboardData` uses it to keep the last good value of a failed
+  section. `useSession` ignores a slow startup session probe that settles
+  after a sign-in or sign-out. After a successful settings save whose reload
+  fails, the form keeps the saved values and shows a "Could not refresh
+  settings" warning. There is no request timeout in `api.ts`, so a hung request
+  keeps its action busy, as a hung mutation always has.
+- **Aborting requests.** `usePolling` creates one `AbortController` per request
+  and calls the fetcher as `fetcher(signal)`. It aborts the request on cleanup,
+  unmount, when polling is disabled and on `reload()`; an abort is never shown
+  as an error (an `AbortError` is not a load failure) and a late response is
+  still ignored. `api.ts` takes an optional `signal` on the low-level request
+  and on the functions the polling callers use (`loadDashboardData` and every
+  list it loads, `fetchAlerts`, `fetchSettings`, `fetchRunbooks`); pass it on to
+  `fetch`. A fetcher that ignores the signal keeps working. `reload()` is
+  `refresh()` for when the request in flight is known to be out of date: it
+  aborts it, ignores its result and starts a new request at once (`refresh()`
+  instead waits for the running one and queues one follow-up).
+
 ## Tests
 
 ```powershell
@@ -113,6 +212,23 @@ worst-status summary counts, missing-metrics behavior, maintenance state, agent
 management API calls, grouped views, role helpers, navigation and label logic,
 and role-aware user/group API calls. Tests are collected from
 `src/**/*.test.ts(x)` only; `tsc` never writes into `src`.
+
+UI behaviour tests (`*.test.tsx`) use Vitest with jsdom and React Testing
+Library. `src/testing/fakeApi.ts` is a fake REST server: routes are keyed
+`"METHOD /path"`, unlisted routes answer an empty list, and `calls` records
+requests. Tests are written as GIVEN/WHEN/THEN `describe`/`it` names. They cover
+role gating, action and load errors, 401 to login, the polling guard and
+hidden-tab pause (fake timers), Settings after a failed load and forms after a
+failed save. These dev dependencies install without install scripts
+(`npm ci --ignore-scripts`, as CI does).
+
+jsdom has no `showModal()`, `close()` or close requests, so `src/test-setup.ts`
+installs a small model of them from `src/testing/dialog.ts`. It treats an Escape
+keydown that nothing cancelled as a close request for the topmost modal dialog,
+checked after the keydown has been dispatched, as a browser does.
+`clickBackdrop()` and `dragOntoBackdrop()` press on the backdrop the way a
+browser reports it: on the dialog element, outside its box. The model does not
+make the page inert, so Tab behaviour is not tested in jsdom.
 
 ## Views
 
@@ -131,6 +247,12 @@ ungrouped options; the API only returns their assigned group data.
 The group filter can show all groups, a single group, or only ungrouped agents
 for global account types.
 
+The line under each server name is its IP address. An address the agent reported
+from a non-loopback interface wins; otherwise it is the address the server saw the
+agent connect from (`ip_address` in the API), which behind a NAT or proxy is that
+device's address. The Agents and Pending views show it the same way, and "IP unknown"
+appears until the agent has connected once.
+
 Columns:
 
 ```text
@@ -143,9 +265,38 @@ The top counters are:
 Healthy | Warning | Degraded | Critical | Maintenance | Offline
 ```
 
-Status priority is red, amber, yellow, grey, then green. A host with no data is
-shown as yellow in the derived Status column while its missing component dots
-are grey. Maintenance turns all component dots blue.
+Component dots show the status the server's status engine last recorded for
+each indicator (`cpu`, `memory`, `disk:<mount>`, `network:<interface>`,
+`process:<name>`), delivered as `indicator_status` on `GET /api/agents`. The
+dashboard does not classify the latest sample itself, so a dot turns red only
+when alerting has confirmed it (after the configured consecutive readings). The
+value and detail text still come from the latest metrics sample. Which disks,
+interfaces and processes belong to a component follows the agent's collector
+config. A component with nothing monitored, or an indicator the server has not
+evaluated yet, is grey and is ignored when the host status is worked out, so it
+cannot hold a healthy host in Warning. Disk, Network and Proc are grey on a host
+with no monitored disks, interfaces or process watches. The host Status is the
+worst of the other component statuses (red, amber, yellow, green). Maintenance
+turns all component dots blue and the host status blue. An offline host is grey
+and labelled Offline in the row, matching the Offline counter. A connected host
+with no evaluated indicator at all is grey ("No Data") and counts as Warning.
+Against a server that does not send `indicator_status`, component dots are grey.
+
+Each component dot is keyboard focusable and carries its status in words (for
+example "CPU: Critical, 96%"), which also opens as a tooltip on focus. Rows
+expand with the toggle button next to the server name (`aria-expanded`). An
+expanded row loads its metric history and log matches; the three most recently
+opened rows then reload every 5 seconds (and pause while the tab is hidden), so
+expanding many rows cannot flood the API. Older rows keep their last data and have
+a Refresh button. A failed reload keeps the last data and shows the error. A
+response that arrives after a row is closed is ignored, and closing the row
+aborts its in-flight history and log requests (`fetchMetricHistory` and
+`fetchLogMatches` take an optional `signal` that `usePolling` supplies).
+Clicking or pressing a key on a component dot never expands or collapses the row.
+
+A `#view-<id>` filter is dropped, with its hash, once the views have loaded and
+the id is not among them (deleted, or not visible to the user). If the views
+fail to load, all agents are shown with a notice, and the filter is kept.
 
 The server identity cell shows the hostname and primary non-loopback IP address
 when the agent reports one. The Heartbeat dot is the final component dot. It is
@@ -163,15 +314,22 @@ changes which users can see its alerts.
 The Agents view starts with Pending Enrollments for global operators and global
 admins, then shows Agent Management below it.
 
-Pending enrollment rows show unapproved agents awaiting approval. The Approve
-button currently always sends the first group in the group list (or no group
-when there are none); there is no group picker, so use Configure afterwards to
-change groups. Reject marks the enrollment rejected. Approve/Reject buttons
-disappear once an enrollment is decided.
+Pending enrollment rows show unapproved agents awaiting approval. Each row has
+a Group picker; it starts at "No group (global users only)". Approving with that
+choice is valid and sends an empty group list; the operator picks a group only
+when the agent should belong to one, because the approval names its groups
+explicitly. Reject marks the enrollment rejected. Approve/Reject buttons disappear once an
+enrollment is decided.
 
 Agent Management handles approved agents:
 
-- approved agents show command buttons, then Configure, then Delete;
+- the Configure modal's Access section lists one checkbox per group, so an agent
+  in several groups keeps every membership when saved; group users see them
+  read-only. Saving sends the `config_revision` the modal opened with; if
+  someone else saved the agent in the meantime the server answers 409 and the
+  modal shows the message (close and reopen it to load their changes);
+- approved agents show command buttons, then Configure, then Delete (Delete is
+  shown to global and group admins only; operators do not see it);
 - approved agent identity shows the hostname, primary non-loopback IP address,
   and agent id;
 - the Configure modal updates heartbeat interval, poll interval, process sample
@@ -190,9 +348,13 @@ Agent Management handles approved agents:
   interfaces, and goes red when an interface had 10 or more errors/drops in the
   last sample interval (the agent reports the change per interval, not totals);
 - process watches use exact executable names plus an expected process count;
-- the Maintenance button enters maintenance with the fixed reason
-  `operator request` and no expiry; for a reason or an end time use the
-  Maintenance page. The button reads Resume while the agent is in maintenance;
+- the Maintenance button opens a dialog with an optional reason (sent exactly as
+  typed, empty if left blank) and enters maintenance with no expiry; for an end time use
+  the Maintenance page. The button reads Resume while the agent is in
+  maintenance, and Resume needs no confirmation;
+- Delete asks for confirmation in a dialog that names the agent; nothing is sent
+  until it is confirmed. The same applies to deleting a user, a view or a
+  maintenance window, and to bulk-archiving alerts (the dialog states the count);
 - approved agents can restart collectors or request status (there is no
   Disconnect button);
 - Restart, Status, Maintenance, Configure and Delete are enabled only for
@@ -204,7 +366,13 @@ The Alerts view lists active, non-deleted alerts visible to the current user's
 groups. Operators and admins can acknowledge alerts (with an optional note),
 acknowledge and archive them in one step, or archive them; the list supports
 agent and status filters, bulk selection, and a Show archived toggle. Archiving
-is a soft delete on the server. The
+is a soft delete on the server. An empty list reads "No alerts." Show archived
+loads its list on its own timer: while the first request is pending the table
+shows nothing but the "Loading archived alerts..." banner, and when it fails the
+table says "Archived alerts are unavailable." next to the error banner (never
+"No alerts."). A successful alert action reloads the archived list at once and
+drops an archived request that started before the action, so the table shows
+the new state and not an older response. The
 Monitoring alert dot is green unless the host has an unacknowledged alert, in
 which case it is red. Monitoring alert notifications and Alert rows show the
 known hostname as primary text and the agent id as smaller secondary text.
@@ -216,7 +384,18 @@ Bulk acknowledge and archive send the selected ids in sequential batches of at
 most 1000 (the server's limit); if a later batch fails, the earlier batches stay
 applied and the list refreshes to show them.
 The Runbook action opens a modal that renders the agent markdown as headings,
-paragraphs, lists, code blocks, and safe links.
+paragraphs, bullet and numbered lists, code blocks, inline `code`, bold, italic,
+line breaks and safe links (http, https, mailto; URLs may contain parentheses).
+Raw HTML is shown as text, never injected.
+When a runbook link matched the alert (see Runbooks), a "Runbook link" opens it in a new tab; that link is only shown for `http` and `https` URLs.
+
+Bulk selection only counts alerts that are on screen: changing a filter drops
+hidden alerts from the selection itself (clearing the filter does not bring them
+back), and the bulk buttons show and act on the
+visible selection. The agent filter also lists agents that only have archived
+alerts once Show archived is on. The server returns at most 1000 alerts per
+list; when a list reaches that size the page says it is truncated (it does not
+page yet).
 
 ### Users & Groups
 
@@ -225,6 +404,14 @@ visible to the current user. Global admins can create groups and any account
 type. Group admins can create users only inside their own groups and cannot
 assign global account types. Global and group operators have read-only user
 access.
+
+Edit opens a dialog with the account type and the group memberships and saves only what
+changed (`PUT /api/users/:id`). Group admins see Edit, Disable, Enable and Delete only
+for group-scoped users in their groups: Disable, Enable, Delete and the account type
+need every group of the user to be the admin's own, while the group checkboxes edit only
+the admin's own groups and leave the user's other memberships alone.
+A change that would remove or demote the last enabled global admin is refused with 409
+and shown in the dialog.
 
 The Password button opens a change-password form. Every role sees it on its
 own row; only a global admin sees it on other users' rows, because the API
@@ -267,15 +454,21 @@ The Views page lists the custom views the API returns for the current user,
 with name, owner, agent count, Public/Private flag, group and creation date.
 Open applies the view as a filter on the Monitoring page (the URL hash becomes
 `#view-<id>`, so it can be bookmarked). Operators can create views (name,
-agents, Public flag, group). Edit and Delete are shown only to operators who
-own the view, or to global operators and admins.
+agents, Public flag, group). Edit and Delete are shown to operators and admins
+only: global operators and admins for every view, and group admins and
+operators for views they own and for views of their own groups. A viewer who owns
+a legacy ungrouped view can open it but not edit or delete it. Editing a view
+keeps its group; a legacy ungrouped view offers "Keep ungrouped" and group users
+cannot create new ungrouped views.
 
 The Views page supports group assignment when a view is created or edited.
 Global account types can see all views and all group choices ("No group" is
-only offered to them). Group account types only receive their assigned groups
-from the API and only see views assigned to those groups; public views from
-other groups are not returned. Agents inside a view are still filtered by the
-same agent visibility rules.
+only offered to them). Group account types see the views of their groups, and
+public or own views that have no group; public views of another group are not
+shown. The agent list of a view only contains the agents the user can access.
+A `#view-<id>` bookmark to a view that no longer exists, or that the user cannot
+open, is dropped with a notice instead of filtering the page to nothing. The
+full policy is in [authorization.md](authorization.md).
 
 ### Silences
 
@@ -283,6 +476,48 @@ Visible to operators and admins. A silence suppresses alerts for one agent (or
 all agents, global accounts only) and one indicator (or all indicators) for a
 number of hours, with a reason. The table lists agent, indicator, reason,
 expiry and creator; operators can delete a silence.
+
+The Indicator picker is filled from `GET /api/indicators`, the list of indicator
+kinds the server raises alerts on (`cpu`, `memory`, `disk`, `network`,
+`process`, `Heartbeat`), so it cannot drift from real alerts. Real alert
+indicators are `cpu`, `memory`, `disk:<mount point>`, `network:<interface>`,
+`process:<name>` and `Heartbeat`. A silence on a kind (`disk`) covers every
+indicator of that kind (`disk:/`, `disk:/data`); the optional mount point,
+interface or process field narrows it to one (`disk:/data`). Rules saved by older
+dashboards under `heartbeat` or `processes` still match.
+
+### Runbooks
+
+Visible to operators and admins. A runbook link attaches a documentation URL to
+an indicator and status (`yellow`, `amber` or `red`). Global admins add global
+links (agent "All agents"); operators add links for agents in their groups.
+The indicator may be an exact name (`disk:/`), a kind (`disk`) or `*`.
+
+When an alert is raised its link is chosen by this precedence, first match wins:
+
+1. this agent's link for the exact indicator
+2. this agent's link for the indicator kind
+3. this agent's `*` link
+4. a global link for the exact indicator
+5. a global link for the kind
+6. the global `*` link
+
+An agent's own link therefore always beats a global one. The link is stored on
+the alert (`runbook_url`). Independently, the agent's markdown runbook (edited in
+the Configure modal, `POST /api/agents/:id/runbook`, operators in the agent's
+groups) is returned as `runbook_markdown` on alerts and in webhook payloads.
+The legacy global `runbooks` table is kept as the store for these links: it
+already holds the indicator/status/URL data the issue asks for, existing rows
+keep working unchanged, and per-agent rows use its `agent_id` column.
+The kind step applies only to the built-in kinds (`cpu`, `memory`, `disk`,
+`network`, `process`, `Heartbeat`): a custom log indicator `Auth` does not match
+`Auth:Failure`. A stored URL that fails validation is skipped and the next match
+is used. Offline (`Heartbeat`) and log-match alerts get their link the same way.
+URLs are parsed, not just prefix-checked: the scheme must be `http` or `https`
+(plain http is allowed because internal wikis often use it and the server never
+fetches the URL), followed by `//` and a host (name, IPv4 or `[IPv6]`) with an
+optional port of 1-65535, no `user:pass@`, no whitespace or control characters,
+at most 2048 bytes. `javascript:`, `data:` and other schemes are rejected.
 
 ### Maintenance
 
@@ -295,10 +530,22 @@ local time zone.
 ### Settings
 
 Visible to global operators and admins only. Edits the webhook URL, offline
-threshold (seconds), escalation timeout (seconds), metrics retention (days) and
+threshold (seconds), escalation timeout (seconds), the retention periods in days
+(metrics 1 to 365; status history, alerts and log matches 1 to 3650) and
 the scheduled digest report (enabled, daily or weekly schedule, day of week,
-report webhook URL). Save Settings persists them; Send Report Now sends the
-report immediately.
+report webhook URL). The status history, alerts and log matches retention fields
+are enabled only when the server reports them (servers with the retention
+lifecycle, #174); until the server supports them they are shown disabled and are
+never sent. Save Settings persists them; Send Report Now sends the
+report immediately. The form tracks only the fields the user changed and shows
+every other field from the latest server copy, so a reload (or a change another
+administrator made) is never overridden by values the user did not touch. The
+changed fields stay across a failed save or a failed reload.
+
+Webhook URLs can carry a secret, so only the global admin sees and edits them.
+A global operator sees both URLs masked to scheme and host
+(`https://hooks.slack.com/…`), read-only with a short note, and Save Settings
+leaves the webhook fields out of the request.
 
 ## API Contract
 
@@ -310,13 +557,16 @@ The dashboard consumes:
 | `POST /api/login` | Create a session for a local SQLite user. |
 | `POST /api/logout` | Delete the current session. |
 | `GET /api/session` | Return the current authenticated session. |
-| `GET /api/agents` | Approved agent identity, connection, maintenance, settings, groups, and timestamps. |
-| `GET /api/pending-enrollments` | Pending enrollment records for global operators and admins. |
+| `GET /api/agents` | Approved agent identity, connection, maintenance, settings, groups, timestamps, the `ip_address` the server saw, and `indicator_status` (the status engine's latest status per indicator, the newest row per indicator however long ago it changed, read for all agents in
+one query). |
+| `GET /api/pending-enrollments` | Pending enrollment records (with `ip_address`) for global operators and admins. |
 | `GET /api/metrics` | Latest metrics snapshot per agent. |
 | `GET /api/groups` | List groups. |
 | `POST /api/groups` | Create a group. |
 | `GET /api/users` | List users and group memberships. |
 | `POST /api/users` | Create a user with hashed password, role, and group memberships. |
+| `PUT /api/users/:id` | Change a user's role and/or group memberships. |
+| `PUT /api/users/:id/disable`, `PUT /api/users/:id/enable`, `DELETE /api/users/:id` | Disable, re-enable or delete a user. |
 | `PUT /api/users/:id/password` | Change a password. Own account (any role): body needs `password` and `current_password` (400 if missing, 403 if wrong, 429 when throttled). A global admin resetting another user sends only `password` (only a global admin may reset another user; 403 otherwise). A self-service change keeps the requesting session and revokes the account's others (409 if an admin reset landed first; 401 if the account was disabled or the requesting session ended or expired first, and nothing changes); an admin reset revokes all of the target's sessions. |
 | `GET /api/alerts` | List active, non-deleted alerts. |
 | `GET /api/alerts/unacknowledged` | List active unacknowledged alerts. |
@@ -325,7 +575,7 @@ The dashboard consumes:
 | `POST /api/agents/:id/approve` | Approve pending enrollment and assign groups. |
 | `POST /api/agents/:id/reject` | Reject pending enrollment. |
 | `POST /api/agents/:id/groups` | Replace an approved agent's group memberships. |
-| `DELETE /api/agents/:id` | Delete agent and metrics. |
+| `DELETE /api/agents/:id` | Delete agent and metrics, and revoke its key; admins only (group admins for agents of their groups). |
 | `POST /api/agents/:id/set_interval` | Legacy endpoint for poll interval update. |
 | `POST /api/agents/:id/set_process_limit` | Legacy endpoint for process limit update. |
 | `POST /api/agents/:id/thresholds` | Legacy endpoint for old threshold rows. |
@@ -341,9 +591,10 @@ The dashboard consumes:
 | `GET /api/views/:id` | Read a visible view. |
 | `PUT /api/views/:id` | Update a view's name, agents, visibility, or group. |
 | `DELETE /api/views/:id` | Delete an editable view. |
-| `GET /api/runbooks` | List legacy global runbook links. |
-| `POST /api/runbooks` | Create a legacy global runbook link; `global_admin` only. |
-| `DELETE /api/runbooks/:id` | Delete a legacy global runbook link; `global_admin` only. |
+| `GET /api/runbooks` | List runbook links visible to the user (global ones, plus agent-scoped ones for visible agents). |
+| `POST /api/runbooks` | Create a runbook link (`indicator`, `status`, `url`, `notes`, optional `agent_id`). Global (no `agent_id`): `global_admin`. Agent-scoped: operator with access to the agent (403 outside their groups, 404 unknown agent, 400 invalid URL). |
+| `DELETE /api/runbooks/:id` | Delete a runbook link; same permissions as creating it. 404 when it does not exist. |
+| `GET /api/indicators` | List the indicator kinds alerts are raised on: `name`, `label`, `qualifier`. |
 
 Agent rows include:
 
@@ -425,3 +676,46 @@ When server API fields change:
    `dashboard/src/components/` if rendering or controls change.
 4. Add/update Vitest coverage.
 5. Run `npm.cmd run build` and `npm.cmd test`.
+
+## Accessibility
+
+- Every dialog, the Configure modal included, is the shared `Modal`
+  (`components/Modal.tsx`): a native `<dialog>` opened with `showModal()` and
+  named by its title. The browser puts it in the top layer, draws the
+  `::backdrop` and makes the rest of the page inert, so Tab cannot reach the page
+  behind it (it can reach the browser's own controls, which is intended). No
+  `div` backdrop with a click handler and no `role="dialog"` remain (Sonar
+  S6848). Escape, a backdrop click and the close button close it. The Configure
+  modal ignores backdrop clicks (`closeOnBackdrop={false}`), so a stray click
+  keeps unsaved edits. While a request runs (`dismissible={false}`) none of
+  them work.
+- `Modal` is controlled: the page renders it to open it and stops rendering it
+  to close it. Each way of closing only calls `onClose`, and the dialog stays
+  open until the page removes it. If the browser closes it anyway (a second
+  Escape with no click in between cannot be cancelled), it opens again. A
+  backdrop click counts only when both the press and the release land outside
+  the dialog's box, so dragging a text selection out of it does not close it.
+- `ConfirmDialog` is the shared confirmation; use it for any destructive action.
+  It names the target, closes only when the action succeeded and shows the
+  failure otherwise. With `reasonLabel` it also collects an optional reason.
+- `InfoTip` is the accessible help tooltip (focusable button, toggles on click,
+  Escape closes, linked with `aria-describedby`). Number fields use it for
+  their help text.
+- Icon-only buttons have an accessible name; action buttons keep their label
+  while busy; the active tab has `aria-current="page"`; focus is always visible
+  (`:focus-visible`).
+- Time is read through `useNow` (state, refreshed every 5 seconds like the
+  dashboard poll, so an expiry shows within one poll), never during render.
+- A dialog remembers the element that had focus before it opened (read in its
+  first render) and returns focus there. It focuses the control marked
+  `data-autofocus`, else the first control after the header. Use
+  `data-autofocus`, not React's `autoFocus` (Sonar S9379). Escape closes an
+  open info tip before it closes the dialog around it.
+- A control inside a dialog that handles Escape itself must call
+  `preventDefault()` on the keydown, not only `stopPropagation()`. The browser
+  turns any Escape keydown that was not cancelled into a close request for the
+  dialog.
+- The dialog styles are `.modal-panel` (the box, plus `::backdrop`) and
+  variants such as `.runbook-modal` and `.config-modal`. `.modal-panel` undoes
+  the browser's own dialog box (padding, colour, max size) and keeps 24px clear
+  around the dialog.

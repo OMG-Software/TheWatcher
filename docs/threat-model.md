@@ -140,7 +140,17 @@ working document for audit, design review, and regression testing.
 - Session cookies are HttpOnly, SameSite=Strict, Secure, and scoped to `/`.
 - Group-scoped API queries filter agents, agent history, alerts, metrics,
   runbooks (agent-scoped entries), views and view agent ids by shared group
-  membership.
+  membership. A view returned to a group user lists only the agents that user
+  can access, even when a global admin put agents of other groups in it
+  (#163). Separately, a public ungrouped view (no group) is readable by every
+  signed-in user without sharing a group with its owner; the agent-id filter
+  above still applies to what it lists. The full role-by-route policy and its test matrix are in
+  [authorization.md](authorization.md).
+- Agent approval must name its groups and is one store transaction: a bad
+  request leaves the agent pending, and there is no default group. An agent
+  approved with no group is visible to global roles only (#63).
+- Pending enrollments, which belong to no group, are readable by global
+  roles only; group roles are refused (#66).
 - PostgreSQL DSNs are logged with password values redacted (`redact_dsn`: keyword/value strings including quoted passwords, and `postgresql://` URIs). `make_store` logs only the redacted DSN. Residual risk: a password inside an unrecognised DSN form would be logged; the DSN lives in the server config, which is owner-only.
 - The generated server config is written atomically with owner-only
   permissions on non-Windows platforms, and the load path warns when an
@@ -340,8 +350,13 @@ working document for audit, design review, and regression testing.
   `Origin` or absolute `Referer` header is present. The comparison uses the
   browser origin tuple of scheme, host, and default-normalized port; local
   loopback dashboard ports are the only allowed different-port exception.
-- Legacy global runbook mutations require `global_admin` because those runbooks
-  are consumed by all alert generation.
+- Global runbook links require `global_admin` because they are attached to every
+  agent's alerts; agent-scoped links need an operator with access to that agent.
+- Runbook URLs are validated on write (absolute http/https, no whitespace or
+  control characters, 2048 bytes) and re-checked when attached to an alert or
+  rendered, so a `javascript:` URL in an old database is neither sent to webhook
+  receivers nor shown as a link. Residual risk: a link may point to any http(s)
+  site an authorised operator chooses.
 - Log-monitor paths make an agent read local files and surface their contents
   on the dashboard, so configuring them requires `global_admin`; the agent
   additionally only reads regular files inside its local `LOG_ALLOWED_DIRS`.
@@ -358,6 +373,23 @@ working document for audit, design review, and regression testing.
 - The built-in first-run admin account cannot be disabled or deleted on either
   storage backend, and no-op disable/delete requests return an error instead
   of `{"ok":true}`.
+- User management is scoped. A group admin can edit, disable, enable and delete
+  only group-scoped users in their own groups, can set only group roles, and
+  can only assign their own groups (`PUT /api/users/:id`, #64). An account
+  change reaches every group of the user, so it needs all of them to be the
+  admin's own; a group edit touches only the admin's own memberships. The scope
+  check is not done by the API: the actor's group ids are passed to the store,
+  which re-reads the target's role and groups inside the write transaction
+  (`BEGIN IMMEDIATE` on SQLite; row locks plus the user-admin advisory lock on
+  PostgreSQL) and answers out-of-scope with 403. A target moved to another group
+  between the request and the write is therefore refused, and a membership merge
+  never overwrites a group added concurrently. The actor's own group list is
+  still read when the request starts.
+- The last enabled global admin cannot be disabled, deleted or demoted. The
+  check runs inside the same SQL statement (SQLite) or a transaction holding an
+  advisory lock (PostgreSQL) as the write, so two concurrent requests cannot
+  both pass it; the API answers 409. Sessions hold only the user id, so a role
+  or group change applies to the user's live sessions on their next request.
 
 ## Webhook SSRF Controls
 
@@ -402,6 +434,12 @@ when webhooks are enabled.
 - During a rolling upgrade on a shared PostgreSQL database, a server still on
   the old version stores raw tokens that upgraded servers do not recognise;
   those users sign in again, and the raw rows expire after eight hours.
+- The agent IP address shown on the dashboard is the peer address the server
+  saw (ZeroMQ `Peer-Address`). Behind a NAT or proxy it is that device's
+  address, and an agent can be reached from several addresses over time (the
+  last one wins). It is only parsed as an IPv4 or IPv6 literal before it is
+  stored, logged or put in JSON (#65); it is a display aid, never used for
+  authentication or access control.
 - The built-in first-run `thewatcher` account has a documented default password.
   It must be changed or disabled immediately after bootstrap.
 - Hostname webhook SSRF cannot be completely prevented without DNS resolution
