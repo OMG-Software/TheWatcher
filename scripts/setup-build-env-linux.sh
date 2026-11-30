@@ -130,8 +130,32 @@ install_packages_debian() {
     fi
 }
 
+# Rocky, Alma and CentOS Stream ship ninja-build in the CodeReady Builder
+# repository ("crb" on 9, "powertools" on 8), which is disabled by default, so
+# asking for it fails the whole dnf transaction with "No match for argument".
+# Fedora has it in its main repositories. On RHEL itself the repository is only
+# reachable through subscription-manager, so that case warns instead.
+enable_rhel_build_repo() {
+    if [ "$DISTRO_ID" = "fedora" ]; then
+        return 0
+    fi
+    if ! $SUDO dnf install -y dnf-plugins-core; then
+        log_warn "dnf-plugins-core unavailable; cannot enable the CodeReady Builder repository."
+        return 0
+    fi
+    local repo
+    for repo in crb powertools; do
+        if $SUDO dnf config-manager --set-enabled "$repo" >/dev/null 2>&1; then
+            log_info "Enabled the ${repo} repository (it provides ninja-build)."
+            return 0
+        fi
+    done
+    log_warn "Could not enable the crb/powertools repository; ninja-build may be missing. On RHEL run: subscription-manager repos --enable codeready-builder-for-rhel-<major>-<arch>-rpms"
+}
+
 install_packages_rhel() {
     if has_cmd dnf; then
+        enable_rhel_build_repo
         PKG="$SUDO dnf install -y"
     elif has_cmd yum; then
         PKG="$SUDO yum install -y"

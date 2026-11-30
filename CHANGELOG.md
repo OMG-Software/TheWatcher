@@ -7,6 +7,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [0.10.1] - 2026-11-30
 
+### Fixed
+
+- `scripts/setup-build-env-linux.sh` failed on Rocky, Alma and CentOS Stream
+  with `No match for argument: ninja-build`: those distros keep it in the
+  CodeReady Builder repository (`crb` on 9, `powertools` on 8), which is
+  disabled by default. The script now enables that repository first. It still
+  warns on RHEL, where the repository comes from `subscription-manager`.
+
 ### Added
 
 - A rolling `latest` release. Every push to `main` runs

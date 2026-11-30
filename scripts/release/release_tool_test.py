@@ -445,6 +445,30 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
             self.assertIn("--ignore-scripts", line)
 
 
+class GivenTheLinuxSetupScript(unittest.TestCase):
+    """The release builds install their toolchain with scripts/setup-build-env-linux.sh,
+    so a distro it cannot set up cannot be released. The distro itself is only
+    reachable in CI; these pin the cause of a failure seen there."""
+
+    @staticmethod
+    def function_body(name):
+        text = (REPO_ROOT / "scripts" / "setup-build-env-linux.sh").read_text(encoding="utf-8")
+        start = text.index(f"{name}() {{")
+        return text[start : text.index("\n}\n", start)]
+
+    def test_when_installing_on_a_rhel_family_distro_then_the_build_repo_is_enabled_before_ninja_is_requested(self):
+        # Rocky/Alma/CentOS keep ninja-build in a repository that is off by
+        # default; asking for it first fails the whole dnf transaction.
+        body = self.function_body("install_packages_rhel")
+        self.assertIn("enable_rhel_build_repo", body)
+        self.assertLess(body.index("enable_rhel_build_repo"), body.index("ninja-build"))
+
+    def test_when_the_build_repo_is_enabled_then_crb_is_tried_before_powertools_and_fedora_is_skipped(self):
+        body = self.function_body("enable_rhel_build_repo")
+        self.assertIn('"fedora"', body)
+        self.assertLess(body.index("crb"), body.index("powertools"))
+
+
 class GivenTheReleaseScripts(unittest.TestCase):
     def test_when_a_script_downloads_then_curl_enforces_https(self):
         scripts = sorted((REPO_ROOT / "scripts" / "release").glob("*.sh"))

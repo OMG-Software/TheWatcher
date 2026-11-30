@@ -45,6 +45,12 @@ The Linux setup script supports Debian/Ubuntu (apt), Fedora/RHEL/Rocky/Alma
 ./scripts/setup-build-env-linux.sh
 ```
 
+On Rocky, Alma and CentOS Stream the script first enables the CodeReady Builder
+repository (`crb` on 9, `powertools` on 8), because that is where those
+distros keep `ninja-build`. On RHEL itself, enable it with
+`subscription-manager repos --enable codeready-builder-for-rhel-<major>-<arch>-rpms`.
+Fedora needs no extra repository.
+
 It installs the C++20 toolchain (gcc or clang), CMake, Ninja, pkg-config,
 Python 3 + pip, the libpq development package (PostgreSQL support), Node.js,
 and then Meson and Ninja (Meson 1.4+) through `pipx` when available, falling
