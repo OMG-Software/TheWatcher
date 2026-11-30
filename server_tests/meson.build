@@ -180,3 +180,11 @@ data_plane_hardening_test = executable(
   dependencies: [server_dep, common_dep, catch2_dep, cppzmq_dep, json_dep, platform_deps],
 )
 test('data_plane_hardening', data_plane_hardening_test)
+
+command_ack_test = executable(
+  'command_ack_test',
+  ['command_ack_test.cpp'],
+  include_directories: root_inc,
+  dependencies: [server_store_dep, catch2_dep, sqlite_dep, platform_deps],
+)
+test('command_ack', command_ack_test)

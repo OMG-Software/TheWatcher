@@ -96,7 +96,7 @@ public:
                             int count) override;
     void clear_pending_status(const std::string& agent_id, const std::string& indicator) override;
     int64_t insert_alert(const AlertRecord& alert) override;
-    bool insert_heartbeat_alert_if_absent(const AlertRecord& alert) override;
+    int64_t insert_heartbeat_alert_if_absent(const AlertRecord& alert) override;
     std::vector<AlertRecord> list_alerts(bool include_deleted) override;
     std::vector<AlertRecord> list_unacknowledged_alerts() override;
     void acknowledge_alert(int64_t alert_id, const std::string& username, int64_t acknowledged_at,

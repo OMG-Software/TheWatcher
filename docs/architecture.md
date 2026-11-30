@@ -346,7 +346,9 @@ Files: `server/store_synchronized.hpp`, `server/sqlite_raii.hpp`,
   fixed time, and reads it after any wait for a lock and again after its last
   statement, just before the commit, so time spent waiting or running
   counts.
-- Insert-if-absent across server nodes (`insert_heartbeat_alert_if_absent`)
+- Insert-if-absent across server nodes (`insert_heartbeat_alert_if_absent`,
+  called by `AlertPipeline` for requests with `single_open_heartbeat`, which
+  skips the webhook when it returns 0)
   cannot rely on the in-process mutex. On PostgreSQL the check and the insert
   run in one transaction holding
   `pg_advisory_xact_lock(hashtext('thewatcher:heartbeat:<agent_id>'))`,

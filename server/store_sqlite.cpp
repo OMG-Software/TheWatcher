@@ -1453,7 +1453,7 @@ int64_t SqliteStore::insert_alert(const AlertRecord& alert)
     return sqlite3_last_insert_rowid(db_);
 }
 
-bool SqliteStore::insert_heartbeat_alert_if_absent(const AlertRecord& alert)
+int64_t SqliteStore::insert_heartbeat_alert_if_absent(const AlertRecord& alert)
 {
     // One statement, so the existence check and the insert cannot interleave
     // with another writer (or another server node on a shared database).
@@ -1478,7 +1478,7 @@ bool SqliteStore::insert_heartbeat_alert_if_absent(const AlertRecord& alert)
     sqlite3_bind_int64(st.s, 10, alert.escalated_at);
     sqlite3_bind_text(st.s, 11, alert.runbook_url.c_str(), -1, SQLITE_TRANSIENT);
     check(sqlite3_step(st.s), db_, "step insert_heartbeat_alert_if_absent");
-    return sqlite3_changes(db_) > 0;
+    return sqlite3_changes(db_) > 0 ? sqlite3_last_insert_rowid(db_) : 0;
 }
 
 std::vector<AlertRecord> SqliteStore::list_alerts(bool include_deleted)
@@ -1622,7 +1622,9 @@ bool SqliteStore::has_open_alert(const std::string& agent_id, const std::string&
     sqlite3_bind_text(st.s, 1, agent_id.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st.s, 2, indicator.c_str(), -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(st.s, 3, new_status.c_str(), -1, SQLITE_TRANSIENT);
-    return sqlite3_step(st.s) == SQLITE_ROW;
+    // step_row throws on SQLITE_BUSY or any other error, so a failed read never
+    // looks like "no open alert" and lets the pipeline insert a duplicate.
+    return step_row(st.s, db_, __func__);
 }
 
 void SqliteStore::archive_heartbeat_alerts_for_agent(const std::string& agent_id, int64_t deleted_at)

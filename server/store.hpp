@@ -352,8 +352,9 @@ public:
     virtual void clear_pending_status(const std::string& agent_id, const std::string& indicator) = 0;
     virtual int64_t insert_alert(const AlertRecord& alert) = 0;
     // Inserts `alert` only when the agent has no live (not deleted) Heartbeat
-    // alert, as one atomic statement. Returns whether a row was inserted.
-    virtual bool insert_heartbeat_alert_if_absent(const AlertRecord& alert) = 0;
+    // alert, as one atomic statement. Returns the new alert id, or 0 when a live
+    // Heartbeat alert already existed and nothing was inserted.
+    virtual int64_t insert_heartbeat_alert_if_absent(const AlertRecord& alert) = 0;
     virtual std::vector<AlertRecord> list_alerts(bool include_deleted = false) = 0;
     virtual std::vector<AlertRecord> list_unacknowledged_alerts() = 0;
     virtual void acknowledge_alert(int64_t alert_id, const std::string& username, int64_t acknowledged_at,

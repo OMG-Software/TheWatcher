@@ -1612,7 +1612,7 @@ int64_t PostgresStore::insert_alert(const AlertRecord& alert)
     return col_int64(res.r, 0, 0);
 }
 
-bool PostgresStore::insert_heartbeat_alert_if_absent(const AlertRecord& alert)
+int64_t PostgresStore::insert_heartbeat_alert_if_absent(const AlertRecord& alert)
 {
     // READ COMMITTED lets two server nodes both see "no live alert" and both
     // insert. A transaction-scoped advisory lock keyed on the agent serialises
@@ -1649,13 +1649,14 @@ bool PostgresStore::insert_heartbeat_alert_if_absent(const AlertRecord& alert)
         SELECT $1::text,'Heartbeat',$2,$3,$4,$5::bigint,$6,$7::bigint,$8::bigint,$9,$10::bigint,$11
         WHERE NOT EXISTS (
             SELECT 1 FROM alerts WHERE agent_id=$1::text AND indicator='Heartbeat' AND deleted_at=0
-        );
+        )
+        RETURNING alert_id;
     )",
                          11, nullptr, params, nullptr, nullptr, 0));
     check_res(res.r, "insert_heartbeat_alert_if_absent");
-    const bool inserted = std::string(PQcmdTuples(res.r)) != "0";
+    const int64_t alert_id = PQntuples(res.r) > 0 ? col_int64(res.r, 0, 0) : 0;
     tx.commit();
-    return inserted;
+    return alert_id;
 }
 
 namespace
