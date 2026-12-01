@@ -59,6 +59,12 @@ the agent writes back to `TheWatcherAgent.conf`.
 
 ## Documentation
 
+- [Linux Installation Guide](docs/linux-installation.md): install and configure
+  the server and agent on Linux, with systemd units and firewall rules.
+- [Windows Installation Guide](docs/windows-installation.md): install and
+  configure the server and agent on Windows, with services and firewall rules.
+- [Reverse Proxy](docs/reverse-proxy.md): publish the dashboard over HTTPS with
+  nginx, Apache httpd, Caddy or IIS, with example configuration.
 - [Installation](docs/installation.md): build outputs, install locations,
   Windows service installation, non-Windows supervision.
 - [Rolling Release](docs/releases.md): prebuilt Linux, FreeBSD, and Windows

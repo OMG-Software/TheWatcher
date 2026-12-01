@@ -101,8 +101,11 @@ npm.cmd run build
 ```
 
 The production files are written to `dashboard\dist`. The C++ server does not
-serve these static files yet; use a separate static host if you need a deployed
-dashboard.
+serve these static files yet; publish them through a reverse proxy over HTTPS
+([Reverse Proxy](reverse-proxy.md)) if you need a deployed dashboard.
+
+For a first-time install of the server and agents, see the
+[Linux](linux-installation.md) and [Windows](windows-installation.md) guides.
 
 ## First Enrollment Workflow
 

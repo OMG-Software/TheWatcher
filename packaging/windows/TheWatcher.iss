@@ -8,7 +8,7 @@
 #define AppName "TheWatcher"
 #define AppVersion GetEnv("THEWATCHER_VERSION")
 #if AppVersion == ""
-#define AppVersion "0.10.1"
+#define AppVersion "0.10.2"
 #endif
 #define Component GetEnv("THEWATCHER_COMPONENT")
 #if (Component != "server") && (Component != "agent")

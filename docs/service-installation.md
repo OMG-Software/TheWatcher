@@ -101,4 +101,5 @@ C:\ProgramData\TheWatcher\TheWatcherAgent.log
 The service flags return an explanatory error outside Windows. Linux and BSD
 service management should be handled by the host init system, such as systemd,
 rc.d, or another supervisor, using normal foreground mode and explicit
-`--config` paths.
+`--config` paths. The [Linux Installation Guide](linux-installation.md) has
+ready-made systemd units for the server and the agent.

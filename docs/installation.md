@@ -3,6 +3,19 @@
 This document covers installing TheWatcher after the build environment is
 ready. Build tool setup is covered in [Build Environment](build-environment.md).
 
+Step-by-step guides for installing and configuring the server and the agent from
+the prebuilt packages:
+
+- [Linux Installation Guide](linux-installation.md): packages, service users,
+  configuration, systemd units, firewall.
+- [Windows Installation Guide](windows-installation.md): installers,
+  configuration, services, firewall.
+- [Reverse Proxy](reverse-proxy.md): publishing the dashboard over HTTPS with
+  nginx, Apache httpd, Caddy or IIS.
+
+This page is the reference for build outputs, the Windows installer internals
+and upgrades from older installers.
+
 ## Prerequisites
 
 ### Server
@@ -38,8 +51,9 @@ ready. Build tool setup is covered in [Build Environment](build-environment.md).
 - Node.js and npm for building or running the Vite dev server.
 - Server REST API reachable from the browser or from the web server proxy.
 - For development: Vite dev server on `127.0.0.1:5173`.
-- For public use: nginx, Apache httpd, or another static web server serving
-  `dashboard/dist` and proxying `/api` to the TheWatcher server API.
+- For public use: a reverse proxy (nginx, Apache httpd, Caddy or IIS) serving
+  the dashboard bundle over HTTPS and proxying `/api` to the TheWatcher server
+  API; see [Reverse Proxy](reverse-proxy.md).
 
 The Vite dev server is intended for development. For public access, build the
 dashboard and serve the static files with a web server.
@@ -84,7 +98,7 @@ npm.cmd run build
 
 The C++ server currently exposes the REST API. It does not serve the dashboard
 production bundle itself, so run the Vite dev server during development or host
-`dashboard\dist` with a separate static web server.
+`dashboard\dist` behind a reverse proxy ([Reverse Proxy](reverse-proxy.md)).
 
 Default dashboard login after first database initialization:
 
@@ -104,9 +118,17 @@ instead of building from source. [Rolling Release](releases.md) lists the
 assets, the install command for each package manager, and what the packages do
 not include yet (service units, signatures).
 
-## Linux And BSD Dashboard Publishing
+## Dashboard Publishing
 
-Build the dashboard on the host that will publish it:
+The server does not serve the dashboard. Publish it with a reverse proxy that
+terminates HTTPS, serves the static bundle and forwards `/api/` to the server.
+Plain HTTP does not work for sign-in, because the session cookie is `Secure`.
+The complete nginx, Apache httpd, Caddy and IIS configurations, with the
+headers the API requires, are in [Reverse Proxy](reverse-proxy.md).
+
+The server packages and the Windows server installer already carry the built
+bundle ([Rolling Release](releases.md#what-is-in-the-packages)). To build it
+yourself on the host that will publish it:
 
 ```bash
 cd dashboard
@@ -114,75 +136,14 @@ npm install
 npm run build
 ```
 
-Copy or keep the generated `dashboard/dist` directory somewhere readable by the
-web server. The examples below use:
-
-```text
-/opt/thewatcher/dashboard/dist
-```
-
-The examples assume the TheWatcher server API listens on `127.0.0.1:8080`.
-
-### nginx Static Dashboard
-
-Recommended public deployment: nginx serves the static dashboard and proxies
-only `/api` to the TheWatcher server.
-
-```nginx
-server {
-    listen 80;
-    server_name watcher.example.com;
-
-    root /opt/thewatcher/dashboard/dist;
-    index index.html;
-
-    location /api/ {
-        proxy_pass http://127.0.0.1:8080/api/;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-    }
-
-    location / {
-        try_files $uri $uri/ /index.html;
-    }
-}
-```
-
-### Apache httpd Static Dashboard
-
-Enable the required proxy modules if they are not already enabled. Module names
-vary by distribution, but Apache needs `mod_proxy`, `mod_proxy_http`,
-`mod_headers`, and normal static file serving.
-
-```apache
-<VirtualHost *:80>
-    ServerName watcher.example.com
-    DocumentRoot "/opt/thewatcher/dashboard/dist"
-
-    <Directory "/opt/thewatcher/dashboard/dist">
-        Require all granted
-        Options -Indexes
-        AllowOverride None
-    </Directory>
-
-    ProxyPreserveHost On
-    ProxyPass        "/api/" "http://127.0.0.1:8080/api/"
-    ProxyPassReverse "/api/" "http://127.0.0.1:8080/api/"
-
-    RewriteEngine On
-    RewriteCond "%{REQUEST_FILENAME}" !-f
-    RewriteCond "%{REQUEST_FILENAME}" !-d
-    RewriteRule "^/(.*)$" "/index.html" [L]
-</VirtualHost>
-```
+The bundle is then in `dashboard/dist`.
 
 ### Development-Only nginx Proxy To Vite
 
-Use this only when actively developing the dashboard. Keep Vite bound to
-loopback and let nginx expose it.
+Use this only when actively developing the dashboard, on a trusted network.
+It is plain HTTP, so browsers will not keep the `Secure` session cookie on
+a real host name; for anything else use [Reverse Proxy](reverse-proxy.md). Keep
+Vite bound to loopback and let nginx expose it.
 
 ```bash
 cd dashboard
@@ -411,7 +372,9 @@ running multiple instances on one machine.
 ## Windows EXE Installers
 
 The server and the agent have separate installers, built from one Inno Setup
-script:
+script. For installing and configuring them step by step, see the
+[Windows Installation Guide](windows-installation.md); this section covers how
+they are built and what they do. The script is:
 
 ```text
 packaging\windows\TheWatcher.iss
@@ -482,8 +445,10 @@ service manager. The Windows service flags intentionally return an
 explanatory error outside Windows.
 
 The [rolling-release packages](releases.md) install the binaries and the
-dashboard bundle but no service unit, so the supervisor definition is yours to
-write.
+dashboard bundle but no service unit. For Linux, the
+[Linux Installation Guide](linux-installation.md) has the service users, config
+and systemd units for the server and the agent. On the BSDs the supervisor
+definition (rc.d) is yours to write.
 
 Typical config paths:
 

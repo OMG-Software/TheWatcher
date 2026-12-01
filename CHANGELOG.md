@@ -5,6 +5,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.10.2] - 2026-12-01
+
+### Added
+
+- Documentation: `docs/linux-installation.md` and `docs/windows-installation.md`
+  walk through installing and configuring the server and the agent from the
+  prebuilt packages: service users and directories, generating and editing the
+  config, systemd units (Linux), Windows services and failure recovery,
+  firewall rules, enrollment, upgrades, backups and troubleshooting.
+- Documentation: `docs/reverse-proxy.md` lists what a reverse proxy must do for
+  the dashboard (HTTPS, the original `Host`, `X-Forwarded-Proto`, `X-Real-IP`
+  with `TRUSTED_PROXIES`) and gives complete nginx, Apache httpd, Caddy and IIS
+  configurations, a verification checklist and troubleshooting.
+
+### Changed
+
+- Documentation: the port-80 nginx and Apache dashboard examples in
+  `docs/installation.md` are replaced by a pointer to `docs/reverse-proxy.md`.
+  They could not keep a sign-in on a real host name, because the session cookie
+  is `Secure` and they did not use HTTPS. The Vite development-only proxies
+  stay, with that caveat.
+
 ## [0.10.1] - 2026-11-30
 
 ### Fixed
