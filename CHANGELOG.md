@@ -99,6 +99,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   runs; the FreeBSD manifest carries `post-install` and `pre-deinstall` scripts.
 - `.gitattributes` keeps LF line endings for the packaged service files.
 
+### Fixed
+
+- The Python tooling and its tests (`release_tool.py`, `service_setup_test.py`,
+  `freebsd_setup_test.py`, `release_tool_test.py`, `check_adr_test.py`) no longer
+  pass `newline=` to `Path.write_text`, which needs Python 3.10: Rocky 9 has 3.9,
+  so four test files failed there. They write bytes instead, and a test rejects
+  `newline=` on `write_text` and `read_text` anywhere under `scripts/`.
+- `scripts/release/freebsd-smoke.sh` prints the process list, service status,
+  directory modes, service logs and a five-second foreground run of the server
+  when a check fails, so a service that is "not running" on the FreeBSD runner
+  can be told apart from a server that crashes at start.
+
 ### Known limits
 
 - The agent is restarted after a failure by systemd and by the Windows service

@@ -36,7 +36,7 @@ class Register:
     def edit(self, path, change):
         path = self.dir / path if isinstance(path, str) else path
         text = path.read_text(encoding="utf-8")
-        path.write_text(change(text), encoding="utf-8", newline="\n")
+        path.write_bytes((change(text)).encode("utf-8"))
 
     def run(self, timeout=30):
         result = subprocess.run(

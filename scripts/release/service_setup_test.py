@@ -119,7 +119,7 @@ done
 def write_script(path, body):
     path.parent.mkdir(parents=True, exist_ok=True)
     text = body if body.startswith("#!") else "#!/bin/sh\n" + body
-    path.write_text(text.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
+    path.write_bytes((text.replace("\r\n", "\n")).encode("utf-8"))
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 

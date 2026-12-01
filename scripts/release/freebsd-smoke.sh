@@ -14,7 +14,37 @@ set -eu
 
 fail() {
     printf 'freebsd-smoke: %s\n' "$*" >&2
+    diagnose
     exit 1
+}
+
+# Prints why a service is down. The CI log is the only place this VM's state
+# survives, and without it a "not running" failure cannot be told apart from a
+# server that crashes at start. Every command is best-effort: diagnostics must
+# never hide the failure they describe.
+diagnose() {
+    (
+        set +e
+        printf -- '--- freebsd-smoke diagnostics ---\n'
+        ps -axww -o pid,user,etime,command | grep -i '[t]hewatcher'
+        for name in thewatcher_server thewatcher_agent; do
+            printf '%s: ' "${name}"
+            service "${name}" onestatus 2>&1
+            ls -l "/var/run/${name}.pid" 2>&1
+        done
+        ls -ld /usr/local/etc/thewatcher /usr/local/etc/thewatcher-agent /var/db/thewatcher 2>&1
+        ls -l /usr/local/etc/thewatcher /usr/local/etc/thewatcher-agent 2>&1
+        for log in /usr/local/etc/thewatcher/TheWatcherServer.log /usr/local/etc/thewatcher-agent/TheWatcherAgent.log; do
+            printf -- '--- tail of %s ---\n' "${log}"
+            tail -n 40 "${log}" 2>&1
+        done
+        printf -- '--- /var/log/messages (TheWatcher and daemon) ---\n'
+        grep -iE 'thewatcher|daemon' /var/log/messages 2>&1 | tail -n 20
+        # Run the server in the foreground as the service user: a startup error
+        # (config, permissions, a busy port) is printed on the console.
+        printf -- '--- the server run in the foreground for 5 seconds ---\n'
+        timeout 5 su -m thewatcher -c "/usr/local/bin/TheWatcherServer --config ${server_conf:-/usr/local/etc/thewatcher/TheWatcherServer.conf}" 2>&1 | head -n 40
+    ) || true
 }
 
 server_conf=/usr/local/etc/thewatcher/TheWatcherServer.conf

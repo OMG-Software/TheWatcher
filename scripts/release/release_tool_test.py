@@ -5,6 +5,7 @@ Run directly (python3 scripts/release/release_tool_test.py) or through
 `meson test --suite release`. Each test is one GIVEN / WHEN / THEN case.
 """
 
+import ast
 import hashlib
 import io
 import json
@@ -397,14 +398,14 @@ class GivenTheMaintainerScriptsOfAPackage(unittest.TestCase):
         self.write_helper('echo "$*" >> "$0.log"')
 
     def write_helper(self, body):
-        self.helper.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8", newline="\n")
+        self.helper.write_bytes(("#!/bin/sh\n" + body + "\n").encode("utf-8"))
         self.helper.chmod(0o755)
 
     def run_script(self, package_format, name, *args, component="server", expect=0):
         """Run one generated script with the package manager's arguments; return what the helper saw."""
         scripts = tool.render_package_scripts(component, package_format, helper_path=shell_path(self.helper))
         path = self.tmp / f"{package_format}-{name}"
-        path.write_text(scripts[name], encoding="utf-8", newline="\n")
+        path.write_bytes(scripts[name].encode("utf-8"))
         self.log.unlink(missing_ok=True)
         result = subprocess.run(["sh", shell_path(path), *args], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, expect, result.stderr)
@@ -723,7 +724,7 @@ class GivenTheServiceSmokeScript(unittest.TestCase):
             log = Path(tmp) / "timeout.log"
             for name, body in [("timeout", '#!/bin/sh\necho "$*" >> "$TIMEOUT_LOG"\n')] + [(t, "#!/bin/sh\nexit 0\n") for t in tools]:
                 stub = bin_dir / name
-                stub.write_text(body, encoding="utf-8", newline="\n")
+                stub.write_bytes(body.encode("utf-8"))
                 stub.chmod(0o755)
             script = (
                 'fail() { echo "smoke-service: $*" >&2; exit 1; }\n'
@@ -760,7 +761,7 @@ class GivenTheServiceSmokeScript(unittest.TestCase):
             paths = []
             for index, content in enumerate(tables):
                 path = Path(tmp) / f"tcp{index}"
-                path.write_text(content, encoding="utf-8", newline="\n")
+                path.write_bytes(content.encode("utf-8"))
                 paths.append(shell_path(path))
             script = function.group(0) + f"\nis_listening {port} " + " ".join(f"'{p}'" for p in paths) + "\n"
             return subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False).returncode == 0
@@ -1518,6 +1519,25 @@ class GivenTheReleaseScripts(unittest.TestCase):
                     # second later would fail the build.
                     self.assertIn("--retry-all-errors", line)
 
+
+class GivenThePythonSources(unittest.TestCase):
+    """Rocky 9 runs these scripts on Python 3.9: nothing may need a newer one."""
+
+    def test_when_a_script_reads_or_writes_text_then_it_does_not_pass_newline(self):
+        # Path.write_text and Path.read_text only accept newline= from Python 3.10.
+        # A Windows host that writes text turns line feeds into CRLF, so write bytes.
+        offenders = []
+        for source in sorted((REPO_ROOT / "scripts").rglob("*.py")):
+            tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("write_text", "read_text")
+                    and any(keyword.arg == "newline" for keyword in node.keywords)
+                ):
+                    offenders.append(f"{source.relative_to(REPO_ROOT)}:{node.lineno}")
+        self.assertEqual([], offenders)
 
 if __name__ == "__main__":
     unittest.main()

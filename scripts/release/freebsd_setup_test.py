@@ -98,7 +98,7 @@ class FakeBSDHost:
     def set_rc(self, name, value):
         (self.state / "rc").mkdir(parents=True, exist_ok=True)
         # newline="\n": on Windows a CR written here would stay in the value the shell reads back.
-        (self.state / "rc" / name).write_text(value + "\n", encoding="utf-8", newline="\n")
+        (self.state / "rc" / name).write_bytes((value + "\n").encode("utf-8"))
 
     def mark_running(self, service):
         (self.state / "running").mkdir(parents=True, exist_ok=True)

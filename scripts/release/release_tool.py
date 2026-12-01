@@ -279,8 +279,10 @@ def write_package_scripts(component, package_format, out_dir):
     directory.mkdir(parents=True, exist_ok=True)
     for name, text in scripts.items():
         path = directory / name
-        # newline="\n": the interpreter line breaks if a Windows host writes CRLF.
-        path.write_text(text, encoding="utf-8", newline="\n")
+        # Written as bytes so a Windows host cannot turn the line endings into
+        # CRLF, which breaks the interpreter line (Path.write_text(newline=)
+        # needs Python 3.10, and Rocky 9 has 3.9).
+        path.write_bytes(text.encode("utf-8"))
         path.chmod(0o755)
     return sorted(scripts)
 
