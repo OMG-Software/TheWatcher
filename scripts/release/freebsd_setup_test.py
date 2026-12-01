@@ -42,7 +42,11 @@ if [ "$1" = useradd ]; then
 fi
 exit 0
 """,
-    "chown": "exit 0",
+    # FAIL_HANDOVER makes only the recursive hand-over to the service user fail.
+    "chown": """
+case "$*" in -R*) [ -z "${FAIL_HANDOVER:-}" ] || exit 1 ;; esac
+exit 0
+""",
     "sysrc": """
 if [ "$1" = -n ]; then
   [ -e "$STATE/rc/$2" ] && cat "$STATE/rc/$2" && exit 0
@@ -245,6 +249,33 @@ class GivenAServerPackageThatCannotCreateItsConfigOnFreeBSD(HostCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(self.host.called("service thewatcher_server start"))
         self.assertEqual(self.host.rc("thewatcher_server_enable"), None)
+
+
+@needs_posix_shell
+class GivenASetupThatStoppedPartWayOnFreeBSD(HostCase):
+    """The rc.conf variable is written only after every step that can stop the setup, and an
+    administrator's NO is kept, so no separate marker is needed here (the Linux helper needs
+    one because nothing it can read records the administrator's choice)."""
+
+    def test_when_the_handover_fails_after_the_config_was_created_then_a_retry_completes_the_setup(self):
+        first = self.host.run("server", "setup", FAIL_HANDOVER="1")
+        self.assertNotEqual(first.returncode, 0)
+        self.assertTrue((self.host.root / "usr/local/etc/thewatcher/TheWatcherServer.conf").is_file())
+        self.assertIsNone(self.host.rc("thewatcher_server_enable"))
+        self.assertFalse(self.host.called("service thewatcher_server start"))
+
+        retry = self.host.run("server", "setup")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(self.host.rc("thewatcher_server_enable"), "YES")
+        self.assertTrue(self.host.called("service thewatcher_server start"), self.host.calls())
+
+    def test_when_an_agent_without_a_server_address_is_disabled_then_a_later_setup_keeps_it_disabled(self):
+        self.host.run("agent", "setup")
+        self.assertEqual(self.host.rc("thewatcher_agent_enable"), "YES")
+        self.host.set_rc("thewatcher_agent_enable", "NO")  # the administrator's choice
+        self.host.run("agent", "setup")
+        self.assertEqual(self.host.rc("thewatcher_agent_enable"), "NO")
+        self.assertFalse(self.host.called("service thewatcher_agent start"))
 
 
 @needs_posix_shell

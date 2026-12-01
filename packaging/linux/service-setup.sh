@@ -14,11 +14,10 @@
 #   upgrade   A newer package over an older one: restart the service only if it
 #             is running. Never enables a service the administrator disabled,
 #             never re-adds a firewall rule they removed, never touches the
-#             config. An upgrade with no service user or no config is run as an
-#             install: either the package never set the service up, or an
-#             earlier install stopped part way (the user is created before the
-#             config, so a failure to create the config leaves a user and no
-#             config, and the package manager then retries as an upgrade).
+#             config. An upgrade is run as an install when there is no service
+#             user (the package never set the service up) or when an install
+#             began and did not finish (see "The install marker" below): the
+#             package manager retries a failed install as an upgrade.
 #   remove    Stop and disable the service. Config, data and the user are kept.
 #
 # The agent needs the address of the server, which only the administrator knows:
@@ -81,6 +80,14 @@ root="${THEWATCHER_ROOT:-}"
 binary="${root}/usr/bin/${binary_name}"
 conf_dir="${root}${config_dir}"
 conf="${conf_dir}/${config_name}"
+# The install marker: a file that exists only while an install is in progress. It is
+# written before the first thing an install does and removed after the last step that
+# can stop it, so its presence means the last install did not finish. It is what tells
+# an interrupted install (finish it) from a completed one that left no config (an agent
+# installed without a server address) and from a setup made by hand (leave it alone):
+# the user and the config alone cannot, because an install can stop with both in place,
+# for example when handing the directories to the service user fails.
+marker="${conf_dir}/.setup-incomplete"
 
 say() { echo "${service}: $*"; }
 warn() { echo "${service}: warning: $*" >&2; }
@@ -255,7 +262,20 @@ tell_agent_how_to_finish() {
     echo "    $(start_hint)"
 }
 
-do_install() {
+begin_install() {
+    mkdir -p "${conf_dir}"
+    chmod 0700 "${conf_dir}"
+    : >"${marker}"
+}
+
+# Reached only when every step before it succeeded: a failure above exits the script
+# (set -e, die) with the marker still in place. Enabling, starting and the firewall only
+# warn, because a host without a working init system must still be able to install.
+finish_install() {
+    rm -f "${marker}"
+}
+
+install_steps() {
     ensure_user
     prepare_files
     reload_units
@@ -276,6 +296,12 @@ do_install() {
     else
         say "enabled; it starts at the next boot, or now with: $(start_hint)"
     fi
+}
+
+do_install() {
+    begin_install
+    install_steps
+    finish_install
 }
 
 do_upgrade() {
@@ -299,12 +325,13 @@ do_remove() {
     # Config, data and the user stay: they hold the CURVE keys and the database.
 }
 
-# An upgrade with no service user or no config has nothing to keep: the package
-# never set the service up, or an earlier install failed before it finished. Set
-# it up as a new install. Both existing means someone (this package, or an
-# administrator by hand) did it, and that is left alone.
+# An upgrade has nothing to keep when the package never set the service up (no
+# service user) or an earlier install began and did not finish (the marker). Set it up
+# as a new install. A user and a config with no marker were made by a finished install
+# or by an administrator by hand, and that is left alone, including an agent that has
+# no config because it was installed without a server address.
 if [ "${action}" = upgrade ]; then
-    if ! service_user_exists || [ ! -e "${conf}" ]; then
+    if ! service_user_exists || [ -e "${marker}" ]; then
         say "the service has not been fully set up yet; setting it up"
         action=install
     fi

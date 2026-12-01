@@ -39,6 +39,12 @@ for user in thewatcher thewatcher-agent; do
     id "${user}" >/dev/null 2>&1 || fail "the service user ${user} was not created"
 done
 
+# An install leaves a marker while it is in progress and removes it when it finishes.
+# One left behind would make every later upgrade run as a first install.
+for marker in /etc/thewatcher/.setup-incomplete /etc/thewatcher-agent/.setup-incomplete; do
+    [ ! -e "${marker}" ] || fail "the install did not finish: ${marker} is still there"
+done
+
 # Not every package manager passes the environment on to the install scripts.
 # Running the helper again finishes the setup, which is also what the message
 # printed for an agent without a server address tells an administrator to do.

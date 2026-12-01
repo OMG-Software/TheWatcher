@@ -40,7 +40,11 @@ STUBS = {
     "useradd": 'for last; do :; done; mkdir -p "$STATE/users"; : > "$STATE/users/$last"',
     "adduser": 'for last; do :; done; mkdir -p "$STATE/users"; : > "$STATE/users/$last"',
     "addgroup": "exit 0",
-    "chown": "exit 0",
+    # FAIL_HANDOVER makes only the recursive hand-over to the service user fail.
+    "chown": """
+case "$*" in -R*) [ -z "${FAIL_HANDOVER:-}" ] || exit 1 ;; esac
+exit 0
+""",
     "systemctl": """
 for last; do :; done
 case "$1" in
@@ -342,13 +346,57 @@ class GivenAnInstallThatFailedPartWay(HostCase):
     """ensure_user runs before the config is created, so a failure to create the config leaves a
     service user and no config. The package manager then retries, and a retry is an upgrade."""
 
-    def test_when_the_user_exists_but_the_config_was_never_created_then_a_retried_upgrade_finishes_the_install(self):
+    MARKER = "etc/thewatcher/.setup-incomplete"
+
+    def test_when_the_user_was_made_by_hand_and_has_no_config_then_an_upgrade_adds_a_secure_config_but_enables_nothing(self):
+        """No marker: nothing here says this package began an install, so what the administrator
+        chose about the service is theirs. The config is still created, because a server that
+        starts without one writes its own with the API on every interface and no token."""
         self.host.add_user("thewatcher")
         result = self.host.run("server", "upgrade")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue((self.host.root / "etc/thewatcher/TheWatcherServer.conf").is_file())
+        self.assertFalse(self.host.called("systemctl enable"))
+        self.assertFalse(self.host.called("systemctl start"))
+
+    def test_when_an_install_finishes_then_it_leaves_no_marker(self):
+        self.host.run("server", "install")
+        self.assertFalse((self.host.root / self.MARKER).exists())
+
+    def test_when_an_install_fails_then_it_leaves_a_marker_so_the_retry_is_an_install(self):
+        self.host.run("server", "install", FAIL_INIT="1")
+        self.assertTrue((self.host.root / self.MARKER).exists())
+
+    def test_when_the_handover_fails_after_the_config_was_created_then_a_retried_upgrade_finishes_the_install(self):
+        """The user and the config both exist by then, so only the marker says it is unfinished."""
+        first = self.host.run("server", "install", FAIL_HANDOVER="1")
+        self.assertNotEqual(first.returncode, 0)
+        self.assertTrue((self.host.root / "etc/thewatcher/TheWatcherServer.conf").is_file())
+        self.assertFalse(self.host.called("systemctl enable"))
+
+        retry = self.host.run("server", "upgrade")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertTrue(self.host.called("systemctl enable thewatcher-server"), self.host.calls())
         self.assertTrue(self.host.called("systemctl start thewatcher-server"), self.host.calls())
+        self.assertFalse((self.host.root / self.MARKER).exists())
+
+    def test_when_the_retry_is_finished_then_the_next_upgrade_leaves_the_service_alone_again(self):
+        self.host.run("server", "install", FAIL_HANDOVER="1")
+        self.host.run("server", "upgrade")
+        enables = len([c for c in self.host.calls() if c == "systemctl enable thewatcher-server"])
+        self.host.run("server", "upgrade")
+        self.assertEqual(len([c for c in self.host.calls() if c == "systemctl enable thewatcher-server"]), enables)
+
+    def test_when_an_agent_without_a_server_address_was_installed_and_then_disabled_then_an_upgrade_does_not_enable_it_again(self):
+        """No config is the normal state of that agent, so it cannot be the sign of an unfinished install."""
+        self.host.run("agent", "install")
+        self.assertFalse((self.host.root / "etc/thewatcher-agent/.setup-incomplete").exists())
+        enables = len([c for c in self.host.calls() if c == "systemctl enable thewatcher-agent"])
+        self.assertEqual(enables, 1)
+        # The administrator disables it; nothing the helper sees records that, so the point is
+        # that an upgrade must not run the install steps again.
+        self.host.run("agent", "upgrade")
+        self.assertEqual(len([c for c in self.host.calls() if c == "systemctl enable thewatcher-agent"]), 1)
 
     def test_when_the_failed_install_is_retried_as_an_install_then_it_also_succeeds(self):
         self.host.run("server", "install", FAIL_INIT="1")

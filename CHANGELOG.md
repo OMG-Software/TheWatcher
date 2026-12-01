@@ -29,8 +29,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     running; and open TCP 5555 and 5556 in a running `ufw` or `firewalld` (server
     first install only). Upgrades restart a running service, never change the
     config, never enable a service the administrator disabled and never add a
-    removed firewall rule back. Removal stops and disables the service and keeps
-    the config, data and user.
+    removed firewall rule back. An install that stops part way leaves a
+    `.setup-incomplete` marker in the config directory, so the package manager's
+    retry (an upgrade) finishes it. Removal stops and disables the service and
+    keeps the config, data and user.
   - **FreeBSD packages** install an rc.d script and create the user and config;
     `pkg` post-install sets `thewatcher_server_enable` / `thewatcher_agent_enable`
     in `rc.conf` when they were never set and starts the service. The `rc.conf`

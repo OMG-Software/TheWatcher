@@ -598,10 +598,15 @@ the running service depends on the platform:
   started, or restarted if it is running, **even if you had stopped it by hand**.
   A service you set to `NO` stays down.
 
-A package from before 0.10.3 never set the service up, and an earlier install may
-have stopped part way (the user is created before the config). An upgrade that
-finds no service user or no config sets the service up as for a first install and
-keeps whatever it finds.
+A package from before 0.10.3 never set the service up, and an install can stop
+part way (a full disk, a failed `chown`). On Linux an install writes
+`.setup-incomplete` in the config directory first and removes it last, and the
+package manager retries a failed install as an upgrade, so an upgrade that finds no
+service user, or that marker, sets the service up as for a first install and keeps
+whatever it finds. A service user and a config without the marker (a finished install,
+or a setup you made by hand) are left alone, including an agent that has no config
+because it was installed without a server address. If you see the marker in a config
+directory, an install did not finish: run the package's setup helper again (see above).
 
 **Removing a package** stops and disables the service. The config, the database
 and the service user stay, because they hold the CURVE keys and your data. After

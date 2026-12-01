@@ -38,6 +38,14 @@ Two facts about the server constrain how a config can be created:
   upgrade hook) are translated into three actions: install, upgrade and remove.
   The FreeBSD helper decides from state instead of from which `pkg` script called
   it. Both can be run again by hand to finish a setup.
+- The Linux helper tells an interrupted install from a finished one by a marker, not
+  by what exists. An install writes `<config dir>/.setup-incomplete` first and removes
+  it last, and an upgrade that finds the marker (or no service user) runs as an
+  install. The package manager retries a failed install as an upgrade, and neither the
+  user nor the config says whether the last one finished: an install can stop with both
+  in place, and an agent installed without a server address legitimately has no config.
+  Without the marker the helper would either leave an unenabled service or re-enable
+  one an administrator disabled.
 - The helper runs `--init-config` as root in a root-owned directory and hands the
   directory to the service user afterwards.
 
