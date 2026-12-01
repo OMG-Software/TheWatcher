@@ -681,6 +681,8 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
     def test_when_the_firewall_rule_failed_then_the_next_run_tries_again(self):
         body = self.function("RegisterAll")
         self.assertIn("PendingFile('TheWatcherFirewall')", body)
+        # A setup that stopped after the service was registered still owes the rule.
+        self.assertIn("if (not ServerRegistered) and (not ServerExisted) then", body)
         # The marker is written before the attempt and removed only after the rule is in place.
         self.assertLess(body.index("SetPending('TheWatcherFirewall', True)"), body.index("OpenFirewall("))
         self.assertLess(body.index("OpenFirewall("), body.index("SetPending('TheWatcherFirewall', False)"))
@@ -690,19 +692,24 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
         for service in ("TheWatcherServer", "TheWatcherAgent"):
             with self.subTest(service=service):
                 self.assertIn(f"FileExists(PendingFile('{service}'))", body)
-                self.assertIn(f"SetPending('{service}', True)", body)
-                self.assertIn(f"SetPending('{service}', False)", body)
+                # The marker is written before the start is tried and cleared only after it worked.
+                first_marker = body.index(f"SetPending('{service}', True)")
+                start = body.index(f"StartServiceAgain('{service}')")
+                cleared = body.index(f"SetPending('{service}', False)")
+                self.assertLess(first_marker, start)
+                self.assertLess(start, cleared)
 
     def test_when_the_service_is_already_registered_then_the_message_does_not_advise_registering_it_again(self):
         body = self.function("ReportPostInstallProblems")
         self.assertIn("if not ServiceExists('TheWatcherServer') then", body)
         self.assertIn("if not ServiceExists('TheWatcherAgent') then", body)
-        self.assertIn("RecoveryCommands('TheWatcherServer')", body)
-        self.assertIn("RecoveryCommands('TheWatcherAgent')", body)
+        self.assertIn("RecoveryCommands('TheWatcherServer', ", body)
+        self.assertIn("RecoveryCommands('TheWatcherAgent', ", body)
 
     def test_when_the_recovery_commands_are_given_then_they_include_the_failure_actions_and_the_start(self):
         body = self.function("RecoveryCommands")
-        self.assertIn("sc.exe failure", body)
+        # "sc.exe failureflag" contains "sc.exe failure": the command itself needs its own check.
+        self.assertRegex(body, r"sc\.exe failure(?!flag) ")
         self.assertIn("sc.exe failureflag", body)
         self.assertIn("sc.exe start", body)
 

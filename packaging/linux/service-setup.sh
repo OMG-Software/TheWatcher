@@ -288,6 +288,11 @@ record_rule() {
     echo "$*" >>"${fw_record}"
 }
 
+# Set when a rule could not be added at install. The install marker then stays, so the
+# package manager's next run (an upgrade) is treated as the unfinished install it is and
+# tries again, as the Windows installer does with its pending firewall rule.
+fw_incomplete=
+
 # True when ufw already has an allow rule for the port, from any source.
 ufw_has_rule() {
     ufw status 2>/dev/null | grep -Eq "^$1 +ALLOW"
@@ -302,18 +307,23 @@ open_firewall() {
     mkdir -p "${state_dir}"
     if ufw_active; then
         ufw_failed=
+        ufw_opened=
         for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
             if ufw_has_rule "${port}/tcp"; then
                 say "ufw already has a rule for ${port}/tcp; left as it is"
             elif ufw allow "${port}/tcp" comment "TheWatcher agents" >/dev/null; then
                 record_rule "ufw ${port}/tcp"
+                ufw_opened="${ufw_opened} ${port}/tcp"
             else
                 warn "could not allow ${port}/tcp in ufw"
                 ufw_failed=1
+                fw_incomplete=1
             fi
         done
-        if [ -z "${ufw_failed}" ]; then
-            say "ufw allows ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere; narrow them to your monitored network"
+        # Only what this run opened is called open from anywhere: a rule that was already there
+        # may be narrowed, and saying otherwise would be false.
+        if [ -z "${ufw_failed}" ] && [ -n "${ufw_opened}" ]; then
+            say "ufw allows${ufw_opened} from anywhere; narrow them to your monitored network"
         fi
     fi
     if firewalld_running; then
@@ -328,9 +338,11 @@ open_firewalld() {
     zone=$(firewall-cmd --get-default-zone 2>/dev/null) || zone=
     if [ -z "${zone}" ]; then
         warn "could not read the default zone of firewalld; ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp were not opened"
+        fw_incomplete=1
         return 0
     fi
     fw_failed=
+    fw_opened=
     for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
         has_permanent=
         has_running=
@@ -379,9 +391,14 @@ open_firewalld() {
         elif [ -n "${added_running}" ]; then
             record_rule "firewalld-runtime ${zone} ${port}/tcp"
         fi
+        if [ -n "${added_permanent}" ] || [ -n "${added_running}" ]; then
+            fw_opened="${fw_opened} ${port}/tcp"
+        fi
     done
-    if [ -z "${fw_failed}" ]; then
-        say "firewalld zone ${zone} allows ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere; narrow them to your monitored network"
+    if [ -n "${fw_failed}" ]; then
+        fw_incomplete=1
+    elif [ -n "${fw_opened}" ]; then
+        say "firewalld zone ${zone} allows${fw_opened} from anywhere; narrow them to your monitored network"
     fi
 }
 
@@ -549,7 +566,12 @@ install_steps() {
 do_install() {
     begin_install
     install_steps
-    finish_install
+    if [ -n "${fw_incomplete}" ]; then
+        # The marker stays: the next run of this package (an upgrade) finishes the install.
+        warn "the firewall was not fully set up; the next upgrade of this package tries again"
+    else
+        finish_install
+    fi
 }
 
 do_upgrade() {

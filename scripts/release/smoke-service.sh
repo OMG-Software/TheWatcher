@@ -152,9 +152,10 @@ wait_for_listen() {
 # with the generated config, the agent runs as thewatcher-agent with its own, and
 # what is checked is that the server received the agent's enrollment request (which
 # it only logs after the enrollment token matches) and that the agent saw it pending.
-# 40 seconds: up to 20 for the port to open, about 10 to prepare the agent, and its own
-# 10-second budget, so a slow start does not stop the server before the agent reaches it.
-start_as thewatcher 40 /tmp/smoke-server.out /usr/bin/TheWatcherServer --config "${server_conf}"
+# 50 seconds: up to 20 for the port to open, about 10 to prepare the agent, and the
+# agent's own 20-second budget, so a slow start does not stop the server before the agent
+# reaches it.
+start_as thewatcher 50 /tmp/smoke-server.out /usr/bin/TheWatcherServer --config "${server_conf}"
 server_job=$!
 if ! wait_for_listen 5556 20; then
     # Stop it first: its output is only complete once it has exited.
@@ -173,7 +174,9 @@ sed "s/^ENROLLMENT_TOKEN=.*/ENROLLMENT_TOKEN=${server_token}/" "${agent_conf}" >
 cat "${agent_config_copy}" >"${agent_conf}"
 rm -f "${agent_config_copy}"
 
-start_as thewatcher-agent 10 /tmp/smoke-agent.out /usr/bin/TheWatcherAgent --config "${agent_conf}"
+# 20 seconds, not 10: starting the agent and the enrollment exchange both fit in one
+# window, and a slow runner must not kill it before it prints "Enrollment pending".
+start_as thewatcher-agent 20 /tmp/smoke-agent.out /usr/bin/TheWatcherAgent --config "${agent_conf}"
 agent_job=$!
 wait "${agent_job}" || true
 kill "${server_job}" 2>/dev/null || true

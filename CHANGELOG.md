@@ -128,6 +128,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   firewalld: a permanent rule that is not loaded is opened in the running firewall
   too, and a removal that fails while the port is still open is reported and keeps
   the record, while one that fails because the port is gone is not an error.
+- Linux: a firewall rule that could not be added at install keeps the install
+  marker, so the next upgrade of the package finishes it, and the install only
+  says a port is open from anywhere when this run opened it. Windows: a first
+  install whose setup stopped after the service was registered still owes the
+  firewall rule, and the recovery advice says to start the service only once its
+  config exists. The smoke tests give the agent 20 seconds and the server 50, and
+  the FreeBSD one starts and checks the agent after the reinstall too.
 - Linux firewall removal rewrites the record so it names only what could not be
   taken back (a port, and only the configuration that failed or whose state is
   unknown), instead of keeping every entry after a partial failure.

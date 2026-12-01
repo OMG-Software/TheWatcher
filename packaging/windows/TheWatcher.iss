@@ -775,11 +775,14 @@ begin
     DeleteFile(PendingFile(What));
 end;
 
-// The commands that finish a service whose setup stopped after it was registered.
-function RecoveryCommands(const Name: String): String;
+// The commands that finish a service whose setup stopped after it was registered. The start
+// comes last and is said to need the config: a service started without one writes its own,
+// with the API on every interface and no enrollment token.
+function RecoveryCommands(const Name, Conf: String): String;
 begin
   Result := 'sc.exe failure ' + Name + ' reset= 86400 actions= restart/5000/restart/5000/restart/30000' + #13#10 +
             'sc.exe failureflag ' + Name + ' 1' + #13#10 +
+            'Then, once ' + Conf + ' exists, start the service:' + #13#10 +
             'sc.exe start ' + Name;
 end;
 
@@ -813,7 +816,7 @@ begin
       if not ServiceExists('TheWatcherServer') then
         Msg := Msg + #13#10 +
                ExpandConstant('"{app}\server\TheWatcherServer.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"');
-      Msg := Msg + #13#10 + RecoveryCommands('TheWatcherServer');
+      Msg := Msg + #13#10 + RecoveryCommands('TheWatcherServer', ExpandConstant('{commonappdata}\TheWatcher\TheWatcherServer.conf'));
     end;
     if InstallsAgent then
     begin
@@ -824,7 +827,7 @@ begin
       if not ServiceExists('TheWatcherAgent') then
         Msg := Msg + #13#10 +
                ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf"');
-      Msg := Msg + #13#10 + RecoveryCommands('TheWatcherAgent');
+      Msg := Msg + #13#10 + RecoveryCommands('TheWatcherAgent', ExpandConstant('{commonappdata}\TheWatcher\TheWatcherAgent.conf'));
     end;
   end;
   if StartError <> '' then
@@ -871,6 +874,10 @@ begin
     // although it is then registered and not running, which an upgrade leaves alone.
     if ServerWantsStart and (not ServerRegistered) then
       SetPending('TheWatcherServer', True);
+    // A first install whose setup stopped after the service was registered is an upgrade next
+    // time, which never opens the firewall: remember that the rule is still owed.
+    if (not ServerRegistered) and (not ServerExisted) then
+      SetPending('TheWatcherFirewall', True);
     // First install only: an administrator who removed or narrowed the rule keeps their
     // choice on an upgrade. A rule that failed to be made is retried until it exists. A
     // failure here does not stop the service from starting; it is reported with the other

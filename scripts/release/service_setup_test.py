@@ -73,6 +73,7 @@ esac
 """,
     "deb-systemd-invoke": """
 for last; do :; done
+[ -z "${FAIL_START:-}" ] || exit 1
 mkdir -p "$STATE/active"; : > "$STATE/active/$last"
 """,
     "rc-update": "exit 0",
@@ -356,6 +357,22 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp", FW_RUN_HAS="5555/tcp")
         self.assertFalse(any("--add-port=5555/tcp" in call for call in self.host.calls()), self.host.calls())
 
+    def test_when_every_port_already_has_a_rule_then_nothing_is_said_to_be_opened_from_anywhere(self):
+        result = self.host.run("server", "install", UFW_STATE="active", UFW_RULES="5555/tcp ALLOW 10.0.0.0/8\n5556/tcp ALLOW 10.0.0.0/8")
+        self.assertNotIn("from anywhere", result.stdout)
+
+    def test_when_a_firewall_rule_could_not_be_added_then_the_next_upgrade_tries_again(self):
+        """The install marker stays, so the package manager's next run is treated as the unfinished
+        install it is. Otherwise a refused rule would never be retried and agents could not enroll."""
+        write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"\n[ "$1" = status ] && echo "Status: active"\n[ "$1" = status ] || exit 1')
+        first = self.host.run("server", "install")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue((self.host.root / "var/lib/thewatcher-setup/server.incomplete").exists())
+        self.assertIn("tries again", first.stderr)
+        before = len([c for c in self.host.calls() if c.startswith("ufw allow")])
+        self.host.run("server", "upgrade", UFW_STATE="active")
+        self.assertGreater(len([c for c in self.host.calls() if c.startswith("ufw allow")]), before)
+
     def test_when_the_http_api_port_is_considered_then_it_is_never_opened(self):
         self.host.run("server", "install", UFW_STATE="active", FIREWALLD_STATE="running")
         self.assertNotIn("8080", " ".join(self.host.calls()))
@@ -551,6 +568,14 @@ class GivenAServerPackageInstalledByDpkg(HostCase):
         self.assertTrue(self.host.called("deb-systemd-invoke restart thewatcher-server"), self.host.calls())
         self.assertFalse(self.host.called("systemctl restart"), self.host.calls())
 
+    def test_when_deb_systemd_invoke_fails_then_the_upgrade_still_succeeds_with_a_warning(self):
+        self.host.add_user("thewatcher")
+        self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+        self.host.mark_active("thewatcher-server")
+        result = self.host.run("server", "upgrade", DPKG_MAINTSCRIPT_NAME="postinst", FAIL_START="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not restart thewatcher-server", result.stderr)
+
     def test_when_an_administrator_runs_the_helper_by_hand_then_systemctl_is_called_directly(self):
         self.host.run("server", "install")
         self.assertTrue(self.host.called("systemctl start thewatcher-server"), self.host.calls())
@@ -581,6 +606,8 @@ class GivenAConfigThatIsASymbolicLink(HostCase):
         conf_dir = str(self.host.root / "etc/thewatcher").replace(chr(92), "/")
         chowns = [c for c in self.host.calls_to("chown") if conf_dir in c]
         self.assertTrue(chowns and chowns[0].startswith("chown root:root"), chowns)
+        # ...and given back to the service user afterwards, or the service could not write its config.
+        self.assertTrue(chowns[-1].startswith("chown -R thewatcher:thewatcher"), chowns)
 
 
 @needs_posix_shell

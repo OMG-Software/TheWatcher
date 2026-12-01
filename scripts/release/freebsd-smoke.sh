@@ -155,6 +155,8 @@ id thewatcher >/dev/null 2>&1 || fail "removing the package deleted the service 
 pkg add release-out/thewatcher-server-*.pkg release-out/thewatcher-agent-*.pkg
 [ "$(cksum <"${server_conf}")" = "${before}" ] || fail "reinstalling changed the server config"
 ensure_started thewatcher_server
+ensure_started thewatcher_agent
 wait_for running thewatcher_server || fail "the server service did not start after reinstalling"
+wait_for running thewatcher_agent || fail "the agent service did not start after reinstalling"
 
 printf 'freebsd-smoke: ok\n'
