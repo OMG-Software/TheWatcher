@@ -639,7 +639,11 @@ class GivenTheServiceSmokeScript(unittest.TestCase):
                 + '\nstart_as thewatcher 5 "$OUT" /usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf\nwait\n'
             )
             env = {"PATH": shell_path(bin_dir), "TIMEOUT_LOG": shell_path(log), "OUT": shell_path(Path(tmp) / "out")}
-            result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, check=False)
+            # An absolute path: with env= given, POSIX looks a bare "sh" up in the child's PATH, which
+            # here holds only the stubs (Windows uses the parent's, which hid this until Linux CI).
+            sh = shutil.which("sh")
+            self.assertIsNotNone(sh, "no sh on PATH")
+            result = subprocess.run([sh, "-c", script], env=env, capture_output=True, text=True, check=False)
             ran = log.read_text(encoding="utf-8").strip() if log.exists() else ""
         return result, ran
 
