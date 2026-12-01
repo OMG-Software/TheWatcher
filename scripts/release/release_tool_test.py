@@ -758,12 +758,17 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
             with self.subTest(service=service):
                 clear = f"SetPending('{service}', False)"
                 self.assertIn(clear, body)
-                # Cleared only for a service that is running again: RestartStoppedService returns a message
-                # whether or not the start worked, so its result cannot say. A failed restart keeps the reminder.
-                guard = f"if {owed} and not ServiceIsStopped('{service}') then"
+                # Cleared only for a service that is positively running again: RestartStoppedService returns a
+                # message whether or not the start worked, and "not stopped" would also be true when the query
+                # itself failed. A failed restart, or a state that cannot be told, keeps the reminder.
+                guard = f"if {owed} and ServiceIsRunning('{service}') then"
                 self.assertIn(guard, body)
                 self.assertLess(body.index(guard), body.index(clear))
         self.assertNotIn("Note = ''", body)
+        self.assertNotIn("not ServiceIsStopped", body)
+        running = self.function("ServiceIsRunning")
+        self.assertIn('find "RUNNING"', running)
+        self.assertIn("ResultCode = 0", running)
 
     def test_when_a_service_could_not_be_started_then_the_message_says_to_remove_its_reminder(self):
         body = self.function("ReportPostInstallProblems")

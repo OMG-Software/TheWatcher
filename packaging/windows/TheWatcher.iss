@@ -147,6 +147,16 @@ begin
                  ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
+// True when sc query reports the service as RUNNING. A query that fails, or reports any other state
+// (starting, stopping), is not a yes: it is for deciding that a start worked, and that needs a positive answer.
+function ServiceIsRunning(const Name: String): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\cmd.exe'), '/C sc query ' + Name + ' | find "RUNNING" >nul', '', SW_HIDE,
+                 ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
 // Upgrades: stop the running services before any file is replaced, so the
 // executables are not locked and the service registration can be deleted and
 // recreated immediately afterwards.
@@ -1110,11 +1120,11 @@ begin
   if Note <> '' then
     Log('The install was aborted after the services were stopped.' + Note);
   // RestartStoppedService returns a message whether or not the start worked, so the services are asked.
-  // One that is running again on its old registration is owed nothing any more; one that is not keeps
-  // its reminder, so the next run starts it.
-  if ServerOwed and not ServiceIsStopped('TheWatcherServer') then
+  // One that is positively running again on its old registration is owed nothing any more; one that is not,
+  // or whose state cannot be told, keeps its reminder, so the next run starts it.
+  if ServerOwed and ServiceIsRunning('TheWatcherServer') then
     SetPending('TheWatcherServer', False);
-  if AgentOwed and not ServiceIsStopped('TheWatcherAgent') then
+  if AgentOwed and ServiceIsRunning('TheWatcherAgent') then
     SetPending('TheWatcherAgent', False);
 end;
 
