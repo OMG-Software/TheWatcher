@@ -25,7 +25,10 @@ covered in [Installation](installation.md#linux-and-bsd).
 > writes no config and does not start it: do step 3.2 to write the config, then
 > start it. After a package install, skip the rest of the manual steps (2.1 to 2.4,
 > 3.1 and 3.3) and use this guide to check the result, edit the config, approve
-> agents and troubleshoot. The manual steps are for a build from source. On a host
+> agents and troubleshoot. The manual steps are for a build from source, or to finish
+> a reinstall after `apt remove` on Debian or Ubuntu, which needs
+> `systemctl enable --now thewatcher-server` (see "Removing a package" in
+> [Installation](installation.md#installing-a-package)). On a host
 > without a running init system (a container, a chroot, an image build) the package
 > has already done them, and they would fail there (the user exists, `systemctl`
 > has nothing to talk to): the service is enabled and starts at the next boot, or
