@@ -309,9 +309,9 @@ folder and the account that can write to it. Fix only that, in this order.
       with its flags.
    2. Remove them all: `icacls 'D:\Services' /remove:g 'CONTOSO\appteam'`.
    3. Add back each entry you wrote down, with the same flags and without the
-      unsafe rights. Here an entry `(OI)(CI)(M)`, a problem because of `D`
-      and `DC`, becomes read and execute with the same flags, plus write for
-      that folder only. Write carries no `OI` or `CI`, because the config
+      unsafe rights. Here an entry `(OI)(CI)(M)`, a problem only because
+      Modify contains `D`, becomes read and execute with the same flags, plus
+      write for that folder only. Write carries no `OI` or `CI`, because the config
       folder would inherit it and the first row forbids it there:
 
       ```powershell
