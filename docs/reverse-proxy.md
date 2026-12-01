@@ -280,13 +280,11 @@ Routing (ARR)**. These steps are the most involved of the four; use the
 [checklist](#checking-it-works) afterwards.
 
 1. Copy the bundle out of `Program Files` so IIS has its own folder and your
-   `web.config` survives upgrades and uninstalls of TheWatcher. Repeat the
-   two commands
-   below after upgrading the server. `/E /PURGE` copies subfolders and removes
-   files that no longer exist in the bundle without replacing the destination
-   folder's permissions, and the `icacls` line grants IIS read access again, so
-   a copy that dropped it cannot leave the site unreadable. Both are safe to
-   repeat.
+   `web.config` survives upgrades and uninstalls of TheWatcher. Repeat both
+   commands after upgrading the server. `/E /PURGE` copies subfolders and
+   removes files that are no longer in the bundle, and the `icacls` line grants
+   IIS read access again, so a copy that disturbed the folder's permissions
+   cannot leave the site unreadable. Both are safe to repeat.
 
    ```powershell
    robocopy "C:\Program Files\TheWatcher\dashboard" C:\inetpub\thewatcher /E /PURGE /XF web.config
