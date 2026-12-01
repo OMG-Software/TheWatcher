@@ -55,6 +55,8 @@ if [ "$1" = -n ]; then
 fi
 name="${1%%=*}"
 value="${1#*=}"
+# FAIL_SYSRC_WRITE: a read-only rc.conf, as in an image build or a restricted jail.
+[ -z "${FAIL_SYSRC_WRITE:-}" ] || { echo "sysrc: cannot write /etc/rc.conf" >&2; exit 1; }
 mkdir -p "$STATE/rc"
 echo "$value" > "$STATE/rc/$name"
 """,
@@ -276,6 +278,46 @@ class GivenASetupThatStoppedPartWayOnFreeBSD(HostCase):
         self.host.run("agent", "setup")
         self.assertEqual(self.host.rc("thewatcher_agent_enable"), "NO")
         self.assertFalse(self.host.called("service thewatcher_agent start"))
+
+
+@needs_posix_shell
+class GivenAnRcConfThatCannotBeWrittenOnFreeBSD(HostCase):
+    """A read-only rc.conf (an image build, a restricted jail) makes sysrc fail. Nothing was recorded, so
+    the helper must not say it enabled the service, and must not say an administrator disabled it either:
+    that would be a choice nobody made."""
+
+    def run_setup(self, component="server", **env):
+        return self.host.run(component, "setup", FAIL_SYSRC_WRITE="1", **env)
+
+    def test_when_the_write_fails_then_the_service_is_not_reported_as_enabled(self):
+        result = self.run_setup()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("enabled in rc.conf", result.stdout + result.stderr)
+        self.assertIsNone(self.host.rc("thewatcher_server_enable"))
+
+    def test_when_the_write_fails_then_it_is_not_reported_as_an_administrators_choice(self):
+        result = self.run_setup()
+        self.assertNotIn("disabled in rc.conf", result.stdout + result.stderr)
+
+    def test_when_the_write_fails_then_it_says_how_to_enable_the_service_by_hand(self):
+        result = self.run_setup()
+        self.assertIn("could not set thewatcher_server_enable=YES in rc.conf", result.stderr)
+        self.assertIn("sysrc thewatcher_server_enable=YES", result.stderr)
+
+    def test_when_the_write_fails_then_the_service_is_not_started(self):
+        self.run_setup()
+        self.assertFalse(self.host.called("service thewatcher_server start"))
+        self.assertFalse(self.host.called("service thewatcher_server restart"))
+
+    def test_when_the_write_fails_then_the_user_and_the_config_are_still_set_up(self):
+        self.run_setup()
+        self.assertTrue(self.host.called("pw useradd"), self.host.calls())
+        self.assertTrue((self.host.root / "usr/local/etc/thewatcher/TheWatcherServer.conf").is_file())
+
+    def test_when_the_write_fails_for_an_agent_without_a_server_address_then_the_message_still_says_how_to_finish(self):
+        result = self.run_setup("agent")
+        self.assertIn("sysrc thewatcher_agent_enable=YES", result.stderr)
+        self.assertIn("THEWATCHER_SERVER=YOUR_SERVER", result.stdout)
 
 
 @needs_posix_shell

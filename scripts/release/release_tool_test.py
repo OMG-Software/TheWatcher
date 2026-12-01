@@ -622,6 +622,29 @@ class GivenTheAgentInstallerArguments(unittest.TestCase):
             self.assertNotIn("YOUR_TOKEN", line)
             self.assertNotIn("[", line)
 
+    def test_when_a_config_exists_and_a_server_address_is_given_then_the_installer_says_it_was_not_applied(self):
+        """An upgrade keeps the config, which holds the agent's identity. A /SERVER= that is dropped
+        without a word looks like it worked: exit code 0, and a service still on the old server."""
+        body = self.function("SetUpAgent")
+        note = "The existing agent config was kept"
+        self.assertIn(note, body)
+        before = body[: body.index(note)]
+        guard = before[-400:]
+        self.assertIn("FileExists(Conf)", guard)
+        self.assertIn("AgentHost <> ''", guard)
+        self.assertIn("/SERVER=", body[body.index(note):][:200])
+
+    def test_when_setup_fails_before_the_service_is_registered_then_the_advice_creates_the_config_first(self):
+        """--install-service registers a service and nothing else: after a failed --init-config, or a token
+        refused before anything was written, it would leave a registered service with no config."""
+        body = self.function("ReportPostInstallProblems")
+        # The command fragments, not the bare options: a comment may name them too.
+        self.assertIn("--init-config --config", body)
+        self.assertIn("FileExists(", body, "the config step is advised even when the config exists")
+        self.assertLess(body.index("--init-config --config"), body.index("--install-service --config"))
+        self.assertIn("--server-host YOUR_SERVER", body)
+        self.assertIn("--enrollment-token YOUR_TOKEN", body)
+
 
 class GivenTheReinstallGuidance(unittest.TestCase):
     """Removing a package and installing it again: dpkg remembers the removed version and reports the
@@ -650,6 +673,34 @@ class GivenTheReinstallGuidance(unittest.TestCase):
             with self.subTest(file=name):
                 text = " ".join((REPO_ROOT / name).read_text(encoding="utf-8").split())
                 self.assertRegex(text, r"(RPM, Arch and Alpine|Alpine, RPM and Arch)[^.]*(again|new install)")
+
+
+class GivenTheRestartPolicyGuidance(unittest.TestCase):
+    """The Windows installers register restart-on-failure recovery actions for the agent too, so a
+    sentence saying only systemd restarts it is wrong for anyone reading on Windows."""
+
+    FILES = ("CHANGELOG.md", "docs/installation.md")
+
+    def test_when_the_agent_restart_policy_is_described_then_it_names_systemd_and_the_windows_recovery_actions(self):
+        for name in self.FILES:
+            with self.subTest(file=name):
+                text = " ".join((REPO_ROOT / name).read_text(encoding="utf-8").split())
+                self.assertNotIn("by systemd only", text)
+                match = re.search(r"The agent is restarted after a failure by [^.]*\.", text)
+                self.assertIsNotNone(match, f"{name} no longer describes when the agent is restarted")
+                self.assertIn("systemd", match.group(0))
+                self.assertIn("Windows", match.group(0))
+
+
+class GivenTheRemovalGuidance(unittest.TestCase):
+    """Removing the Linux server package takes back the firewall rules the install added, like the
+    Windows uninstaller; the guidance has to say so, or an administrator looks for rules that are gone."""
+
+    def test_when_a_package_is_removed_then_the_guidance_says_the_firewall_rules_it_added_are_removed(self):
+        for name in ("CHANGELOG.md", "docs/installation.md"):
+            with self.subTest(file=name):
+                text = " ".join((REPO_ROOT / name).read_text(encoding="utf-8").split())
+                self.assertRegex(text, r"(?i)removal[^.]*(ufw|firewall)|removing[^.]*(ufw|firewall)[^.]*(rules|ports)")
 
 
 @needs_posix_shell

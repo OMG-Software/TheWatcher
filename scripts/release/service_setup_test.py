@@ -37,9 +37,24 @@ needs_posix_shell = unittest.skipIf(
 STUBS = {
     # A user exists once useradd or adduser has created it.
     "id": '[ -e "$STATE/users/$1" ]',
-    "useradd": 'for last; do :; done; mkdir -p "$STATE/users"; : > "$STATE/users/$last"',
+    # Like the real useradd, --user-group fails when the group exists and makes it when not.
+    "useradd": """
+for last; do :; done
+case " $* " in
+  *" --user-group "*)
+    [ ! -e "$STATE/groups/$last" ] || { echo "useradd: group $last exists - if you want to add this user to that group, use -g." >&2; exit 9; }
+    mkdir -p "$STATE/groups"; : > "$STATE/groups/$last" ;;
+esac
+mkdir -p "$STATE/users"; : > "$STATE/users/$last"
+""",
     "adduser": 'for last; do :; done; mkdir -p "$STATE/users"; : > "$STATE/users/$last"',
-    "addgroup": "exit 0",
+    # Like the real addgroup, adding a group that exists is an error.
+    "addgroup": """
+for last; do :; done
+[ ! -e "$STATE/groups/$last" ] || { echo "addgroup: group '$last' in use" >&2; exit 1; }
+mkdir -p "$STATE/groups"; : > "$STATE/groups/$last"
+""",
+    "getent": '[ "$1" = group ] && [ -e "$STATE/groups/$2" ]',
     # FAIL_HANDOVER makes only the recursive hand-over to the service user fail.
     "chown": """
 case "$*" in -R*) [ -z "${FAIL_HANDOVER:-}" ] || exit 1 ;; esac
@@ -77,6 +92,9 @@ esac
     "firewall-cmd": """
 case "$1" in
   --state) [ "${FIREWALLD_STATE:-not running}" = running ] && echo running || { echo "not running"; exit 252; } ;;
+  # FAIL_PERMANENT refuses a change to the permanent config, FAIL_RELOAD only the reload after it.
+  --permanent) [ -z "${FAIL_PERMANENT:-}" ] || exit 1 ;;
+  --reload) [ -z "${FAIL_RELOAD:-}" ] || exit 1 ;;
   *) exit 0 ;;
 esac
 """,
@@ -139,6 +157,10 @@ class FakeHost:
     def add_user(self, name):
         (self.state / "users").mkdir(parents=True, exist_ok=True)
         (self.state / "users" / name).write_text("", encoding="utf-8")
+
+    def add_group(self, name):
+        (self.state / "groups").mkdir(parents=True, exist_ok=True)
+        (self.state / "groups" / name).write_text("", encoding="utf-8")
 
     def mark_active(self, service):
         (self.state / "active").mkdir(parents=True, exist_ok=True)
@@ -278,6 +300,132 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         result = self.host.run("server", "install")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("warning", (result.stdout + result.stderr).lower())
+
+    def test_when_a_ufw_rule_fails_then_the_ports_are_not_reported_as_allowed(self):
+        write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"\n[ "$1" = status ] && echo "Status: active"\n[ "$1" = status ] || exit 1')
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not allow 5555/tcp in ufw", result.stderr)
+        self.assertNotIn("in ufw; narrow", result.stdout, "claimed the ports were allowed after ufw refused")
+
+    def test_when_firewalld_takes_the_rules_but_the_reload_fails_then_the_warning_says_they_wait_for_a_reload(self):
+        """--permanent only writes the config on disk; until a reload the running rules are unchanged,
+        so "could not open" would be false and "add them yourself" would duplicate the staged rules."""
+        result = self.host.run("server", "install", FIREWALLD_STATE="running", FAIL_RELOAD="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("permanent configuration", result.stderr)
+        self.assertIn("firewall-cmd --reload", result.stderr)
+        self.assertNotIn("could not open", result.stderr)
+        self.assertNotIn("in firewalld; narrow", result.stdout, "claimed the ports were open before the reload")
+
+    def test_when_firewalld_refuses_the_rules_then_the_warning_says_they_could_not_be_opened(self):
+        result = self.host.run("server", "install", FIREWALLD_STATE="running", FAIL_PERMANENT="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not open 5555/tcp and 5556/tcp in firewalld", result.stderr)
+        self.assertNotIn("permanent configuration", result.stderr)
+        self.assertFalse(self.host.called("firewall-cmd --reload"), "reloaded although nothing was added")
+
+
+@needs_posix_shell
+class GivenAServerPackageRemovedFromAHostWithAFirewall(HostCase):
+    """The helper opens 5555 and 5556 for the server it installs. Removing the server takes those
+    rules back, as the Windows uninstaller does with its own, so no inbound rule is left for
+    software that is gone."""
+
+    def setUp(self):
+        super().setUp()
+        self.host.add_user("thewatcher")
+        self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+
+    def test_when_ufw_is_active_then_the_rules_for_both_ports_are_deleted(self):
+        result = self.host.run("server", "remove", UFW_STATE="active")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # --force: without it ufw asks for a confirmation that no package script can answer.
+        self.assertTrue(self.host.called("ufw --force delete allow 5555/tcp"), self.host.calls())
+        self.assertTrue(self.host.called("ufw --force delete allow 5556/tcp"), self.host.calls())
+
+    def test_when_ufw_is_installed_but_inactive_then_nothing_is_deleted(self):
+        self.host.run("server", "remove", UFW_STATE="inactive")
+        self.assertFalse(self.host.called("ufw --force delete"))
+
+    def test_when_firewalld_is_running_then_both_ports_are_removed_permanently_and_reloaded(self):
+        result = self.host.run("server", "remove", FIREWALLD_STATE="running")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = " | ".join(self.host.calls())
+        self.assertIn("firewall-cmd --permanent", calls)
+        self.assertIn("--remove-port=5555/tcp", calls)
+        self.assertIn("--remove-port=5556/tcp", calls)
+        self.assertTrue(self.host.called("firewall-cmd --reload"), self.host.calls())
+
+    def test_when_firewalld_removes_the_rules_but_the_reload_fails_then_the_warning_says_they_wait_for_a_reload(self):
+        result = self.host.run("server", "remove", FIREWALLD_STATE="running", FAIL_RELOAD="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("permanent configuration", result.stderr)
+        self.assertIn("firewall-cmd --reload", result.stderr)
+
+    def test_when_a_rule_cannot_be_deleted_then_the_removal_still_succeeds_with_a_warning(self):
+        write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"\n[ "$1" = status ] && echo "Status: active"\n[ "$1" = status ] || exit 1')
+        result = self.host.run("server", "remove")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not remove the ufw rule for 5555/tcp", result.stderr)
+
+    def test_when_the_agent_is_removed_then_the_firewall_is_not_touched(self):
+        self.host.add_user("thewatcher-agent")
+        self.host.run("agent", "remove", UFW_STATE="active", FIREWALLD_STATE="running")
+        self.assertFalse(self.host.called("ufw --force delete"))
+        self.assertFalse(self.host.called("firewall-cmd --permanent"))
+
+    def test_when_the_server_is_upgraded_then_the_rules_stay(self):
+        self.host.run("server", "upgrade", UFW_STATE="active", FIREWALLD_STATE="running")
+        self.assertFalse(self.host.called("ufw --force delete"))
+        self.assertFalse(self.host.called("firewall-cmd --permanent"))
+
+
+@needs_posix_shell
+class GivenAnEarlierRunThatCreatedTheGroupButNotTheUser(HostCase):
+    """An install that stopped between creating the group and the user leaves the group behind, and
+    neither addgroup nor useradd --user-group accepts a group that exists. The retry has to use it."""
+
+    def test_when_the_group_exists_then_the_user_is_created_in_it_instead_of_failing(self):
+        self.host.add_group("thewatcher")
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        user_calls = self.host.calls_to("useradd")
+        self.assertEqual(len(user_calls), 1)
+        self.assertIn("--gid thewatcher", user_calls[0])
+        self.assertNotIn("--user-group", user_calls[0])
+        self.assertTrue(self.host.called("systemctl enable thewatcher-server"), self.host.calls())
+
+    def test_when_the_agent_group_exists_then_the_agent_user_is_created_in_it(self):
+        self.host.add_group("thewatcher-agent")
+        result = self.host.run("agent", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--gid thewatcher-agent", self.host.calls_to("useradd")[0])
+
+    def test_when_no_group_exists_then_the_user_gets_a_group_of_its_own(self):
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--user-group", self.host.calls_to("useradd")[0])
+        self.assertNotIn("--gid", self.host.calls_to("useradd")[0])
+
+
+@needs_posix_shell
+class GivenAnEarlierRunOnOpenRCThatCreatedTheGroupButNotTheUser(HostCase):
+    flavour = "openrc"
+
+    def test_when_the_group_exists_then_the_user_is_created_in_it_and_the_group_is_not_added_again(self):
+        self.host.add_group("thewatcher")
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.host.calls_to("addgroup"), [])
+        adduser_calls = self.host.calls_to("adduser")
+        self.assertEqual(len(adduser_calls), 1)
+        self.assertIn("-G thewatcher", adduser_calls[0])
+
+    def test_when_no_group_exists_then_it_is_added_first(self):
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.host.calls_to("addgroup")), 1)
 
 
 @needs_posix_shell

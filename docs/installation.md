@@ -612,9 +612,11 @@ would make the upgrade, which runs as root, truncate the file the link names. If
 see the marker, an install did not finish: run the package's setup helper again (see
 above).
 
-**Removing a package** stops and disables the service. The config, the database
-and the service user stay, because they hold the CURVE keys and your data.
-Installing the package again sets the service up again on RPM, Arch and Alpine
+**Removing a package** stops and disables the service and, for the server, takes
+back the ufw or firewalld rules for TCP 5555 and 5556 that the install added (a
+rule you narrowed or replaced is a different rule and stays, and a rule already
+gone is not an error). The config, the database and the service user stay,
+because they hold the CURVE keys and your data. Installing the package again sets the service up again on RPM, Arch and Alpine
 (the package manager reports a new install, so the install steps run) and on
 FreeBSD (its `rc.conf` choice is kept). On Debian and Ubuntu, `apt remove` leaves
 dpkg's record of the removed version, so the next install counts as an upgrade and
@@ -623,10 +625,11 @@ the service stays disabled: enable it with
 package).
 
 **Restarts.** The server is restarted after a failure on every platform. The
-agent is restarted after a failure by systemd only. A `DISCONNECT` command from
-the server ends the agent on purpose, and OpenRC's `supervise-daemon` and
-FreeBSD's `daemon -r` restart a process however it exits, which would undo it,
-so on Alpine and FreeBSD a crashed agent stays down until started again.
+agent is restarted after a failure by systemd and by the Windows service recovery
+actions. A `DISCONNECT` command from the server ends the agent on purpose, and
+OpenRC's `supervise-daemon` and FreeBSD's `daemon -r` restart a process however it
+exits, which would undo it, so Alpine and FreeBSD do not supervise the agent at
+all: a crashed agent stays down there until started again.
 
 **Other distros.** Packages exist only for the distros in the
 [release list](releases.md). Elsewhere, build from source and write the service

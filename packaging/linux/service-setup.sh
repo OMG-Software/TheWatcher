@@ -173,6 +173,13 @@ service_user_exists() {
     id "${user}" >/dev/null 2>&1
 }
 
+# True when the service's group exists. An earlier run that stopped between making the
+# group and the user leaves the group behind, and neither addgroup nor useradd
+# --user-group accepts one that exists, so a retry would fail at the same step for good.
+group_exists() {
+    getent group "${user}" >/dev/null 2>&1
+}
+
 # Creates the system user the service runs as: no login, no home directory.
 ensure_user() {
     if service_user_exists; then
@@ -181,8 +188,13 @@ ensure_user() {
     shell=$(command -v nologin 2>/dev/null || echo /bin/false)
     say "creating the system user ${user}"
     if [ "${flavour}" = openrc ]; then
-        addgroup -S "${user}" || die "could not create the group ${user}"
+        if ! group_exists; then
+            addgroup -S "${user}" || die "could not create the group ${user}"
+        fi
         adduser -S -D -H -h /nonexistent -s "${shell}" -G "${user}" "${user}" ||
+            die "could not create the user ${user}"
+    elif group_exists; then
+        useradd --system --gid "${user}" --no-create-home --home-dir /nonexistent --shell "${shell}" "${user}" ||
             die "could not create the user ${user}"
     else
         useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "${shell}" "${user}" ||
@@ -238,23 +250,68 @@ prepare_files() {
     fi
 }
 
+ufw_active() {
+    command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'
+}
+
+firewalld_running() {
+    command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1
+}
+
 # Opens the agent ports in a firewall that is running. Only on a first install:
 # an administrator who closed or narrowed the rule keeps their choice on upgrade.
 # The HTTP API port is never opened: the server config binds it to loopback.
+# What is said matches what happened: a refused rule is not reported as allowed.
 open_firewall() {
-    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+    if ufw_active; then
+        ufw_failed=
         for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
-            ufw allow "${port}/tcp" comment "TheWatcher agents" >/dev/null ||
+            if ! ufw allow "${port}/tcp" comment "TheWatcher agents" >/dev/null; then
                 warn "could not allow ${port}/tcp in ufw"
+                ufw_failed=1
+            fi
         done
-        say "allowed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere in ufw; narrow them to your monitored network"
+        if [ -z "${ufw_failed}" ]; then
+            say "allowed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere in ufw; narrow them to your monitored network"
+        fi
     fi
-    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-        if firewall-cmd --permanent --add-port="${DATA_PORT}/tcp" --add-port="${ENROLLMENT_PORT}/tcp" >/dev/null &&
-            firewall-cmd --reload >/dev/null; then
-            say "allowed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere in firewalld; narrow them to your monitored network"
-        else
+    if firewalld_running; then
+        # --permanent only writes the config on disk: the running rules change at the reload.
+        if ! firewall-cmd --permanent --add-port="${DATA_PORT}/tcp" --add-port="${ENROLLMENT_PORT}/tcp" >/dev/null; then
             warn "could not open ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp in firewalld"
+        elif ! firewall-cmd --reload >/dev/null; then
+            warn "added ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp to the permanent configuration of firewalld, but reloading it failed: they open, from anywhere, at the next 'firewall-cmd --reload' or reboot; narrow them to your monitored network"
+        else
+            say "allowed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere in firewalld; narrow them to your monitored network"
+        fi
+    fi
+}
+
+# Takes back what open_firewall added, so removing the server leaves no inbound rule for
+# software that is gone (the Windows uninstaller does the same with its own rule). Only the
+# exact rules open_firewall adds are named: a rule the administrator narrowed or replaced is
+# a different rule and stays, and one that is already gone is not an error.
+close_firewall() {
+    if ufw_active; then
+        ufw_failed=
+        for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
+            # --force: without it ufw asks for a confirmation that no package script can answer.
+            if ! ufw --force delete allow "${port}/tcp" >/dev/null 2>&1; then
+                warn "could not remove the ufw rule for ${port}/tcp"
+                ufw_failed=1
+            fi
+        done
+        if [ -z "${ufw_failed}" ]; then
+            say "removed the ufw rules for ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp"
+        fi
+    fi
+    if firewalld_running; then
+        if ! firewall-cmd --permanent --remove-port="${DATA_PORT}/tcp" --remove-port="${ENROLLMENT_PORT}/tcp" >/dev/null 2>&1; then
+            warn "could not remove ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from firewalld"
+        elif ! firewall-cmd --reload >/dev/null 2>&1; then
+            warn "removed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from the permanent configuration of firewalld, but reloading it failed: they stay open until the next 'firewall-cmd --reload' or reboot"
+        else
+            say "removed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from firewalld"
         fi
     fi
 }
@@ -329,6 +386,10 @@ do_remove() {
             rc-update del "${service}" default >/dev/null 2>&1 || true
             ;;
     esac
+    # The agent ports were opened for the server only, so only its removal closes them.
+    if [ "${component}" = server ]; then
+        close_firewall
+    fi
     # Config, data and the user stay: they hold the CURVE keys and the database. The
     # marker of an install that never finished does not: nothing else would remove it.
     rm -f "${marker}"

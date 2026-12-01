@@ -35,13 +35,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     (`/var/lib/thewatcher-setup/<server|agent>.incomplete`, a directory only root
     can write, because the service user owns its config directory and could aim a
     symlink there at a file root would truncate), so the package manager's retry
-    (an upgrade) finishes it. Removal stops and disables the service and keeps the
-    config, data and user.
+    (an upgrade) finishes it. Removal stops and disables the service, takes back
+    the ufw or firewalld rules the server install added, and keeps the config, data
+    and user. An install retried after a run that left the service group behind
+    uses that group instead of failing at the same step.
   - **FreeBSD packages** install an rc.d script and create the user and config;
     `pkg` post-install sets `thewatcher_server_enable` / `thewatcher_agent_enable`
     in `rc.conf` when they were never set and starts the service. The `rc.conf`
     value is the administrator's choice: `NO` is kept, and a service set to `YES`
     is started (or restarted) by an upgrade even if it had been stopped by hand.
+    When `rc.conf` cannot be written (an image build, a restricted jail) the
+    helper says so and how to enable the service by hand, instead of reporting it
+    enabled and then disabled.
   - **Windows installers** create the config, register the service with
     restart-on-failure recovery actions and start it on a first install. The
     server installer adds an inbound firewall rule for TCP 5555 and 5556 on the
@@ -49,7 +54,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     uninstaller removes it). The agent installer has a wizard page for the server
     address and enrollment token, and `/SERVER=` plus the `ENROLLMENT_TOKEN`
     environment variable for silent installs (not a switch: Setup's `/LOG=`
-    writes its whole command line to the log).
+    writes its whole command line to the log). An upgrade keeps the existing agent
+    config, and says so when `/SERVER=` was given and not applied. When setup stops
+    before the service is registered, the advice shown creates the config first.
   - The agent needs the server address: Linux and FreeBSD packages read
     `THEWATCHER_SERVER` and `ENROLLMENT_TOKEN` from the environment or use an
     existing config. Without an address the agent service is enabled but not
@@ -94,9 +101,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Known limits
 
-- The agent is restarted after a failure by systemd only. OpenRC and FreeBSD
-  would also restart it after a `DISCONNECT` command, which ends it on purpose
-  (issue #85), so on Alpine and FreeBSD a crashed agent stays down.
+- The agent is restarted after a failure by systemd and by the Windows service
+  recovery actions. Alpine (OpenRC) and FreeBSD do not supervise it at all: a
+  supervisor that restarts it however it exits would also restart it after a
+  `DISCONNECT` command, which ends it on purpose (issue #85), so a crashed agent
+  stays down there.
 - On Debian and Ubuntu, installing a package again after `apt remove` counts as
   an upgrade (dpkg remembers the removed version), so the service stays disabled:
   run `systemctl enable --now thewatcher-server.service` (or

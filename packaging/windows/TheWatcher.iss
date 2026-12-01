@@ -510,7 +510,15 @@ begin
     RaiseException(Problem);
 
   AgentConfigCreatedNow := False;
-  if (not FileExists(Conf)) and (AgentHost <> '') then
+  if FileExists(Conf) then
+  begin
+    // An upgrade keeps the config: it holds the agent's identity and the server key it pinned.
+    // Say so when an address was given, or a silent /SERVER= that changed nothing looks like it worked.
+    if AgentHost <> '' then
+      PostInstallNote := 'The existing agent config was kept, so /SERVER= and the enrollment token were not applied.' + #13#10 +
+                         'To change the server, edit THEWATCHER_SERVER in ' + Conf + ', or delete that file and run the installer again (the agent then enrolls as a new agent).';
+  end
+  else if AgentHost <> '' then
   begin
     Args := '--init-config --config ' + QuoteArgument(Conf) + ' --server-host ' + QuoteArgument(AgentHost);
     if AgentToken <> '' then
@@ -755,13 +763,27 @@ begin
   if RegistrationError <> '' then
   begin
     Msg := 'The files were installed but setting up the service did not finish:' + #13#10 + RegistrationError + #13#10#13#10 +
-           'Fix the problem, then register the service again by running as Administrator:';
+           'Fix the problem, then run as Administrator:';
+    // --install-service registers a service and nothing else. When setup stopped before the
+    // config was made (a refused token, a failed --init-config), registering alone would leave
+    // a service with no config, so that step is advised first.
     if InstallsServer then
+    begin
+      if not FileExists(ExpandConstant('{commonappdata}\TheWatcher\TheWatcherServer.conf')) then
+        Msg := Msg + #13#10 +
+               ExpandConstant('"{app}\server\TheWatcherServer.exe" --init-config --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"');
       Msg := Msg + #13#10 +
              ExpandConstant('"{app}\server\TheWatcherServer.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"');
+    end;
     if InstallsAgent then
+    begin
+      if not FileExists(ExpandConstant('{commonappdata}\TheWatcher\TheWatcherAgent.conf')) then
+        Msg := Msg + #13#10 +
+               ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --init-config --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf" --server-host YOUR_SERVER') + #13#10 +
+               '(if the server has an enrollment token, add --enrollment-token YOUR_TOKEN to that command)';
       Msg := Msg + #13#10 +
              ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf"');
+    end;
   end;
   if StartError <> '' then
   begin

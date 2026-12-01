@@ -166,8 +166,9 @@ prepare_files() {
     fi
 }
 
+# $1 is how far the service got: "enabled, but not started" unless something else is said.
 tell_agent_how_to_finish() {
-    say "enabled, but not started: no server address is set."
+    say "${1:-enabled, but not started}: no server address is set."
     echo "  To finish, run this with your server's address (and its enrollment token, if it has one):"
     echo "    THEWATCHER_SERVER=YOUR_SERVER ENROLLMENT_TOKEN=YOUR_TOKEN ${helper_path} ${component} setup"
     echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER and run:"
@@ -178,12 +179,24 @@ do_setup() {
     ensure_user
     prepare_files
 
+    enable_failed=
     if [ -z "$(rc_value)" ]; then
-        sysrc "${rcvar}=YES" >/dev/null || warn "could not set ${rcvar}=YES in rc.conf"
-        say "enabled in rc.conf (${rcvar}=YES)"
+        if sysrc "${rcvar}=YES" >/dev/null; then
+            say "enabled in rc.conf (${rcvar}=YES)"
+        else
+            enable_failed=1
+            warn "could not set ${rcvar}=YES in rc.conf; enable it with: sysrc ${rcvar}=YES"
+        fi
     fi
 
-    if ! rc_enabled; then
+    if [ -n "${enable_failed}" ]; then
+        # A read-only rc.conf (an image build, a restricted jail): nothing was recorded. It is
+        # neither enabled nor something an administrator chose to disable, and a service that
+        # is not enabled is not started. An agent still has to be told how to finish.
+        if [ ! -e "${conf}" ]; then
+            tell_agent_how_to_finish "not started"
+        fi
+    elif ! rc_enabled; then
         say "disabled in rc.conf (${rcvar}); start it with: service ${service} onestart"
     elif [ ! -e "${conf}" ]; then
         tell_agent_how_to_finish

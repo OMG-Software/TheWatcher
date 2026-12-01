@@ -2,11 +2,13 @@
 #include "test_support/temp_dir.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 using namespace thewatcher::server;
@@ -742,6 +744,56 @@ SCENARIO("A package upgrade never changes an existing server config")
             AND_THEN("the file is byte for byte what the administrator left")
             {
                 REQUIRE(read_file(path) == edited);
+            }
+        }
+    }
+}
+
+SCENARIO("A package refuses to guess when it cannot tell whether a server config exists")
+{
+    GIVEN("a config path that cannot be inspected, because it is a symbolic link to itself")
+    {
+        auto dir = unique_temp_dir("server-config-installed-uninspectable");
+        auto path = dir / "TheWatcherServer.conf";
+        // Following the link never ends, so stat fails with a loop error rather than "no such
+        // file". That is the case where creating a config could overwrite one that is there,
+        // and the config holds the CURVE key pair every agent has pinned.
+        std::error_code link_error;
+        std::filesystem::create_symlink(path.filename(), path, link_error);
+        if (link_error)
+            SKIP("this host cannot create symbolic links: " << link_error.message());
+
+        WHEN("the installer asks for the config to be created")
+        {
+            THEN("it is refused, and the message says the path could not be inspected")
+            {
+                REQUIRE_THROWS_WITH(ServerConfig::create_installed_default(path),
+                                    Catch::Matchers::ContainsSubstring("Cannot inspect"));
+            }
+
+            AND_THEN("the link is still there: nothing was created over it")
+            {
+                REQUIRE_THROWS(ServerConfig::create_installed_default(path));
+                REQUIRE(std::filesystem::is_symlink(path));
+            }
+        }
+    }
+}
+
+// Kept apart from the scenario above, whose symbolic link may be impossible to make (Windows
+// without the privilege): a skip there must not hide this one.
+SCENARIO("A config path with no file is an ordinary first server install, not a failure to inspect")
+{
+    GIVEN("a config path whose file simply does not exist yet")
+    {
+        auto path = unique_temp_dir("server-config-installed-not-yet-there") / "TheWatcherServer.conf";
+
+        WHEN("the installer asks for the config to be created")
+        {
+            THEN("the config is created")
+            {
+                REQUIRE(ServerConfig::create_installed_default(path));
+                REQUIRE(std::filesystem::exists(path));
             }
         }
     }

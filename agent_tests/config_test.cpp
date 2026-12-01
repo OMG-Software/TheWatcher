@@ -905,6 +905,55 @@ SCENARIO("A package accepts a bracketed IPv6 server address")
     }
 }
 
+SCENARIO("A package refuses to guess when it cannot tell whether an agent config exists")
+{
+    GIVEN("a config path that cannot be inspected, because it is a symbolic link to itself")
+    {
+        auto path = installed_config_dir("agent-installed-uninspectable") / "TheWatcherAgent.conf";
+        // Following the link never ends, so stat fails with a loop error rather than "no such
+        // file". That is the case where creating a config could overwrite one that is there,
+        // and the config holds the agent's identity and the server key it pinned.
+        std::error_code link_error;
+        fs::create_symlink(path.filename(), path, link_error);
+        if (link_error)
+            SKIP("this host cannot create symbolic links: " << link_error.message());
+
+        WHEN("the installer asks for the config to be created")
+        {
+            THEN("it is refused, and the message says the path could not be inspected")
+            {
+                REQUIRE_THROWS_WITH(AgentConfig::create_installed(path, "monitor.example.internal", ""),
+                                    Catch::Matchers::ContainsSubstring("Cannot inspect"));
+            }
+
+            AND_THEN("the link is still there: nothing was created over it")
+            {
+                REQUIRE_THROWS(AgentConfig::create_installed(path, "monitor.example.internal", ""));
+                REQUIRE(fs::is_symlink(path));
+            }
+        }
+    }
+}
+
+// Kept apart from the scenario above, whose symbolic link may be impossible to make (Windows
+// without the privilege): a skip there must not hide this one.
+SCENARIO("A config path with no file is an ordinary first install, not a failure to inspect")
+{
+    GIVEN("a config path whose file simply does not exist yet")
+    {
+        auto path = installed_config_dir("agent-installed-not-yet-there") / "TheWatcherAgent.conf";
+
+        WHEN("the installer asks for the config to be created")
+        {
+            THEN("the config is created")
+            {
+                REQUIRE(AgentConfig::create_installed(path, "monitor.example.internal", ""));
+                REQUIRE(fs::exists(path));
+            }
+        }
+    }
+}
+
 SCENARIO("A package refuses a server address or token that would corrupt the config")
 {
     GIVEN("a clean directory")
