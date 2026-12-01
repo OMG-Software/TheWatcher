@@ -207,7 +207,7 @@ def render_package_scripts(component, package_format, helper_path=None):
         raise ValueError(f"unknown package format {package_format!r}; choose from {sorted(INIT_SYSTEMS)}")
     if helper_path is None:
         helper_path = service_helper_path(component)
-    if not _SAFE_SHELL_PATH.match(helper_path):
+    if not _SAFE_SHELL_PATH.fullmatch(helper_path):
         raise ValueError(f"helper path {helper_path!r} is not an absolute path that is safe in a shell script")
 
     call = f"{helper_path} {component}"
@@ -233,9 +233,11 @@ def render_package_scripts(component, package_format, helper_path=None):
                 "#!/bin/sh\n"
                 "set -e\n"
                 '# "prerm upgrade" runs on the old version during an upgrade: leave the service\n'
-                "# alone, the new package's postinst restarts it.\n"
+                "# alone, the new package's postinst restarts it. \"prerm deconfigure\" is left\n"
+                "# alone too: dpkg undoes it with \"postinst abort-deconfigure\", which does\n"
+                "# nothing, so stopping the service here could leave it off for good.\n"
                 'case "$1" in\n'
-                "    remove | deconfigure)\n"
+                "    remove)\n"
                 f"        {call} remove\n"
                 "        ;;\n"
                 "esac\n"
@@ -398,7 +400,9 @@ def render_freebsd_scripts(component):
         raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
     call = f"{freebsd_service_helper_path(component)} {component}"
     return {
-        "post-install": f"#!/bin/sh\n{call} setup\n",
+        # pkg ends every process a script leaves running, so the service cannot be
+        # started from here: the helper only enables it and says how to start it.
+        "post-install": f"#!/bin/sh\nTHEWATCHER_NO_START=1 {call} setup\n",
         "pre-deinstall": f"#!/bin/sh\n{call} stop\n",
     }
 

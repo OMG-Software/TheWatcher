@@ -41,9 +41,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     uses that group instead of failing at the same step.
   - **FreeBSD packages** install an rc.d script and create the user and config;
     `pkg` post-install sets `thewatcher_server_enable` / `thewatcher_agent_enable`
-    in `rc.conf` when they were never set and starts the service. The `rc.conf`
-    value is the administrator's choice: `NO` is kept, and a service set to `YES`
-    is started (or restarted) by an upgrade even if it had been stopped by hand.
+    in `rc.conf` when they were never set. They do not start the service: `pkg`
+    ends every process a package script leaves running, so a service started
+    there was dead before the install finished. Start it with
+    `service thewatcher_server start` afterwards. The `rc.conf` value is the
+    administrator's choice: `NO` is kept, and so is an empty value.
     When `rc.conf` cannot be written (an image build, a restricted jail) the
     helper says so and how to enable the service by hand, instead of reporting it
     enabled and then disabled.
@@ -106,6 +108,31 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   pass `newline=` to `Path.write_text`, which needs Python 3.10: Rocky 9 has 3.9,
   so four test files failed there. They write bytes instead, and a test rejects
   `newline=` on `write_text` and `read_text` anywhere under `scripts/`.
+- FreeBSD: the setup no longer starts the service from the `pkg` script (see
+  above), the smoke test starts it as an administrator would, and the helper
+  reads the service-scoped `rc.conf` value (`sysrc -s`), keeps an empty
+  `*_enable` value, and tells an agent's operator to add `ENROLLMENT_TOKEN` when
+  the server has one.
+- Linux and FreeBSD: the config is checked and its mode set while root owns its
+  directory, and a config that is a symbolic link is left alone with a warning,
+  so a compromised service cannot aim a root `chmod` at another file.
+- Linux: firewall changes no longer reload firewalld (which dropped runtime-only
+  rules), use the default zone and remember it, are written in both the running
+  and the permanent configuration, and removal deletes only what the install
+  recorded, in the recorded zone. Debian maintainer scripts start and restart the
+  service through `deb-systemd-invoke`, which honours `policy-rc.d`, and
+  `prerm deconfigure` no longer stops the service, which `postinst
+  abort-deconfigure` could not undo.
+- Windows installers: a firewall rule or a start that failed after the service was
+  registered is remembered in a `*.pending` file in the config directory and
+  finished by the next run, the recovery message no longer advises registering a
+  service that exists, and an enrollment token with a character outside ASCII is
+  refused, because the agent's command line would change it.
+- `server --init-config` refuses a database path that starts or ends with
+  whitespace (the loader would trim it and open another file); the smoke test
+  compares the saved host and token literally and gives the server 40 seconds;
+  the helper path check uses `fullmatch`; tests read fixtures as bytes and check
+  that an install finished before checking its cleanup.
 - `scripts/release/freebsd-smoke.sh` prints the process list, service status,
   directory modes, service logs and a five-second foreground run of the server
   when a check fails, so a service that is "not running" on the FreeBSD runner

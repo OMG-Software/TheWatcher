@@ -58,8 +58,10 @@ The packages install:
 | Agent binary | `/usr/bin/TheWatcherAgent` |
 | Dashboard bundle (server package) | `/usr/share/thewatcher/dashboard` |
 
-They install no service unit, no service user and no configuration, so the
-remaining steps create those. If you built from source instead, copy the
+From 0.10.3 the packages also create the service user, the private config
+directory and the config, install the systemd unit (OpenRC script on Alpine) and
+enable the service, as the note above says. The manual steps below (2.1 to 2.4
+and 3.1 to 3.3) are for a source build. If you built from source, copy the
 binaries to `/usr/local/bin` and replace `/usr/bin` with `/usr/local/bin` in the
 unit files below.
 
@@ -180,15 +182,27 @@ Allow the agent ports from your monitored network only, not from everywhere.
 Do not open `8080` when a reverse proxy on the same host reaches it over
 loopback.
 
+A package install already allows `5555/tcp` and `5556/tcp` from any source in a
+running ufw or firewalld (the default zone). Add the restricted rules, then remove
+those broad ones, or the restriction does nothing. Removing the package takes back
+only the rules it added, so a rule you changed is left alone.
+
 ```bash
 # ufw (Debian, Ubuntu)
-sudo ufw allow from 10.0.0.0/8 to any port 5555 proto tcp
-sudo ufw allow from 10.0.0.0/8 to any port 5556 proto tcp
+for port in 5555 5556; do
+  sudo ufw allow from 10.0.0.0/8 to any port "$port" proto tcp
+  sudo ufw delete allow "$port/tcp"
+done
 
-# firewalld (Fedora, Rocky, openSUSE)
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.0/8" port port="5555" protocol="tcp" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.0/8" port port="5556" protocol="tcp" accept'
-sudo firewall-cmd --reload
+# firewalld (Fedora, Rocky, openSUSE): each rule goes into the running firewall and the
+# permanent configuration, so no reload is needed (a reload would also drop runtime-only
+# rules you added for other services). Removing a port that is not there only warns.
+for port in 5555 5556; do
+  for scope in "" "--permanent"; do
+    sudo firewall-cmd $scope --add-rich-rule="rule family=\"ipv4\" source address=\"10.0.0.0/8\" port port=\"$port\" protocol=\"tcp\" accept"
+    sudo firewall-cmd $scope --remove-port="$port/tcp"
+  done
+done
 ```
 
 On SELinux hosts (Fedora, Rocky) a denial shows up as an AVC message. Read it

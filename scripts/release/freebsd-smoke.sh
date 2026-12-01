@@ -76,6 +76,13 @@ wait_for() {
     return 1
 }
 
+# pkg kills every process a package script leaves running, so the packages enable
+# the services but cannot leave them running. Starting them is the administrator's
+# step, and the smoke test does the same.
+ensure_started() {
+    service "$1" onestatus >/dev/null 2>&1 || service "$1" start || fail "could not start $1"
+}
+
 pkg add release-out/thewatcher-server-*.pkg release-out/thewatcher-agent-*.pkg
 
 # ── Installed ─────────────────────────────────────────────────────────────────
@@ -109,6 +116,8 @@ grep -q '^THEWATCHER_SERVER=localhost$' "${agent_conf}" || fail "the agent confi
 [ "$(sysrc -n thewatcher_agent_enable)" = YES ] || fail "thewatcher_agent_enable is not YES in rc.conf"
 
 # ── Running ───────────────────────────────────────────────────────────────────
+ensure_started thewatcher_server
+ensure_started thewatcher_agent
 wait_for running thewatcher_server || fail "the server service is not running"
 wait_for running thewatcher_agent || fail "the agent service is not running"
 # `onestatus` only proves that the supervisor runs: it writes its pid file before
@@ -145,6 +154,7 @@ id thewatcher >/dev/null 2>&1 || fail "removing the package deleted the service 
 # back with the same identity.
 pkg add release-out/thewatcher-server-*.pkg release-out/thewatcher-agent-*.pkg
 [ "$(cksum <"${server_conf}")" = "${before}" ] || fail "reinstalling changed the server config"
+ensure_started thewatcher_server
 wait_for running thewatcher_server || fail "the server service did not start after reinstalling"
 
 printf 'freebsd-smoke: ok\n'

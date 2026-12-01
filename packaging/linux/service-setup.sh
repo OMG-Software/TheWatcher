@@ -139,9 +139,21 @@ service_enable() {
     esac
 }
 
+# dpkg sets DPKG_MAINTSCRIPT_NAME for a maintainer script. There, starting or restarting
+# goes through deb-systemd-invoke, which honours policy-rc.d (a container or an image build
+# denies services starting at install time). An administrator running the helper by hand,
+# and every other distribution, calls systemctl directly.
+systemctl_invoke() {
+    if [ -n "${DPKG_MAINTSCRIPT_NAME:-}" ] && command -v deb-systemd-invoke >/dev/null 2>&1; then
+        deb-systemd-invoke "$1" "${service}"
+    else
+        systemctl "$1" "${service}"
+    fi
+}
+
 service_start() {
     case "${flavour}" in
-        systemd) systemctl start "${service}" ;;
+        systemd) systemctl_invoke start ;;
         openrc) rc-service "${service}" start ;;
         *) return 1 ;;
     esac
@@ -149,7 +161,7 @@ service_start() {
 
 service_restart() {
     case "${flavour}" in
-        systemd) systemctl restart "${service}" ;;
+        systemd) systemctl_invoke restart ;;
         openrc) rc-service "${service}" restart ;;
         *) return 1 ;;
     esac
@@ -237,14 +249,21 @@ prepare_files() {
         mkdir -p "${root}${data_dir}"
         chmod 0750 "${root}${data_dir}"
     fi
-    if [ ! -e "${conf}" ]; then
-        chown root:root "${conf_dir}"
-        create_config
+    # The service user owns this directory from an earlier run, so it could swap the config
+    # for a symbolic link between the check and the chmod below, and root would then change
+    # the mode of whatever the link names. Taking the directory back first makes the check hold.
+    chown root:root "${conf_dir}"
+    if [ -L "${conf}" ]; then
+        warn "${config_dir}/${config_name} is a symbolic link; its mode was not changed. Replace it with a regular file"
+    else
+        if [ ! -e "${conf}" ]; then
+            create_config
+        fi
+        if [ -e "${conf}" ]; then
+            chmod 0600 "${conf}"
+        fi
     fi
     chown -R "${user}:${user}" "${conf_dir}"
-    if [ -e "${conf}" ]; then
-        chmod 0600 "${conf}"
-    fi
     if [ -n "${data_dir}" ]; then
         chown -R "${user}:${user}" "${root}${data_dir}"
     fi
@@ -258,61 +277,125 @@ firewalld_running() {
     command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1
 }
 
+# What an install added to the firewall, one line per entry ("ufw 5555/tcp" or
+# "firewalld public 5555/tcp"), in the root-only state directory. Removal deletes exactly
+# these: a rule that was already there, or one the administrator added since, is not ours.
+fw_record="${state_dir}/${component}.firewall"
+
+record_rule() {
+    echo "$*" >>"${fw_record}"
+}
+
+# True when ufw already has an allow rule for the port, from any source.
+ufw_has_rule() {
+    ufw status 2>/dev/null | grep -Eq "^$1 +ALLOW"
+}
+
 # Opens the agent ports in a firewall that is running. Only on a first install:
 # an administrator who closed or narrowed the rule keeps their choice on upgrade.
 # The HTTP API port is never opened: the server config binds it to loopback.
-# What is said matches what happened: a refused rule is not reported as allowed.
+# What is said matches what happened: a refused rule is not reported as allowed, and a
+# port the firewall already allowed is left as it is and not recorded.
 open_firewall() {
+    mkdir -p "${state_dir}"
     if ufw_active; then
         ufw_failed=
         for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
-            if ! ufw allow "${port}/tcp" comment "TheWatcher agents" >/dev/null; then
+            if ufw_has_rule "${port}/tcp"; then
+                say "ufw already has a rule for ${port}/tcp; left as it is"
+            elif ufw allow "${port}/tcp" comment "TheWatcher agents" >/dev/null; then
+                record_rule "ufw ${port}/tcp"
+            else
                 warn "could not allow ${port}/tcp in ufw"
                 ufw_failed=1
             fi
         done
         if [ -z "${ufw_failed}" ]; then
-            say "allowed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere in ufw; narrow them to your monitored network"
+            say "ufw allows ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere; narrow them to your monitored network"
         fi
     fi
     if firewalld_running; then
-        # --permanent only writes the config on disk: the running rules change at the reload.
-        if ! firewall-cmd --permanent --add-port="${DATA_PORT}/tcp" --add-port="${ENROLLMENT_PORT}/tcp" >/dev/null; then
-            warn "could not open ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp in firewalld"
-        elif ! firewall-cmd --reload >/dev/null; then
-            warn "added ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp to the permanent configuration of firewalld, but reloading it failed: they open, from anywhere, at the next 'firewall-cmd --reload' or reboot; narrow them to your monitored network"
-        else
-            say "allowed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere in firewalld; narrow them to your monitored network"
-        fi
+        open_firewalld
     fi
 }
 
-# Takes back what open_firewall added, so removing the server leaves no inbound rule for
-# software that is gone (the Windows uninstaller does the same with its own rule). Only the
-# exact rules open_firewall adds are named: a rule the administrator narrowed or replaced is
-# a different rule and stays, and one that is already gone is not an error.
-close_firewall() {
-    if ufw_active; then
-        ufw_failed=
-        for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
-            # --force: without it ufw asks for a confirmation that no package script can answer.
-            if ! ufw --force delete allow "${port}/tcp" >/dev/null 2>&1; then
-                warn "could not remove the ufw rule for ${port}/tcp"
-                ufw_failed=1
-            fi
-        done
-        if [ -z "${ufw_failed}" ]; then
-            say "removed the ufw rules for ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp"
-        fi
+# firewalld: the default zone at this moment, written to the running rules and to the
+# permanent configuration separately. A reload would also throw away every runtime-only
+# change the administrator made for other services, so none is run.
+open_firewalld() {
+    zone=$(firewall-cmd --get-default-zone 2>/dev/null) || zone=
+    if [ -z "${zone}" ]; then
+        warn "could not read the default zone of firewalld; ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp were not opened"
+        return 0
     fi
-    if firewalld_running; then
-        if ! firewall-cmd --permanent --remove-port="${DATA_PORT}/tcp" --remove-port="${ENROLLMENT_PORT}/tcp" >/dev/null 2>&1; then
-            warn "could not remove ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from firewalld"
-        elif ! firewall-cmd --reload >/dev/null 2>&1; then
-            warn "removed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from the permanent configuration of firewalld, but reloading it failed: they stay open until the next 'firewall-cmd --reload' or reboot"
-        else
-            say "removed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from firewalld"
+    fw_failed=
+    for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
+        if firewall-cmd --permanent --zone="${zone}" --query-port="${port}/tcp" >/dev/null 2>&1; then
+            say "firewalld zone ${zone} already allows ${port}/tcp; left as it is"
+            continue
         fi
+        added=
+        if firewall-cmd --permanent --zone="${zone}" --add-port="${port}/tcp" >/dev/null; then
+            added=1
+        else
+            warn "could not add ${port}/tcp to the permanent configuration of firewalld zone ${zone}"
+            fw_failed=1
+        fi
+        if firewall-cmd --zone="${zone}" --add-port="${port}/tcp" >/dev/null; then
+            added=1
+        else
+            warn "could not open ${port}/tcp in the running firewalld zone ${zone}"
+            fw_failed=1
+        fi
+        if [ -n "${added}" ]; then
+            record_rule "firewalld ${zone} ${port}/tcp"
+        fi
+    done
+    if [ -z "${fw_failed}" ]; then
+        say "firewalld zone ${zone} allows ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere; narrow them to your monitored network"
+    fi
+}
+
+# Takes back what open_firewall recorded, so removing the server leaves no inbound rule for
+# software that is gone (the Windows uninstaller does the same with its own rule). A rule
+# that was already there before the install, one the administrator narrowed or replaced,
+# and one that is already gone are not touched or reported.
+close_firewall() {
+    if [ ! -f "${fw_record}" ]; then
+        return 0
+    fi
+    fw_kept=
+    while read -r kind first second; do
+        case "${kind}" in
+            ufw)
+                if ! ufw_active; then
+                    warn "ufw is not running; remove the rule for ${first} by hand: ufw delete allow ${first}"
+                    fw_kept=1
+                # --force: without it ufw asks for a confirmation that no package script can answer.
+                elif ! ufw --force delete allow "${first}" >/dev/null 2>&1; then
+                    warn "could not remove the ufw rule for ${first}"
+                else
+                    say "removed the ufw rule for ${first}"
+                fi
+                ;;
+            firewalld)
+                if ! firewalld_running; then
+                    warn "firewalld is not running; remove ${second} from zone ${first} by hand: firewall-cmd --permanent --zone=${first} --remove-port=${second}"
+                    fw_kept=1
+                    continue
+                fi
+                # The zone recorded at install, not today's default zone.
+                firewall-cmd --zone="${first}" --remove-port="${second}" >/dev/null 2>&1 || true
+                if firewall-cmd --permanent --zone="${first}" --remove-port="${second}" >/dev/null 2>&1; then
+                    say "removed ${second} from firewalld zone ${first}"
+                else
+                    warn "could not remove ${second} from the permanent configuration of firewalld zone ${first}"
+                fi
+                ;;
+        esac
+    done <"${fw_record}"
+    if [ -z "${fw_kept}" ]; then
+        rm -f "${fw_record}"
     fi
 }
 
@@ -320,7 +403,8 @@ tell_agent_how_to_finish() {
     say "enabled, but not started: no server address is set."
     echo "  To finish, run this with your server's address (and its enrollment token, if it has one):"
     echo "    sudo THEWATCHER_SERVER=YOUR_SERVER ENROLLMENT_TOKEN=YOUR_TOKEN ${helper_path} agent install"
-    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER and run:"
+    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER (and a line"
+    echo "  ENROLLMENT_TOKEN=YOUR_TOKEN if the server has an enrollment token) and run:"
     echo "    $(start_hint)"
 }
 

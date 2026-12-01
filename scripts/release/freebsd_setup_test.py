@@ -48,6 +48,8 @@ case "$*" in -R*) [ -z "${FAIL_HANDOVER:-}" ] || exit 1 ;; esac
 exit 0
 """,
     "sysrc": """
+# -s <service> scopes the lookup to rc.conf.d/<service>; the fake keeps one value per variable.
+[ "$1" = -s ] && shift 2
 if [ "$1" = -n ]; then
   [ -e "$STATE/rc/$2" ] && cat "$STATE/rc/$2" && exit 0
   echo "sysrc: unknown variable '$2'" >&2
@@ -181,6 +183,19 @@ class GivenAServerPackageJustInstalledOnFreeBSD(HostCase):
         self.assertEqual(self.host.rc("thewatcher_server_enable"), "YES")
         self.assertTrue(self.host.called("service thewatcher_server start"), self.host.calls())
 
+    def test_when_the_package_script_runs_it_then_the_service_is_enabled_but_not_started(self):
+        """pkg kills every process a package script leaves running, so starting here would be undone."""
+        result = self.host.run("server", "setup", THEWATCHER_NO_START="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.host.rc("thewatcher_server_enable"), "YES")
+        self.assertFalse(self.host.called("service thewatcher_server start"), self.host.calls())
+        self.assertIn("service thewatcher_server start", result.stdout)
+
+    def test_when_the_rc_setting_is_read_then_it_is_the_one_for_this_service(self):
+        """rc.conf.d/<service> counts for rc.d, so the helper must read it too."""
+        self.host.run("server", "setup")
+        self.assertTrue(self.host.called("sysrc -s thewatcher_server -n thewatcher_server_enable"), self.host.calls())
+
     def test_when_it_is_set_up_twice_then_the_user_and_config_are_created_once(self):
         self.host.run("server", "setup")
         self.host.run("server", "setup")
@@ -205,6 +220,39 @@ class GivenAServerPackageUpgradedOnFreeBSD(HostCase):
         self.host.set_rc("thewatcher_server_enable", "YES")
         self.host.run("server", "setup")
         self.assertTrue(self.host.called("service thewatcher_server start"), self.host.calls())
+
+    def test_when_the_package_script_upgrades_a_running_service_then_it_is_left_running(self):
+        self.host.set_rc("thewatcher_server_enable", "YES")
+        self.host.mark_running("thewatcher_server")
+        result = self.host.run("server", "setup", THEWATCHER_NO_START="1")
+        self.assertFalse(self.host.called("service thewatcher_server restart"), self.host.calls())
+        self.assertIn("service thewatcher_server restart", result.stdout)
+
+    def test_when_the_enable_setting_is_empty_then_it_is_kept_and_the_service_is_not_started(self):
+        """An empty value is the administrator's choice, not a variable that was never set."""
+        self.host.set_rc("thewatcher_server_enable", "")
+        self.host.run("server", "setup")
+        self.assertEqual(self.host.rc("thewatcher_server_enable"), "")
+        self.assertFalse(self.host.called("service thewatcher_server start"), self.host.calls())
+
+    def test_when_the_config_exists_then_the_directory_is_taken_back_before_the_config_is_touched(self):
+        """The service user owns the directory, so it must not be able to swap the file under root."""
+        self.host.run("server", "setup")
+        conf_dir = str(self.host.root / "usr/local/etc/thewatcher").replace(chr(92), "/")
+        chowns = [c for c in self.host.calls_to("chown") if conf_dir in c]
+        self.assertTrue(chowns and chowns[0].startswith("chown root:wheel"), chowns)
+
+    @unittest.skipIf(os.name != "posix", "symbolic links need POSIX")
+    def test_when_the_config_is_a_symbolic_link_then_its_target_is_not_changed(self):
+        target = self.host.root / "elsewhere"
+        target.write_text("not ours\n", encoding="utf-8")
+        target.chmod(0o644)
+        self.conf.unlink()
+        self.conf.symlink_to(target)
+        result = self.host.run("server", "setup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+        self.assertIn("symbolic link", result.stderr)
 
     def test_when_the_service_is_started_again_then_a_stopped_one_is_not_asked_to_restart(self):
         self.host.set_rc("thewatcher_server_enable", "YES")
@@ -390,6 +438,7 @@ class GivenAnAgentPackageOnFreeBSD(HostCase):
         self.assertIn("THEWATCHER_SERVER=", output)
         self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent setup", output)
         self.assertIn("service thewatcher_agent start", output)
+        self.assertIn("ENROLLMENT_TOKEN=YOUR_TOKEN", output)
 
     def test_when_the_agent_has_no_server_address_then_the_command_it_prints_is_safe_to_paste(self):
         result = self.host.run("agent", "setup")

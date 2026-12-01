@@ -71,6 +71,10 @@ case "$1" in
   *) exit 0 ;;
 esac
 """,
+    "deb-systemd-invoke": """
+for last; do :; done
+mkdir -p "$STATE/active"; : > "$STATE/active/$last"
+""",
     "rc-update": "exit 0",
     "rc-service": """
 svc="$1"
@@ -85,16 +89,25 @@ esac
 """,
     "ufw": """
 case "$1" in
-  status) echo "Status: ${UFW_STATE:-inactive}" ;;
+  status) echo "Status: ${UFW_STATE:-inactive}"; [ -z "${UFW_RULES:-}" ] || echo "${UFW_RULES}" ;;
   *) exit 0 ;;
 esac
 """,
     "firewall-cmd": """
+# FW_ZONE is the default zone; FW_PERM_HAS and FW_RUN_HAS list ports ("5555/tcp") that are
+# already open in the permanent and the running configuration. FAIL_PERMANENT and FAIL_RUNTIME
+# refuse to add or remove a port in that configuration.
+case "$*" in
+  *--query-port=*)
+    all="$*"; port="${all##*--query-port=}"; port="${port%% *}"
+    case "$*" in *--permanent*) has="${FW_PERM_HAS:-}" ;; *) has="${FW_RUN_HAS:-}" ;; esac
+    case " $has " in *" $port "*) exit 0 ;; *) exit 1 ;; esac ;;
+  *--get-default-zone*) echo "${FW_ZONE:-public}"; exit 0 ;;
+esac
 case "$1" in
   --state) [ "${FIREWALLD_STATE:-not running}" = running ] && echo running || { echo "not running"; exit 252; } ;;
-  # FAIL_PERMANENT refuses a change to the permanent config, FAIL_RELOAD only the reload after it.
-  --permanent) [ -z "${FAIL_PERMANENT:-}" ] || exit 1 ;;
-  --reload) [ -z "${FAIL_RELOAD:-}" ] || exit 1 ;;
+  --permanent) case "$*" in *--add-port*|*--remove-port*) [ -z "${FAIL_PERMANENT:-}" ] || exit 1 ;; esac ;;
+  --zone=*) case "$*" in *--add-port*|*--remove-port*) [ -z "${FAIL_RUNTIME:-}" ] || exit 1 ;; esac ;;
   *) exit 0 ;;
 esac
 """,
@@ -274,22 +287,49 @@ class GivenAServerPackageJustInstalledOnASystemdHost(HostCase):
 
 @needs_posix_shell
 class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
-    def test_when_ufw_is_active_then_the_data_and_enrollment_ports_are_allowed(self):
+    def record(self):
+        path = self.host.root / "var/lib/thewatcher-setup/server.firewall"
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+    def test_when_ufw_is_active_then_the_data_and_enrollment_ports_are_allowed_and_recorded(self):
         self.host.run("server", "install", UFW_STATE="active")
         self.assertTrue(self.host.called("ufw allow 5555/tcp"), self.host.calls())
         self.assertTrue(self.host.called("ufw allow 5556/tcp"), self.host.calls())
+        self.assertEqual(self.record(), ["ufw 5555/tcp", "ufw 5556/tcp"])
 
     def test_when_ufw_is_installed_but_inactive_then_no_rule_is_added(self):
         self.host.run("server", "install", UFW_STATE="inactive")
         self.assertFalse(self.host.called("ufw allow"))
 
-    def test_when_firewalld_is_running_then_both_ports_are_opened_permanently_and_reloaded(self):
+    def test_when_ufw_already_allows_a_port_then_that_rule_is_left_alone_and_not_recorded(self):
+        self.host.run("server", "install", UFW_STATE="active", UFW_RULES="5555/tcp                   ALLOW       10.0.0.0/8")
+        self.assertFalse(self.host.called("ufw allow 5555/tcp"), self.host.calls())
+        self.assertTrue(self.host.called("ufw allow 5556/tcp"), self.host.calls())
+        self.assertEqual(self.record(), ["ufw 5556/tcp"])
+
+    def test_when_firewalld_is_running_then_both_ports_are_opened_in_the_running_and_permanent_zone(self):
         self.host.run("server", "install", FIREWALLD_STATE="running")
-        calls = " | ".join(self.host.calls())
-        self.assertIn("firewall-cmd --permanent", calls)
-        self.assertIn("--add-port=5555/tcp", calls)
-        self.assertIn("--add-port=5556/tcp", calls)
-        self.assertTrue(self.host.called("firewall-cmd --reload"), self.host.calls())
+        calls = self.host.calls()
+        for port in ("5555/tcp", "5556/tcp"):
+            self.assertIn(f"firewall-cmd --permanent --zone=public --add-port={port}", calls)
+            self.assertIn(f"firewall-cmd --zone=public --add-port={port}", calls)
+        self.assertEqual(self.record(), ["firewalld public 5555/tcp", "firewalld public 5556/tcp"])
+
+    def test_when_firewalld_is_running_then_it_is_never_reloaded(self):
+        """A reload replaces the running rules with the permanent ones, which would throw away
+        every runtime-only change the administrator made for other services."""
+        self.host.run("server", "install", FIREWALLD_STATE="running")
+        self.assertFalse(self.host.called("firewall-cmd --reload"), self.host.calls())
+
+    def test_when_the_default_zone_is_not_public_then_that_zone_is_used_and_recorded(self):
+        self.host.run("server", "install", FIREWALLD_STATE="running", FW_ZONE="internal")
+        self.assertIn("firewall-cmd --permanent --zone=internal --add-port=5555/tcp", self.host.calls())
+        self.assertEqual(self.record()[0], "firewalld internal 5555/tcp")
+
+    def test_when_firewalld_already_allows_a_port_then_it_is_left_alone_and_not_recorded(self):
+        self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp")
+        self.assertNotIn("firewall-cmd --permanent --zone=public --add-port=5555/tcp", self.host.calls())
+        self.assertEqual(self.record(), ["firewalld public 5556/tcp"])
 
     def test_when_the_http_api_port_is_considered_then_it_is_never_opened(self):
         self.host.run("server", "install", UFW_STATE="active", FIREWALLD_STATE="running")
@@ -301,84 +341,175 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("warning", (result.stdout + result.stderr).lower())
 
-    def test_when_a_ufw_rule_fails_then_the_ports_are_not_reported_as_allowed(self):
+    def test_when_a_ufw_rule_fails_then_the_ports_are_not_reported_as_allowed_or_recorded(self):
         write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"\n[ "$1" = status ] && echo "Status: active"\n[ "$1" = status ] || exit 1')
         result = self.host.run("server", "install")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("could not allow 5555/tcp in ufw", result.stderr)
-        self.assertNotIn("in ufw; narrow", result.stdout, "claimed the ports were allowed after ufw refused")
+        self.assertNotIn("from anywhere", result.stdout, "claimed the ports were allowed after ufw refused")
+        self.assertEqual(self.record(), [])
 
-    def test_when_firewalld_takes_the_rules_but_the_reload_fails_then_the_warning_says_they_wait_for_a_reload(self):
-        """--permanent only writes the config on disk; until a reload the running rules are unchanged,
-        so "could not open" would be false and "add them yourself" would duplicate the staged rules."""
-        result = self.host.run("server", "install", FIREWALLD_STATE="running", FAIL_RELOAD="1")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("permanent configuration", result.stderr)
-        self.assertIn("firewall-cmd --reload", result.stderr)
-        self.assertNotIn("could not open", result.stderr)
-        self.assertNotIn("in firewalld; narrow", result.stdout, "claimed the ports were open before the reload")
-
-    def test_when_firewalld_refuses_the_rules_then_the_warning_says_they_could_not_be_opened(self):
+    def test_when_firewalld_refuses_the_permanent_rule_then_the_warning_says_it_will_not_survive_a_reload(self):
         result = self.host.run("server", "install", FIREWALLD_STATE="running", FAIL_PERMANENT="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("could not open 5555/tcp and 5556/tcp in firewalld", result.stderr)
-        self.assertNotIn("permanent configuration", result.stderr)
-        self.assertFalse(self.host.called("firewall-cmd --reload"), "reloaded although nothing was added")
+        self.assertIn("could not add 5555/tcp to the permanent configuration of firewalld zone public", result.stderr)
+        self.assertIn("firewall-cmd --zone=public --add-port=5555/tcp", self.host.calls(), "the running rule was still tried")
+        self.assertNotIn("from anywhere", result.stdout)
+
+    def test_when_firewalld_refuses_the_running_rule_then_the_warning_says_it_is_not_open_yet(self):
+        result = self.host.run("server", "install", FIREWALLD_STATE="running", FAIL_RUNTIME="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not open 5555/tcp in the running firewalld zone public", result.stderr)
+        self.assertNotIn("from anywhere", result.stdout)
 
 
 @needs_posix_shell
 class GivenAServerPackageRemovedFromAHostWithAFirewall(HostCase):
-    """The helper opens 5555 and 5556 for the server it installs. Removing the server takes those
-    rules back, as the Windows uninstaller does with its own, so no inbound rule is left for
-    software that is gone."""
+    """The helper opens 5555 and 5556 for the server it installs and records what it added.
+    Removing the server takes back exactly that, as the Windows uninstaller does with its own
+    rule, so no inbound rule is left for software that is gone and none the administrator
+    owns is deleted."""
 
     def setUp(self):
         super().setUp()
         self.host.add_user("thewatcher")
         self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
 
-    def test_when_ufw_is_active_then_the_rules_for_both_ports_are_deleted(self):
+    def write_record(self, *lines):
+        path = self.host.root / "var/lib/thewatcher-setup/server.firewall"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(("".join(line + chr(10) for line in lines)).encode("utf-8"))
+        return path
+
+    def test_when_ufw_rules_were_recorded_then_they_are_deleted(self):
+        self.write_record("ufw 5555/tcp", "ufw 5556/tcp")
         result = self.host.run("server", "remove", UFW_STATE="active")
         self.assertEqual(result.returncode, 0, result.stderr)
         # --force: without it ufw asks for a confirmation that no package script can answer.
         self.assertTrue(self.host.called("ufw --force delete allow 5555/tcp"), self.host.calls())
         self.assertTrue(self.host.called("ufw --force delete allow 5556/tcp"), self.host.calls())
 
-    def test_when_ufw_is_installed_but_inactive_then_nothing_is_deleted(self):
-        self.host.run("server", "remove", UFW_STATE="inactive")
+    def test_when_only_one_port_was_recorded_then_only_that_rule_is_deleted(self):
+        """The other rule was already there before the install, so it is not ours to delete."""
+        self.write_record("ufw 5556/tcp")
+        self.host.run("server", "remove", UFW_STATE="active")
+        self.assertFalse(self.host.called("ufw --force delete allow 5555/tcp"), self.host.calls())
+        self.assertTrue(self.host.called("ufw --force delete allow 5556/tcp"), self.host.calls())
+
+    def test_when_nothing_was_recorded_then_no_rule_is_deleted(self):
+        self.host.run("server", "remove", UFW_STATE="active", FIREWALLD_STATE="running")
         self.assertFalse(self.host.called("ufw --force delete"))
+        self.assertFalse(any("--remove-port" in call for call in self.host.calls()), self.host.calls())
 
-    def test_when_firewalld_is_running_then_both_ports_are_removed_permanently_and_reloaded(self):
-        result = self.host.run("server", "remove", FIREWALLD_STATE="running")
+    def test_when_ufw_is_not_running_then_the_rule_is_kept_and_the_warning_says_how_to_remove_it(self):
+        record = self.write_record("ufw 5555/tcp")
+        result = self.host.run("server", "remove", UFW_STATE="inactive")
         self.assertEqual(result.returncode, 0, result.stderr)
-        calls = " | ".join(self.host.calls())
-        self.assertIn("firewall-cmd --permanent", calls)
-        self.assertIn("--remove-port=5555/tcp", calls)
-        self.assertIn("--remove-port=5556/tcp", calls)
-        self.assertTrue(self.host.called("firewall-cmd --reload"), self.host.calls())
+        self.assertFalse(self.host.called("ufw --force delete"))
+        self.assertIn("ufw delete allow 5555/tcp", result.stderr)
+        self.assertTrue(record.exists(), "the record is the only memory of what to remove")
 
-    def test_when_firewalld_removes_the_rules_but_the_reload_fails_then_the_warning_says_they_wait_for_a_reload(self):
-        result = self.host.run("server", "remove", FIREWALLD_STATE="running", FAIL_RELOAD="1")
+    def test_when_firewalld_rules_were_recorded_then_they_are_removed_from_the_recorded_zone_without_a_reload(self):
+        self.write_record("firewalld public 5555/tcp", "firewalld public 5556/tcp")
+        # The default zone changed since the install: the rules are still in "public".
+        result = self.host.run("server", "remove", FIREWALLD_STATE="running", FW_ZONE="internal")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("permanent configuration", result.stderr)
-        self.assertIn("firewall-cmd --reload", result.stderr)
+        calls = self.host.calls()
+        for port in ("5555/tcp", "5556/tcp"):
+            self.assertIn(f"firewall-cmd --permanent --zone=public --remove-port={port}", calls)
+            self.assertIn(f"firewall-cmd --zone=public --remove-port={port}", calls)
+        self.assertFalse(self.host.called("firewall-cmd --reload"), calls)
+
+    def test_when_the_permanent_removal_fails_then_the_removal_still_succeeds_with_a_warning(self):
+        self.write_record("firewalld public 5555/tcp")
+        result = self.host.run("server", "remove", FIREWALLD_STATE="running", FAIL_PERMANENT="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not remove 5555/tcp from the permanent configuration of firewalld zone public", result.stderr)
 
     def test_when_a_rule_cannot_be_deleted_then_the_removal_still_succeeds_with_a_warning(self):
+        self.write_record("ufw 5555/tcp")
         write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"\n[ "$1" = status ] && echo "Status: active"\n[ "$1" = status ] || exit 1')
         result = self.host.run("server", "remove")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("could not remove the ufw rule for 5555/tcp", result.stderr)
 
+    def test_when_the_rules_are_removed_then_the_record_is_deleted(self):
+        record = self.write_record("ufw 5555/tcp")
+        self.host.run("server", "remove", UFW_STATE="active")
+        self.assertFalse(record.exists())
+
     def test_when_the_agent_is_removed_then_the_firewall_is_not_touched(self):
         self.host.add_user("thewatcher-agent")
+        self.write_record("ufw 5555/tcp", "firewalld public 5556/tcp")
         self.host.run("agent", "remove", UFW_STATE="active", FIREWALLD_STATE="running")
         self.assertFalse(self.host.called("ufw --force delete"))
-        self.assertFalse(self.host.called("firewall-cmd --permanent"))
+        self.assertFalse(any("--remove-port" in call for call in self.host.calls()), self.host.calls())
 
     def test_when_the_server_is_upgraded_then_the_rules_stay(self):
+        self.write_record("ufw 5555/tcp", "ufw 5556/tcp")
         self.host.run("server", "upgrade", UFW_STATE="active", FIREWALLD_STATE="running")
         self.assertFalse(self.host.called("ufw --force delete"))
-        self.assertFalse(self.host.called("firewall-cmd --permanent"))
+        self.assertFalse(any("--remove-port" in call for call in self.host.calls()), self.host.calls())
+
+
+@needs_posix_shell
+class GivenAServerPackageInstalledByDpkg(HostCase):
+    """dpkg sets DPKG_MAINTSCRIPT_NAME. Inside a maintainer script the service is driven through
+    deb-systemd-invoke, which honours policy-rc.d (a container or image build denies services
+    starting at install time). Run by hand, the helper calls systemctl directly."""
+
+    def test_when_a_maintainer_script_installs_the_package_then_the_service_is_started_through_deb_systemd_invoke(self):
+        result = self.host.run("server", "install", DPKG_MAINTSCRIPT_NAME="postinst")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("deb-systemd-invoke start thewatcher-server"), self.host.calls())
+        self.assertFalse(self.host.called("systemctl start"), self.host.calls())
+
+    def test_when_a_maintainer_script_upgrades_a_running_service_then_it_is_restarted_through_deb_systemd_invoke(self):
+        self.host.add_user("thewatcher")
+        self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+        self.host.mark_active("thewatcher-server")
+        self.host.run("server", "upgrade", DPKG_MAINTSCRIPT_NAME="postinst")
+        self.assertTrue(self.host.called("deb-systemd-invoke restart thewatcher-server"), self.host.calls())
+        self.assertFalse(self.host.called("systemctl restart"), self.host.calls())
+
+    def test_when_an_administrator_runs_the_helper_by_hand_then_systemctl_is_called_directly(self):
+        self.host.run("server", "install")
+        self.assertTrue(self.host.called("systemctl start thewatcher-server"), self.host.calls())
+        self.assertFalse(self.host.called("deb-systemd-invoke"), self.host.calls())
+
+
+@needs_posix_shell
+class GivenAConfigThatIsASymbolicLink(HostCase):
+    @unittest.skipIf(os.name != "posix", "symbolic links need POSIX")
+    def test_when_the_config_is_a_symbolic_link_then_its_target_is_not_changed(self):
+        self.host.add_user("thewatcher")
+        target = self.host.root / "elsewhere"
+        target.write_text("not ours" + chr(10), encoding="utf-8")
+        target.chmod(0o644)
+        conf = self.host.root / "etc/thewatcher/TheWatcherServer.conf"
+        conf.parent.mkdir(parents=True, exist_ok=True)
+        conf.symlink_to(target)
+        result = self.host.run("server", "upgrade")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+        self.assertIn("symbolic link", result.stderr)
+
+    def test_when_the_config_exists_then_the_directory_is_taken_back_before_the_config_is_touched(self):
+        """The service user owns the directory, so it must not be able to swap the file under root."""
+        self.host.add_user("thewatcher")
+        self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+        self.host.run("server", "upgrade")
+        conf_dir = str(self.host.root / "etc/thewatcher").replace(chr(92), "/")
+        chowns = [c for c in self.host.calls_to("chown") if conf_dir in c]
+        self.assertTrue(chowns and chowns[0].startswith("chown root:root"), chowns)
+
+
+@needs_posix_shell
+class GivenAnAgentInstalledWithoutAServerAddress(HostCase):
+    def test_when_the_agent_has_no_server_address_then_the_message_mentions_the_enrollment_token_for_the_manual_route(self):
+        result = self.host.run("agent", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ENROLLMENT_TOKEN=YOUR_TOKEN", result.stdout + result.stderr)
 
 
 @needs_posix_shell
@@ -508,7 +639,8 @@ class GivenAnInstallThatFailedPartWay(HostCase):
         self.assertFalse(self.host.called("systemctl start"))
 
     def test_when_an_install_finishes_then_it_leaves_no_marker(self):
-        self.host.run("server", "install")
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((self.host.root / self.MARKER).exists())
 
     def test_when_an_install_fails_then_it_leaves_a_marker_so_the_retry_is_an_install(self):

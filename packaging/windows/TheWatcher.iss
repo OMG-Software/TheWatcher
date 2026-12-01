@@ -456,19 +456,29 @@ end;
 
 // Why an enrollment token cannot be used, or ''. The server accepts any single
 // line, spaces and quotation marks included, and QuoteArgument passes them on, so
-// only a line break (which would start a new KEY=VALUE line in the config) or
-// another control character is refused.
+// a line break (which would start a new KEY=VALUE line in the config) or another
+// control character is refused. So is any character outside ASCII: the agent reads
+// its command line through the process code page, which replaces a character it
+// cannot represent (with '?', for example), and the agent would then store a token
+// that is not the one the server holds.
 function TokenProblem(const Value: String): String;
 var
   I: Integer;
 begin
   Result := '';
   for I := 1 to Length(Value) do
+  begin
     if (Ord(Value[I]) < 32) or (Ord(Value[I]) = 127) then
     begin
       Result := 'The enrollment token must not contain line breaks or other control characters.';
       Exit;
     end;
+    if Ord(Value[I]) > 127 then
+    begin
+      Result := 'The enrollment token may contain only ASCII characters: other characters can change on the way to the agent.';
+      Exit;
+    end;
+  end;
 end;
 
 function AgentSettingsProblem(): String;
@@ -746,6 +756,33 @@ begin
   end;
 end;
 
+// An unfinished step is remembered in a file in the config directory (only SYSTEM and the
+// administrators can write there), so the next installer run finishes it. Without it, a
+// failure after the service was registered looks like an upgrade next time, and an upgrade
+// leaves a stopped service stopped and does not open the firewall again, so a run could
+// report success while the work was never done. The file is removed when the step succeeds.
+// A step an administrator undid after a completed install has no file and stays undone.
+function PendingFile(const What: String): String;
+begin
+  Result := ExpandConstant('{commonappdata}\TheWatcher\') + What + '.pending';
+end;
+
+procedure SetPending(const What: String; Pending: Boolean);
+begin
+  if Pending then
+    SaveStringToFile(PendingFile(What), 'pending', False)
+  else
+    DeleteFile(PendingFile(What));
+end;
+
+// The commands that finish a service whose setup stopped after it was registered.
+function RecoveryCommands(const Name: String): String;
+begin
+  Result := 'sc.exe failure ' + Name + ' reset= 86400 actions= restart/5000/restart/5000/restart/30000' + #13#10 +
+            'sc.exe failureflag ' + Name + ' 1' + #13#10 +
+            'sc.exe start ' + Name;
+end;
+
 procedure AddStartError(const Name: String);
 begin
   if StartError <> '' then
@@ -772,8 +809,11 @@ begin
       if not FileExists(ExpandConstant('{commonappdata}\TheWatcher\TheWatcherServer.conf')) then
         Msg := Msg + #13#10 +
                ExpandConstant('"{app}\server\TheWatcherServer.exe" --init-config --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"');
-      Msg := Msg + #13#10 +
-             ExpandConstant('"{app}\server\TheWatcherServer.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"');
+      // --install-service refuses a service that exists, so it is only advised for one that does not.
+      if not ServiceExists('TheWatcherServer') then
+        Msg := Msg + #13#10 +
+               ExpandConstant('"{app}\server\TheWatcherServer.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"');
+      Msg := Msg + #13#10 + RecoveryCommands('TheWatcherServer');
     end;
     if InstallsAgent then
     begin
@@ -781,8 +821,10 @@ begin
         Msg := Msg + #13#10 +
                ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --init-config --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf" --server-host YOUR_SERVER') + #13#10 +
                '(if the server has an enrollment token, add --enrollment-token YOUR_TOKEN to that command)';
-      Msg := Msg + #13#10 +
-             ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf"');
+      if not ServiceExists('TheWatcherAgent') then
+        Msg := Msg + #13#10 +
+               ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf"');
+      Msg := Msg + #13#10 + RecoveryCommands('TheWatcherAgent');
     end;
   end;
   if StartError <> '' then
@@ -811,26 +853,35 @@ end;
 // are recorded, reported and returned as the setup exit code.
 procedure RegisterAll();
 var
-  ServerRegistered, AgentRegistered: Boolean;
+  ServerRegistered, AgentRegistered, ServerWantsStart, AgentWantsStart: Boolean;
 begin
   ServerRegistered := False;
   AgentRegistered := False;
   if InstallsServer then
   begin
+    ServerWantsStart := ServerWasRunning or (not ServerExisted) or FileExists(PendingFile('TheWatcherServer'));
     try
       SetUpServer();
       ServerRegistered := True;
     except
       AddProblem(GetExceptionMessage());
     end;
-    // First install only: an administrator who removed or narrowed the rule
-    // keeps their choice on an upgrade. A failure here does not stop the service
-    // from starting; it is reported with the other problems.
+    ServerWantsStart := ServerWantsStart or ServerConfigCreatedNow;
+    // A start that cannot happen yet is remembered, so the next run still starts the service
+    // although it is then registered and not running, which an upgrade leaves alone.
+    if ServerWantsStart and (not ServerRegistered) then
+      SetPending('TheWatcherServer', True);
+    // First install only: an administrator who removed or narrowed the rule keeps their
+    // choice on an upgrade. A rule that failed to be made is retried until it exists. A
+    // failure here does not stop the service from starting; it is reported with the other
+    // problems.
     if ServerRegistered then
-      if not ServerExisted then
+      if (not ServerExisted) or FileExists(PendingFile('TheWatcherFirewall')) then
       begin
+        SetPending('TheWatcherFirewall', True);
         try
           OpenFirewall(ExpandConstant('{app}\server\TheWatcherServer.exe'));
+          SetPending('TheWatcherFirewall', False);
         except
           AddProblem(GetExceptionMessage());
         end;
@@ -838,25 +889,40 @@ begin
   end;
   if InstallsAgent then
   begin
+    AgentWantsStart := AgentWasRunning or (not AgentExisted) or FileExists(PendingFile('TheWatcherAgent'));
     try
       SetUpAgent();
       AgentRegistered := True;
     except
       AddProblem(GetExceptionMessage());
     end;
+    AgentWantsStart := AgentWantsStart or AgentConfigCreatedNow;
+    if AgentWantsStart and (not AgentRegistered) then
+      SetPending('TheWatcherAgent', True);
   end;
 
   // The server first, so the agent finds it when it reconnects. A service that
   // could not be set up is not started: the problems reported below cover it.
-  if ServerRegistered then
-    if ServerWasRunning or (not ServerExisted) or ServerConfigCreatedNow then
-      if not StartServiceAgain('TheWatcherServer') then
-        AddStartError('TheWatcherServer');
-  if AgentRegistered then
-    if not AgentNeedsConfig then
-      if AgentWasRunning or (not AgentExisted) or AgentConfigCreatedNow then
-        if not StartServiceAgain('TheWatcherAgent') then
-          AddStartError('TheWatcherAgent');
+  if ServerRegistered and ServerWantsStart then
+  begin
+    if StartServiceAgain('TheWatcherServer') then
+      SetPending('TheWatcherServer', False)
+    else
+    begin
+      SetPending('TheWatcherServer', True);
+      AddStartError('TheWatcherServer');
+    end;
+  end;
+  if AgentRegistered and (not AgentNeedsConfig) and AgentWantsStart then
+  begin
+    if StartServiceAgain('TheWatcherAgent') then
+      SetPending('TheWatcherAgent', False)
+    else
+    begin
+      SetPending('TheWatcherAgent', True);
+      AddStartError('TheWatcherAgent');
+    end;
+  end;
 
   if PostInstallNote <> '' then
     Log(PostInstallNote);

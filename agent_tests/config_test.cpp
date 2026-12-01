@@ -847,11 +847,16 @@ SCENARIO("A package may create an agent config without an enrollment token")
 
         WHEN("the installer creates the config")
         {
-            AgentConfig::create_installed(path, "monitor.example.internal", "");
+            const bool created = AgentConfig::create_installed(path, "monitor.example.internal", "");
 
             THEN("no ENROLLMENT_TOKEN line is written, so a server without a token still accepts it")
             {
-                REQUIRE(slurp(path).find("ENROLLMENT_TOKEN") == std::string::npos);
+                // An empty read would also lack the token, so require the file first.
+                REQUIRE(created);
+                REQUIRE(fs::is_regular_file(path));
+                const auto text = slurp(path);
+                REQUIRE_FALSE(text.empty());
+                REQUIRE(text.find("ENROLLMENT_TOKEN") == std::string::npos);
             }
         }
     }

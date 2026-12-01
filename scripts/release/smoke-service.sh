@@ -70,8 +70,10 @@ grep -Eq '^ENROLLMENT_TOKEN=[0-9a-f]{48}$' "${server_conf}" || fail "the server 
 grep -Eq '^SERVER_PUBLIC_KEY=.{40}$' "${server_conf}" || fail "the server config has no CURVE public key"
 grep -Eq '^SERVER_SECRET_KEY=.{40}$' "${server_conf}" || fail "the server config has no CURVE secret key"
 grep -q '^DB_PATH=/var/lib/thewatcher/thewatcher.db$' "${server_conf}" || fail "the database is not in /var/lib/thewatcher"
-grep -q "^THEWATCHER_SERVER=${THEWATCHER_SERVER}\$" "${agent_conf}" || fail "the agent config has no server address"
-grep -q "^ENROLLMENT_TOKEN=${ENROLLMENT_TOKEN}\$" "${agent_conf}" || fail "the agent config has no enrollment token"
+# -Fx: the whole line, compared literally. A host such as [2001:db8::1] or a token such as
+# abc[123] is not a regular expression, and a dotted name must not match another value.
+grep -Fqx "THEWATCHER_SERVER=${THEWATCHER_SERVER}" "${agent_conf}" || fail "the agent config has no server address"
+grep -Fqx "ENROLLMENT_TOKEN=${ENROLLMENT_TOKEN}" "${agent_conf}" || fail "the agent config has no enrollment token"
 
 # The package ships a systemd unit or an OpenRC script, depending on its format.
 if [ -f /usr/lib/systemd/system/thewatcher-server.service ]; then
@@ -150,7 +152,9 @@ wait_for_listen() {
 # with the generated config, the agent runs as thewatcher-agent with its own, and
 # what is checked is that the server received the agent's enrollment request (which
 # it only logs after the enrollment token matches) and that the agent saw it pending.
-start_as thewatcher 30 /tmp/smoke-server.out /usr/bin/TheWatcherServer --config "${server_conf}"
+# 40 seconds: up to 20 for the port to open, about 10 to prepare the agent, and its own
+# 10-second budget, so a slow start does not stop the server before the agent reaches it.
+start_as thewatcher 40 /tmp/smoke-server.out /usr/bin/TheWatcherServer --config "${server_conf}"
 server_job=$!
 if ! wait_for_listen 5556 20; then
     # Stop it first: its output is only complete once it has exited.

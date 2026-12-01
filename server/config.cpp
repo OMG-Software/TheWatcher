@@ -403,6 +403,11 @@ bool ServerConfig::create_installed_default(const fs::path& path, const std::str
     {
         if (database_path.find_first_of("\r\n") != std::string::npos)
             throw std::invalid_argument("The database path must not contain a line break");
+        // The loader trims every value, so the service would open a different path than the
+        // one the installer was given. Refusing is narrower than changing how values are read.
+        if (std::isspace(static_cast<unsigned char>(database_path.front())) ||
+            std::isspace(static_cast<unsigned char>(database_path.back())))
+            throw std::invalid_argument("The database path must not start or end with whitespace");
         if (!fs::path(database_path).is_absolute())
             throw std::invalid_argument("The database path must be absolute: " + database_path);
     }

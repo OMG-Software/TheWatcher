@@ -30,6 +30,16 @@ std::string read_file(const std::filesystem::path& path)
     ss << f.rdbuf();
     return ss.str();
 }
+
+// The exact bytes. On Windows a text-mode read turns CRLF into LF, so a rewrite that only changed
+// the line endings would still compare equal to the LF file a test wrote.
+std::string read_bytes(const std::filesystem::path& path)
+{
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
 } // namespace
 
 SCENARIO("Server config default path uses TheWatcherServer.conf")
@@ -743,7 +753,7 @@ SCENARIO("A package upgrade never changes an existing server config")
 
             AND_THEN("the file is byte for byte what the administrator left")
             {
-                REQUIRE(read_file(path) == edited);
+                REQUIRE(read_bytes(path) == edited);
             }
         }
     }
@@ -877,6 +887,18 @@ SCENARIO("A package refuses a database path that would corrupt the config")
             }
         }
 
+        WHEN("the database path starts or ends with whitespace that the loader would trim")
+        {
+            THEN("it is refused and nothing is written, so the service cannot open another path than the one given")
+            {
+                REQUIRE_THROWS_AS(ServerConfig::create_installed_default(path, (dir / "x.db").string() + " "),
+                                  std::invalid_argument);
+                REQUIRE_THROWS_AS(ServerConfig::create_installed_default(path, " " + (dir / "x.db").string()),
+                                  std::invalid_argument);
+                REQUIRE_FALSE(std::filesystem::exists(path));
+            }
+        }
+
         WHEN("the database path contains a line break that would start a new KEY=VALUE line")
         {
             const auto database = (dir / "x.db").string() + "\nAPI_HOST=0.0.0.0";
@@ -905,7 +927,7 @@ SCENARIO("A package refuses a database path that would corrupt the config")
             THEN("the existing config is kept")
             {
                 REQUIRE_FALSE(created);
-                REQUIRE(read_file(path) == "DB_PATH=custom.db\n");
+                REQUIRE(read_bytes(path) == "DB_PATH=custom.db\n");
             }
         }
     }

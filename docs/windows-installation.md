@@ -68,9 +68,11 @@ the exact command to run. Details are in
 | Config and logs | `C:\ProgramData\TheWatcher` (SYSTEM and Administrators only) |
 | Services | `TheWatcherServer`, `TheWatcherAgent` |
 
-A fresh install registers the service but does **not** start it. Step 2.1 starts
-it once, briefly, to generate its config; do not leave it running until the
-config below is in place.
+From 0.10.3 the server installer creates the config and starts the service, as
+the note above says, so step 2.1 is only for a manual install from the binaries
+(it starts the service once, briefly, to generate the config). An agent installed
+without a server address is registered but not started until you give it one;
+step 3 below does that.
 
 Not using the installers (a zip of the binaries, or a build from source)? Copy
 the binaries anywhere, then follow

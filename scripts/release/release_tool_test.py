@@ -427,6 +427,17 @@ class GivenTheMaintainerScriptsOfAPackage(unittest.TestCase):
     def test_when_dpkg_upgrades_the_package_then_the_old_prerm_leaves_the_service_running(self):
         self.assertEqual(self.run_script("deb", "preremove", "upgrade", "0.10.3"), [])
 
+    def test_when_dpkg_deconfigures_the_package_then_the_service_and_its_firewall_rules_are_left_alone(self):
+        # "prerm deconfigure" can be undone by "postinst abort-deconfigure", which does
+        # nothing here, so a removal on deconfigure would leave the service off for good.
+        self.assertEqual(self.run_script("deb", "preremove", "deconfigure", "in-favour", "other", "1.0"), [])
+
+    def test_when_the_helper_path_ends_in_a_newline_then_it_is_refused(self):
+        # The regex must match the whole path: a trailing newline would end the
+        # command and put the component and action on the next shell line.
+        with self.assertRaises(ValueError):
+            tool.render_package_scripts("server", "deb", helper_path="/usr/lib/thewatcher/helper\n")
+
     def test_when_rpm_installs_the_first_copy_then_it_is_an_install(self):
         self.assertEqual(self.run_script("rpm", "postinstall", "1"), ["server install"])
 
@@ -557,10 +568,16 @@ class GivenTheInnoSetupCompiler(unittest.TestCase):
             self.skipTest("no PowerShell on this machine")
         command = (
             "$errors = $null; "
-            f"[System.Management.Automation.Language.Parser]::ParseFile('{self.SCRIPT}', [ref]$null, [ref]$errors) | Out-Null; "
+            "[System.Management.Automation.Language.Parser]::ParseFile($env:THEWATCHER_ISS, [ref]$null, [ref]$errors) | Out-Null; "
             "if ($errors.Count) { $errors | ForEach-Object { $_.Message }; exit 1 }"
         )
-        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command], capture_output=True, text=True, check=False)
+        # The path travels as data in the environment: a checkout directory such as
+        # "Developer's Checkout" would break a single-quoted PowerShell string.
+        environment = dict(os.environ, THEWATCHER_ISS=str(self.SCRIPT))
+        result = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, text=True, check=False, env=environment,
+        )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
@@ -645,6 +662,55 @@ class GivenTheAgentInstallerArguments(unittest.TestCase):
         self.assertLess(body.index("--init-config --config"), body.index("--install-service --config"))
         self.assertIn("--server-host YOUR_SERVER", body)
         self.assertIn("--enrollment-token YOUR_TOKEN", body)
+
+
+class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
+    """Inno Setup is not available here, so these read the script (CI compiles it and runs the
+    installers). A step that failed after the service was registered must be finished by the
+    next run, which sees an existing service and would otherwise treat it as an upgrade."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = (REPO_ROOT / "packaging" / "windows" / "TheWatcher.iss").read_text(encoding="utf-8")
+
+    def function(self, name):
+        match = re.search(rf"^(?:function|procedure) {name}\b.*?^end;", self.script, re.S | re.M)
+        self.assertIsNotNone(match, f"{name} is not in TheWatcher.iss")
+        return match.group(0)
+
+    def test_when_the_firewall_rule_failed_then_the_next_run_tries_again(self):
+        body = self.function("RegisterAll")
+        self.assertIn("PendingFile('TheWatcherFirewall')", body)
+        # The marker is written before the attempt and removed only after the rule is in place.
+        self.assertLess(body.index("SetPending('TheWatcherFirewall', True)"), body.index("OpenFirewall("))
+        self.assertLess(body.index("OpenFirewall("), body.index("SetPending('TheWatcherFirewall', False)"))
+
+    def test_when_setup_failed_after_registration_then_the_intent_to_start_is_kept_for_the_next_run(self):
+        body = self.function("RegisterAll")
+        for service in ("TheWatcherServer", "TheWatcherAgent"):
+            with self.subTest(service=service):
+                self.assertIn(f"FileExists(PendingFile('{service}'))", body)
+                self.assertIn(f"SetPending('{service}', True)", body)
+                self.assertIn(f"SetPending('{service}', False)", body)
+
+    def test_when_the_service_is_already_registered_then_the_message_does_not_advise_registering_it_again(self):
+        body = self.function("ReportPostInstallProblems")
+        self.assertIn("if not ServiceExists('TheWatcherServer') then", body)
+        self.assertIn("if not ServiceExists('TheWatcherAgent') then", body)
+        self.assertIn("RecoveryCommands('TheWatcherServer')", body)
+        self.assertIn("RecoveryCommands('TheWatcherAgent')", body)
+
+    def test_when_the_recovery_commands_are_given_then_they_include_the_failure_actions_and_the_start(self):
+        body = self.function("RecoveryCommands")
+        self.assertIn("sc.exe failure", body)
+        self.assertIn("sc.exe failureflag", body)
+        self.assertIn("sc.exe start", body)
+
+    def test_when_a_token_has_a_character_outside_ascii_then_it_is_refused(self):
+        """The agent reads its arguments through the process code page, which would change it."""
+        body = self.function("TokenProblem")
+        self.assertIn("> 127", body)
+        self.assertIn("ASCII", body)
 
 
 class GivenTheReinstallGuidance(unittest.TestCase):
@@ -954,6 +1020,8 @@ class GivenAStagedFreeBSDTree(unittest.TestCase):
         scripts = self.manifest("agent")["scripts"]
         self.assertEqual(sorted(scripts), ["post-install", "pre-deinstall"])
         self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent setup", scripts["post-install"])
+        # pkg kills what a script leaves running, so the hook asks the helper not to start it.
+        self.assertIn("THEWATCHER_NO_START=1 /usr/local/libexec", scripts["post-install"])
         self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent stop", scripts["pre-deinstall"])
 
     def test_when_rendered_for_the_server_then_the_scripts_call_the_helper_for_the_server(self):

@@ -21,9 +21,17 @@
 #     upgrade from a package that never set the service up). YES or NO that is
 #     already there is kept, so a service the administrator disabled stays down.
 #   * When it is YES the service is started, or restarted if it is running so it
-#     picks up the new binary.
+#     picks up the new binary. The package scripts set THEWATCHER_NO_START=1
+#     (see below), so only a run by hand does this.
 #   `stop` leaves rc.conf, the config and the user in place, so installing the
-#   package again starts it again.
+#   package again and starting the service brings it back.
+#
+# pkg runs a package script as the reaper of every process the script leaves behind
+# and kills them all when the script returns, whatever daemon(8) or nohup did. A
+# service started from post-install is therefore dead before the install ends. The
+# package scripts set THEWATCHER_NO_START=1, which makes `setup` enable the service
+# and say how to start it, and leave a running service alone; the administrator (or
+# the smoke test) starts it with `service <name> start` once pkg has finished.
 #
 # The agent needs the address of the server, which only the administrator knows:
 #   THEWATCHER_SERVER=<host>   host name or IP address of the TheWatcher server
@@ -96,10 +104,17 @@ service_running() {
     service "${service}" onestatus >/dev/null 2>&1
 }
 
-# The administrator's rc.conf value, empty when the variable was never set.
-# sysrc fails (and complains) for an unknown variable.
+# The administrator's rc.conf value, empty when the variable is unset or empty. The
+# lookup is scoped to the service so that rc.conf.d/<service> counts, as it does for
+# rc.d itself. sysrc fails (and complains) for an unknown variable.
 rc_value() {
-    sysrc -n "${rcvar}" 2>/dev/null || true
+    sysrc -s "${service}" -n "${rcvar}" 2>/dev/null || true
+}
+
+# True when the variable has any value, an empty one included: an administrator who
+# wrote ${rcvar}="" made a choice that is not the same as never having set it.
+rc_defined() {
+    sysrc -s "${service}" -n "${rcvar}" >/dev/null 2>&1
 }
 
 rc_enabled() {
@@ -153,14 +168,22 @@ prepare_files() {
         mkdir -p "${root}${data_dir}"
         chmod 0750 "${root}${data_dir}"
     fi
-    if [ ! -e "${conf}" ]; then
-        chown root:wheel "${conf_dir}"
-        create_config
+    # The service user owns this directory from an earlier run, so it could swap the
+    # config for a symbolic link between the check and the chmod below, and root would
+    # then change the mode of whatever the link names. Taking the directory back first
+    # makes the check hold.
+    chown root:wheel "${conf_dir}"
+    if [ -L "${conf}" ]; then
+        warn "${config_dir}/${config_name} is a symbolic link; its mode was not changed. Replace it with a regular file"
+    else
+        if [ ! -e "${conf}" ]; then
+            create_config
+        fi
+        if [ -e "${conf}" ]; then
+            chmod 0600 "${conf}"
+        fi
     fi
     chown -R "${user}:${user}" "${conf_dir}"
-    if [ -e "${conf}" ]; then
-        chmod 0600 "${conf}"
-    fi
     if [ -n "${data_dir}" ]; then
         chown -R "${user}:${user}" "${root}${data_dir}"
     fi
@@ -171,7 +194,8 @@ tell_agent_how_to_finish() {
     say "${1:-enabled, but not started}: no server address is set."
     echo "  To finish, run this with your server's address (and its enrollment token, if it has one):"
     echo "    THEWATCHER_SERVER=YOUR_SERVER ENROLLMENT_TOKEN=YOUR_TOKEN ${helper_path} ${component} setup"
-    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER and run:"
+    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER (and a line"
+    echo "  ENROLLMENT_TOKEN=YOUR_TOKEN if the server has an enrollment token) and run:"
     echo "    service ${service} start"
 }
 
@@ -180,7 +204,7 @@ do_setup() {
     prepare_files
 
     enable_failed=
-    if [ -z "$(rc_value)" ]; then
+    if ! rc_defined; then
         if sysrc "${rcvar}=YES" >/dev/null; then
             say "enabled in rc.conf (${rcvar}=YES)"
         else
@@ -200,6 +224,13 @@ do_setup() {
         say "disabled in rc.conf (${rcvar}); start it with: service ${service} onestart"
     elif [ ! -e "${conf}" ]; then
         tell_agent_how_to_finish
+    elif [ -n "${THEWATCHER_NO_START:-}" ]; then
+        # Under pkg: a service started here would be killed when the script returns.
+        if service_running; then
+            say "running; restart it onto the new version with: service ${service} restart"
+        else
+            say "enabled, not started (pkg ends processes a package script leaves running); start it with: service ${service} start"
+        fi
     elif service_running; then
         service "${service}" restart || warn "could not restart ${service}"
     else

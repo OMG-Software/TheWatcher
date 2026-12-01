@@ -511,9 +511,15 @@ every monitored host; the packages are separate and independent.
 | Service | systemd unit `thewatcher-server` (deb, rpm, Arch), OpenRC `thewatcher-server` (Alpine), rc.d `thewatcher_server` (FreeBSD) | the same, named `thewatcher-agent` (rc.d `thewatcher_agent`) |
 | Firewall (Linux) | Opens TCP 5555 and 5556 when `ufw` or `firewalld` is running | none |
 
-The service is enabled for boot and started now, unless the host has no running
-init system (a container, a chroot, an image build). Then it is enabled and
-starts at the next boot.
+On Linux the service is enabled for boot and started now, unless the host has no
+running init system (a container, a chroot, an image build). Then it is enabled and
+starts at the next boot. On Debian and Ubuntu the start goes through
+`deb-systemd-invoke` inside the package scripts, so a `policy-rc.d` that denies
+starting services (a container, an image build) is honoured. **FreeBSD is
+different:** `pkg` ends every process a package script leaves running, so the
+package enables the service in `rc.conf` but cannot leave it running; start it
+once the install has finished with `service thewatcher_server start`
+(`thewatcher_agent` for the agent).
 
 **Tell the agent where the server is.** An installer cannot know the server's
 address, so the agent package takes it from the environment, or from a config you
@@ -543,9 +549,12 @@ as any command-line argument is, and enrollment still needs an administrator's
 approval in the dashboard.
 
 **Firewall.** The Linux server package opens TCP 5555 and 5556 for every source
-in `ufw` or `firewalld` when one is running. That is the minimum for agents to
-connect, but it is wider than most networks need: narrow the rule to the network
-your agents are on. The HTTP API port (8080) is never opened; the API listens on
+in `ufw` or `firewalld` when one is running (in firewalld, the default zone, in the
+running and the permanent configuration, with no reload, so runtime-only rules for
+other services are kept). A port the firewall already allowed is left as it is. The
+package records what it added, and removing it takes back exactly that, in the zone
+it used. That is the minimum for agents to connect, but it is wider than most
+networks need: narrow the rule to the network your agents are on. The HTTP API port (8080) is never opened; the API listens on
 loopback and is published through a reverse proxy. FreeBSD
 packages and hosts with another firewall are left alone: open the ports yourself.
 
@@ -555,11 +564,13 @@ the running service depends on the platform:
 
 - **Linux.** The service restarts only if it was running. A service you stopped
   or disabled stays that way.
-- **FreeBSD.** The setup decides from `rc.conf`, because `pkg` may stop the
-  service during the upgrade before the new package's script runs. A service
-  with `thewatcher_server_enable=YES` (or `thewatcher_agent_enable=YES`) is
-  started, or restarted if it is running, **even if you had stopped it by hand**.
-  A service you set to `NO` stays down.
+- **FreeBSD.** `pkg` stops the service before it replaces the package and ends
+  any process a package script leaves running, so the upgrade leaves the service
+  stopped. Start it again with `service thewatcher_server start`
+  (`thewatcher_agent` for the agent). The setup reads `rc.conf` (and
+  `rc.conf.d/<service>`): a value that is already set, even an empty one, is kept,
+  and a service you set to `NO` stays down. Run by hand, the helper starts or
+  restarts an enabled service.
 
 A package from before 0.10.3 never set the service up, and an install can stop
 part way (a full disk, a failed `chown`). On Linux an install writes a marker,
