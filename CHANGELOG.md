@@ -128,6 +128,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   firewalld: a permanent rule that is not loaded is opened in the running firewall
   too, and a removal that fails while the port is still open is reported and keeps
   the record, while one that fails because the port is gone is not an error.
+- Linux firewalld: a port that was open only in the running firewall before the
+  install is not closed again on removal (only the permanent rule the install added
+  is recorded and removed). The Linux and Windows guides say that an agent
+  installed without a server address has no config and is not started.
 - Windows installers: a firewall rule or a start that failed after the service was
   registered is remembered in a `*.pending` file in the config directory and
   finished by the next run, the recovery message no longer advises registering a

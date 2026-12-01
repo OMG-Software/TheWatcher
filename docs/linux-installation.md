@@ -14,15 +14,19 @@ The unit files below use systemd. On Alpine (OpenRC) or another supervisor, run
 the same command lines as the same users under that supervisor. FreeBSD is
 covered in [Installation](installation.md#linux-and-bsd).
 
-> **Packages set the service up (0.10.3 and later).** Installing a server or
-> agent package already creates the service user, the private config directory
-> and the config, installs the systemd unit (OpenRC on Alpine), enables and
-> starts the service and, for the server, opens ports 5555 and 5556 in a running
-> `ufw` or `firewalld`; see [Installing a package](installation.md#installing-a-package).
-> After a package install, skip the manual steps (2.1 to 2.4 and 3.1 to 3.3) and
-> use this guide to check the result, edit the config, approve agents and
-> troubleshoot. The manual steps are for a build from source, or a host without
-> a running init system.
+> **Packages set the service up (0.10.3 and later).** Installing a server package
+> creates the service user, the private config directory and the config, installs
+> the systemd unit (OpenRC on Alpine), enables and starts the service and opens
+> ports 5555 and 5556 in a running `ufw` or `firewalld`; see
+> [Installing a package](installation.md#installing-a-package). An agent package
+> does the same **when it is told the server's address** (`THEWATCHER_SERVER`, and
+> `ENROLLMENT_TOKEN` if the server sets one, in the environment of the install).
+> Without an address it creates the user and the unit and enables the service, but
+> writes no config and does not start it: do step 3.2 to write the config, then
+> start it. After a package install, skip the rest of the manual steps (2.1 to 2.4,
+> 3.1 and 3.3) and use this guide to check the result, edit the config, approve
+> agents and troubleshoot. The manual steps are for a build from source, or a host
+> without a running init system.
 
 ## What talks to what
 

@@ -339,6 +339,13 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.assertNotIn("firewall-cmd --permanent --zone=public --add-port=5555/tcp", self.host.calls())
         self.assertEqual(self.record(), ["firewalld public 5556/tcp"])
 
+    def test_when_the_port_is_open_only_in_the_running_firewall_then_only_the_permanent_rule_is_recorded(self):
+        """The running rule is the administrator's: removal must not close it."""
+        self.host.run("server", "install", FIREWALLD_STATE="running", FW_RUN_HAS="5555/tcp")
+        self.assertIn("firewall-cmd --permanent --zone=public --add-port=5555/tcp", self.host.calls())
+        self.assertNotIn("firewall-cmd --zone=public --add-port=5555/tcp", self.host.calls())
+        self.assertEqual(self.record(), ["firewalld-permanent public 5555/tcp", "firewalld public 5556/tcp"])
+
     def test_when_both_configurations_already_allow_a_port_then_nothing_is_added(self):
         self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp", FW_RUN_HAS="5555/tcp")
         self.assertFalse(any("--add-port=5555/tcp" in call for call in self.host.calls()), self.host.calls())
@@ -431,6 +438,13 @@ class GivenAServerPackageRemovedFromAHostWithAFirewall(HostCase):
             self.assertIn(f"firewall-cmd --permanent --zone=public --remove-port={port}", calls)
             self.assertIn(f"firewall-cmd --zone=public --remove-port={port}", calls)
         self.assertFalse(self.host.called("firewall-cmd --reload"), calls)
+
+    def test_when_only_the_permanent_rule_was_recorded_then_the_running_rule_is_left_open(self):
+        self.write_record("firewalld-permanent public 5555/tcp")
+        self.host.run("server", "remove", FIREWALLD_STATE="running")
+        calls = self.host.calls()
+        self.assertIn("firewall-cmd --permanent --zone=public --remove-port=5555/tcp", calls)
+        self.assertNotIn("firewall-cmd --zone=public --remove-port=5555/tcp", calls)
 
     def test_when_the_permanent_removal_fails_then_the_removal_still_succeeds_with_a_warning(self):
         self.write_record("firewalld public 5555/tcp")

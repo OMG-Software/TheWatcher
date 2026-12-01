@@ -367,7 +367,13 @@ open_firewalld() {
             fi
         fi
         if [ -n "${added}" ]; then
-            record_rule "firewalld ${zone} ${port}/tcp"
+            if [ -n "${has_running}" ]; then
+                # Open in the running firewall before this install: that rule is the
+                # administrator's, so only the permanent one we added is recorded.
+                record_rule "firewalld-permanent ${zone} ${port}/tcp"
+            else
+                record_rule "firewalld ${zone} ${port}/tcp"
+            fi
         fi
     done
     if [ -z "${fw_failed}" ]; then
@@ -397,7 +403,7 @@ close_firewall() {
                     say "removed the ufw rule for ${first}"
                 fi
                 ;;
-            firewalld)
+            firewalld | firewalld-permanent)
                 if ! firewalld_running; then
                     warn "firewalld is not running; remove ${second} from zone ${first} by hand: firewall-cmd --permanent --zone=${first} --remove-port=${second}"
                     fw_kept=1
@@ -407,7 +413,10 @@ close_firewall() {
                 # because the port is already gone is not a failure; one that fails while the
                 # port is still there is, and is said, so the rule is never left open unreported.
                 removed=1
-                if ! firewall-cmd --zone="${first}" --remove-port="${second}" >/dev/null 2>&1 &&
+                # "firewalld-permanent" was open in the running firewall before the install, so
+                # only the permanent rule the install added is taken back.
+                if [ "${kind}" = firewalld ] &&
+                    ! firewall-cmd --zone="${first}" --remove-port="${second}" >/dev/null 2>&1 &&
                     firewall-cmd --zone="${first}" --query-port="${second}" >/dev/null 2>&1; then
                     warn "could not close ${second} in the running firewalld zone ${first}: firewall-cmd --zone=${first} --remove-port=${second}"
                     removed=

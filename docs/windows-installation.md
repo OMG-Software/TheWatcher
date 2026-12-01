@@ -17,11 +17,13 @@ All commands run in an **elevated** PowerShell (Run as administrator).
 > 5556 on the Domain and Private firewall profiles (first install only) and
 > starts it. The agent installer asks for the server address and enrollment
 > token (or takes `/SERVER=<host>` and the `ENROLLMENT_TOKEN` environment
-> variable for a silent install), creates the config, registers the service and
-> starts it; see [Installation](installation.md#windows-exe-installers). After an
-> installer run, skip the first-run and service steps below and use this guide to
-> check the result, edit the config, approve agents and troubleshoot. Those steps
-> are for a manual install from the binaries.
+> variable for a silent install). Given an address it creates the config,
+> registers the service and starts it; **without one** it registers the service
+> with a manual start type and does not start it, and step 3 below finishes it.
+> See [Installation](installation.md#windows-exe-installers). After an installer
+> run, skip the first-run steps below (2.1 and the service registration) and use
+> this guide to check the result, edit the config, approve agents and
+> troubleshoot. Those steps are for a manual install from the binaries.
 
 ## What talks to what
 
