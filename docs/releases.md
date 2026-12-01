@@ -11,8 +11,8 @@ Download URLs are stable because asset names carry no version:
 https://github.com/OMG-Software/TheWatcher/releases/download/latest/<asset>
 ```
 
-The version is in the package metadata (`0.10.1` plus the workflow run number
-as the package release, `0.10.1_<run>` on FreeBSD, so a newer build always
+The version is in the package metadata (`0.10.2` plus the workflow run number
+as the package release, `0.10.2_<run>` on FreeBSD, so a newer build always
 upgrades an older one) and in the release notes.
 
 ## Assets
@@ -97,10 +97,14 @@ registers only its own service and uninstalls independently; see
 Not included yet:
 
 - **Service units.** There are no systemd, OpenRC or rc.d files and no service
-  user. Run the binaries under your own supervisor, as described in
-  [Installation](installation.md#linux-and-bsd). Windows has `--install-service`.
+  user. Run the binaries under your own supervisor; the
+  [Linux Installation Guide](linux-installation.md) has systemd units, and
+  [Installation](installation.md#linux-and-bsd) covers the rest. Windows has
+  `--install-service`, and its installers register the services.
 - **Configuration.** Create the config files yourself; see
-  [Configuration](configuration.md).
+  [Linux](linux-installation.md), [Windows](windows-installation.md) and
+  [Configuration](configuration.md). To publish the dashboard, see
+  [Reverse Proxy](reverse-proxy.md).
 - **Signatures.** Packages and `SHA256SUMS` are unsigned.
 
 Database support differs by platform. The Linux server is built with

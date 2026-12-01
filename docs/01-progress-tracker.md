@@ -82,8 +82,8 @@ Status: planned.
 - Validate the PostgreSQL store (`PostgresStore`) against the SQLite store
   behaviour. It is implemented and selectable with `DB_TYPE=postgres`, but it
   is only built when libpq is available and has less test coverage.
-- Provide a supported production dashboard hosting model, either through the
-  server or documented reverse-proxy/static-hosting guidance.
+- Provide a supported production dashboard hosting model through the server.
+  Reverse-proxy guidance is documented in [Reverse Proxy](reverse-proxy.md).
 - Add upgrade, downgrade, backup, and restore procedures for server data.
 - Define retention and cleanup policy for metrics, status history, alerts, and
   sessions.
