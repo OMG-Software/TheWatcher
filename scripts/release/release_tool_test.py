@@ -754,8 +754,16 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
 
     def test_when_the_install_is_cancelled_before_the_files_are_replaced_then_the_recorded_start_is_cleared(self):
         body = self.function("DeinitializeSetup")
-        self.assertIn("SetPending('TheWatcherServer', False)", body)
-        self.assertIn("SetPending('TheWatcherAgent', False)", body)
+        for service, owed in (("TheWatcherServer", "ServerOwed"), ("TheWatcherAgent", "AgentOwed")):
+            with self.subTest(service=service):
+                clear = f"SetPending('{service}', False)"
+                self.assertIn(clear, body)
+                # Cleared only for a service that is running again: RestartStoppedService returns a message
+                # whether or not the start worked, so its result cannot say. A failed restart keeps the reminder.
+                guard = f"if {owed} and not ServiceIsStopped('{service}') then"
+                self.assertIn(guard, body)
+                self.assertLess(body.index(guard), body.index(clear))
+        self.assertNotIn("Note = ''", body)
 
     def test_when_a_service_could_not_be_started_then_the_message_says_to_remove_its_reminder(self):
         body = self.function("ReportPostInstallProblems")

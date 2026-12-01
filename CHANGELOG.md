@@ -189,7 +189,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   before anything is removed if the replacement marker cannot be written.
   A service that was running is recorded as owed a start (its `.pending` file) before the old
   registration is removed, not only when its start fails, so a setup cut off in between does
-  not leave it mistaken for one the administrator stopped; a cancelled install clears it.
+  not leave it mistaken for one the administrator stopped; a cancelled install clears it
+  once the service is running again (and keeps it if the restart failed).
 - The nfpm and wrap downloads retry six times with curl's doubling wait (about a minute)
   instead of five times 2 seconds apart, which a GitHub release download answering HTTP 500 for
   longer than ten seconds failed the whole fedora-43 release job.

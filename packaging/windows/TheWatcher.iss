@@ -1108,15 +1108,14 @@ begin
   Note := RestartStoppedService('TheWatcherServer', ServerWasRunning) +
           RestartStoppedService('TheWatcherAgent', AgentWasRunning);
   if Note <> '' then
-    Log('The install was aborted after the services were stopped.' + Note)
-  else
-  begin
-    // Both are running again on their old registrations: nothing is owed any more.
-    if ServerOwed then
-      SetPending('TheWatcherServer', False);
-    if AgentOwed then
-      SetPending('TheWatcherAgent', False);
-  end;
+    Log('The install was aborted after the services were stopped.' + Note);
+  // RestartStoppedService returns a message whether or not the start worked, so the services are asked.
+  // One that is running again on its old registration is owed nothing any more; one that is not keeps
+  // its reminder, so the next run starts it.
+  if ServerOwed and not ServiceIsStopped('TheWatcherServer') then
+    SetPending('TheWatcherServer', False);
+  if AgentOwed and not ServiceIsStopped('TheWatcherAgent') then
+    SetPending('TheWatcherAgent', False);
 end;
 
 // Non-zero when the files were installed but a service could not be
