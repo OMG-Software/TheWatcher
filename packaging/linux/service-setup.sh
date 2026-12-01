@@ -351,34 +351,62 @@ open_firewalld() {
             fi
             continue
         fi
-        added=
+        added_permanent=
+        added_running=
         if firewall-cmd --permanent --zone="${zone}" --add-port="${port}/tcp" >/dev/null; then
-            added=1
+            added_permanent=1
         else
             warn "could not add ${port}/tcp to the permanent configuration of firewalld zone ${zone}"
             fw_failed=1
         fi
+        # A running rule that was already there is the administrator's: it is not added again
+        # and, below, not recorded.
         if [ -z "${has_running}" ]; then
             if firewall-cmd --zone="${zone}" --add-port="${port}/tcp" >/dev/null; then
-                added=1
+                added_running=1
             else
                 warn "could not open ${port}/tcp in the running firewalld zone ${zone}"
                 fw_failed=1
             fi
         fi
-        if [ -n "${added}" ]; then
-            if [ -n "${has_running}" ]; then
-                # Open in the running firewall before this install: that rule is the
-                # administrator's, so only the permanent one we added is recorded.
-                record_rule "firewalld-permanent ${zone} ${port}/tcp"
-            else
-                record_rule "firewalld ${zone} ${port}/tcp"
-            fi
+        # Each configuration is recorded on its own, so removal takes back only what this
+        # install added: a permanent rule that failed, or a running rule that was there already,
+        # may be the administrator's by the time the package is removed.
+        if [ -n "${added_permanent}" ] && [ -n "${added_running}" ]; then
+            record_rule "firewalld ${zone} ${port}/tcp"
+        elif [ -n "${added_permanent}" ]; then
+            record_rule "firewalld-permanent ${zone} ${port}/tcp"
+        elif [ -n "${added_running}" ]; then
+            record_rule "firewalld-runtime ${zone} ${port}/tcp"
         fi
     done
     if [ -z "${fw_failed}" ]; then
         say "firewalld zone ${zone} allows ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere; narrow them to your monitored network"
     fi
+}
+
+# Takes one port out of one firewalld configuration, "running" or "permanent". Returns 0 when
+# the port is gone afterwards, 1 when it is still open and 2 when that cannot be told (firewalld
+# stopped answering). A failed removal is harmless only if a query then says the port is absent;
+# a failed query is not that answer.
+fw_remove_port() {
+    scope=$1
+    zone_name=$2
+    port_spec=$3
+    permanent_flag=
+    if [ "${scope}" = permanent ]; then
+        permanent_flag=--permanent
+    fi
+    if firewall-cmd ${permanent_flag} --zone="${zone_name}" --remove-port="${port_spec}" >/dev/null 2>&1; then
+        return 0
+    fi
+    query_status=0
+    firewall-cmd ${permanent_flag} --zone="${zone_name}" --query-port="${port_spec}" >/dev/null 2>&1 || query_status=$?
+    case "${query_status}" in
+        0) return 1 ;;
+        1) return 0 ;;
+        *) return 2 ;;
+    esac
 }
 
 # Takes back what open_firewall recorded, so removing the server leaves no inbound rule for
@@ -403,7 +431,7 @@ close_firewall() {
                     say "removed the ufw rule for ${first}"
                 fi
                 ;;
-            firewalld | firewalld-permanent)
+            firewalld | firewalld-permanent | firewalld-runtime)
                 if ! firewalld_running; then
                     warn "firewalld is not running; remove ${second} from zone ${first} by hand: firewall-cmd --permanent --zone=${first} --remove-port=${second}"
                     fw_kept=1
@@ -413,20 +441,42 @@ close_firewall() {
                 # because the port is already gone is not a failure; one that fails while the
                 # port is still there is, and is said, so the rule is never left open unreported.
                 removed=1
-                # "firewalld-permanent" was open in the running firewall before the install, so
-                # only the permanent rule the install added is taken back.
-                if [ "${kind}" = firewalld ] &&
-                    ! firewall-cmd --zone="${first}" --remove-port="${second}" >/dev/null 2>&1 &&
-                    firewall-cmd --zone="${first}" --query-port="${second}" >/dev/null 2>&1; then
-                    warn "could not close ${second} in the running firewalld zone ${first}: firewall-cmd --zone=${first} --remove-port=${second}"
-                    removed=
-                    fw_kept=1
+                # The kind says which configuration this install added the port to: "firewalld-
+                # permanent" was already open in the running firewall, "firewalld-runtime" had no
+                # permanent rule added. Only what was added is taken back.
+                if [ "${kind}" != firewalld-permanent ]; then
+                    status=0
+                    fw_remove_port running "${first}" "${second}" || status=$?
+                    case "${status}" in
+                        0) ;;
+                        1)
+                            warn "could not close ${second} in the running firewalld zone ${first}: firewall-cmd --zone=${first} --remove-port=${second}"
+                            removed=
+                            fw_kept=1
+                            ;;
+                        *)
+                            warn "could not tell whether ${second} is still open in the running firewalld zone ${first}: firewall-cmd --zone=${first} --query-port=${second}"
+                            removed=
+                            fw_kept=1
+                            ;;
+                    esac
                 fi
-                if ! firewall-cmd --permanent --zone="${first}" --remove-port="${second}" >/dev/null 2>&1 &&
-                    firewall-cmd --permanent --zone="${first}" --query-port="${second}" >/dev/null 2>&1; then
-                    warn "could not remove ${second} from the permanent configuration of firewalld zone ${first}: firewall-cmd --permanent --zone=${first} --remove-port=${second}"
-                    removed=
-                    fw_kept=1
+                if [ "${kind}" != firewalld-runtime ]; then
+                    status=0
+                    fw_remove_port permanent "${first}" "${second}" || status=$?
+                    case "${status}" in
+                        0) ;;
+                        1)
+                            warn "could not remove ${second} from the permanent configuration of firewalld zone ${first}: firewall-cmd --permanent --zone=${first} --remove-port=${second}"
+                            removed=
+                            fw_kept=1
+                            ;;
+                        *)
+                            warn "could not tell whether ${second} is still in the permanent configuration of firewalld zone ${first}: firewall-cmd --permanent --zone=${first} --query-port=${second}"
+                            removed=
+                            fw_kept=1
+                            ;;
+                    esac
                 fi
                 if [ -n "${removed}" ]; then
                     say "removed ${second} from firewalld zone ${first}"

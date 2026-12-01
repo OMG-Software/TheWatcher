@@ -128,6 +128,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   firewalld: a permanent rule that is not loaded is opened in the running firewall
   too, and a removal that fails while the port is still open is reported and keeps
   the record, while one that fails because the port is gone is not an error.
+- Linux firewalld: the running and the permanent rule are recorded separately
+  (`firewalld`, `firewalld-permanent`, `firewalld-runtime`), so removal takes back
+  only what the install added, and a removal whose result cannot be told because
+  firewalld stopped answering is reported and keeps the record.
 - Linux firewalld: a port that was open only in the running firewall before the
   install is not closed again on removal (only the permanent rule the install added
   is recorded and removed). The Linux and Windows guides say that an agent

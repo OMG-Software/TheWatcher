@@ -99,6 +99,7 @@ esac
 # refuse to add or remove a port in that configuration.
 case "$*" in
   *--query-port=*)
+    [ -z "${FW_QUERY_FAIL:-}" ] || exit 252
     all="$*"; port="${all##*--query-port=}"; port="${port%% *}"
     case "$*" in *--permanent*) has="${FW_PERM_HAS:-}" ;; *) has="${FW_RUN_HAS:-}" ;; esac
     case " $has " in *" $port "*) exit 0 ;; *) exit 1 ;; esac ;;
@@ -346,6 +347,11 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.assertNotIn("firewall-cmd --zone=public --add-port=5555/tcp", self.host.calls())
         self.assertEqual(self.record(), ["firewalld-permanent public 5555/tcp", "firewalld public 5556/tcp"])
 
+    def test_when_the_permanent_rule_fails_but_the_running_rule_is_added_then_only_the_running_rule_is_recorded(self):
+        """An administrator may add the permanent rule later: removal must not take it away."""
+        self.host.run("server", "install", FIREWALLD_STATE="running", FAIL_PERMANENT="1")
+        self.assertEqual(self.record(), ["firewalld-runtime public 5555/tcp", "firewalld-runtime public 5556/tcp"])
+
     def test_when_both_configurations_already_allow_a_port_then_nothing_is_added(self):
         self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp", FW_RUN_HAS="5555/tcp")
         self.assertFalse(any("--add-port=5555/tcp" in call for call in self.host.calls()), self.host.calls())
@@ -459,6 +465,21 @@ class GivenAServerPackageRemovedFromAHostWithAFirewall(HostCase):
         self.assertIn("could not close 5555/tcp in the running firewalld zone public", result.stderr)
         self.assertNotIn("removed 5555/tcp from firewalld", result.stdout)
         self.assertTrue(record.exists(), "the record is the only memory of what is still open")
+
+    def test_when_only_the_running_rule_was_recorded_then_the_permanent_rule_is_left_alone(self):
+        self.write_record("firewalld-runtime public 5555/tcp")
+        self.host.run("server", "remove", FIREWALLD_STATE="running")
+        calls = self.host.calls()
+        self.assertIn("firewall-cmd --zone=public --remove-port=5555/tcp", calls)
+        self.assertNotIn("firewall-cmd --permanent --zone=public --remove-port=5555/tcp", calls)
+
+    def test_when_firewalld_stops_answering_then_the_removal_is_reported_as_unknown_and_the_record_is_kept(self):
+        record = self.write_record("firewalld public 5555/tcp")
+        result = self.host.run("server", "remove", FIREWALLD_STATE="running", FAIL_RUNTIME="1", FAIL_PERMANENT="1", FW_QUERY_FAIL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not tell whether 5555/tcp is still open in the running firewalld zone public", result.stderr)
+        self.assertNotIn("removed 5555/tcp from firewalld", result.stdout)
+        self.assertTrue(record.exists())
 
     def test_when_the_port_is_already_gone_then_a_failing_removal_is_not_reported(self):
         self.write_record("firewalld public 5555/tcp")
