@@ -401,13 +401,27 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.host.run("server", "upgrade", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp 5556/tcp")
         self.assertEqual(self.record(), ["firewalld public 5555/tcp", "firewalld public 5556/tcp"])
 
-    def test_when_firewalld_cannot_say_whether_a_port_is_open_then_it_is_not_recorded(self):
-        """A query that fails is not "absent": the rule may be the administrator's."""
+    def test_when_firewalld_cannot_say_whether_a_port_is_open_then_nothing_is_added_for_it(self):
+        """A query that fails is not "absent": the rule may be the administrator's, and a rule
+        added blindly would never be recorded, so removal would leave it open."""
         result = self.host.run("server", "install", FIREWALLD_STATE="running", FW_QUERY_FAIL="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("could not tell whether 5555/tcp is already open", result.stderr)
+        self.assertFalse(any("--add-port" in call for call in self.host.calls()), self.host.calls())
         self.assertEqual(self.record(), [])
-        self.assertTrue((self.host.root / "var/lib/thewatcher-setup/server.firewall-pending").exists())
+        pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "5556"])
+
+    def test_when_a_failed_query_is_followed_by_a_successful_retry_then_the_rules_are_added_recorded_and_removable(self):
+        self.host.run("server", "install", FIREWALLD_STATE="running", FW_QUERY_FAIL="1")
+        self.host.run("server", "upgrade", FIREWALLD_STATE="running")
+        self.assertEqual(self.record(), ["firewalld public 5555/tcp", "firewalld public 5556/tcp"])
+        self.assertFalse((self.host.root / "var/lib/thewatcher-setup/server.firewall-pending").exists())
+        self.host.run("server", "remove", FIREWALLD_STATE="running")
+        calls = self.host.calls()
+        for port in ("5555/tcp", "5556/tcp"):
+            self.assertIn(f"firewall-cmd --permanent --zone=public --remove-port={port}", calls)
+            self.assertIn(f"firewall-cmd --zone=public --remove-port={port}", calls)
 
     def test_when_every_port_already_has_a_rule_then_nothing_is_said_to_be_opened_from_anywhere(self):
         result = self.host.run("server", "install", UFW_STATE="active", UFW_RULES="5555/tcp ALLOW 10.0.0.0/8\n5556/tcp ALLOW 10.0.0.0/8")

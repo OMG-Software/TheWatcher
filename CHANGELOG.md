@@ -139,9 +139,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   no firewall running keeps the list. The install only says a port is open from anywhere when
   this run opened it. `ufw` outbound and routed rules (`ALLOW OUT`, `ALLOW FWD`) no
   longer count as the inbound rule. A firewalld query that fails is "unknown", not
-  "absent": the port is opened where needed but not recorded as the package's, and a
-  retry after a permanent add that worked and a running add that failed now owns the
-  running rule too.
+  "absent": nothing is added for that port, which stays on the pending list and is
+  added, recorded and later removable once the query works, and a retry after a
+  permanent add that worked and a running add that failed now owns the running rule
+  too.
 - Windows: a first install whose setup stopped after the service was registered
   still owes the firewall rule; the recovery advice starts the service only once its
   config exists and then removes the `.pending` reminder; the kept-config note names

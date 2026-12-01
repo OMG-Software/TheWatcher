@@ -415,7 +415,7 @@ open_firewalld() {
             continue
         fi
         if [ "${perm_rc}" -ge 2 ] || [ "${run_rc}" -ge 2 ]; then
-            warn "could not tell whether ${spec} is already open in firewalld zone ${zone}; it is opened where needed but not recorded, so removing the package leaves it"
+            warn "could not tell whether ${spec} is already open in firewalld zone ${zone}; it is left alone for now and tried again at the next upgrade of this package"
             fw_failed=1
             port_failed=1
         fi
@@ -429,7 +429,10 @@ open_firewalld() {
             own_running=1
         fi
         added=
-        if [ "${perm_rc}" -ne 0 ]; then
+        # Only a configuration that was confirmed not to have the port gets the rule. One whose
+        # state is unknown is skipped: adding there could create a rule that is never recorded,
+        # and removal would leave it open. It stays on the pending list and is retried.
+        if [ "${perm_rc}" -eq 1 ]; then
             if firewall-cmd --permanent --zone="${zone}" --add-port="${spec}" >/dev/null; then
                 if [ "${perm_rc}" -eq 1 ]; then
                     own_permanent=1
@@ -441,7 +444,7 @@ open_firewalld() {
                 port_failed=1
             fi
         fi
-        if [ "${run_rc}" -ne 0 ]; then
+        if [ "${run_rc}" -eq 1 ]; then
             if firewall-cmd --zone="${zone}" --add-port="${spec}" >/dev/null; then
                 # A running rule that was confirmed absent is ours unless the permanent rule is the
                 # administrator's (loading their rule is not ours to take back). The permanent rule
