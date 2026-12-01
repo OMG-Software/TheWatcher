@@ -733,6 +733,25 @@ begin
     MigrateServerConfig(Dir);
 end;
 
+// An unfinished step is remembered in a file in the config directory (only SYSTEM and the
+// administrators can write there), so the next installer run finishes it. Without it, a
+// failure after the service was registered looks like an upgrade next time, and an upgrade
+// leaves a stopped service stopped and does not open the firewall again, so a run could
+// report success while the work was never done. The file is removed when the step succeeds.
+// A step an administrator undid after a completed install has no file and stays undone.
+function PendingFile(const What: String): String;
+begin
+  Result := ExpandConstant('{commonappdata}\TheWatcher\') + What + '.pending';
+end;
+
+procedure SetPending(const What: String; Pending: Boolean);
+begin
+  if Pending then
+    SaveStringToFile(PendingFile(What), 'pending', False)
+  else
+    DeleteFile(PendingFile(What));
+end;
+
 // Steps that must not fail silently run here, before any file is touched:
 // Inno Setup catches exceptions raised from [Dirs] AfterInstall and from
 // CurStepChanged and carries on, but a non-empty result from PrepareToInstall
@@ -779,6 +798,26 @@ begin
       Result := 'Could not prepare the configuration directory: ' + GetExceptionMessage();
     end;
   end;
+  // A service that was running is owed a start from here on. Written now, before the old registration is
+  // removed, and not when the start fails: a setup that is cut off in between (a power cut, a killed
+  // process) leaves a registered or missing service that is not running, which the next run could not tell
+  // from one the administrator had stopped. Cleared when the service has been started again.
+  if Result = '' then
+  begin
+    if ServerWasRunning then
+    begin
+      if not SaveStringToFile(PendingFile('TheWatcherServer'), 'pending', False) then
+        Result := 'Could not record that TheWatcherServer has to be started again after the upgrade.';
+    end;
+  end;
+  if Result = '' then
+  begin
+    if AgentWasRunning then
+    begin
+      if not SaveStringToFile(PendingFile('TheWatcherAgent'), 'pending', False) then
+        Result := 'Could not record that TheWatcherAgent has to be started again after the upgrade.';
+    end;
+  end;
   // The server first, so the agent finds it when it reconnects. The flags are
   // cleared so DeinitializeSetup does not try again.
   if Result <> '' then
@@ -788,25 +827,6 @@ begin
     ServerWasRunning := False;
     AgentWasRunning := False;
   end;
-end;
-
-// An unfinished step is remembered in a file in the config directory (only SYSTEM and the
-// administrators can write there), so the next installer run finishes it. Without it, a
-// failure after the service was registered looks like an upgrade next time, and an upgrade
-// leaves a stopped service stopped and does not open the firewall again, so a run could
-// report success while the work was never done. The file is removed when the step succeeds.
-// A step an administrator undid after a completed install has no file and stays undone.
-function PendingFile(const What: String): String;
-begin
-  Result := ExpandConstant('{commonappdata}\TheWatcher\') + What + '.pending';
-end;
-
-procedure SetPending(const What: String; Pending: Boolean);
-begin
-  if Pending then
-    SaveStringToFile(PendingFile(What), 'pending', False)
-  else
-    DeleteFile(PendingFile(What));
 end;
 
 // The commands that finish a service whose setup stopped after it was registered. The start
@@ -1079,13 +1099,24 @@ end;
 procedure DeinitializeSetup();
 var
   Note: String;
+  ServerOwed, AgentOwed: Boolean;
 begin
   if PostInstallReached then
     Exit;
+  ServerOwed := ServerWasRunning;
+  AgentOwed := AgentWasRunning;
   Note := RestartStoppedService('TheWatcherServer', ServerWasRunning) +
           RestartStoppedService('TheWatcherAgent', AgentWasRunning);
   if Note <> '' then
-    Log('The install was aborted after the services were stopped.' + Note);
+    Log('The install was aborted after the services were stopped.' + Note)
+  else
+  begin
+    // Both are running again on their old registrations: nothing is owed any more.
+    if ServerOwed then
+      SetPending('TheWatcherServer', False);
+    if AgentOwed then
+      SetPending('TheWatcherAgent', False);
+  end;
 end;
 
 // Non-zero when the files were installed but a service could not be

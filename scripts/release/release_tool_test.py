@@ -738,6 +738,25 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
         self.assertLess(body.index("AgentSettingsProblem()"), body.index("--init-config", creation))
         self.assertLess(body.index("AgentSettingsProblem()"), body.index("RegisterService("))
 
+    def test_when_a_running_service_is_stopped_for_the_upgrade_then_its_start_is_recorded_before_anything_is_replaced(self):
+        """A setup cut off after the old registration was removed leaves a service that is not running, which
+        the next run cannot tell from one the administrator stopped, unless the owed start was written first."""
+        body = self.function("PrepareToInstall")
+        for service, flag in (("TheWatcherServer", "ServerWasRunning"), ("TheWatcherAgent", "AgentWasRunning")):
+            with self.subTest(service=service):
+                write = f"SaveStringToFile(PendingFile('{service}')"
+                self.assertIn(write, body)
+                # Only for a service that was running: one the administrator had stopped stays stopped.
+                self.assertLess(body.rindex(f"if {flag} then", 0, body.index(write)), body.index(write))
+                self.assertGreater(body.index(write), body.index("SecureConfigDir()"))
+        # It is used before it is defined otherwise.
+        self.assertLess(self.script.index("function PendingFile("), self.script.index("function PrepareToInstall("))
+
+    def test_when_the_install_is_cancelled_before_the_files_are_replaced_then_the_recorded_start_is_cleared(self):
+        body = self.function("DeinitializeSetup")
+        self.assertIn("SetPending('TheWatcherServer', False)", body)
+        self.assertIn("SetPending('TheWatcherAgent', False)", body)
+
     def test_when_a_service_could_not_be_started_then_the_message_says_to_remove_its_reminder(self):
         body = self.function("ReportPostInstallProblems")
         self.assertIn("remove its reminder", body)

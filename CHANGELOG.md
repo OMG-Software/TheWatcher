@@ -187,6 +187,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   run (one that starts or stops in between neither drops nor restores entries), and the
   firewalld message names each port's zone. The Windows installer stops a replacement
   before anything is removed if the replacement marker cannot be written.
+  A service that was running is recorded as owed a start (its `.pending` file) before the old
+  registration is removed, not only when its start fails, so a setup cut off in between does
+  not leave it mistaken for one the administrator stopped; a cancelled install clears it.
 - The nfpm and wrap downloads retry six times with curl's doubling wait (about a minute)
   instead of five times 2 seconds apart, which a GitHub release download answering HTTP 500 for
   longer than ten seconds failed the whole fedora-43 release job.
