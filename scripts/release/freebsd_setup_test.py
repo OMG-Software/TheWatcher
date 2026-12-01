@@ -562,6 +562,25 @@ class GivenTheRcdScripts(unittest.TestCase):
         for flag in (" -r ", " -R "):
             self.assertNotIn(flag, text.split("command_args=", 1)[1].split("\n", 1)[0])
 
+    def command_args(self, component):
+        line = next(line for line in self.script(component).splitlines() if line.startswith("command_args="))
+        return line.split("=", 1)[1].strip('"').split()
+
+    def test_when_a_service_is_started_then_it_does_not_keep_its_callers_output_open(self):
+        """Without -f, daemon leaves the service's stdout and stderr on the starter's. `service ... start`
+        run over ssh, or in a CI step, then does not return until the service exits: the first complete
+        run of the FreeBSD job hung for 75 minutes after its smoke test had passed."""
+        for component in ("server", "agent"):
+            self.assertIn("-f", self.command_args(component), f"thewatcher_{component} starts daemon without -f")
+
+    def test_when_a_service_cannot_start_then_what_it_printed_to_stderr_still_reaches_syslog(self):
+        """-f sends the output to /dev/null. The binaries report a bad config or argument on stderr, and
+        write everything else to their own log, so stderr alone is routed to syslog (-S, -m 2)."""
+        for component in ("server", "agent"):
+            args = self.command_args(component)
+            self.assertIn("-S", args)
+            self.assertEqual(args[args.index("-m") + 1], "2")
+
 
 if __name__ == "__main__":
     unittest.main()

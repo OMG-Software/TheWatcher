@@ -372,6 +372,26 @@ jobs:
           Assert-That ((Get-FileHash (Join-Path $configDir 'TheWatcherServer.conf')).Hash -eq $before) 'an upgrade leaves the server config unchanged'
           Assert-That (@(Get-NetFirewallRule -DisplayName $rule).Count -eq 1) 'an upgrade does not add a second firewall rule'
 
+          # ── Server: a replacement that stopped half way ─────────────────────
+          # RegisterService says to close services.msc and run the installer again when the old
+          # service is still marked for deletion. By then the service is gone, and the run must
+          # still count as an upgrade. Make that state: the marker the installer leaves, no
+          # service, the rule narrowed by the administrator, and the service stopped.
+          Stop-Service TheWatcherServer
+          sc.exe delete TheWatcherServer | Out-Null
+          Assert-That ($null -eq (Get-Service TheWatcherServer -ErrorAction SilentlyContinue)) 'the service is gone before the installer runs again'
+          Set-Content -Path (Join-Path $configDir 'TheWatcherServer.replacing') -Value 'replacing'
+          Set-NetFirewallRule -DisplayName $rule -RemoteAddress '10.0.0.0/8'
+          $narrowed = "$((Get-NetFirewallRule -DisplayName $rule | Get-NetFirewallAddressFilter).RemoteAddress)"
+          Assert-That ($narrowed -ne 'Any') 'the test narrowed the rule'
+          Install-Product 'server'
+          Assert-That ($null -ne (Get-Service TheWatcherServer -ErrorAction SilentlyContinue)) 'the service is registered again'
+          Assert-That ((Get-Service TheWatcherServer).Status -eq 'Stopped') 'an interrupted replacement does not start a service the administrator had stopped'
+          $after = "$((Get-NetFirewallRule -DisplayName $rule | Get-NetFirewallAddressFilter).RemoteAddress)"
+          Assert-That ($after -eq $narrowed) 'an interrupted replacement keeps the firewall rule the administrator narrowed'
+          Assert-That (-not (Test-Path (Join-Path $configDir 'TheWatcherServer.replacing'))) 'the marker is removed once the service is registered again'
+          Start-Service TheWatcherServer
+
           # ── Agent: no server address ─────────────────────────────────────────
           Install-Product 'agent'
           $agent = Get-Service TheWatcherAgent

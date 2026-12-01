@@ -12,7 +12,7 @@
 # Output: release-out/thewatcher-{server,agent}-freebsd-14-amd64.pkg
 #
 # The packages install under /usr/local, with an rc.d script and the pkg
-# post-install / pre-deinstall scripts that set the service up (see
+# post-install / post-deinstall scripts that set the service up and stop it (see
 # packaging/freebsd/service-setup.sh), and depend on nothing outside the base
 # system (libc++ and libc are part of FreeBSD). The server carries the
 # dashboard bundle; dashboard/dist must already be in place.
@@ -44,7 +44,8 @@ for component in server agent; do
     install -m 0644 LICENSE "${doc_dir}/LICENSE"
 
     # The rc.d script runs the service; the helper is what the pkg post-install
-    # and pre-deinstall scripts (in the manifest) call to set it up and stop it.
+    # script (in the manifest) calls to set it up. The post-deinstall script stops the
+    # service without it: the files are gone by then.
     install -d "${stage}/usr/local/etc/rc.d" "${stage}/usr/local/libexec/thewatcher"
     install -m 0555 "packaging/freebsd/thewatcher_${component}" "${stage}/usr/local/etc/rc.d/thewatcher_${component}"
     # One copy per package: pkg refuses a package that ships a file another installed

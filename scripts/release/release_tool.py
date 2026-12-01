@@ -391,10 +391,16 @@ def render_release_notes(version, sha, run_url, assets):
 def render_freebsd_scripts(component):
     """pkg scripts of a FreeBSD package: {script name: text}.
 
-    post-install sets the service up and pre-deinstall stops it. The helper
+    post-install sets the service up and post-deinstall stops it. The helper
     decides from state (user, rc.conf) and not from which script called it,
     because pkg's order of old and new scripts during an upgrade differs between
     versions; see packaging/freebsd/service-setup.sh.
+
+    The stop is in post-deinstall, not pre-deinstall, on purpose. pkg-script(5):
+    an upgrade runs the new pre-install, the OLD pre-deinstall, replaces the files
+    and runs the new post-install, and never the old post-deinstall. post-install
+    cannot start the service again (pkg ends what a script leaves running), so a
+    stop in pre-deinstall left every upgraded service down. A removal runs both.
     """
     if component not in COMPONENTS:
         raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
@@ -403,8 +409,28 @@ def render_freebsd_scripts(component):
         # pkg ends every process a script leaves running, so the service cannot be
         # started from here: the helper only enables it and says how to start it.
         "post-install": f"#!/bin/sh\nTHEWATCHER_NO_START=1 {call} setup\n",
-        "pre-deinstall": f"#!/bin/sh\n{call} stop\n",
+        "post-deinstall": _FREEBSD_STOP_SCRIPT.replace("@COMPONENT@", component),
     }
+
+
+# The files are gone by the time post-deinstall runs, so it can use neither the rc script nor
+# the helper. It signals the supervisor that daemon(8) recorded in the pid file, which forwards
+# SIGTERM to the service: what `service ... stop` sends. THEWATCHER_ROOT is for the tests.
+_FREEBSD_STOP_SCRIPT = """#!/bin/sh
+pidfile="${THEWATCHER_ROOT:-}/var/run/thewatcher_@COMPONENT@.pid"
+[ -r "${pidfile}" ] || exit 0
+pid=$(cat "${pidfile}")
+case "${pid}" in '' | *[!0-9]*) exit 0 ;; esac
+# A pid file left by a crash or a power cut can name an unrelated process that has the number now.
+[ "$(ps -o comm= -p "${pid}" 2>/dev/null)" = daemon ] || exit 0
+kill -TERM "${pid}" 2>/dev/null || exit 0
+i=0
+while kill -0 "${pid}" 2>/dev/null && [ "${i}" -lt 30 ]; do
+    sleep 1
+    i=$((i + 1))
+done
+exit 0
+"""
 
 
 def render_freebsd_manifest(component, version, release, stage_dir, abi):

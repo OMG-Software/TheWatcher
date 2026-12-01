@@ -296,7 +296,11 @@ The steps are:
    finished page repeats them, and the setup process exits with code 10 (so
    silent installs can detect it; `/LOG` records the message). Close
    `services.msc` and run the installer again if the old service is still marked
-   for deletion. The services that were running before the upgrade are then
+   for deletion. That run is still an upgrade: before it removes the old
+   registration the installer leaves `<service>.replacing` in
+   `C:\ProgramData\TheWatcher` (deleted once the new one is in place), so a firewall
+   rule you narrowed stays and a service you had stopped stays stopped, although
+   the service is gone by then. The services that were running before the upgrade are then
    started; one that does not start is reported the same way (message,
    finished page, exit code 10), so check its log and the Windows event log
    and start it with `sc.exe start <name>`.
@@ -566,11 +570,15 @@ the running service depends on the platform:
 
 - **Linux.** The service restarts only if it was running. A service you stopped
   or disabled stays that way.
-- **FreeBSD.** `pkg` stops the service before it replaces the package and ends
-  any process a package script leaves running, so the upgrade leaves the service
-  stopped. Start it again with `service thewatcher_server start`
-  (`onestart` for a service `rc.conf` has set to `NO`)
-  (`thewatcher_agent` for the agent). The setup reads `rc.conf` (and
+- **FreeBSD.** `pkg` ends any process a package script leaves running, so the
+  upgrade cannot start the service again, and the package does not stop it either
+  (it stops the service only when the package is removed). A running service keeps
+  running on the binary it was started from, and the install says how to restart it
+  onto the new one: `service thewatcher_server restart` (`thewatcher_agent` for the
+  agent). `pkg` does that itself with `HANDLE_RC_SCRIPTS=YES` in `pkg.conf`; the
+  default is `NO`. A service that was stopped stays stopped: start it with
+  `service thewatcher_server start` (`onestart` for a service `rc.conf` has set to
+  `NO`). The setup reads `rc.conf` (and
   `rc.conf.d/<service>`): a value that is already set, even an empty one, is kept,
   and a service you set to `NO` stays down. Run by hand, the helper starts or
   restarts an enabled service.

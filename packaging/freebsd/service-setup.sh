@@ -8,11 +8,18 @@
 #
 #   service-setup-<component> server|agent setup   post-install: user,
 #                                      directories, config, rc.conf, start
-#   service-setup-<component> server|agent stop    pre-deinstall: stop the service
+#   service-setup-<component> server|agent stop    stop the service, by hand
 #
-# pkg runs its old and new scripts in an order that differs between versions, and
-# an upgrade may stop the service before post-install runs. So `setup` decides
-# from state and not from which script called it:
+# The package's own post-deinstall script stops the service when the package is
+# removed: the files, this helper among them, are gone by then, so it signals the
+# supervisor in the pid file instead (see release_tool.py). Nothing stops the
+# service during an upgrade. pkg-script(5): an upgrade runs the new pre-install, the
+# old pre-deinstall, replaces the files and runs the new post-install, never the old
+# post-deinstall; and a service stopped before post-install cannot be started again
+# from it (see below).
+#
+# pkg runs its old and new scripts in an order that differs between versions. So
+# `setup` decides from state and not from which script called it:
 #
 #   * The service user is created if it is missing, the directories and config if
 #     they are missing; nothing that exists is changed.
@@ -31,7 +38,10 @@
 # service started from post-install is therefore dead before the install ends. The
 # package scripts set THEWATCHER_NO_START=1, which makes `setup` enable the service
 # and say how to start it, and leave a running service alone; the administrator (or
-# the smoke test) starts it with `service <name> start` once pkg has finished.
+# the smoke test) starts it with `service <name> start` once pkg has finished. An
+# upgrade therefore leaves a running service running, on the binary it was started
+# from, and says how to restart it onto the new one (pkg does that itself when
+# HANDLE_RC_SCRIPTS is YES; the default is NO).
 #
 # The agent needs the address of the server, which only the administrator knows:
 #   THEWATCHER_SERVER=<host>   host name or IP address of the TheWatcher server

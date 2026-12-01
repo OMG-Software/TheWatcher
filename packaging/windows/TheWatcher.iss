@@ -81,6 +81,14 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{app}\agent\TheWatcherAgent.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated
 #endif
 
+[UninstallDelete]
+; A replacement that never finished must not make a later install look like an upgrade.
+#if Component == "server"
+Type: files; Name: "{commonappdata}\TheWatcher\TheWatcherServer.replacing"
+#else
+Type: files; Name: "{commonappdata}\TheWatcher\TheWatcherAgent.replacing"
+#endif
+
 [Icons]
 #if Component == "server"
 Name: "{group}\TheWatcher Dashboard"; Filename: "{app}\dashboard\index.html"; Check: DashboardExists
@@ -297,6 +305,24 @@ begin
                  ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
+// Exists only while a registration is being replaced: written before the old one is removed
+// and deleted once the new one is in place. If the replacement stops half way (the old service
+// is still marked for deletion, and the message says to close services.msc and run the installer
+// again), the service is gone by the next run, which without this file would take itself for a
+// first install: it would put back a firewall rule the administrator narrowed and start a
+// service they had stopped. In the config directory, which only administrators can write to.
+function ReplacingFile(const Name: String): String;
+begin
+  Result := ExpandConstant('{commonappdata}\TheWatcher\') + Name + '.replacing';
+end;
+
+// True when this machine had the service before this run: it is registered, or a replacement
+// of its registration was begun and not finished.
+function WasInstalled(const Name: String): Boolean;
+begin
+  Result := ServiceExists(Name) or FileExists(ReplacingFile(Name));
+end;
+
 // (Re)registers a service so its command line points at ConfPath. Service
 // registration lives here instead of [Run] because [Run] cannot check exit
 // codes. Any failure aborts the install with a message.
@@ -315,6 +341,8 @@ var
 begin
   if ServiceExists(Name) then
   begin
+    // Before the old registration goes, so a replacement that stops half way is still an upgrade next time.
+    SaveStringToFile(ReplacingFile(Name), 'replacing', False);
     if not Exec(Exe, '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
        or (ResultCode <> 0) then
       RaiseException('Could not remove the existing ' + Name + ' service (exit code ' + IntToStr(ResultCode) + ').');
@@ -341,6 +369,8 @@ begin
   end;
   if not Registered then
     RaiseException('Could not register the ' + Name + ' service (exit code ' + IntToStr(ResultCode) + ').');
+  // The replacement is complete. A failure above leaves the marker for the run that finishes it.
+  DeleteFile(ReplacingFile(Name));
 end;
 
 // Appends a failure to the text shown at the end and returned as exit code 10.
@@ -723,15 +753,15 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   AgentWasRunning := False;
   ServerWasRunning := False;
-  // A service that is already registered makes this an upgrade: it keeps what the
-  // administrator set up and only restarts what was running. A first install
-  // starts the service once it is set up.
+  // A service that is already registered, or whose replacement an earlier run began and did not
+  // finish, makes this an upgrade: it keeps what the administrator set up and only restarts what
+  // was running. A first install starts the service once it is set up.
   ServerExisted := False;
   AgentExisted := False;
   if InstallsServer then
-    ServerExisted := ServiceExists('TheWatcherServer');
+    ServerExisted := WasInstalled('TheWatcherServer');
   if InstallsAgent then
-    AgentExisted := ServiceExists('TheWatcherAgent');
+    AgentExisted := WasInstalled('TheWatcherAgent');
   Result := '';
   if InstallsServer then
     Result := CheckLegacyServerConfig();

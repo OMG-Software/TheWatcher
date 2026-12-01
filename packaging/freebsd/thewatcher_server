@@ -30,9 +30,15 @@ load_rc_config ${name}
 # exits (the server exits 1 on a fatal error and 0 only on SIGTERM, which
 # daemon forwards when the service is stopped), and -P is the supervisor's pid
 # file that rc.subr tracks. The server writes its own log beside its config.
+#
+# -f closes the server's standard descriptors. Without it they stay on the
+# starter's, and `service thewatcher_server start` over ssh (or in a CI step) does
+# not return until the server exits. What the server prints to stderr (a config
+# it refuses, an argument it does not know) would be lost with them, so -S -m 2 -s err
+# sends stderr alone to syslog; everything else it prints is in its own log.
 pidfile="/var/run/${name}.pid"
 required_files="${thewatcher_server_config}"
 command="/usr/sbin/daemon"
-command_args="-R 5 -P ${pidfile} -u ${thewatcher_server_account} /usr/local/bin/TheWatcherServer --config ${thewatcher_server_config}"
+command_args="-f -S -m 2 -s err -T ${name} -R 5 -P ${pidfile} -u ${thewatcher_server_account} /usr/local/bin/TheWatcherServer --config ${thewatcher_server_config}"
 
 run_rc_command "$1"

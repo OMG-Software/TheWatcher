@@ -140,6 +140,16 @@ before="$(cksum <"${server_conf}")"
 [ "$(cksum <"${server_conf}")" = "${before}" ] || fail "running the setup again changed the server config"
 wait_for running thewatcher_server || fail "the server service is not running after the setup was run again"
 
+# ── Installed over itself ─────────────────────────────────────────────────────
+# pkg runs the old package's pre-deinstall during an upgrade, so a package that stopped the
+# service there left every upgraded service down: post-install cannot start it again, because
+# pkg ends what a script leaves running. `pkg add -f` takes the same path for a package that
+# is installed already.
+pkg add -f release-out/thewatcher-server-*.pkg release-out/thewatcher-agent-*.pkg
+wait_for running thewatcher_server || fail "the server service is not still running after the packages were installed over themselves"
+wait_for running thewatcher_agent || fail "the agent service is not still running after the packages were installed over themselves"
+[ "$(cksum <"${server_conf}")" = "${before}" ] || fail "installing over the packages changed the server config"
+
 # ── Removed ───────────────────────────────────────────────────────────────────
 pkg delete -y thewatcher-server thewatcher-agent
 if pgrep -f 'TheWatcher(Server|Agent)' >/dev/null 2>&1; then
@@ -158,5 +168,11 @@ ensure_started thewatcher_server
 ensure_started thewatcher_agent
 wait_for running thewatcher_server || fail "the server service did not start after reinstalling"
 wait_for running thewatcher_agent || fail "the agent service did not start after reinstalling"
+
+# Leave nothing running. A service that is still up can hold the session's output open, and the
+# job then waits for it until the job times out (the first complete run did, for 75 minutes,
+# after everything above had passed).
+service thewatcher_server onestop >/dev/null 2>&1 || true
+service thewatcher_agent onestop >/dev/null 2>&1 || true
 
 printf 'freebsd-smoke: ok\n'

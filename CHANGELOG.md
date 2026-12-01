@@ -13,7 +13,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   ([index](docs/adr/index.md)): a template, the rules for when a record is
   written, and records of the decisions made in this release (the service setup,
   the secure first-install defaults, the agent restart policy, the unconfigured
-  agent and the installer compiler). `scripts/check_adr.py`
+  agent, the installer compiler and when a FreeBSD package stops its service).
+  `scripts/check_adr.py`
   (`meson test adr_register`) fails when a record lacks its status, date or
   sections, when the numbering has a gap, or when the index and the records
   disagree; `scripts/check_adr_test.py` (`meson test adr_checker`) tests the
@@ -51,7 +52,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     administrator's choice: `NO` is kept, and so is an empty value.
     When `rc.conf` cannot be written (an image build, a restricted jail) the
     helper says so and how to enable the service by hand, instead of reporting it
-    enabled and then disabled.
+    enabled and then disabled. A package stops its service only when it is removed,
+    from `post-deinstall` (pkg runs the old `pre-deinstall` during an upgrade, and
+    `post-install` cannot start the service again), so an upgrade leaves a running
+    service running and says how to restart it. The rc.d scripts start `daemon`
+    with `-f`, so `service ... start` over ssh returns instead of waiting for the
+    service to exit (this made the FreeBSD release job run until its timeout), and
+    send what the service prints to stderr to syslog.
   - **Windows installers** create the config, register the service with
     restart-on-failure recovery actions and start it on a first install. The
     server installer adds an inbound firewall rule for TCP 5555 and 5556 on the
@@ -62,6 +69,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     writes its whole command line to the log). An upgrade keeps the existing agent
     config, and says so when `/SERVER=` was given and not applied. When setup stops
     before the service is registered, the advice shown creates the config first.
+    A replacement of the registration that stops half way (the old service is
+    still marked for deletion) leaves a `<service>.replacing` marker in
+    `C:\ProgramData\TheWatcher`, so the run that finishes it is still an upgrade: a
+    firewall rule you narrowed stays, and a service you had stopped stays stopped.
   - The agent needs the server address: Linux and FreeBSD packages read
     `THEWATCHER_SERVER` and `ENROLLMENT_TOKEN` from the environment or use an
     existing config. Without an address the agent service is enabled but not
@@ -101,7 +112,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (`passwd`, `shadow-utils`, `shadow`) and, on Alpine, on `openrc`.
 - `release_tool.py nfpm-config` needs `--packaging-dir` and `--scripts-dir`, and
   the new `package-scripts` command writes the maintainer scripts the package
-  runs; the FreeBSD manifest carries `post-install` and `pre-deinstall` scripts.
+  runs; the FreeBSD manifest carries `post-install` and `post-deinstall` scripts.
 - `.gitattributes` keeps LF line endings for the packaged service files.
 
 ### Fixed

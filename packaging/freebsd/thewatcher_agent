@@ -31,12 +31,18 @@ load_rc_config ${name}
 # the agent with a DISCONNECT command (issue #85), and a supervisor that always
 # restarts it would undo that. The agent writes its own log beside its config.
 #
+# -f closes the agent's standard descriptors. Without it they stay on the
+# starter's, and `service thewatcher_agent start` over ssh (or in a CI step) does
+# not return until the agent exits. What the agent prints to stderr (a config it
+# refuses, an argument it does not know) would be lost with them, so -S -m 2 -s err
+# sends stderr alone to syslog; everything else it prints is in its own log.
+#
 # An agent installed without a server address has no config yet. rc.subr refuses
 # to start it until one exists, instead of the agent creating a config that
 # points at 127.0.0.1.
 pidfile="/var/run/${name}.pid"
 required_files="${thewatcher_agent_config}"
 command="/usr/sbin/daemon"
-command_args="-P ${pidfile} -u ${thewatcher_agent_account} /usr/local/bin/TheWatcherAgent --config ${thewatcher_agent_config}"
+command_args="-f -S -m 2 -s err -T ${name} -P ${pidfile} -u ${thewatcher_agent_account} /usr/local/bin/TheWatcherAgent --config ${thewatcher_agent_config}"
 
 run_rc_command "$1"

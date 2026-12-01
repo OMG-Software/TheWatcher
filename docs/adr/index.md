@@ -19,3 +19,4 @@ records disagree.
 | [0004](0004-the-agent-is-restarted-only-after-a-failure.md) | The agent is restarted only after a failure | Accepted | 2026-12-01 |
 | [0005](0005-an-agent-without-a-server-address-is-installed-but-not-started.md) | An agent without a server address is installed but not started | Accepted | 2026-12-01 |
 | [0006](0006-build-the-windows-installers-with-inno-setup-7.md) | Build the Windows installers with Inno Setup 7 | Accepted | 2026-12-01 |
+| [0007](0007-a-freebsd-package-stops-its-service-only-when-it-is-removed.md) | A FreeBSD package stops its service only when it is removed | Accepted | 2026-12-01 |

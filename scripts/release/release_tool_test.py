@@ -672,6 +672,7 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.script = (REPO_ROOT / "packaging" / "windows" / "TheWatcher.iss").read_text(encoding="utf-8")
+        cls.workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
 
     def function(self, name):
         match = re.search(rf"^(?:function|procedure) {name}\b.*?^end;", self.script, re.S | re.M)
@@ -757,6 +758,33 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
         body = self.function("TokenProblem")
         self.assertIn("> 127", body)
         self.assertIn("ASCII", body)
+
+    def test_when_a_replacement_stopped_half_way_then_the_next_run_still_counts_as_an_upgrade(self):
+        """RegisterService tells the administrator to close services.msc and run the installer again. By
+        then the old service is gone, and a run that went by the service alone would take itself for a
+        first install: it would put back a firewall rule the administrator narrowed and start a service
+        they had stopped."""
+        was = self.function("WasInstalled")
+        self.assertIn("ServiceExists(Name)", was)
+        self.assertIn("FileExists(ReplacingFile(Name))", was)
+        prepare = self.function("PrepareToInstall")
+        self.assertIn("WasInstalled('TheWatcherServer')", prepare)
+        self.assertIn("WasInstalled('TheWatcherAgent')", prepare)
+        self.assertNotIn("ServiceExists('TheWatcherServer')", prepare, "an upgrade is still told by the service alone")
+
+    def test_when_a_registration_is_replaced_then_the_marker_outlives_the_old_one_and_goes_with_the_new_one(self):
+        body = self.function("RegisterService")
+        # Before the old registration is removed ...
+        self.assertLess(body.index("ReplacingFile(Name)"), body.index("--uninstall-service"))
+        # ... and dropped only once the new one is in place, after the check that raises when it is not.
+        self.assertGreater(body.rindex("DeleteFile(ReplacingFile(Name))"), body.index("Could not register"))
+
+    def test_when_the_installer_is_uninstalled_then_a_leftover_replacement_marker_goes_with_it(self):
+        section = self.script.split("[UninstallDelete]", 1)[1].split("\n[", 1)[0]
+        self.assertIn(".replacing", section)
+
+    def test_when_the_windows_job_installs_over_a_replaced_service_then_it_checks_the_narrowed_rule_stays(self):
+        self.assertIn("an interrupted replacement keeps the firewall rule the administrator narrowed", self.workflow)
 
 
 class GivenTheReinstallGuidance(unittest.TestCase):
@@ -1062,18 +1090,32 @@ class GivenAStagedFreeBSDTree(unittest.TestCase):
             make_tree(tmp, {"usr/local/bin/TheWatcherAgent": b"x"})
             return json.loads(tool.render_freebsd_manifest(component, "0.10.1", "7", tmp, "FreeBSD:14:amd64"))
 
-    def test_when_rendered_then_pkg_sets_the_service_up_after_install_and_stops_it_before_removal(self):
+    def test_when_rendered_then_pkg_sets_the_service_up_after_install_and_stops_it_after_removal(self):
         scripts = self.manifest("agent")["scripts"]
-        self.assertEqual(sorted(scripts), ["post-install", "pre-deinstall"])
+        self.assertEqual(sorted(scripts), ["post-deinstall", "post-install"])
         self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent setup", scripts["post-install"])
         # pkg kills what a script leaves running, so the hook asks the helper not to start it.
         self.assertIn("THEWATCHER_NO_START=1 /usr/local/libexec", scripts["post-install"])
-        self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent stop", scripts["pre-deinstall"])
+
+    def test_when_a_package_is_upgraded_then_no_script_stops_the_service(self):
+        """pkg-script(5): an upgrade runs the new pre-install, the OLD pre-deinstall, replaces the files and
+        runs the new post-install; the old post-deinstall does not run. post-install cannot start the
+        service again (pkg kills what a script leaves running), so a stop in pre-deinstall would leave
+        every upgraded service down until an administrator notices. Only a removal may stop it."""
+        for component in ("server", "agent"):
+            self.assertNotIn("pre-deinstall", self.manifest(component)["scripts"])
+
+    def test_when_the_package_is_removed_then_the_service_is_stopped_through_the_pid_file_not_through_removed_files(self):
+        for component in ("server", "agent"):
+            text = self.manifest(component)["scripts"]["post-deinstall"]
+            # The rc script and the helper are package files, gone before post-deinstall runs.
+            self.assertNotIn("service-setup", text)
+            self.assertNotIn("service thewatcher", text)
+            self.assertIn(f"/var/run/thewatcher_{component}.pid", text)
 
     def test_when_rendered_for_the_server_then_the_scripts_call_the_helper_for_the_server(self):
         scripts = self.manifest("server")["scripts"]
         self.assertIn("service-setup-server server setup", scripts["post-install"])
-        self.assertIn("service-setup-server server stop", scripts["pre-deinstall"])
 
     def test_when_a_script_is_rendered_then_it_is_a_posix_shell_script_with_unix_line_endings(self):
         for text in tool.render_freebsd_scripts("server").values():
@@ -1083,6 +1125,91 @@ class GivenAStagedFreeBSDTree(unittest.TestCase):
     def test_when_the_component_is_unknown_then_no_scripts_are_rendered(self):
         with self.assertRaises(ValueError):
             tool.render_freebsd_scripts("dashboard")
+
+
+@needs_posix_shell
+class GivenAPackageRemovedWhileItsServiceRuns(unittest.TestCase):
+    """The generated post-deinstall script is what stops a FreeBSD service when its package is removed.
+    It runs after pkg deleted the files, so it cannot use the rc script or the helper: it signals the
+    supervisor daemon(8) recorded in the pid file, which forwards SIGTERM to the service. These run the
+    real generated text against a fake root and a real background process."""
+
+    def run_script(self, component, state, comm="daemon"):
+        """Runs post-deinstall with a pid file in `state` (live: names a running process, junk: holds no
+        number, none: absent); returns (the script's exit status, whether that process was still alive)."""
+        sh = shutil.which("sh")
+        self.assertIsNotNone(sh, "no sh on PATH")
+        text = tool.render_freebsd_scripts(component)["post-deinstall"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            (root / "var" / "run").mkdir(parents=True)
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            # ps -o comm= -p <pid>: what the process is called, to tell a pid file left behind from a live one.
+            (stubs / "ps").write_bytes(b'#!/bin/sh\necho "${STUB_COMM}"\n')
+            (stubs / "ps").chmod(0o755)
+            script = Path(tmp) / "post-deinstall"
+            script.write_bytes(text.encode("utf-8"))
+            driver = (
+                'pidfile="$1/var/run/thewatcher_$5.pid"\n'
+                'case "$4" in\n'
+                # The sleeper's parent exits at once, so it is not a zombie of this shell after it dies.
+                '  live) ( sleep 300 >/dev/null 2>&1 </dev/null & echo $! >"$pidfile" ) ;;\n'
+                '  junk) echo "not a pid" >"$pidfile" ;;\n'
+                'esac\n'
+                'pid=$(cat "$pidfile" 2>/dev/null || true)\n'
+                'THEWATCHER_ROOT="$1" PATH="$2:$PATH" STUB_COMM="$6" sh "$3"\n'
+                'status=$?\n'
+                'lived=no\n'
+                'case "$pid" in ""|*[!0-9]*) ;; *) if kill -0 "$pid" 2>/dev/null; then lived=yes; kill "$pid" 2>/dev/null; fi ;; esac\n'
+                'echo "status=$status lived=$lived"\n'
+            )
+            result = subprocess.run(
+                [sh, "-c", driver, "driver", shell_path(root), shell_path(stubs), shell_path(script), state, component, comm],
+                capture_output=True, text=True, timeout=60, check=False,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields = dict(part.split("=") for part in result.stdout.split())
+        return int(fields["status"]), fields["lived"] == "yes"
+
+    def test_when_the_service_runs_then_its_supervisor_is_stopped(self):
+        for component in ("server", "agent"):
+            with self.subTest(component=component):
+                status, lived = self.run_script(component, "live")
+                self.assertEqual(status, 0)
+                self.assertFalse(lived, "the process named in the pid file was left running")
+
+    def test_when_the_pid_file_names_something_else_then_it_is_left_alone(self):
+        """A pid file the service did not remove (a crash, a power cut) can name a process that
+        has the same number now; it is only signalled when it is a daemon."""
+        status, lived = self.run_script("server", "live", comm="sleep")
+        self.assertEqual(status, 0)
+        self.assertTrue(lived, "a process that is not a daemon was killed")
+
+    def test_when_there_is_no_pid_file_then_removal_goes_on(self):
+        self.assertEqual(self.run_script("agent", "none")[0], 0)
+
+    def test_when_the_pid_file_holds_no_number_then_removal_goes_on(self):
+        self.assertEqual(self.run_script("agent", "junk")[0], 0)
+
+
+class GivenTheFreeBSDSmokeScript(unittest.TestCase):
+    """freebsd-smoke.sh only runs in the FreeBSD VM. Two things it has to do were found there."""
+
+    def setUp(self):
+        self.text = (REPO_ROOT / "scripts" / "release" / "freebsd-smoke.sh").read_text(encoding="utf-8")
+
+    def test_when_a_package_is_installed_over_itself_then_a_running_service_is_still_running(self):
+        """pkg runs the old pre-deinstall during an upgrade; a package that stopped the service there left
+        every upgraded service down. `pkg add -f` takes the same upgrade path for a package that is installed."""
+        self.assertRegex(self.text, r"pkg add -f ")
+        self.assertIn("still running after the packages were installed over themselves", self.text)
+
+    def test_when_the_test_is_over_then_the_services_are_stopped_so_the_vm_session_can_end(self):
+        """A service that is left running can hold the session's output open, and the job then waits for it
+        for as long as the job lasts (the first full run did, for 75 minutes, after the test had passed)."""
+        tail = self.text[self.text.rindex("freebsd-smoke: ok") - 400 :]
+        self.assertIn("onestop", tail)
 
 
 class GivenTheFreeBSDPackagingScript(unittest.TestCase):
