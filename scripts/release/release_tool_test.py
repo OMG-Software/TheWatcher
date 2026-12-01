@@ -703,9 +703,14 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
                 cleared = body.index(f"SetPending('{service}', False)")
                 self.assertLess(first_marker, start)
                 self.assertLess(start, cleared)
-                # A start that failed writes the marker again, after the attempt: without it the
-                # next run, which sees a registered and stopped service, would never start it.
-                self.assertIn(f"SetPending('{service}', True)", body[start:], "the marker is not re-armed after a failed start")
+                # A start that failed writes the marker again, in the failure branch: without it the
+                # next run, which sees a registered and stopped service, would never start it. A
+                # write on the success path only (before the marker is cleared) must not pass.
+                branch = body[start:body.index(f"AddStartError('{service}')", start)]
+                self.assertIn("else", branch, "the start has no failure branch")
+                failure = branch[branch.index("else"):]
+                self.assertIn(f"SetPending('{service}', True)", failure, "the marker is not re-armed after a failed start")
+                self.assertNotIn(f"SetPending('{service}', False)", failure)
 
     def test_when_the_service_is_already_registered_then_the_message_does_not_advise_registering_it_again(self):
         body = self.function("ReportPostInstallProblems")

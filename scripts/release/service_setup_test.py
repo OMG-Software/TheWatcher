@@ -105,7 +105,7 @@ case "$*" in
     all="$*"; port="${all##*--query-port=}"; port="${port%% *}"
     case "$*" in *--permanent*) has="${FW_PERM_HAS:-}" ;; *) has="${FW_RUN_HAS:-}" ;; esac
     case " $has " in *" $port "*) exit 0 ;; *) exit 1 ;; esac ;;
-  *--get-default-zone*) echo "${FW_ZONE:-public}"; exit 0 ;;
+  *--get-default-zone*) [ -z "${FW_ZONE_FAIL:-}" ] || exit 1; echo "${FW_ZONE:-public}"; exit 0 ;;
 esac
 case "$1" in
   --state) [ "${FIREWALLD_STATE:-not running}" = running ] && echo running || { echo "not running"; exit 252; } ;;
@@ -360,7 +360,7 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         first = self.host.run("server", "install", FIREWALLD_STATE="running", FAIL_RUNTIME="1")
         self.assertEqual(first.returncode, 0, first.stderr)
         pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
-        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "running", "5556", "running"])
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "running", "public", "5556", "running", "public"])
         before = len(self.host.calls())
         result = self.host.run("server", "upgrade", FIREWALLD_STATE="running")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -378,11 +378,78 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.assertNotIn("firewall-cmd --permanent --zone=public --add-port=5555/tcp", calls)
         self.assertEqual(self.record(), ["firewalld-runtime public 5555/tcp", "firewalld-runtime public 5556/tcp"])
         pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
-        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "permanent", "5556", "permanent"])
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "permanent", "public", "5556", "permanent", "public"])
         # The retry works: the permanent rule is added and the record covers both configurations.
         self.host.run("server", "upgrade", FIREWALLD_STATE="running", FW_RUN_HAS="5555/tcp 5556/tcp")
         self.assertEqual(self.record(), ["firewalld public 5555/tcp", "firewalld public 5556/tcp"])
         self.assertFalse(pending.exists())
+
+    def write_pending(self, *lines):
+        path = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(("".join(line + chr(10) for line in lines)).encode("utf-8"))
+        return path
+
+    def prepare_upgrade(self):
+        self.host.add_user("thewatcher")
+        self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+
+    def write_record(self, *lines):
+        path = self.host.root / "var/lib/thewatcher-setup/server.firewall"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(("".join(line + chr(10) for line in lines)).encode("utf-8"))
+
+    def test_when_only_firewalld_runs_at_the_retry_then_a_pending_ufw_entry_is_kept(self):
+        """Each entry is cleared only by its own firewall: ufw is not running, so its entry waits."""
+        self.prepare_upgrade()
+        pending = self.write_pending("5556 ufw")
+        result = self.host.run("server", "upgrade", FIREWALLD_STATE="running", UFW_STATE="inactive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5556", "ufw"])
+        self.assertFalse(any("--add-port" in call for call in self.host.calls()), self.host.calls())
+
+    def test_when_a_new_firewalld_failure_is_recorded_then_an_unattempted_ufw_entry_is_kept_with_it(self):
+        self.prepare_upgrade()
+        pending = self.write_pending("5555 ufw", "5556 permanent public")
+        self.host.run("server", "upgrade", FIREWALLD_STATE="running", UFW_STATE="inactive", FAIL_PERMANENT="1")
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "ufw", "5556", "permanent", "public"])
+
+    def test_when_the_default_zone_cannot_be_read_then_a_retry_keeps_its_original_scope(self):
+        self.prepare_upgrade()
+        pending = self.write_pending("5555 running")
+        self.host.run("server", "upgrade", FIREWALLD_STATE="running", FW_ZONE_FAIL="1")
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "running"])
+        self.assertFalse(any("--add-port" in call for call in self.host.calls()), self.host.calls())
+
+    def test_when_a_zone_was_stored_then_the_retry_works_in_that_zone_even_if_the_default_changed(self):
+        self.prepare_upgrade()
+        self.write_pending("5555 running internal")
+        self.host.run("server", "upgrade", FIREWALLD_STATE="running", FW_ZONE="public")
+        calls = self.host.calls()
+        self.assertIn("firewall-cmd --zone=internal --add-port=5555/tcp", calls)
+        self.assertNotIn("firewall-cmd --zone=public --add-port=5555/tcp", calls)
+
+    def test_when_the_owned_permanent_rule_cannot_be_queried_then_the_running_retry_waits(self):
+        """If the administrator removed the permanent rule, opening the port would undo that; a
+        failed query cannot say, so nothing is opened and the entry stays pending."""
+        self.prepare_upgrade()
+        self.write_record("firewalld-permanent public 5555/tcp")
+        pending = self.write_pending("5555 running public")
+        self.host.run("server", "upgrade", FIREWALLD_STATE="running", FW_PERM_QUERY_FAIL="1")
+        self.assertFalse(any("--add-port" in call for call in self.host.calls()), self.host.calls())
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "running", "public"])
+
+    def test_when_the_running_rule_is_gone_then_the_permanent_retry_waits_instead_of_being_cancelled(self):
+        """A firewalld reload drops running rules as well as an administrator's removal does, so the
+        two cannot be told apart: the port is not opened and the entry is not dropped."""
+        self.prepare_upgrade()
+        self.write_record("firewalld-runtime public 5555/tcp")
+        pending = self.write_pending("5555 permanent public")
+        result = self.host.run("server", "upgrade", FIREWALLD_STATE="running")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any("--add-port" in call for call in self.host.calls()), self.host.calls())
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "permanent", "public"])
+        self.assertIn("a reload or a removal", result.stderr)
 
     def test_when_both_configurations_already_allow_a_port_then_nothing_is_added(self):
         self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp", FW_RUN_HAS="5555/tcp")
@@ -424,7 +491,7 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         ufw rule: the retry is about firewalld, so ufw is left alone."""
         self.host.run("server", "install", UFW_STATE="active", FIREWALLD_STATE="running", FAIL_PERMANENT="1")
         pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
-        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "permanent", "5556", "permanent"])
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "permanent", "public", "5556", "permanent", "public"])
         before = len([c for c in self.host.calls() if c.startswith("ufw allow")])
         # The administrator deleted the ufw rules (the stand-in lists none), then the upgrade runs.
         self.host.run("server", "upgrade", UFW_STATE="active", FIREWALLD_STATE="running")
@@ -465,7 +532,7 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.assertFalse(any("--add-port" in call for call in self.host.calls()), self.host.calls())
         self.assertEqual(self.record(), [])
         pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
-        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "both", "5556", "both"])
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "both", "public", "5556", "both", "public"])
 
     def test_when_a_failed_query_is_followed_by_a_successful_retry_then_the_rules_are_added_recorded_and_removable(self):
         self.host.run("server", "install", FIREWALLD_STATE="running", FW_QUERY_FAIL="1")

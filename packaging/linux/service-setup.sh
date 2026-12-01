@@ -288,8 +288,8 @@ record_rule() {
     echo "$*" >>"${fw_record}"
 }
 
-# What could not be opened is remembered in a file of its own, one "<port> <scope>" line per
-# port (scope: both, permanent or running): the next upgrade retries exactly that, without
+# What could not be opened is remembered in a file of its own, one "<port> <scope> [<zone>]"
+# line per piece of work (scope: ufw, both, permanent or running): the next upgrade retries exactly that, without
 # enabling or starting a service the administrator has since stopped or disabled and without
 # adding back a rule they removed for a port or a configuration that did work. The Windows
 # installer keeps a pending firewall rule too. The install marker is for failures that stop
@@ -309,10 +309,16 @@ ufw_has_rule() {
     ufw status 2>/dev/null | grep -E "^$1 +ALLOW" | grep -Evq "^$1 +ALLOW +(OUT|FWD)"
 }
 
-# Whether the pending file has a line for a port and a scope. The scopes are "ufw" and, for
-# firewalld, "both", "permanent" and "running".
+# The pending file has one "<port> <scope> [<zone>]" line per piece of firewall work that could
+# not be done. The scope is "ufw" or, for firewalld, "both", "permanent" or "running"; the zone is
+# the firewalld zone the work was started in, once it is known.
 pending_has() {
-    printf '%s\n' "${fw_retry_lines}" | grep -qx "$1 $2"
+    printf '%s\n' "${fw_retry_lines}" | grep -Eq "^$1 $2( |\$)"
+}
+
+# The firewalld zone an earlier attempt for the port used, empty when none was known.
+pending_zone() {
+    printf '%s\n' "${fw_retry_lines}" | awk -v port="$1" '$1 == port && $2 != "ufw" && $3 != "" { print $3; exit }'
 }
 
 # Whether a retry works on ufw for a port. A first run always does; a retry only when ufw is what
@@ -347,7 +353,7 @@ scope_wanted() {
 # port the firewall already allowed is left as it is and not recorded.
 open_firewall() {
     mkdir -p "${state_dir}"
-    # A retry reads what failed from the pending file: one "<port> <scope>" line per port.
+    # A retry reads what failed from the pending file.
     fw_retry_lines=
     if [ -n "${fw_retry}" ] && [ -f "${fw_pending}" ]; then
         fw_retry_lines=$(cat "${fw_pending}")
@@ -362,9 +368,7 @@ open_firewall() {
         fw_ports="${DATA_PORT} ${ENROLLMENT_PORT}"
     fi
     fw_failed_lines=
-    fw_acted=
     if ufw_active; then
-        fw_acted=1
         ufw_failed=
         ufw_opened=
         for port in ${fw_ports}; do
@@ -389,15 +393,33 @@ open_firewall() {
         fi
     fi
     if firewalld_running; then
-        fw_acted=1
         open_firewalld
     fi
+    # What could not be tried because its firewall is not running is carried over as it was:
+    # each entry is cleared only by its own firewall.
+    fw_carried=
+    if [ -n "${fw_retry_lines}" ]; then
+        while read -r carried_port carried_scope carried_zone; do
+            if [ -z "${carried_port}" ]; then
+                continue
+            fi
+            if [ "${carried_scope}" = ufw ]; then
+                if ! ufw_active; then
+                    fw_carried="${fw_carried}${carried_port} ufw${NL}"
+                fi
+            elif ! firewalld_running; then
+                fw_carried="${fw_carried}${carried_port} ${carried_scope}${carried_zone:+ ${carried_zone}}${NL}"
+            fi
+        done <<CARRY_EOF
+${fw_retry_lines}
+CARRY_EOF
+    fi
     if [ -n "${fw_failed_lines}" ]; then
-        printf '%s' "${fw_failed_lines}" >"${fw_pending}"
+        printf '%s%s' "${fw_carried}" "${fw_failed_lines}" >"${fw_pending}"
         warn "the firewall was not fully set up; the next upgrade of this package tries again for what failed"
-    elif [ -n "${fw_retry}" ] && [ -z "${fw_acted}" ]; then
-        # Nothing could be tried: no firewall is running. Keep the list for the next upgrade.
-        warn "no firewall is running; the ports still to open are kept for the next upgrade of this package"
+    elif [ -n "${fw_carried}" ]; then
+        printf '%s' "${fw_carried}" >"${fw_pending}"
+        warn "a firewall that still has ports to open is not running; they are kept for the next upgrade of this package"
     else
         rm -f "${fw_pending}"
     fi
@@ -437,27 +459,33 @@ forget_port() {
     fi
 }
 
-# firewalld: the default zone at this moment, written to the running rules and to the
-# permanent configuration separately. A reload would also throw away every runtime-only
-# change the administrator made for other services, so none is run. Ownership is recorded
-# for each configuration on its own, and only for a port that was confirmed absent there.
-# Each port's failure is remembered per configuration, so a retry does not redo, or add back
-# after the administrator removed it, the configuration that worked.
+# firewalld: the zone is the one an earlier attempt for the port used, or else the default zone at
+# this moment, and is stored with what fails so a retry works in the same zone even if the
+# default has changed. Rules are written to the running rules and to the permanent
+# configuration separately. A reload would also throw away every runtime-only change the
+# administrator made for other services, so none is run. Ownership is recorded for each
+# configuration on its own, and only for a port that was confirmed absent there. A failure is
+# remembered per port and configuration, so a retry does not redo, or add back after the
+# administrator removed it, the configuration that worked.
 open_firewalld() {
-    zone=$(firewall-cmd --get-default-zone 2>/dev/null) || zone=
-    if [ -z "${zone}" ]; then
-        warn "could not read the default zone of firewalld; ${fw_ports} were not opened"
-        for port in ${fw_ports}; do
-            fw_failed_lines="${fw_failed_lines}${port} both${NL}"
-        done
-        return 0
-    fi
+    default_zone=$(firewall-cmd --get-default-zone 2>/dev/null) || default_zone=
     fw_failed=
     fw_opened=
     for port in ${fw_ports}; do
         spec="${port}/tcp"
         want=$(scope_wanted "${port}")
         if [ "${want}" = none ]; then
+            continue
+        fi
+        zone=$(pending_zone "${port}")
+        if [ -z "${zone}" ]; then
+            zone=${default_zone}
+        fi
+        if [ -z "${zone}" ]; then
+            # Nothing was started for this port, so its scopes are kept as they were.
+            warn "could not read the default zone of firewalld; ${spec} was not opened"
+            fw_failed=1
+            fw_failed_lines="${fw_failed_lines}${port} ${want}${NL}"
             continue
         fi
         perm_rc=0
@@ -477,16 +505,29 @@ open_firewalld() {
         if record_has "firewalld(-runtime)?" "${zone}" "${spec}"; then
             own_running=1
         fi
-        # A retry for one configuration, when the administrator has since removed the other
-        # one this install added: that removal is a choice, so the port is not opened again.
-        if [ "${want}" = running ] && [ "${perm_rc}" -eq 1 ] && [ -n "${own_permanent}" ]; then
-            say "firewalld zone ${zone}: the permanent rule for ${spec} was removed since the install; ${spec} is left closed"
-            forget_port "${zone}" "${spec}"
-            continue
+        # A retry for one configuration depends on the state of the other one this install added.
+        if [ "${want}" = running ] && [ -n "${own_permanent}" ]; then
+            if [ "${perm_rc}" -eq 1 ]; then
+                # The permanent rule is in the configuration file: it does not vanish by itself, so
+                # its absence is the administrator's removal and the port is left closed.
+                say "firewalld zone ${zone}: the permanent rule for ${spec} was removed since the install; ${spec} is left closed"
+                forget_port "${zone}" "${spec}"
+                continue
+            elif [ "${perm_rc}" -ge 2 ]; then
+                warn "could not tell whether the permanent rule for ${spec} in firewalld zone ${zone} is still there; the running rule stays pending"
+                fw_failed=1
+                fw_failed_lines="${fw_failed_lines}${port} running ${zone}${NL}"
+                continue
+            fi
         fi
-        if [ "${want}" = permanent ] && [ "${run_rc}" -eq 1 ] && [ -n "${own_running}" ]; then
-            say "firewalld zone ${zone}: the running rule for ${spec} was removed since the install; ${spec} is left closed"
-            forget_port "${zone}" "${spec}"
+        if [ "${want}" = permanent ] && [ -n "${own_running}" ] && [ "${run_rc}" -ne 0 ]; then
+            # A running rule is lost at a firewalld reload as well as by an administrator removing
+            # it, and the two cannot be told apart. Opening the port could undo a removal and
+            # cancelling would leave it closed after a reload, so nothing is done and the permanent
+            # rule stays pending.
+            warn "the running rule for ${spec} in firewalld zone ${zone} is gone (a reload or a removal); the permanent rule stays pending and ${spec} is not opened"
+            fw_failed=1
+            fw_failed_lines="${fw_failed_lines}${port} permanent ${zone}${NL}"
             continue
         fi
         do_permanent=
@@ -544,20 +585,21 @@ open_firewalld() {
                 record_rule "firewalld-runtime ${zone} ${spec}"
             fi
             fw_opened="${fw_opened} ${spec}"
+            fw_opened_zone=${zone}
         fi
         if [ -n "${perm_failed}" ] && [ -n "${run_failed}" ]; then
             fw_failed=1
-            fw_failed_lines="${fw_failed_lines}${port} both${NL}"
+            fw_failed_lines="${fw_failed_lines}${port} both ${zone}${NL}"
         elif [ -n "${perm_failed}" ]; then
             fw_failed=1
-            fw_failed_lines="${fw_failed_lines}${port} permanent${NL}"
+            fw_failed_lines="${fw_failed_lines}${port} permanent ${zone}${NL}"
         elif [ -n "${run_failed}" ]; then
             fw_failed=1
-            fw_failed_lines="${fw_failed_lines}${port} running${NL}"
+            fw_failed_lines="${fw_failed_lines}${port} running ${zone}${NL}"
         fi
     done
     if [ -z "${fw_failed}" ] && [ -n "${fw_opened}" ]; then
-        say "firewalld zone ${zone} allows${fw_opened} from anywhere; narrow them to your monitored network"
+        say "firewalld zone ${fw_opened_zone} allows${fw_opened} from anywhere; narrow them to your monitored network"
     fi
 }
 

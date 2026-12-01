@@ -150,6 +150,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   with firewalld down at removal, a running-only record is dropped (that rule is gone
   with firewalld) and no permanent removal is advised for it, and only the permanent
   rule stays recorded for the rest.
+- Linux firewall retry state: each pending entry (`<port> <scope> [<zone>]`) is
+  cleared only by its own firewall, so a `ufw` entry waits while only firewalld runs;
+  the zone an attempt started in is stored and used by the retry; a failed
+  default-zone lookup keeps the original scope; a running retry waits when the owned
+  permanent rule cannot be queried; and a permanent retry whose running rule is gone
+  waits too (a firewalld reload drops running rules as well as a removal does), with a
+  warning, instead of opening the port or cancelling the retry.
 - Windows: a first install whose setup stopped after the service was registered
   still owes the firewall rule; the recovery advice starts the service only once its
   config exists and then removes the `.pending` reminder; the kept-config note names
