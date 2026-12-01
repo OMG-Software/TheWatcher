@@ -254,6 +254,13 @@ class GivenAServerPackageUpgradedOnFreeBSD(HostCase):
         self.assertEqual(target.stat().st_mode & 0o777, 0o644)
         self.assertIn("symbolic link", result.stderr)
 
+    def test_when_the_config_directory_is_prepared_then_root_takes_it_before_its_mode_is_set(self):
+        """Mode first would let the service user, still the owner, make the directory writable
+        (0777) in the gap, and the chown would keep that mode."""
+        text = HELPER.read_text(encoding="utf-8")
+        prepare = text[text.index("prepare_files() {"):]
+        self.assertLess(prepare.index('chown root:wheel "${conf_dir}"'), prepare.index('chmod 0700 "${conf_dir}"'))
+
     def test_when_the_service_is_started_again_then_a_stopped_one_is_not_asked_to_restart(self):
         self.host.set_rc("thewatcher_server_enable", "YES")
         self.host.run("server", "setup")

@@ -123,6 +123,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   service through `deb-systemd-invoke`, which honours `policy-rc.d`, and
   `prerm deconfigure` no longer stops the service, which `postinst
   abort-deconfigure` could not undo.
+- Linux and FreeBSD: root takes the config directory before its mode is set (the
+  other way round, the service user could make it writable in the gap). Linux
+  firewalld: a permanent rule that is not loaded is opened in the running firewall
+  too, and a removal that fails while the port is still open is reported and keeps
+  the record, while one that fails because the port is gone is not an error.
 - Windows installers: a firewall rule or a start that failed after the service was
   registered is remembered in a `*.pending` file in the config directory and
   finished by the next run, the recovery message no longer advises registering a

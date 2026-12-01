@@ -163,7 +163,6 @@ create_config() {
 # afterwards.
 prepare_files() {
     mkdir -p "${conf_dir}"
-    chmod 0700 "${conf_dir}"
     if [ -n "${data_dir}" ]; then
         mkdir -p "${root}${data_dir}"
         chmod 0750 "${root}${data_dir}"
@@ -171,8 +170,10 @@ prepare_files() {
     # The service user owns this directory from an earlier run, so it could swap the
     # config for a symbolic link between the check and the chmod below, and root would
     # then change the mode of whatever the link names. Taking the directory back first
-    # makes the check hold.
+    # makes the check hold. Its mode is set only after that: set first, the owner could
+    # still make it writable (0777) in the gap, and the new owner would keep that mode.
     chown root:wheel "${conf_dir}"
+    chmod 0700 "${conf_dir}"
     if [ -L "${conf}" ]; then
         warn "${config_dir}/${config_name} is a symbolic link; its mode was not changed. Replace it with a regular file"
     else

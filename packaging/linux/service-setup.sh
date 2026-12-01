@@ -244,15 +244,17 @@ create_config() {
 # runs as root the directory is root's; it is handed over afterwards.
 prepare_files() {
     mkdir -p "${conf_dir}"
-    chmod 0700 "${conf_dir}"
     if [ -n "${data_dir}" ]; then
         mkdir -p "${root}${data_dir}"
         chmod 0750 "${root}${data_dir}"
     fi
     # The service user owns this directory from an earlier run, so it could swap the config
     # for a symbolic link between the check and the chmod below, and root would then change
-    # the mode of whatever the link names. Taking the directory back first makes the check hold.
+    # the mode of whatever the link names. Take the directory back first, and only then set
+    # its mode: the other way round, the owner could still make it writable (0777) in the
+    # gap, and ownership would keep that mode.
     chown root:root "${conf_dir}"
+    chmod 0700 "${conf_dir}"
     if [ -L "${conf}" ]; then
         warn "${config_dir}/${config_name} is a symbolic link; its mode was not changed. Replace it with a regular file"
     else
@@ -330,8 +332,23 @@ open_firewalld() {
     fi
     fw_failed=
     for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
-        if firewall-cmd --permanent --zone="${zone}" --query-port="${port}/tcp" >/dev/null 2>&1; then
+        has_permanent=
+        has_running=
+        firewall-cmd --permanent --zone="${zone}" --query-port="${port}/tcp" >/dev/null 2>&1 && has_permanent=1
+        firewall-cmd --zone="${zone}" --query-port="${port}/tcp" >/dev/null 2>&1 && has_running=1
+        if [ -n "${has_permanent}" ] && [ -n "${has_running}" ]; then
             say "firewalld zone ${zone} already allows ${port}/tcp; left as it is"
+            continue
+        fi
+        if [ -n "${has_permanent}" ]; then
+            # The administrator's permanent rule exists but is not loaded: make the running
+            # firewall match it. The rule is theirs, so it is not recorded and not removed later.
+            if firewall-cmd --zone="${zone}" --add-port="${port}/tcp" >/dev/null; then
+                say "firewalld zone ${zone} already allows ${port}/tcp in its permanent configuration; opened it in the running firewall too"
+            else
+                warn "could not open ${port}/tcp in the running firewalld zone ${zone}"
+                fw_failed=1
+            fi
             continue
         fi
         added=
@@ -341,11 +358,13 @@ open_firewalld() {
             warn "could not add ${port}/tcp to the permanent configuration of firewalld zone ${zone}"
             fw_failed=1
         fi
-        if firewall-cmd --zone="${zone}" --add-port="${port}/tcp" >/dev/null; then
-            added=1
-        else
-            warn "could not open ${port}/tcp in the running firewalld zone ${zone}"
-            fw_failed=1
+        if [ -z "${has_running}" ]; then
+            if firewall-cmd --zone="${zone}" --add-port="${port}/tcp" >/dev/null; then
+                added=1
+            else
+                warn "could not open ${port}/tcp in the running firewalld zone ${zone}"
+                fw_failed=1
+            fi
         fi
         if [ -n "${added}" ]; then
             record_rule "firewalld ${zone} ${port}/tcp"
@@ -384,12 +403,24 @@ close_firewall() {
                     fw_kept=1
                     continue
                 fi
-                # The zone recorded at install, not today's default zone.
-                firewall-cmd --zone="${first}" --remove-port="${second}" >/dev/null 2>&1 || true
-                if firewall-cmd --permanent --zone="${first}" --remove-port="${second}" >/dev/null 2>&1; then
+                # The zone recorded at install, not today's default zone. A removal that fails
+                # because the port is already gone is not a failure; one that fails while the
+                # port is still there is, and is said, so the rule is never left open unreported.
+                removed=1
+                if ! firewall-cmd --zone="${first}" --remove-port="${second}" >/dev/null 2>&1 &&
+                    firewall-cmd --zone="${first}" --query-port="${second}" >/dev/null 2>&1; then
+                    warn "could not close ${second} in the running firewalld zone ${first}: firewall-cmd --zone=${first} --remove-port=${second}"
+                    removed=
+                    fw_kept=1
+                fi
+                if ! firewall-cmd --permanent --zone="${first}" --remove-port="${second}" >/dev/null 2>&1 &&
+                    firewall-cmd --permanent --zone="${first}" --query-port="${second}" >/dev/null 2>&1; then
+                    warn "could not remove ${second} from the permanent configuration of firewalld zone ${first}: firewall-cmd --permanent --zone=${first} --remove-port=${second}"
+                    removed=
+                    fw_kept=1
+                fi
+                if [ -n "${removed}" ]; then
                     say "removed ${second} from firewalld zone ${first}"
-                else
-                    warn "could not remove ${second} from the permanent configuration of firewalld zone ${first}"
                 fi
                 ;;
         esac

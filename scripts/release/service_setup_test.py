@@ -331,6 +331,18 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.assertNotIn("firewall-cmd --permanent --zone=public --add-port=5555/tcp", self.host.calls())
         self.assertEqual(self.record(), ["firewalld public 5556/tcp"])
 
+    def test_when_the_permanent_rule_exists_but_the_running_one_does_not_then_the_running_firewall_is_opened(self):
+        """The administrator's permanent rule is not loaded yet: the port would stay closed otherwise.
+        The rule is theirs, so it is not recorded and package removal does not take it away."""
+        self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp")
+        self.assertIn("firewall-cmd --zone=public --add-port=5555/tcp", self.host.calls())
+        self.assertNotIn("firewall-cmd --permanent --zone=public --add-port=5555/tcp", self.host.calls())
+        self.assertEqual(self.record(), ["firewalld public 5556/tcp"])
+
+    def test_when_both_configurations_already_allow_a_port_then_nothing_is_added(self):
+        self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp", FW_RUN_HAS="5555/tcp")
+        self.assertFalse(any("--add-port=5555/tcp" in call for call in self.host.calls()), self.host.calls())
+
     def test_when_the_http_api_port_is_considered_then_it_is_never_opened(self):
         self.host.run("server", "install", UFW_STATE="active", FIREWALLD_STATE="running")
         self.assertNotIn("8080", " ".join(self.host.calls()))
@@ -422,9 +434,23 @@ class GivenAServerPackageRemovedFromAHostWithAFirewall(HostCase):
 
     def test_when_the_permanent_removal_fails_then_the_removal_still_succeeds_with_a_warning(self):
         self.write_record("firewalld public 5555/tcp")
-        result = self.host.run("server", "remove", FIREWALLD_STATE="running", FAIL_PERMANENT="1")
+        result = self.host.run("server", "remove", FIREWALLD_STATE="running", FAIL_PERMANENT="1", FW_PERM_HAS="5555/tcp")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("could not remove 5555/tcp from the permanent configuration of firewalld zone public", result.stderr)
+
+    def test_when_the_running_removal_fails_then_it_is_reported_and_the_record_is_kept(self):
+        record = self.write_record("firewalld public 5555/tcp")
+        result = self.host.run("server", "remove", FIREWALLD_STATE="running", FAIL_RUNTIME="1", FW_RUN_HAS="5555/tcp")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not close 5555/tcp in the running firewalld zone public", result.stderr)
+        self.assertNotIn("removed 5555/tcp from firewalld", result.stdout)
+        self.assertTrue(record.exists(), "the record is the only memory of what is still open")
+
+    def test_when_the_port_is_already_gone_then_a_failing_removal_is_not_reported(self):
+        self.write_record("firewalld public 5555/tcp")
+        result = self.host.run("server", "remove", FIREWALLD_STATE="running", FAIL_RUNTIME="1", FAIL_PERMANENT="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("could not", result.stderr)
 
     def test_when_a_rule_cannot_be_deleted_then_the_removal_still_succeeds_with_a_warning(self):
         self.write_record("ufw 5555/tcp")
@@ -1013,6 +1039,13 @@ class GivenTheHelperScript(unittest.TestCase):
             if shutil.which(shell):
                 result = subprocess.run([shell, "-n", str(HELPER)], capture_output=True, text=True, check=False)
                 self.assertEqual(result.returncode, 0, f"{shell} -n: {result.stderr}")
+
+    def test_when_the_config_directory_is_prepared_then_root_takes_it_before_its_mode_is_set(self):
+        """Mode first would let the service user, still the owner, make the directory writable
+        (0777) in the gap, and the chown would keep that mode."""
+        text = HELPER.read_text(encoding="utf-8")
+        prepare = text[text.index("prepare_files() {"):]
+        self.assertLess(prepare.index('chown root:root "${conf_dir}"'), prepare.index('chmod 0700 "${conf_dir}"'))
 
     def test_when_it_is_read_then_it_uses_no_bashisms(self):
         text = HELPER.read_text(encoding="utf-8")
