@@ -413,7 +413,8 @@ when webhooks are enabled.
 ## Residual Risks
 
 - The API server is plain HTTP. Use a reverse proxy for TLS, HSTS, request body
-  limits, and external exposure.
+  limits, and external exposure; [Reverse Proxy](reverse-proxy.md) has complete
+  nginx, Apache httpd, Caddy and IIS configurations.
 - Initial enrollment is trust-on-first-use. Operators must verify pending agent
   identity before approval; with `ENROLLMENT_TOKEN` unset, any reachable host
   can create pending records (bounded by rate limits and the queue cap).

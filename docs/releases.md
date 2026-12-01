@@ -11,8 +11,8 @@ Download URLs are stable because asset names carry no version:
 https://github.com/OMG-Software/TheWatcher/releases/download/latest/<asset>
 ```
 
-The version is in the package metadata (`0.10.1` plus the workflow run number
-as the package release, `0.10.1_<run>` on FreeBSD, so a newer build always
+The version is in the package metadata (`0.10.2` plus the workflow run number
+as the package release, `0.10.2_<run>` on FreeBSD, so a newer build always
 upgrades an older one) and in the release notes.
 
 ## Assets

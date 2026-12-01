@@ -114,3 +114,6 @@ create the first config with `--init-config`
 ([Creating the first config](configuration.md#creating-the-first-config)) and
 use the files under `packaging/linux/systemd`, `packaging/linux/openrc` and
 `packaging/freebsd` as the service definitions.
+The [Linux Installation Guide](linux-installation.md) walks through doing the same
+by hand.
+

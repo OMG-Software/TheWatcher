@@ -102,7 +102,8 @@ npm.cmd run build
 The production bundle is written to `dashboard/dist/`. The C++ server does not
 serve this bundle: it only exposes the `/api` REST endpoints. Host `dist/`
 separately (for example behind a reverse proxy that also forwards `/api` to the
-server) over HTTPS, because the session cookie is `Secure`. Set
+server; see [Reverse Proxy](reverse-proxy.md)) over HTTPS, because the session
+cookie is `Secure`. Set
 `VITE_API_BASE_URL` at build time if the API lives on another origin.
 
 ## Errors, session expiry and polling
