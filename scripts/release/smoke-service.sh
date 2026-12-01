@@ -95,17 +95,42 @@ start_as() {
     shift 3
     if command -v runuser >/dev/null 2>&1; then
         timeout "${seconds}" runuser -u "${service_user}" -- "$@" >"${output}" 2>&1 &
-    else
+    elif command -v su >/dev/null 2>&1; then
         # busybox (Alpine): no runuser; su -s overrides the nologin shell.
         timeout "${seconds}" su -s /bin/sh "${service_user}" -c "exec $*" >"${output}" 2>&1 &
+    elif command -v chroot >/dev/null 2>&1; then
+        # A minimal Fedora or Rocky image has neither runuser nor su (the first CI run
+        # failed on exactly that). GNU coreutils' chroot can switch user: chroot to / changes
+        # nothing but the account the command runs as.
+        timeout "${seconds}" chroot "--userspec=${service_user}:${service_user}" / "$@" >"${output}" 2>&1 &
+    else
+        fail "no way to run a command as ${service_user}: none of runuser, su or chroot is installed"
     fi
 }
 
-# Waits up to `seconds` for a file to contain a pattern.
-wait_for_text() {
+# True when something listens on a TCP port, given the port and the tables to look
+# in (/proc/net/tcp and /proc/net/tcp6). Each line is one socket: the local address
+# as HEXIP:HEXPORT and, after the remote address, the state, where 0A is LISTEN. It
+# needs no extra tool: ss, nc and curl are missing from minimal images.
+#
+# The server is waited for this way, and not by watching its output for "Running",
+# because the logger flushes only NOTICE and above at once (common/SingleLog.hpp):
+# an INFO line stays in a buffer while stdout is a file, so the wait would fail on a
+# healthy server. Its output is complete once it has exited, which is when it is read.
+is_listening() {
+    hex_port="$(printf '%04X' "$1")"
+    shift
+    for table in "$@"; do
+        grep -Eq "^ *[0-9]+: [0-9A-F]+:${hex_port} [0-9A-F]+:[0-9A-F]+ 0A " "${table}" 2>/dev/null && return 0
+    done
+    return 1
+}
+
+# Waits up to `seconds` for a port to be listening.
+wait_for_listen() {
     i=0
-    while [ "${i}" -lt "$3" ]; do
-        grep -q "$2" "$1" 2>/dev/null && return 0
+    while [ "${i}" -lt "$2" ]; do
+        is_listening "$1" /proc/net/tcp /proc/net/tcp6 && return 0
         sleep 1
         i=$((i + 1))
     done
@@ -120,9 +145,13 @@ wait_for_text() {
 # it only logs after the enrollment token matches) and that the agent saw it pending.
 start_as thewatcher 30 /tmp/smoke-server.out /usr/bin/TheWatcherServer --config "${server_conf}"
 server_job=$!
-if ! wait_for_text /tmp/smoke-server.out 'Running' 15; then
+if ! wait_for_listen 5556 20; then
+    # Stop it first: its output is only complete once it has exited.
+    kill "${server_job}" 2>/dev/null || true
+    wait "${server_job}" || true
     cat /tmp/smoke-server.out >&2
-    fail "the server did not start as thewatcher with the generated config"
+    cat /etc/thewatcher/TheWatcherServer.log >&2 2>/dev/null || true
+    fail "the server did not listen on the enrollment port as thewatcher with the generated config"
 fi
 
 # The server made up its own token. Give the agent that one. cat > keeps the

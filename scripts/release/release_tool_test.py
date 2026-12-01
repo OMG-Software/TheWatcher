@@ -611,6 +611,116 @@ class GivenTheAgentInstallerArguments(unittest.TestCase):
         self.assertIn("the setup log does not contain the enrollment token", self.workflow)
 
 
+@needs_posix_shell
+class GivenTheServiceSmokeScript(unittest.TestCase):
+    """smoke-service.sh runs the installed binaries as their service users inside a clean
+    container, and a minimal image may have only some of the tools that can do that: Fedora's has
+    neither runuser nor su (the first CI run failed with "failed to run command 'su'"). start_as
+    is run here with only the named tools on PATH, and `timeout` replaced by one that records
+    what it was asked to run."""
+
+    SCRIPT = REPO_ROOT / "scripts" / "release" / "smoke-service.sh"
+
+    def run_start_as(self, tools):
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        function = re.search(r"^start_as\(\) \{.*?^\}", text, re.S | re.M)
+        self.assertIsNotNone(function, "start_as is not in smoke-service.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            log = Path(tmp) / "timeout.log"
+            for name, body in [("timeout", '#!/bin/sh\necho "$*" >> "$TIMEOUT_LOG"\n')] + [(t, "#!/bin/sh\nexit 0\n") for t in tools]:
+                stub = bin_dir / name
+                stub.write_text(body, encoding="utf-8", newline="\n")
+                stub.chmod(0o755)
+            script = (
+                'fail() { echo "smoke-service: $*" >&2; exit 1; }\n'
+                + function.group(0)
+                + '\nstart_as thewatcher 5 "$OUT" /usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf\nwait\n'
+            )
+            env = {"PATH": shell_path(bin_dir), "TIMEOUT_LOG": shell_path(log), "OUT": shell_path(Path(tmp) / "out")}
+            result = subprocess.run(["sh", "-c", script], env=env, capture_output=True, text=True, check=False)
+            ran = log.read_text(encoding="utf-8").strip() if log.exists() else ""
+        return result, ran
+
+    # A /proc/net/tcp as the kernel writes it: state 0A is LISTEN, 01 is ESTABLISHED.
+    PROC_NET_TCP = (
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 00000000:15B4 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 11111 1 0000 100 0 0 10 0\n"
+        "   1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000   998        0 22222 1 0000 100 0 0 10 0\n"
+        "   2: 0100007F:15B3 0100007F:A2C4 01 00000000:00000000 00:00000000 00000000   998        0 33333 1 0000 100 0 0 10 0\n"
+    )
+    PROC_NET_TCP6 = (
+        "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 00000000000000000000000000000000:2328 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 44444 1 0000 100 0 0 10 0\n"
+    )
+
+    def is_listening(self, port, *tables):
+        """Whether the script's is_listening sees `port` in the given /proc/net/tcp-style tables."""
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        function = re.search(r"^is_listening\(\) \{.*?^\}", text, re.S | re.M)
+        self.assertIsNotNone(function, "is_listening is not in smoke-service.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for index, content in enumerate(tables):
+                path = Path(tmp) / f"tcp{index}"
+                path.write_text(content, encoding="utf-8", newline="\n")
+                paths.append(shell_path(path))
+            script = function.group(0) + f"\nis_listening {port} " + " ".join(f"'{p}'" for p in paths) + "\n"
+            return subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False).returncode == 0
+
+    def test_when_a_socket_is_listening_on_the_port_then_it_is_seen(self):
+        self.assertTrue(self.is_listening(5556, self.PROC_NET_TCP))  # on every interface
+        self.assertTrue(self.is_listening(8080, self.PROC_NET_TCP))  # on loopback only
+
+    def test_when_the_only_socket_on_the_port_is_an_established_connection_then_it_is_not_listening(self):
+        self.assertFalse(self.is_listening(5555, self.PROC_NET_TCP))
+
+    def test_when_nothing_uses_the_port_then_it_is_not_listening(self):
+        self.assertFalse(self.is_listening(9999, self.PROC_NET_TCP))
+
+    def test_when_the_socket_is_in_the_ipv6_table_then_it_is_seen(self):
+        self.assertTrue(self.is_listening(9000, self.PROC_NET_TCP, self.PROC_NET_TCP6))  # 0x2328
+
+    def test_when_a_table_cannot_be_read_then_it_is_skipped_and_the_port_is_not_listening(self):
+        self.assertFalse(self.is_listening(5556))
+
+    def test_when_the_server_is_waited_for_then_the_script_does_not_depend_on_a_flushed_info_line(self):
+        """The logger flushes only NOTICE and above at once (common/SingleLog.hpp), so INFO lines such
+        as "Running" stay in a buffer while stdout is redirected to a file, and a wait for them fails on
+        a healthy server."""
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("wait_for_text /tmp/smoke-server.out 'Running'", text)
+        self.assertIn("wait_for_listen 5556", text)
+
+    def test_when_runuser_exists_then_it_is_used(self):
+        result, ran = self.run_start_as(["runuser", "su", "chroot"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            ran, "5 runuser -u thewatcher -- /usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf"
+        )
+
+    def test_when_only_su_exists_then_it_is_used_as_on_alpine(self):
+        result, ran = self.run_start_as(["su"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(ran.startswith("5 su -s /bin/sh thewatcher -c exec /usr/bin/TheWatcherServer"), ran)
+
+    def test_when_neither_runuser_nor_su_exists_then_coreutils_chroot_runs_it_as_the_user(self):
+        """The Fedora container: coreutils is there, util-linux's runuser and su are not."""
+        result, ran = self.run_start_as(["chroot"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            ran,
+            "5 chroot --userspec=thewatcher:thewatcher / /usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf",
+        )
+
+    def test_when_no_tool_can_switch_user_then_it_fails_and_says_so_instead_of_running_as_root(self):
+        result, ran = self.run_start_as([])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no way to run", result.stderr)
+        self.assertEqual(ran, "", "a command must never be run as root when the user switch is impossible")
+
+
 class GivenTheRealCatalogueAndPackagingFiles(unittest.TestCase):
     def test_when_the_catalogue_is_loaded_then_every_non_alpine_distro_depends_on_what_provides_useradd(self):
         providers = {"passwd", "shadow-utils", "shadow"}
