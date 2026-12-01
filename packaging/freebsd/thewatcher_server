@@ -1,0 +1,34 @@
+#!/bin/sh
+#
+# PROVIDE: thewatcher_server
+# REQUIRE: LOGIN NETWORKING
+# KEYWORD: shutdown
+#
+# Add these to /etc/rc.conf (or use sysrc) to control the TheWatcher server:
+#
+# thewatcher_server_enable (bool):   Set to NO by default. Set it to YES to run the server.
+# thewatcher_server_user (str):      Account the server runs as. Default: thewatcher
+# thewatcher_server_config (str):    Config file. Default: /usr/local/etc/thewatcher/TheWatcherServer.conf
+
+. /etc/rc.subr
+
+name="thewatcher_server"
+rcvar="thewatcher_server_enable"
+desc="TheWatcher monitoring server"
+
+load_rc_config ${name}
+
+: ${thewatcher_server_enable:="NO"}
+: ${thewatcher_server_user:="thewatcher"}
+: ${thewatcher_server_config:="/usr/local/etc/thewatcher/TheWatcherServer.conf"}
+
+# daemon(8) supervises the server: -R 5 starts it again five seconds after it
+# exits (the server exits 1 on a fatal error and 0 only on SIGTERM, which
+# daemon forwards when the service is stopped), and -P is the supervisor's pid
+# file that rc.subr tracks. The server writes its own log beside its config.
+pidfile="/var/run/${name}.pid"
+required_files="${thewatcher_server_config}"
+command="/usr/sbin/daemon"
+command_args="-R 5 -P ${pidfile} -u ${thewatcher_server_user} /usr/local/bin/TheWatcherServer --config ${thewatcher_server_config}"
+
+run_rc_command "$1"

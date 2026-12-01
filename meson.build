@@ -1,7 +1,7 @@
 project(
   'thewatcher',
   ['c', 'cpp'],
-  version: '0.10.1',
+  version: '0.10.3',
   default_options: [
     'cpp_std=c++20',
     'default_library=static',
@@ -205,6 +205,17 @@ test('release_tool', lint_python,
   args: [files('scripts/release/release_tool_test.py')],
   suite: 'release',
 )
+# The helper every Linux package runs to set the service up (docs/releases.md),
+# tested against a fake root with stand-in commands.
+test('service_setup', lint_python,
+  args: [files('scripts/release/service_setup_test.py')],
+  suite: 'release',
+)
+# Its FreeBSD counterpart: the pkg-script helper and the rc.d scripts.
+test('freebsd_setup', lint_python,
+  args: [files('scripts/release/freebsd_setup_test.py')],
+  suite: 'release',
+)
 
 # Repository-level checks. Both run under `meson test --suite thewatcher`.
 python_exe = find_program('python3', 'python', required: false)
@@ -219,6 +230,22 @@ if python_exe.found()
     python_exe,
     args: [files('scripts/check_binary_version.py'), meson.project_version(), 'server', 'agent'],
     # The script resolves fixed names relative to the build root.
+    workdir: meson.project_build_root(),
+    depends: [server_exe, agent_exe],
+  )
+  # The ADR register (docs/adr) is true: numbering, status, date, sections, and an
+  # index that matches the records.
+  test(
+    'adr_register',
+    python_exe,
+    args: [files('scripts/check_adr.py'), meson.project_source_root()],
+  )
+  # Package scripts and the Windows installers create the first config with
+  # --init-config and rerun it on every upgrade (docs/releases.md).
+  test(
+    'cli_init_config',
+    python_exe,
+    args: [files('scripts/check_init_config.py')],
     workdir: meson.project_build_root(),
     depends: [server_exe, agent_exe],
   )

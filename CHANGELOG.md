@@ -5,6 +5,88 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-01
+
+### Added
+
+- An architecture decision record (ADR) register in `docs/adr/`
+  ([index](docs/adr/index.md)): a template, the rules for when a record is
+  written, and records of the decisions made in this release (the service setup,
+  the secure first-install defaults, the agent restart policy, the unconfigured
+  agent and the installer compiler). `scripts/check_adr.py`
+  (`meson test adr_register`) fails when a record lacks its status, date or
+  sections, when the numbering has a gap, or when the index and the records
+  disagree.
+- Installing a package or installer now sets the service up, with no manual
+  steps (docs/installation.md, docs/releases.md):
+  - **Linux packages** (deb, rpm, Arch, Alpine) create the service user
+    (`thewatcher`, `thewatcher-agent`), a private config directory, the config
+    and, for the server, the data directory; install a systemd unit (OpenRC
+    script on Alpine); enable the service and start it when an init system is
+    running; and open TCP 5555 and 5556 in a running `ufw` or `firewalld` (server
+    first install only). Upgrades restart a running service, never change the
+    config, never enable a service the administrator disabled and never add a
+    removed firewall rule back. Removal stops and disables the service and keeps
+    the config, data and user.
+  - **FreeBSD packages** install an rc.d script and create the user and config;
+    `pkg` post-install sets `thewatcher_server_enable` / `thewatcher_agent_enable`
+    in `rc.conf` when they were never set and starts the service. A stopped or
+    disabled choice is kept.
+  - **Windows installers** create the config, register the service with
+    restart-on-failure recovery actions and start it on a first install. The
+    server installer adds an inbound firewall rule for TCP 5555 and 5556 on the
+    Domain and Private profiles for the server program (first install only; the
+    uninstaller removes it). The agent installer has a wizard page for the server
+    address and enrollment token, and `/SERVER=` and `/TOKEN=` for silent installs.
+  - The agent needs the server address: Linux and FreeBSD packages read
+    `THEWATCHER_SERVER` and `ENROLLMENT_TOKEN` from the environment or use an
+    existing config. Without an address the agent service is enabled but not
+    started (a manual start type on Windows), and the install says how to finish.
+    `/usr/lib/thewatcher/service-setup agent install` (FreeBSD:
+    `/usr/local/libexec/thewatcher/service-setup agent setup`) can be run again
+    at any time to finish it.
+- `TheWatcherServer --init-config` and `TheWatcherAgent --init-config` create
+  the config file when it does not exist and exit. An existing config is never
+  changed, so the command is safe to run on every package upgrade. The server
+  config it creates has a generated CURVE key pair, `API_HOST=127.0.0.1` and a
+  random `ENROLLMENT_TOKEN`; `--db-path` keeps the database outside the config
+  directory. The agent requires `--server-host` and takes `--enrollment-token`.
+  Nothing is written when a value is refused. See docs/configuration.md.
+- `common/crypto.hpp` `generate_hex_token()` returns random bytes from libsodium
+  as lowercase hex, used for the enrollment token.
+- Tests: `scripts/check_init_config.py` (`cli_init_config`) runs the built
+  binaries; `scripts/release/service_setup_test.py` and
+  `scripts/release/freebsd_setup_test.py` run the setup helpers against a fake
+  root with stand-in commands; `release_tool_test.py` covers the package
+  scripts and the nfpm and pkg manifests. CI installs the packages in clean
+  distro containers (`smoke-service.sh`), in the FreeBSD VM (`freebsd-smoke.sh`)
+  and on the Windows runner, and runs the services.
+
+### Changed
+
+- The Windows installers are built with **Inno Setup 7** (7.1.1), up from 6. The
+  release workflow installs it with `scripts/release/install-inno-setup.ps1`, which
+  downloads the pinned version from the vendor's GitHub release and refuses to run
+  it unless its SHA-256 and Authenticode signature match, because the runner
+  image only ships 6.7.1 and an unpinned compiler could change between runs. The
+  installer script compiles unchanged with both versions
+  ([ADR-0006](docs/adr/0006-build-the-windows-installers-with-inno-setup-7.md)).
+- The Linux package metadata depends on the package that provides `useradd`
+  (`passwd`, `shadow-utils`, `shadow`) and, on Alpine, on `openrc`.
+- `release_tool.py nfpm-config` needs `--packaging-dir` and `--scripts-dir`, and
+  the new `package-scripts` command writes the maintainer scripts the package
+  runs; the FreeBSD manifest carries `post-install` and `pre-deinstall` scripts.
+- `.gitattributes` keeps LF line endings for the packaged service files.
+
+### Known limits
+
+- The agent is restarted after a failure by systemd only. OpenRC and FreeBSD
+  would also restart it after a `DISCONNECT` command, which ends it on purpose
+  (issue #85), so on Alpine and FreeBSD a crashed agent stays down.
+- After removing a package and installing it again on Linux, run
+  `systemctl enable --now` (FreeBSD starts it again by itself).
+- `/LOG=` on a silent Windows agent install records `/TOKEN=` in the setup log.
+
 ## [0.10.1] - 2026-11-30
 
 ### Fixed

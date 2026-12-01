@@ -1,0 +1,704 @@
+#!/usr/bin/env python3
+"""Behaviour tests for packaging/linux/service-setup.sh.
+
+The helper runs from the maintainer scripts of every Linux package and sets the
+installed component up as a service (user, directories, config, enable, start,
+firewall). These tests run it against a fake root directory with stand-in
+commands on PATH, so nothing on the machine is touched: no user is created, no
+service is started and no firewall rule is added. Each test is one
+GIVEN / WHEN / THEN case.
+
+Run directly (python3 scripts/release/service_setup_test.py) or through
+`meson test --suite release`.
+"""
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+HELPER = REPO_ROOT / "packaging" / "linux" / "service-setup.sh"
+
+# Needs a POSIX shell. Linux and FreeBSD always have one; on Windows opt in with
+# Git Bash, as for release_tool_test.py.
+needs_posix_shell = unittest.skipIf(
+    sys.platform == "win32" and not os.environ.get("RELEASE_TOOL_SHELL_TESTS"),
+    "needs a POSIX shell; set RELEASE_TOOL_SHELL_TESTS=1 to run with Git Bash",
+)
+
+# Stand-ins for the commands the helper calls. Every call is logged to
+# $CALL_LOG as "<command> <arguments>". State lives in files under $STATE so a
+# later command sees what an earlier one did, as on a real host.
+STUBS = {
+    # A user exists once useradd or adduser has created it.
+    "id": '[ -e "$STATE/users/$1" ]',
+    "useradd": 'for last; do :; done; mkdir -p "$STATE/users"; : > "$STATE/users/$last"',
+    "adduser": 'for last; do :; done; mkdir -p "$STATE/users"; : > "$STATE/users/$last"',
+    "addgroup": "exit 0",
+    "chown": "exit 0",
+    "systemctl": """
+for last; do :; done
+case "$1" in
+  is-active) [ -e "$STATE/active/$last" ] ;;
+  start|restart)
+    [ -z "${FAIL_START:-}" ] || exit 1
+    mkdir -p "$STATE/active"; : > "$STATE/active/$last" ;;
+  disable) rm -f "$STATE/active/$last" ;;
+  *) exit 0 ;;
+esac
+""",
+    "rc-update": "exit 0",
+    "rc-service": """
+svc="$1"
+case "$2" in
+  status) [ -e "$STATE/active/$svc" ] ;;
+  start|restart)
+    [ -z "${FAIL_START:-}" ] || exit 1
+    mkdir -p "$STATE/active"; : > "$STATE/active/$svc" ;;
+  stop) rm -f "$STATE/active/$svc" ;;
+  *) exit 0 ;;
+esac
+""",
+    "ufw": """
+case "$1" in
+  status) echo "Status: ${UFW_STATE:-inactive}" ;;
+  *) exit 0 ;;
+esac
+""",
+    "firewall-cmd": """
+case "$1" in
+  --state) [ "${FIREWALLD_STATE:-not running}" = running ] && echo running || { echo "not running"; exit 252; } ;;
+  *) exit 0 ;;
+esac
+""",
+}
+
+# Stand-in for the installed binaries. Like the real --init-config it writes
+# the config only when none exists, and never touches an existing one.
+FAKE_BINARY = """#!/bin/sh
+echo "$(basename "$0") $*" >> "$CALL_LOG"
+[ -z "${FAIL_INIT:-}" ] || { echo "cannot create the config" >&2; exit 1; }
+[ "$1" = "--init-config" ] || exit 0
+shift
+conf=""
+while [ $# -gt 0 ]; do
+  [ "$1" = "--config" ] && conf="$2"
+  shift
+done
+[ -e "$conf" ] || { mkdir -p "$(dirname "$conf")"; echo "created by --init-config" > "$conf"; }
+"""
+
+
+def write_script(path, body):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = body if body.startswith("#!") else "#!/bin/sh\n" + body
+    path.write_text(text.replace("\r\n", "\n"), encoding="utf-8", newline="\n")
+    path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+class FakeHost:
+    """A root directory laid out like a host the package was just unpacked on."""
+
+    def __init__(self, flavour="systemd", running=True):
+        self.dir = Path(tempfile.mkdtemp(prefix="thewatcher-setup-"))
+        self.root = self.dir / "root"
+        self.state = self.dir / "state"
+        self.stubs = self.dir / "stubs"
+        self.call_log = self.dir / "calls.log"
+        self.call_log.write_text("", encoding="utf-8")
+        self.env_extra = {}
+
+        # The package ships one service definition, chosen by its format.
+        for component in ("server", "agent"):
+            service = f"thewatcher-{component}"
+            write_script(self.root / "usr/bin" / f"TheWatcher{component.capitalize()}", FAKE_BINARY)
+            if flavour == "systemd":
+                (self.root / "usr/lib/systemd/system").mkdir(parents=True, exist_ok=True)
+                (self.root / f"usr/lib/systemd/system/{service}.service").write_text("[Unit]\n", encoding="utf-8")
+            elif flavour == "openrc":
+                write_script(self.root / "etc/init.d" / service, "exit 0")
+        if running:
+            run_dir = "run/systemd/system" if flavour == "systemd" else "run/openrc"
+            (self.root / run_dir).mkdir(parents=True, exist_ok=True)
+
+        for name, body in STUBS.items():
+            write_script(self.stubs / name, f'echo "{name} $*" >> "$CALL_LOG"\n{body}')
+
+    def cleanup(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def add_user(self, name):
+        (self.state / "users").mkdir(parents=True, exist_ok=True)
+        (self.state / "users" / name).write_text("", encoding="utf-8")
+
+    def mark_active(self, service):
+        (self.state / "active").mkdir(parents=True, exist_ok=True)
+        (self.state / "active" / service).write_text("", encoding="utf-8")
+
+    def add_config(self, directory, name, text="edited by the administrator\n"):
+        path = self.root / directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def run(self, component, action, **env):
+        environment = dict(os.environ)
+        # The caller's own settings must not leak into the helper.
+        for name in ("THEWATCHER_SERVER", "ENROLLMENT_TOKEN"):
+            environment.pop(name, None)
+        environment.update(
+            {
+                "PATH": str(self.stubs) + os.pathsep + environment["PATH"],
+                "THEWATCHER_ROOT": str(self.root),
+                "STATE": str(self.state),
+                "CALL_LOG": str(self.call_log),
+            }
+        )
+        environment.update(self.env_extra)
+        environment.update(env)
+        return subprocess.run(
+            ["sh", str(HELPER), component, action],
+            capture_output=True, text=True, env=environment, timeout=60, check=False,
+        )
+
+    def calls(self):
+        # Forward slashes throughout, so a Windows path from Git Bash compares like a POSIX one.
+        return self.call_log.read_text(encoding="utf-8").replace(chr(92), "/").splitlines()
+
+    def called(self, prefix):
+        """True when a logged call starts with prefix (a command and its leading arguments)."""
+        prefix = prefix.replace(chr(92), "/")
+        return any(line == prefix or line.startswith(prefix + " ") for line in self.calls())
+
+    def calls_to(self, command):
+        return [line for line in self.calls() if line.split(" ", 1)[0] == command]
+
+
+class HostCase(unittest.TestCase):
+    flavour = "systemd"
+    running = True
+
+    def setUp(self):
+        self.host = FakeHost(self.flavour, self.running)
+        self.addCleanup(self.host.cleanup)
+
+
+@needs_posix_shell
+class GivenAServerPackageJustInstalledOnASystemdHost(HostCase):
+    def test_when_it_is_installed_then_a_system_user_is_created_for_the_service(self):
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        user_calls = self.host.calls_to("useradd")
+        self.assertEqual(len(user_calls), 1)
+        self.assertIn("--system", user_calls[0])
+        self.assertIn("thewatcher", user_calls[0].split())
+
+    def test_when_it_is_installed_then_the_config_is_created_by_the_binary_with_init_config(self):
+        self.host.run("server", "install")
+        conf = self.host.root / "etc/thewatcher/TheWatcherServer.conf"
+        self.assertTrue(conf.is_file())
+        self.assertTrue(
+            self.host.called(f"TheWatcherServer --init-config --config {conf} --db-path /var/lib/thewatcher/thewatcher.db"),
+            self.host.calls(),
+        )
+
+    def test_when_it_is_installed_then_the_database_goes_in_the_data_directory_not_the_config_directory(self):
+        self.host.run("server", "install")
+        init_call = next(c for c in self.host.calls() if "--init-config" in c)
+        self.assertIn("--db-path /var/lib/thewatcher/thewatcher.db", init_call)
+        self.assertNotIn("etc/thewatcher/thewatcher.db", init_call)
+
+    def test_when_it_is_installed_then_the_config_and_data_directories_belong_to_the_service_user(self):
+        self.host.run("server", "install")
+        chowns = self.host.calls_to("chown")
+        self.assertTrue(any("thewatcher:thewatcher" in c and "etc/thewatcher" in c for c in chowns), chowns)
+        self.assertTrue(any("thewatcher:thewatcher" in c and "var/lib/thewatcher" in c for c in chowns), chowns)
+
+    @unittest.skipIf(os.name != "posix", "file modes are only meaningful on POSIX")
+    def test_when_it_is_installed_then_the_config_directory_is_private(self):
+        self.host.run("server", "install")
+        mode = stat.S_IMODE((self.host.root / "etc/thewatcher").stat().st_mode)
+        self.assertEqual(mode, 0o700)
+
+    def test_when_it_is_installed_then_the_service_is_enabled_and_started(self):
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("systemctl enable thewatcher-server"), self.host.calls())
+        self.assertTrue(self.host.called("systemctl start thewatcher-server"), self.host.calls())
+
+    def test_when_it_is_installed_then_the_agent_ports_are_not_opened_without_a_firewall(self):
+        self.host.run("server", "install")
+        self.assertFalse(self.host.called("ufw allow"))
+        self.assertFalse(self.host.called("firewall-cmd --permanent"))
+
+    def test_when_the_install_runs_twice_then_the_user_and_config_are_not_created_again(self):
+        self.host.run("server", "install")
+        before = (self.host.root / "etc/thewatcher/TheWatcherServer.conf").read_text(encoding="utf-8")
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.host.calls_to("useradd")), 1)
+        self.assertEqual(len([c for c in self.host.calls() if "--init-config" in c]), 1)
+        self.assertEqual((self.host.root / "etc/thewatcher/TheWatcherServer.conf").read_text(encoding="utf-8"), before)
+
+
+@needs_posix_shell
+class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
+    def test_when_ufw_is_active_then_the_data_and_enrollment_ports_are_allowed(self):
+        self.host.run("server", "install", UFW_STATE="active")
+        self.assertTrue(self.host.called("ufw allow 5555/tcp"), self.host.calls())
+        self.assertTrue(self.host.called("ufw allow 5556/tcp"), self.host.calls())
+
+    def test_when_ufw_is_installed_but_inactive_then_no_rule_is_added(self):
+        self.host.run("server", "install", UFW_STATE="inactive")
+        self.assertFalse(self.host.called("ufw allow"))
+
+    def test_when_firewalld_is_running_then_both_ports_are_opened_permanently_and_reloaded(self):
+        self.host.run("server", "install", FIREWALLD_STATE="running")
+        calls = " | ".join(self.host.calls())
+        self.assertIn("firewall-cmd --permanent", calls)
+        self.assertIn("--add-port=5555/tcp", calls)
+        self.assertIn("--add-port=5556/tcp", calls)
+        self.assertTrue(self.host.called("firewall-cmd --reload"), self.host.calls())
+
+    def test_when_the_http_api_port_is_considered_then_it_is_never_opened(self):
+        self.host.run("server", "install", UFW_STATE="active", FIREWALLD_STATE="running")
+        self.assertNotIn("8080", " ".join(self.host.calls()))
+
+    def test_when_the_firewall_rule_fails_then_the_install_still_succeeds(self):
+        write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"\n[ "$1" = status ] && echo "Status: active"\n[ "$1" = status ] || exit 1')
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning", (result.stdout + result.stderr).lower())
+
+
+@needs_posix_shell
+class GivenAServerPackageUpgraded(HostCase):
+    def setUp(self):
+        super().setUp()
+        self.host.add_user("thewatcher")
+        self.conf = self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+
+    def test_when_the_service_is_running_then_it_is_restarted_onto_the_new_binary(self):
+        self.host.mark_active("thewatcher-server")
+        result = self.host.run("server", "upgrade")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("systemctl restart thewatcher-server"), self.host.calls())
+
+    def test_when_the_administrator_stopped_the_service_then_it_stays_stopped(self):
+        self.host.run("server", "upgrade")
+        self.assertFalse(self.host.called("systemctl start"))
+        self.assertFalse(self.host.called("systemctl restart"))
+
+    def test_when_the_administrator_disabled_the_service_then_it_is_not_enabled_again(self):
+        self.host.run("server", "upgrade")
+        self.assertFalse(self.host.called("systemctl enable"))
+
+    def test_when_upgraded_then_the_existing_config_is_left_alone(self):
+        self.host.run("server", "upgrade")
+        self.assertEqual(self.conf.read_text(encoding="utf-8"), "edited by the administrator\n")
+        self.assertFalse(any("--init-config" in c for c in self.host.calls()))
+
+    def test_when_upgraded_then_a_firewall_rule_the_administrator_removed_is_not_added_back(self):
+        self.host.run("server", "upgrade", UFW_STATE="active", FIREWALLD_STATE="running")
+        self.assertFalse(self.host.called("ufw allow"))
+        self.assertFalse(self.host.called("firewall-cmd --permanent"))
+
+    def test_when_upgraded_then_the_unit_files_are_reloaded_first(self):
+        self.host.mark_active("thewatcher-server")
+        self.host.run("server", "upgrade")
+        calls = self.host.calls()
+        reload_at = next(i for i, c in enumerate(calls) if c == "systemctl daemon-reload")
+        restart_at = next(i for i, c in enumerate(calls) if c.startswith("systemctl restart"))
+        self.assertLess(reload_at, restart_at)
+
+    def test_when_the_restart_fails_then_the_upgrade_still_succeeds_with_a_warning(self):
+        self.host.mark_active("thewatcher-server")
+        result = self.host.run("server", "upgrade", FAIL_START="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning", (result.stdout + result.stderr).lower())
+
+
+@needs_posix_shell
+class GivenAnUpgradeFromAPackageThatNeverSetUpTheService(HostCase):
+    """Packages before 0.10.3 installed only binaries, so there is no service user yet."""
+
+    def test_when_there_is_no_service_user_then_the_upgrade_sets_the_service_up_like_an_install(self):
+        old_conf = self.host.add_config("etc/thewatcher", "TheWatcherServer.conf", "created by hand as root\n")
+        result = self.host.run("server", "upgrade")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.host.calls_to("useradd")), 1)
+        self.assertTrue(self.host.called("systemctl enable thewatcher-server"), self.host.calls())
+        self.assertEqual(old_conf.read_text(encoding="utf-8"), "created by hand as root\n")
+        self.assertTrue(any("thewatcher:thewatcher" in c and "etc/thewatcher" in c for c in self.host.calls_to("chown")))
+
+
+@needs_posix_shell
+class GivenAServerPackageOnAHostWithoutARunningInitSystem(HostCase):
+    """A container, a chroot or an image build: units can be enabled but nothing can start."""
+
+    running = False
+
+    def test_when_it_is_installed_then_the_service_is_enabled_but_not_started(self):
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("systemctl enable thewatcher-server"), self.host.calls())
+        self.assertFalse(self.host.called("systemctl start"))
+
+    def test_when_it_is_installed_then_the_config_is_still_created(self):
+        self.host.run("server", "install")
+        self.assertTrue((self.host.root / "etc/thewatcher/TheWatcherServer.conf").is_file())
+
+
+@needs_posix_shell
+class GivenAServerPackageThatCannotCreateItsConfig(HostCase):
+    def test_when_init_config_fails_then_the_install_fails_and_nothing_is_started(self):
+        result = self.host.run("server", "install", FAIL_INIT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.host.called("systemctl start"))
+        self.assertIn("cannot create the config", result.stderr)
+
+
+@needs_posix_shell
+class GivenAServerPackageThatIsRemoved(HostCase):
+    def setUp(self):
+        super().setUp()
+        self.host.add_user("thewatcher")
+        self.conf = self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+        self.host.mark_active("thewatcher-server")
+
+    def test_when_removed_then_the_service_is_stopped_and_disabled(self):
+        result = self.host.run("server", "remove")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("systemctl disable --now thewatcher-server"), self.host.calls())
+
+    def test_when_removed_then_the_config_and_the_user_are_kept(self):
+        self.host.run("server", "remove")
+        self.assertTrue(self.conf.is_file())
+        self.assertFalse(self.host.called("userdel"))
+
+    def test_when_the_service_is_already_gone_then_removal_still_succeeds(self):
+        write_script(self.host.stubs / "systemctl", 'echo "systemctl $*" >> "$CALL_LOG"\nexit 1')
+        result = self.host.run("server", "remove")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+@needs_posix_shell
+class GivenAnAgentPackageJustInstalled(HostCase):
+    def test_when_the_server_address_is_in_the_environment_then_the_agent_config_is_created_from_it(self):
+        result = self.host.run(
+            "agent", "install", THEWATCHER_SERVER="monitor.example.internal", ENROLLMENT_TOKEN="abc123"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        conf = self.host.root / "etc/thewatcher-agent/TheWatcherAgent.conf"
+        self.assertTrue(
+            self.host.called(
+                f"TheWatcherAgent --init-config --config {conf} --server-host monitor.example.internal "
+                "--enrollment-token abc123"
+            ),
+            self.host.calls(),
+        )
+
+    def test_when_there_is_no_token_then_none_is_passed(self):
+        self.host.run("agent", "install", THEWATCHER_SERVER="monitor.example.internal")
+        init_calls = [c for c in self.host.calls() if "--init-config" in c]
+        self.assertEqual(len(init_calls), 1)
+        self.assertNotIn("--enrollment-token", init_calls[0])
+
+    def test_when_the_server_address_is_known_then_the_agent_runs_as_its_own_user_and_starts(self):
+        self.host.run("agent", "install", THEWATCHER_SERVER="monitor.example.internal")
+        self.assertIn("thewatcher-agent", self.host.calls_to("useradd")[0].split())
+        self.assertTrue(any("thewatcher-agent:thewatcher-agent" in c for c in self.host.calls_to("chown")))
+        self.assertTrue(self.host.called("systemctl enable thewatcher-agent"), self.host.calls())
+        self.assertTrue(self.host.called("systemctl start thewatcher-agent"), self.host.calls())
+
+    def test_when_the_administrator_already_wrote_a_config_then_it_is_kept_and_used(self):
+        conf = self.host.add_config("etc/thewatcher-agent", "TheWatcherAgent.conf", "THEWATCHER_SERVER=chosen.example\n")
+        result = self.host.run("agent", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(conf.read_text(encoding="utf-8"), "THEWATCHER_SERVER=chosen.example\n")
+        self.assertFalse(any("--init-config" in c for c in self.host.calls()))
+        # The directory holding the administrator's file is handed to the agent user,
+        # which has to read the config and rewrite it after enrollment.
+        self.assertTrue(any("-R thewatcher-agent:thewatcher-agent" in c and c.endswith("etc/thewatcher-agent") for c in self.host.calls_to("chown")), self.host.calls_to("chown"))
+        self.assertTrue(self.host.called("systemctl start thewatcher-agent"), self.host.calls())
+
+    def test_when_the_server_address_is_unknown_then_the_service_is_enabled_but_not_started(self):
+        result = self.host.run("agent", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("systemctl enable thewatcher-agent"), self.host.calls())
+        self.assertFalse(self.host.called("systemctl start"))
+        self.assertFalse(any("--init-config" in c for c in self.host.calls()))
+
+    def test_when_the_server_address_is_unknown_then_the_message_says_how_to_finish_the_setup(self):
+        result = self.host.run("agent", "install")
+        output = result.stdout + result.stderr
+        self.assertIn("THEWATCHER_SERVER=", output)
+        self.assertIn("TheWatcherAgent.conf", output)
+        self.assertIn("systemctl start thewatcher-agent", output)
+
+    def test_when_the_setup_is_finished_later_with_the_server_address_then_the_agent_starts(self):
+        self.host.run("agent", "install")
+        self.assertFalse(self.host.called("systemctl start"))
+
+        result = self.host.run("agent", "install", THEWATCHER_SERVER="monitor.example.internal", ENROLLMENT_TOKEN="abc123")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.host.root / "etc/thewatcher-agent/TheWatcherAgent.conf").is_file())
+        self.assertTrue(self.host.called("systemctl start thewatcher-agent"), self.host.calls())
+        self.assertEqual(len(self.host.calls_to("useradd")), 1, "the user is created only once")
+
+    def test_when_the_agent_is_installed_then_no_firewall_rule_is_added(self):
+        self.host.run("agent", "install", THEWATCHER_SERVER="monitor.example.internal", UFW_STATE="active", FIREWALLD_STATE="running")
+        self.assertFalse(self.host.called("ufw allow"))
+        self.assertFalse(self.host.called("firewall-cmd --permanent"))
+
+    def test_when_the_agent_binary_rejects_the_server_address_then_the_install_fails_and_nothing_starts(self):
+        result = self.host.run("agent", "install", THEWATCHER_SERVER="bad host", FAIL_INIT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.host.called("systemctl start"))
+
+
+@needs_posix_shell
+class GivenAnAgentPackageUpgraded(HostCase):
+    def setUp(self):
+        super().setUp()
+        self.host.add_user("thewatcher-agent")
+        self.conf = self.host.add_config("etc/thewatcher-agent", "TheWatcherAgent.conf", "THEWATCHER_SERVER=chosen.example\n")
+
+    def test_when_the_agent_is_running_then_it_is_restarted(self):
+        self.host.mark_active("thewatcher-agent")
+        self.host.run("agent", "upgrade", THEWATCHER_SERVER="ignored.example")
+        self.assertTrue(self.host.called("systemctl restart thewatcher-agent"), self.host.calls())
+
+    def test_when_upgraded_then_the_environment_does_not_replace_an_existing_config(self):
+        self.host.run("agent", "upgrade", THEWATCHER_SERVER="ignored.example")
+        self.assertEqual(self.conf.read_text(encoding="utf-8"), "THEWATCHER_SERVER=chosen.example\n")
+
+
+@needs_posix_shell
+class GivenAServerPackageOnAnOpenRCHost(HostCase):
+    flavour = "openrc"
+
+    def test_when_it_is_installed_then_the_user_is_created_with_the_busybox_tools(self):
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.host.calls_to("useradd"), [])
+        self.assertTrue(self.host.called("addgroup -S thewatcher"), self.host.calls())
+        adduser = self.host.calls_to("adduser")
+        self.assertEqual(len(adduser), 1)
+        self.assertIn("-S", adduser[0].split())
+        self.assertIn("thewatcher", adduser[0].split())
+
+    def test_when_it_is_installed_then_the_service_is_added_to_the_default_runlevel_and_started(self):
+        self.host.run("server", "install")
+        self.assertTrue(self.host.called("rc-update add thewatcher-server default"), self.host.calls())
+        self.assertTrue(self.host.called("rc-service thewatcher-server start"), self.host.calls())
+        self.assertEqual(self.host.calls_to("systemctl"), [])
+
+    def test_when_upgraded_and_running_then_it_is_restarted_through_openrc(self):
+        self.host.add_user("thewatcher")
+        self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+        self.host.mark_active("thewatcher-server")
+        self.host.run("server", "upgrade")
+        self.assertTrue(self.host.called("rc-service thewatcher-server restart"), self.host.calls())
+
+    def test_when_removed_then_it_is_stopped_and_taken_out_of_the_runlevel(self):
+        self.host.add_user("thewatcher")
+        self.host.run("server", "remove")
+        self.assertTrue(self.host.called("rc-service thewatcher-server stop"), self.host.calls())
+        self.assertTrue(self.host.called("rc-update del thewatcher-server default"), self.host.calls())
+
+
+@needs_posix_shell
+class GivenAnOpenRCHostThatIsNotRunning(HostCase):
+    flavour = "openrc"
+    running = False
+
+    def test_when_it_is_installed_then_the_service_is_added_but_not_started(self):
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("rc-update add thewatcher-server default"), self.host.calls())
+        self.assertFalse(self.host.called("rc-service thewatcher-server start"))
+
+
+@needs_posix_shell
+class GivenAPackageWithoutAServiceDefinition(HostCase):
+    flavour = "none"
+    running = False
+
+    def test_when_it_is_installed_then_it_warns_and_still_creates_the_config_without_failing(self):
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning", (result.stdout + result.stderr).lower())
+        self.assertTrue((self.host.root / "etc/thewatcher/TheWatcherServer.conf").is_file())
+
+
+@needs_posix_shell
+class GivenBadArguments(HostCase):
+    def test_when_the_component_is_unknown_then_it_is_refused_before_anything_changes(self):
+        result = self.host.run("proxy", "install")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.host.calls(), [])
+
+    def test_when_the_action_is_unknown_then_it_is_refused_before_anything_changes(self):
+        result = self.host.run("server", "purge")
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(self.host.calls(), [])
+
+    def test_when_an_argument_is_missing_then_the_usage_is_printed(self):
+        environment = dict(os.environ, THEWATCHER_ROOT=str(self.host.root))
+        result = subprocess.run(["sh", str(HELPER), "server"], capture_output=True, text=True, env=environment, timeout=60, check=False)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("usage", result.stderr.lower())
+
+
+@needs_posix_shell
+class GivenTheHelperScript(unittest.TestCase):
+    def test_when_it_is_parsed_by_a_strict_posix_shell_then_it_has_no_syntax_errors(self):
+        for shell in ("dash", "sh"):
+            if shutil.which(shell):
+                result = subprocess.run([shell, "-n", str(HELPER)], capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, 0, f"{shell} -n: {result.stderr}")
+
+    def test_when_it_is_read_then_it_uses_no_bashisms(self):
+        text = HELPER.read_text(encoding="utf-8")
+        for bashism in ("[[", "function ", "local ", "source ", "<<<", "$'", "${!", "=~"):
+            self.assertNotIn(bashism, text, f"bash-only syntax {bashism!r} breaks Alpine's busybox sh")
+
+    def test_when_it_is_read_then_it_keeps_unix_line_endings(self):
+        self.assertNotIn(b"\r", HELPER.read_bytes())
+
+
+SYSTEMD_DIR = REPO_ROOT / "packaging" / "linux" / "systemd"
+OPENRC_DIR = REPO_ROOT / "packaging" / "linux" / "openrc"
+
+
+def helper_setting(component, name):
+    """A per-component variable from the helper's `case` block, e.g. user=thewatcher."""
+    text = HELPER.read_text(encoding="utf-8")
+    block = text.split(f"    {component})", 1)[1].split(";;", 1)[0]
+    for line in block.splitlines():
+        line = line.strip()
+        if line.startswith(name + "="):
+            return line.split("=", 1)[1]
+    raise AssertionError(f"{name} not set for {component} in {HELPER.name}")
+
+
+def unit_settings(path):
+    """The KEY=VALUE lines of a systemd unit as a dict (the last one wins)."""
+    settings = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if "=" in line and not line.lstrip().startswith(("#", "[")):
+            key, _, value = line.partition("=")
+            settings[key.strip()] = value.strip()
+    return settings
+
+
+class GivenTheSystemdUnits(unittest.TestCase):
+    def unit(self, component):
+        return unit_settings(SYSTEMD_DIR / f"thewatcher-{component}.service")
+
+    def test_when_a_unit_is_read_then_it_runs_as_the_user_the_helper_creates(self):
+        for component in ("server", "agent"):
+            unit = self.unit(component)
+            self.assertEqual(unit["User"], helper_setting(component, "user"))
+            self.assertEqual(unit["Group"], helper_setting(component, "user"))
+
+    def test_when_a_unit_is_read_then_it_never_runs_as_root(self):
+        for component in ("server", "agent"):
+            self.assertNotIn(self.unit(component)["User"], ("root", "0"))
+
+    def test_when_a_unit_is_read_then_it_starts_the_installed_binary_with_the_config_the_helper_creates(self):
+        for component in ("server", "agent"):
+            expected = "/usr/bin/{} --config {}/{}".format(
+                helper_setting(component, "binary_name"),
+                helper_setting(component, "config_dir"),
+                helper_setting(component, "config_name"),
+            )
+            self.assertEqual(self.unit(component)["ExecStart"], expected)
+
+    def test_when_a_unit_is_read_then_it_may_write_only_the_directories_the_component_owns(self):
+        server = self.unit("server")["ReadWritePaths"].split()
+        self.assertEqual(sorted(server), sorted([helper_setting("server", "config_dir"), helper_setting("server", "data_dir")]))
+        self.assertEqual(self.unit("agent")["ReadWritePaths"].split(), [helper_setting("agent", "config_dir")])
+
+    def test_when_a_unit_is_read_then_it_is_hardened_and_restarts_after_a_failure(self):
+        for component in ("server", "agent"):
+            unit = self.unit(component)
+            self.assertEqual(unit["NoNewPrivileges"], "true")
+            self.assertEqual(unit["ProtectSystem"], "strict")
+            self.assertEqual(unit["PrivateTmp"], "true")
+            self.assertEqual(unit["Restart"], "on-failure")
+            self.assertEqual(unit["WantedBy"], "multi-user.target")
+
+    def test_when_the_agent_has_no_config_yet_then_the_unit_is_skipped_instead_of_failing_every_boot(self):
+        agent = self.unit("agent")
+        self.assertEqual(agent["ConditionPathExists"], "{}/{}".format(helper_setting("agent", "config_dir"), helper_setting("agent", "config_name")))
+
+    def test_when_the_server_unit_is_read_then_it_has_no_condition_because_it_creates_its_own_config(self):
+        self.assertNotIn("ConditionPathExists", self.unit("server"))
+
+
+class GivenTheOpenRCScripts(unittest.TestCase):
+    def script(self, component):
+        return (OPENRC_DIR / f"thewatcher-{component}").read_text(encoding="utf-8")
+
+    def setting(self, component, name):
+        for line in self.script(component).splitlines():
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip().strip('"')
+        raise AssertionError(f"{name} missing from the {component} OpenRC script")
+
+    def test_when_a_script_is_read_then_it_is_an_openrc_run_script(self):
+        for component in ("server", "agent"):
+            self.assertTrue(self.script(component).startswith("#!/sbin/openrc-run" + chr(10)))
+
+    def test_when_a_script_is_read_then_it_runs_as_the_user_the_helper_creates(self):
+        for component in ("server", "agent"):
+            user = helper_setting(component, "user")
+            self.assertEqual(self.setting(component, "command_user"), f"{user}:{user}")
+
+    def test_when_a_script_is_read_then_it_starts_the_installed_binary_with_the_helpers_config(self):
+        for component in ("server", "agent"):
+            self.assertEqual(self.setting(component, "command"), "/usr/bin/" + helper_setting(component, "binary_name"))
+            self.assertEqual(
+                self.setting(component, "command_args"),
+                "--config {}/{}".format(helper_setting(component, "config_dir"), helper_setting(component, "config_name")),
+            )
+
+    def test_when_the_server_script_is_read_then_openrc_supervises_and_restarts_the_process(self):
+        self.assertEqual(self.setting("server", "supervisor"), "supervise-daemon")
+
+    def test_when_the_agent_script_is_read_then_it_runs_unsupervised_so_a_disconnect_command_ends_it(self):
+        """supervise-daemon restarts a process however it exits, which would undo the
+        server's DISCONNECT command (issue #85). systemd's Restart=on-failure has no
+        OpenRC equivalent, so the agent is not restarted at all, as on FreeBSD."""
+        script = self.script("agent")
+        self.assertFalse(any(line.startswith(("supervisor=", "respawn_")) for line in script.splitlines()))
+        self.assertEqual(self.setting("agent", "command_background"), "true")
+        self.assertEqual(self.setting("agent", "pidfile"), "/run/${RC_SVCNAME}.pid")
+
+    def test_when_the_agent_has_no_config_yet_then_openrc_refuses_to_start_it(self):
+        self.assertEqual(
+            self.setting("agent", "required_files"),
+            "{}/{}".format(helper_setting("agent", "config_dir"), helper_setting("agent", "config_name")),
+        )
+
+    @needs_posix_shell
+    def test_when_a_script_is_parsed_by_a_posix_shell_then_it_has_no_syntax_errors(self):
+        for component in ("server", "agent"):
+            result = subprocess.run(["sh", "-n", str(OPENRC_DIR / f"thewatcher-{component}")], capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_when_a_script_is_read_then_it_keeps_unix_line_endings(self):
+        for component in ("server", "agent"):
+            self.assertNotIn(bytes([13]), (OPENRC_DIR / f"thewatcher-{component}").read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

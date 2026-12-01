@@ -1,0 +1,106 @@
+#!/bin/sh
+# Prove the FreeBSD packages set their services up on a real FreeBSD host.
+#
+# Called by .github/workflows/release.yml inside the FreeBSD VM, as root, after
+# freebsd-package.sh has written the packages to release-out/. The VM has an
+# init system, so unlike the Linux smoke test (smoke-install.sh, run in a
+# container) this checks that the services are really running.
+#
+# Covers: install (user, config, rc.conf, running service), the agent finishing
+# its setup, removal (stopped, config and user kept) and reinstall (running
+# again, config unchanged).
+
+set -eu
+
+fail() {
+    printf 'freebsd-smoke: %s\n' "$*" >&2
+    exit 1
+}
+
+server_conf=/usr/local/etc/thewatcher/TheWatcherServer.conf
+agent_conf=/usr/local/etc/thewatcher-agent/TheWatcherAgent.conf
+helper=/usr/local/libexec/thewatcher/service-setup
+
+# The agent needs a server address, which an installer cannot know. pkg may not
+# pass the environment on to its scripts; the helper is run again below if so.
+THEWATCHER_SERVER=localhost
+ENROLLMENT_TOKEN=smoke-token
+export THEWATCHER_SERVER ENROLLMENT_TOKEN
+
+# Waits up to 20 seconds for a service to be running (or not running).
+wait_for() {
+    wanted=$1
+    service_name=$2
+    i=0
+    while [ "${i}" -lt 20 ]; do
+        if service "${service_name}" onestatus >/dev/null 2>&1; then
+            [ "${wanted}" = running ] && return 0
+        else
+            [ "${wanted}" = stopped ] && return 0
+        fi
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+pkg add release-out/thewatcher-server-*.pkg release-out/thewatcher-agent-*.pkg
+
+# ── Installed ─────────────────────────────────────────────────────────────────
+for user in thewatcher thewatcher-agent; do
+    id "${user}" >/dev/null 2>&1 || fail "the service user ${user} was not created"
+done
+
+if [ ! -f "${agent_conf}" ]; then
+    printf 'freebsd-smoke: the install did not see THEWATCHER_SERVER; finishing the agent setup with the helper\n'
+    "${helper}" agent setup
+fi
+
+# Owner and octal mode.
+expect_owner_and_mode() {
+    found="$(stat -f '%Su %Lp' "$1")"
+    [ "${found}" = "$2" ] || fail "$1 is '${found}', expected '$2'"
+}
+expect_owner_and_mode /usr/local/etc/thewatcher "thewatcher 700"
+expect_owner_and_mode "${server_conf}" "thewatcher 600"
+expect_owner_and_mode /var/db/thewatcher "thewatcher 750"
+expect_owner_and_mode /usr/local/etc/thewatcher-agent "thewatcher-agent 700"
+expect_owner_and_mode "${agent_conf}" "thewatcher-agent 600"
+
+grep -q '^API_HOST=127.0.0.1$' "${server_conf}" || fail "the server API is not limited to loopback"
+grep -Eq '^ENROLLMENT_TOKEN=[0-9a-f]{48}$' "${server_conf}" || fail "the server config has no generated enrollment token"
+grep -Eq '^SERVER_SECRET_KEY=.{40}$' "${server_conf}" || fail "the server config has no CURVE secret key"
+grep -q '^DB_PATH=/var/db/thewatcher/thewatcher.db$' "${server_conf}" || fail "the database is not in /var/db/thewatcher"
+grep -q '^THEWATCHER_SERVER=localhost$' "${agent_conf}" || fail "the agent config has no server address"
+
+[ "$(sysrc -n thewatcher_server_enable)" = YES ] || fail "thewatcher_server_enable is not YES in rc.conf"
+[ "$(sysrc -n thewatcher_agent_enable)" = YES ] || fail "thewatcher_agent_enable is not YES in rc.conf"
+
+# ── Running ───────────────────────────────────────────────────────────────────
+wait_for running thewatcher_server || fail "the server service is not running"
+wait_for running thewatcher_agent || fail "the agent service is not running"
+nc -z -w 3 127.0.0.1 8080 || fail "the server API does not answer on 127.0.0.1:8080"
+
+# An upgrade must leave the config alone: it holds the CURVE secret key.
+before="$(cksum <"${server_conf}")"
+"${helper}" server setup
+[ "$(cksum <"${server_conf}")" = "${before}" ] || fail "running the setup again changed the server config"
+wait_for running thewatcher_server || fail "the server service is not running after the setup was run again"
+
+# ── Removed ───────────────────────────────────────────────────────────────────
+pkg delete -y thewatcher-server thewatcher-agent
+if pgrep -f 'TheWatcher(Server|Agent)' >/dev/null 2>&1; then
+    fail "a TheWatcher process is still running after the packages were removed"
+fi
+[ -f "${server_conf}" ] || fail "removing the package deleted the server config"
+[ -f "${agent_conf}" ] || fail "removing the package deleted the agent config"
+id thewatcher >/dev/null 2>&1 || fail "removing the package deleted the service user"
+
+# ── Installed again ───────────────────────────────────────────────────────────
+# The config, the key pair and the rc.conf choice were kept, so the service comes
+# back with the same identity.
+pkg add release-out/thewatcher-server-*.pkg release-out/thewatcher-agent-*.pkg
+[ "$(cksum <"${server_conf}")" = "${before}" ] || fail "reinstalling changed the server config"
+wait_for running thewatcher_server || fail "the server service did not start after reinstalling"
+
+printf 'freebsd-smoke: ok\n'

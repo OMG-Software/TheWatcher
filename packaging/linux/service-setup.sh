@@ -1,0 +1,308 @@
+#!/bin/sh
+# Set the installed TheWatcher component up as a service.
+#
+# Installed as /usr/lib/thewatcher/service-setup and called by the maintainer
+# scripts of every Linux package (see scripts/release/release_tool.py):
+#
+#   service-setup server|agent install|upgrade|remove
+#
+#   install   First install: create the service user and directories, create the
+#             config, enable the service, start it, and (server) open the agent
+#             ports in an active firewall.
+#   upgrade   A newer package over an older one: restart the service only if it
+#             is running. Never enables a service the administrator disabled,
+#             never re-adds a firewall rule they removed, never touches the
+#             config. An upgrade from a package that never set the service up
+#             (no service user yet) is run as an install.
+#   remove    Stop and disable the service. Config, data and the user are kept.
+#
+# The agent needs the address of the server, which only the administrator knows:
+#   THEWATCHER_SERVER=<host>   host name or IP address of the TheWatcher server
+#   ENROLLMENT_TOKEN=<token>   the server's ENROLLMENT_TOKEN, if it sets one
+# are read from the environment, or an existing config is used. Without either,
+# the agent service is enabled but not started, and the message printed says how
+# to finish. Running `install` again with the variables set completes the setup.
+#
+# Every step is idempotent: package managers run these scripts on every upgrade.
+# Failing to create the user, directories or config is fatal (the package is
+# half installed otherwise). Failing to enable or start the service, or to open
+# the firewall, only prints a warning, so a host without a working init system
+# can still install the package.
+#
+# Plain POSIX sh: Alpine runs it with busybox. THEWATCHER_ROOT prefixes every
+# absolute path so the tests can run it against a scratch directory.
+
+set -eu
+
+HELPER_PATH=/usr/lib/thewatcher/service-setup
+DATA_PORT=5555
+ENROLLMENT_PORT=5556
+
+usage() {
+    echo "usage: $0 server|agent install|upgrade|remove" >&2
+    exit 2
+}
+
+[ $# -eq 2 ] || usage
+component=$1
+action=$2
+
+case "${component}" in
+    server)
+        service=thewatcher-server
+        user=thewatcher
+        binary_name=TheWatcherServer
+        config_dir=/etc/thewatcher
+        config_name=TheWatcherServer.conf
+        data_dir=/var/lib/thewatcher
+        ;;
+    agent)
+        service=thewatcher-agent
+        user=thewatcher-agent
+        binary_name=TheWatcherAgent
+        config_dir=/etc/thewatcher-agent
+        config_name=TheWatcherAgent.conf
+        data_dir=
+        ;;
+    *) usage ;;
+esac
+case "${action}" in
+    install | upgrade | remove) ;;
+    *) usage ;;
+esac
+
+root="${THEWATCHER_ROOT:-}"
+binary="${root}/usr/bin/${binary_name}"
+conf_dir="${root}${config_dir}"
+conf="${conf_dir}/${config_name}"
+
+say() { echo "${service}: $*"; }
+warn() { echo "${service}: warning: $*" >&2; }
+die() {
+    echo "${service}: $*" >&2
+    exit 1
+}
+
+# The package ships one service definition, chosen by its format: a systemd unit
+# (deb, rpm, Arch) or an OpenRC script (Alpine). That, not which tools happen to
+# be installed, decides how the service is managed.
+if [ -f "${root}/usr/lib/systemd/system/${service}.service" ]; then
+    flavour=systemd
+elif [ -f "${root}/etc/init.d/${service}" ]; then
+    flavour=openrc
+else
+    flavour=none
+fi
+
+# True when the init system is running, so a service can be started now. It is
+# not in a container, a chroot or an image build, where units can still be
+# enabled for the next boot.
+init_running() {
+    case "${flavour}" in
+        systemd) [ -d "${root}/run/systemd/system" ] ;;
+        openrc) [ -d "${root}/run/openrc" ] ;;
+        *) return 1 ;;
+    esac
+}
+
+service_active() {
+    case "${flavour}" in
+        systemd) systemctl is-active --quiet "${service}" ;;
+        openrc) rc-service "${service}" status >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
+service_enable() {
+    case "${flavour}" in
+        systemd) systemctl enable "${service}" >/dev/null 2>&1 ;;
+        openrc) rc-update add "${service}" default >/dev/null 2>&1 ;;
+        *) return 1 ;;
+    esac
+}
+
+service_start() {
+    case "${flavour}" in
+        systemd) systemctl start "${service}" ;;
+        openrc) rc-service "${service}" start ;;
+        *) return 1 ;;
+    esac
+}
+
+service_restart() {
+    case "${flavour}" in
+        systemd) systemctl restart "${service}" ;;
+        openrc) rc-service "${service}" restart ;;
+        *) return 1 ;;
+    esac
+}
+
+# The command that starts the service by hand, for the messages below.
+start_hint() {
+    case "${flavour}" in
+        openrc) echo "rc-service ${service} start" ;;
+        *) echo "systemctl start ${service}" ;;
+    esac
+}
+
+reload_units() {
+    if [ "${flavour}" = systemd ] && init_running; then
+        systemctl daemon-reload || warn "systemctl daemon-reload failed"
+    fi
+}
+
+service_user_exists() {
+    id "${user}" >/dev/null 2>&1
+}
+
+# Creates the system user the service runs as: no login, no home directory.
+ensure_user() {
+    if service_user_exists; then
+        return 0
+    fi
+    shell=$(command -v nologin 2>/dev/null || echo /bin/false)
+    say "creating the system user ${user}"
+    if [ "${flavour}" = openrc ]; then
+        addgroup -S "${user}" || die "could not create the group ${user}"
+        adduser -S -D -H -h /nonexistent -s "${shell}" -G "${user}" "${user}" ||
+            die "could not create the user ${user}"
+    else
+        useradd --system --user-group --no-create-home --home-dir /nonexistent --shell "${shell}" "${user}" ||
+            die "could not create the user ${user}"
+    fi
+}
+
+# Creates the config with the binary's own --init-config, which writes the
+# CURVE key pair and the secure defaults and never overwrites an existing file.
+# The server always gets one. The agent needs the server's address, so without
+# THEWATCHER_SERVER (and without a config already in place) it gets none.
+create_config() {
+    if [ "${component}" = server ]; then
+        # The database goes in the data directory, not beside the config: the
+        # config directory is for config and keys. The real path, not the
+        # THEWATCHER_ROOT-prefixed one, because it is written into the config.
+        "${binary}" --init-config --config "${conf}" --db-path "${data_dir}/thewatcher.db" ||
+            die "could not create ${config_dir}/${config_name}"
+        return 0
+    fi
+    if [ -z "${THEWATCHER_SERVER:-}" ]; then
+        return 0
+    fi
+    if [ -n "${ENROLLMENT_TOKEN:-}" ]; then
+        "${binary}" --init-config --config "${conf}" --server-host "${THEWATCHER_SERVER}" \
+            --enrollment-token "${ENROLLMENT_TOKEN}" || die "could not create ${config_dir}/${config_name}"
+    else
+        "${binary}" --init-config --config "${conf}" --server-host "${THEWATCHER_SERVER}" ||
+            die "could not create ${config_dir}/${config_name}"
+    fi
+}
+
+# Directories and config, owned by the service user. The server accepts a config
+# directory owned by root or by the user it runs as, so while --init-config
+# runs as root the directory is root's; it is handed over afterwards.
+prepare_files() {
+    mkdir -p "${conf_dir}"
+    chmod 0700 "${conf_dir}"
+    if [ -n "${data_dir}" ]; then
+        mkdir -p "${root}${data_dir}"
+        chmod 0750 "${root}${data_dir}"
+    fi
+    if [ ! -e "${conf}" ]; then
+        chown root:root "${conf_dir}"
+        create_config
+    fi
+    chown -R "${user}:${user}" "${conf_dir}"
+    if [ -e "${conf}" ]; then
+        chmod 0600 "${conf}"
+    fi
+    if [ -n "${data_dir}" ]; then
+        chown -R "${user}:${user}" "${root}${data_dir}"
+    fi
+}
+
+# Opens the agent ports in a firewall that is running. Only on a first install:
+# an administrator who closed or narrowed the rule keeps their choice on upgrade.
+# The HTTP API port is never opened: the server config binds it to loopback.
+open_firewall() {
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
+            ufw allow "${port}/tcp" comment "TheWatcher agents" >/dev/null ||
+                warn "could not allow ${port}/tcp in ufw"
+        done
+        say "allowed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere in ufw; narrow them to your monitored network"
+    fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        if firewall-cmd --permanent --add-port="${DATA_PORT}/tcp" --add-port="${ENROLLMENT_PORT}/tcp" >/dev/null &&
+            firewall-cmd --reload >/dev/null; then
+            say "allowed ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp from anywhere in firewalld; narrow them to your monitored network"
+        else
+            warn "could not open ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp in firewalld"
+        fi
+    fi
+}
+
+tell_agent_how_to_finish() {
+    say "enabled, but not started: no server address is set."
+    echo "  To finish, run this with your server's address (and its enrollment token, if it has one):"
+    echo "    sudo THEWATCHER_SERVER=<host> ENROLLMENT_TOKEN=<token> ${HELPER_PATH} agent install"
+    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=<host> and run:"
+    echo "    $(start_hint)"
+}
+
+do_install() {
+    ensure_user
+    prepare_files
+    reload_units
+
+    if [ "${flavour}" = none ]; then
+        warn "this package has no service definition; the config was created but nothing is enabled or started"
+        return 0
+    fi
+    service_enable || warn "could not enable ${service}"
+    if [ "${component}" = server ]; then
+        open_firewall
+    fi
+
+    if [ ! -e "${conf}" ]; then
+        tell_agent_how_to_finish
+    elif init_running; then
+        service_start || warn "could not start ${service}; see: $(start_hint)"
+    else
+        say "enabled; it starts at the next boot, or now with: $(start_hint)"
+    fi
+}
+
+do_upgrade() {
+    # Keep ownership and directory modes right for a service that predates this
+    # package version, and create nothing that exists.
+    prepare_files
+    reload_units
+    if service_active; then
+        service_restart || warn "could not restart ${service} onto the new version; see: $(start_hint)"
+    fi
+}
+
+do_remove() {
+    case "${flavour}" in
+        systemd) systemctl disable --now "${service}" >/dev/null 2>&1 || true ;;
+        openrc)
+            rc-service "${service}" stop >/dev/null 2>&1 || true
+            rc-update del "${service}" default >/dev/null 2>&1 || true
+            ;;
+    esac
+    # Config, data and the user stay: they hold the CURVE keys and the database.
+}
+
+# An upgrade from a package that installed only the binaries has no service
+# user, so there is nothing to keep: set the service up as a new install.
+if [ "${action}" = upgrade ] && ! service_user_exists; then
+    say "no service has been set up yet; setting it up"
+    action=install
+fi
+
+case "${action}" in
+    install) do_install ;;
+    upgrade) do_upgrade ;;
+    remove) do_remove ;;
+esac
+exit 0

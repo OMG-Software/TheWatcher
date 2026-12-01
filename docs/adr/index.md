@@ -1,0 +1,21 @@
+# Architecture decision records
+
+A record is made when a decision would otherwise be likely to be undone by
+accident; see [ADR-0000](0000-record-architecture-decisions.md) and
+[ADR-0001](0001-use-markdown-architectural-decision-records.md) for what qualifies and
+how a record is written, and [template.md](template.md) to start one. Add a row
+here in the same commit as the record. Records are never renumbered or deleted: a
+decision that is replaced is marked `Superseded by ADR-NNNN`.
+
+`scripts/check_adr.py` (`meson test adr_register`) fails when this table and the
+records disagree.
+
+| ADR | Title | Status | Date |
+| --- | --- | --- | --- |
+| [0000](0000-record-architecture-decisions.md) | Record architecture decisions | Accepted | 2026-12-01 |
+| [0001](0001-use-markdown-architectural-decision-records.md) | Use Markdown architectural decision records | Accepted | 2026-12-01 |
+| [0002](0002-packages-and-installers-set-the-service-up-with-init-config.md) | Packages and installers set the service up, using `--init-config` | Accepted | 2026-12-01 |
+| [0003](0003-a-fresh-install-is-closed-by-default.md) | A fresh install is closed by default | Accepted | 2026-12-01 |
+| [0004](0004-the-agent-is-restarted-only-after-a-failure.md) | The agent is restarted only after a failure | Accepted | 2026-12-01 |
+| [0005](0005-an-agent-without-a-server-address-is-installed-but-not-started.md) | An agent without a server address is installed but not started | Accepted | 2026-12-01 |
+| [0006](0006-build-the-windows-installers-with-inno-setup-7.md) | Build the Windows installers with Inno Setup 7 | Accepted | 2026-12-01 |

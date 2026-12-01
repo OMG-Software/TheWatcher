@@ -6,7 +6,7 @@
       "image": "docker.io/library/debian:12",
       "format": "deb",
       "arches": ["x86_64", "aarch64"],
-      "depends": ["libc6", "libstdc++6", "libgcc-s1"],
+      "depends": ["libc6", "libstdc++6", "libgcc-s1", "passwd"],
       "server_depends": ["libpq5"],
       "install_cmd": "apt-get update && apt-get install -y /pkgs/*.deb"
     },
@@ -15,7 +15,7 @@
       "image": "docker.io/library/ubuntu:22.04",
       "format": "deb",
       "arches": ["x86_64", "aarch64"],
-      "depends": ["libc6", "libstdc++6", "libgcc-s1"],
+      "depends": ["libc6", "libstdc++6", "libgcc-s1", "passwd"],
       "server_depends": ["libpq5"],
       "install_cmd": "apt-get update && apt-get install -y /pkgs/*.deb"
     },
@@ -24,7 +24,7 @@
       "image": "docker.io/library/ubuntu:24.04",
       "format": "deb",
       "arches": ["x86_64", "aarch64"],
-      "depends": ["libc6", "libstdc++6", "libgcc-s1"],
+      "depends": ["libc6", "libstdc++6", "libgcc-s1", "passwd"],
       "server_depends": ["libpq5"],
       "install_cmd": "apt-get update && apt-get install -y /pkgs/*.deb"
     },
@@ -33,7 +33,7 @@
       "image": "registry.fedoraproject.org/fedora:43",
       "format": "rpm",
       "arches": ["x86_64", "aarch64"],
-      "depends": ["libstdc++", "libgcc"],
+      "depends": ["libstdc++", "libgcc", "shadow-utils"],
       "server_depends": ["libpq"],
       "install_cmd": "dnf install -y /pkgs/*.rpm"
     },
@@ -42,7 +42,7 @@
       "image": "quay.io/rockylinux/rockylinux:9",
       "format": "rpm",
       "arches": ["x86_64", "aarch64"],
-      "depends": ["libstdc++", "libgcc"],
+      "depends": ["libstdc++", "libgcc", "shadow-utils"],
       "server_depends": ["libpq"],
       "install_cmd": "dnf install -y /pkgs/*.rpm"
     },
@@ -51,7 +51,7 @@
       "image": "registry.opensuse.org/opensuse/tumbleweed:latest",
       "format": "rpm",
       "arches": ["x86_64", "aarch64"],
-      "depends": ["libstdc++6", "libgcc_s1"],
+      "depends": ["libstdc++6", "libgcc_s1", "shadow"],
       "server_depends": ["libpq5"],
       "install_cmd": "zypper --non-interactive install --allow-unsigned-rpm /pkgs/*.rpm"
     },
@@ -60,7 +60,7 @@
       "image": "docker.io/library/alpine:3.22",
       "format": "apk",
       "arches": ["x86_64", "aarch64"],
-      "depends": ["libstdc++", "libgcc"],
+      "depends": ["libstdc++", "libgcc", "openrc"],
       "server_depends": ["libpq"],
       "install_cmd": "apk add --no-cache --allow-untrusted /pkgs/*.apk"
     },
@@ -69,7 +69,7 @@
       "image": "docker.io/library/archlinux:latest",
       "format": "archlinux",
       "arches": ["x86_64"],
-      "depends": ["gcc-libs"],
+      "depends": ["gcc-libs", "shadow"],
       "server_depends": ["postgresql-libs"],
       "install_cmd": "pacman -Sy --noconfirm && pacman -U --noconfirm /pkgs/*.pkg.tar.zst"
     }

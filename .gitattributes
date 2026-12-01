@@ -5,3 +5,9 @@
 # targets in LF-only files.
 *.cmd text eol=crlf
 *.bat text eol=crlf
+
+# Files packaged for Linux and FreeBSD: a CRLF would break the interpreter line
+# of the init scripts and the service definitions.
+packaging/linux/openrc/* text eol=lf
+packaging/freebsd/* text eol=lf
+*.service text eol=lf

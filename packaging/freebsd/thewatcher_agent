@@ -1,0 +1,38 @@
+#!/bin/sh
+#
+# PROVIDE: thewatcher_agent
+# REQUIRE: LOGIN NETWORKING
+# KEYWORD: shutdown
+#
+# Add these to /etc/rc.conf (or use sysrc) to control the TheWatcher agent:
+#
+# thewatcher_agent_enable (bool):   Set to NO by default. Set it to YES to run the agent.
+# thewatcher_agent_user (str):      Account the agent runs as. Default: thewatcher-agent
+# thewatcher_agent_config (str):    Config file. Default: /usr/local/etc/thewatcher-agent/TheWatcherAgent.conf
+
+. /etc/rc.subr
+
+name="thewatcher_agent"
+rcvar="thewatcher_agent_enable"
+desc="TheWatcher monitoring agent"
+
+load_rc_config ${name}
+
+: ${thewatcher_agent_enable:="NO"}
+: ${thewatcher_agent_user:="thewatcher-agent"}
+: ${thewatcher_agent_config:="/usr/local/etc/thewatcher-agent/TheWatcherAgent.conf"}
+
+# daemon(8) runs the agent in the background; -P is the supervisor's pid file
+# that rc.subr tracks. There is deliberately no restart flag: the server can end
+# the agent with a DISCONNECT command (issue #85), and a supervisor that always
+# restarts it would undo that. The agent writes its own log beside its config.
+#
+# An agent installed without a server address has no config yet. rc.subr refuses
+# to start it until one exists, instead of the agent creating a config that
+# points at 127.0.0.1.
+pidfile="/var/run/${name}.pid"
+required_files="${thewatcher_agent_config}"
+command="/usr/sbin/daemon"
+command_args="-P ${pidfile} -u ${thewatcher_agent_user} /usr/local/bin/TheWatcherAgent --config ${thewatcher_agent_config}"
+
+run_rc_command "$1"

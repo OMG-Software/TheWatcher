@@ -32,6 +32,14 @@ needs_posix_shell = unittest.skipIf(
     "needs a POSIX shell; set RELEASE_TOOL_SHELL_TESTS=1 to run with Git Bash",
 )
 
+def shell_path(path):
+    """A path as the POSIX shell sees it: C:/dir becomes /c/dir under Git Bash on Windows."""
+    text = Path(path).as_posix()
+    if len(text) > 1 and text[1] == ":":
+        text = "/" + text[0].lower() + text[2:]
+    return text
+
+
 # A stand-in for the GitHub CLI: logs every call and answers the few the publish
 # script depends on. FAKE_LOOKUP chooses what a release lookup returns.
 FAKE_GH = """#!/bin/sh
@@ -249,6 +257,8 @@ class GivenAServerPackageForADistro(unittest.TestCase):
                 stage_dir="/stage",
                 dashboard_dir="/dash",
                 license_file="/repo/LICENSE",
+                packaging_dir="/repo/packaging/linux",
+                scripts_dir="/scripts",
             )
         )
 
@@ -275,6 +285,44 @@ class GivenAServerPackageForADistro(unittest.TestCase):
     def test_when_rendered_then_the_server_depends_on_the_distro_libraries_and_libpq(self):
         config = self.render("server")
         self.assertEqual(config["depends"], ["libc6", "libstdc++6", "libpq5"])
+
+    def test_when_rendered_then_the_service_helper_is_installed_executable(self):
+        helper = self.destinations(self.render("server"))["/usr/lib/thewatcher/service-setup"]
+        self.assertEqual(helper["src"], "/repo/packaging/linux/service-setup.sh")
+        self.assertEqual(helper["file_info"]["mode"], 0o755)
+
+    def test_when_the_format_is_deb_rpm_or_archlinux_then_a_systemd_unit_is_installed(self):
+        for package_format in ("deb", "rpm", "archlinux"):
+            dst = self.destinations(self.render("server", distro(format=package_format)))
+            unit = dst["/usr/lib/systemd/system/thewatcher-server.service"]
+            self.assertEqual(unit["src"], "/repo/packaging/linux/systemd/thewatcher-server.service", package_format)
+            self.assertEqual(unit["file_info"]["mode"], 0o644, package_format)
+            self.assertNotIn("/etc/init.d/thewatcher-server", dst, package_format)
+
+    def test_when_the_format_is_apk_then_an_openrc_script_is_installed_instead(self):
+        dst = self.destinations(self.render("server", distro(format="apk")))
+        script = dst["/etc/init.d/thewatcher-server"]
+        self.assertEqual(script["src"], "/repo/packaging/linux/openrc/thewatcher-server")
+        self.assertEqual(script["file_info"]["mode"], 0o755)
+        self.assertNotIn("/usr/lib/systemd/system/thewatcher-server.service", dst)
+
+    def test_when_rendered_then_the_install_and_remove_scripts_are_attached(self):
+        scripts = self.render("server")["scripts"]
+        self.assertEqual(scripts, {"postinstall": "/scripts/postinstall", "preremove": "/scripts/preremove"})
+
+    def test_when_the_format_is_deb_or_rpm_then_one_postinstall_script_covers_install_and_upgrade(self):
+        for package_format in ("deb", "rpm"):
+            config = self.render("server", distro(format=package_format))
+            self.assertNotIn("apk", config, package_format)
+            self.assertNotIn("archlinux", config, package_format)
+
+    def test_when_the_format_is_apk_then_a_separate_upgrade_script_is_attached(self):
+        config = self.render("server", distro(format="apk"))
+        self.assertEqual(config["apk"]["scripts"], {"postupgrade": "/scripts/postupgrade"})
+
+    def test_when_the_format_is_archlinux_then_a_separate_upgrade_script_is_attached(self):
+        config = self.render("server", distro(format="archlinux"))
+        self.assertEqual(config["archlinux"]["scripts"], {"postupgrade": "/scripts/postupgrade"})
 
     def test_when_the_arch_is_aarch64_then_nfpm_gets_arm64(self):
         self.assertEqual(self.render("server", arch="aarch64")["arch"], "arm64")
@@ -303,6 +351,8 @@ class GivenAnAgentPackageForADistro(unittest.TestCase):
                 stage_dir="/stage",
                 dashboard_dir="/dash",
                 license_file="/repo/LICENSE",
+                packaging_dir="/repo/packaging/linux",
+                scripts_dir="/scripts",
             )
         )
 
@@ -316,6 +366,245 @@ class GivenAnAgentPackageForADistro(unittest.TestCase):
 
     def test_when_rendered_then_it_does_not_depend_on_libpq(self):
         self.assertEqual(self.render()["depends"], ["libc6", "libstdc++6"])
+
+    def test_when_rendered_then_it_installs_the_agent_unit_and_never_the_server_one(self):
+        dst = {c["dst"]: c for c in self.render()["contents"]}
+        self.assertEqual(
+            dst["/usr/lib/systemd/system/thewatcher-agent.service"]["src"],
+            "/repo/packaging/linux/systemd/thewatcher-agent.service",
+        )
+        self.assertNotIn("/usr/lib/systemd/system/thewatcher-server.service", dst)
+
+    def test_when_rendered_then_it_has_the_service_helper_and_the_install_scripts(self):
+        config = self.render()
+        self.assertIn("/usr/lib/thewatcher/service-setup", {c["dst"] for c in config["contents"]})
+        self.assertEqual(config["scripts"], {"postinstall": "/scripts/postinstall", "preremove": "/scripts/preremove"})
+
+
+@needs_posix_shell
+class GivenTheMaintainerScriptsOfAPackage(unittest.TestCase):
+    """Each package manager calls its scripts differently; the service helper only
+    knows install, upgrade and remove. These run the generated scripts against a
+    stand-in helper that records how it was called."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="thewatcher-scripts-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.helper = self.tmp / "service-setup"
+        self.log = Path(str(self.helper) + ".log")
+        self.write_helper('echo "$*" >> "$0.log"')
+
+    def write_helper(self, body):
+        self.helper.write_text("#!/bin/sh\n" + body + "\n", encoding="utf-8", newline="\n")
+        self.helper.chmod(0o755)
+
+    def run_script(self, package_format, name, *args, component="server", expect=0):
+        """Run one generated script with the package manager's arguments; return what the helper saw."""
+        scripts = tool.render_package_scripts(component, package_format, helper_path=shell_path(self.helper))
+        path = self.tmp / f"{package_format}-{name}"
+        path.write_text(scripts[name], encoding="utf-8", newline="\n")
+        self.log.unlink(missing_ok=True)
+        result = subprocess.run(["sh", shell_path(path), *args], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, expect, result.stderr)
+        return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+
+    def test_when_dpkg_configures_a_package_with_no_earlier_version_then_it_is_an_install(self):
+        self.assertEqual(self.run_script("deb", "postinstall", "configure"), ["server install"])
+
+    def test_when_dpkg_configures_over_an_earlier_version_then_it_is_an_upgrade(self):
+        self.assertEqual(self.run_script("deb", "postinstall", "configure", "0.10.1"), ["server upgrade"])
+
+    def test_when_dpkg_runs_postinst_for_anything_but_configure_then_nothing_happens(self):
+        for action in ("abort-upgrade", "abort-remove", "abort-deconfigure"):
+            self.assertEqual(self.run_script("deb", "postinstall", action, "0.10.1"), [], action)
+
+    def test_when_dpkg_removes_the_package_then_the_service_is_stopped_and_disabled(self):
+        self.assertEqual(self.run_script("deb", "preremove", "remove"), ["server remove"])
+
+    def test_when_dpkg_upgrades_the_package_then_the_old_prerm_leaves_the_service_running(self):
+        self.assertEqual(self.run_script("deb", "preremove", "upgrade", "0.10.3"), [])
+
+    def test_when_rpm_installs_the_first_copy_then_it_is_an_install(self):
+        self.assertEqual(self.run_script("rpm", "postinstall", "1"), ["server install"])
+
+    def test_when_rpm_installs_a_second_copy_during_an_upgrade_then_it_is_an_upgrade(self):
+        self.assertEqual(self.run_script("rpm", "postinstall", "2"), ["server upgrade"])
+
+    def test_when_rpm_erases_the_last_copy_then_the_service_is_stopped_and_disabled(self):
+        self.assertEqual(self.run_script("rpm", "preremove", "0"), ["server remove"])
+
+    def test_when_rpm_removes_the_old_copy_during_an_upgrade_then_the_service_is_left_alone(self):
+        self.assertEqual(self.run_script("rpm", "preremove", "1"), [])
+
+    def test_when_apk_or_pacman_installs_then_the_postinstall_script_is_an_install(self):
+        for package_format in ("apk", "archlinux"):
+            self.assertEqual(self.run_script(package_format, "postinstall"), ["server install"], package_format)
+
+    def test_when_apk_or_pacman_upgrades_then_the_postupgrade_script_is_an_upgrade(self):
+        for package_format in ("apk", "archlinux"):
+            self.assertEqual(self.run_script(package_format, "postupgrade"), ["server upgrade"], package_format)
+
+    def test_when_apk_or_pacman_removes_then_the_preremove_script_is_a_remove(self):
+        for package_format in ("apk", "archlinux"):
+            self.assertEqual(self.run_script(package_format, "preremove"), ["server remove"], package_format)
+
+    def test_when_the_package_is_the_agent_then_the_helper_is_called_for_the_agent(self):
+        self.assertEqual(self.run_script("rpm", "postinstall", "1", component="agent"), ["agent install"])
+
+    def test_when_the_helper_fails_then_the_script_fails_so_the_package_manager_notices(self):
+        self.write_helper("exit 3")
+        self.run_script("deb", "postinstall", "configure", expect=3)
+
+
+class GivenTheGeneratedScriptSet(unittest.TestCase):
+    def test_when_the_format_has_no_separate_upgrade_hook_then_no_postupgrade_script_is_made(self):
+        for package_format in ("deb", "rpm"):
+            self.assertEqual(sorted(tool.render_package_scripts("server", package_format)), ["postinstall", "preremove"])
+
+    def test_when_the_format_has_a_separate_upgrade_hook_then_a_postupgrade_script_is_made(self):
+        for package_format in ("apk", "archlinux"):
+            self.assertEqual(
+                sorted(tool.render_package_scripts("server", package_format)), ["postinstall", "postupgrade", "preremove"]
+            )
+
+    def test_when_a_script_is_made_then_it_is_a_posix_shell_script_with_unix_line_endings(self):
+        for package_format in ("deb", "rpm", "apk", "archlinux"):
+            for text in tool.render_package_scripts("agent", package_format).values():
+                self.assertTrue(text.startswith("#!/bin/sh\n"))
+                self.assertNotIn("\r", text)
+
+    def test_when_the_default_helper_path_is_used_then_it_is_where_the_package_installs_it(self):
+        text = tool.render_package_scripts("server", "deb")["postinstall"]
+        self.assertIn("/usr/lib/thewatcher/service-setup", text)
+
+    def test_when_the_format_or_component_is_unknown_then_value_error_is_raised(self):
+        with self.assertRaises(ValueError):
+            tool.render_package_scripts("server", "msi")
+        with self.assertRaises(ValueError):
+            tool.render_package_scripts("dashboard", "deb")
+
+    def test_when_a_helper_path_could_break_out_of_the_script_then_it_is_refused(self):
+        for bad in ("/tmp/a b", "/tmp/a;rm -rf /", "/tmp/$(id)", "relative/helper"):
+            with self.assertRaises(ValueError, msg=bad):
+                tool.render_package_scripts("server", "deb", helper_path=bad)
+
+
+class GivenTheInnoSetupCompiler(unittest.TestCase):
+    """The Windows installers are compiled with a pinned, verified Inno Setup 7. The
+    runner image only ships Inno Setup 6, and a download that is not pinned could
+    change what ships between two runs (docs/adr/0006)."""
+
+    SCRIPT = REPO_ROOT / "scripts" / "release" / "install-inno-setup.ps1"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = cls.SCRIPT.read_text(encoding="utf-8")
+        cls.workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    def setting(self, name):
+        match = re.search(r"\$" + name + r"\s*=\s*'([^']*)'", self.script)
+        self.assertIsNotNone(match, f"${name} is not set to a literal in {self.SCRIPT.name}")
+        return match.group(1)
+
+    def test_when_the_compiler_is_pinned_then_it_is_inno_setup_7(self):
+        self.assertRegex(self.setting("Version"), r"^7\.\d+\.\d+$")
+
+    def test_when_the_checksum_is_pinned_then_it_is_a_sha256(self):
+        self.assertRegex(self.setting("Sha256"), r"^[0-9A-Fa-f]{64}$")
+
+    def test_when_the_download_is_made_then_it_is_https_from_the_vendors_release_of_the_pinned_version(self):
+        self.assertIn("https://github.com/jrsoftware/issrc/releases/download/is-$($Version -replace '\\.', '_')/", self.script)
+        self.assertIn("innosetup-$Version-x64.exe", self.script)
+        self.assertNotIn("http://", self.script)
+
+    def test_when_the_installer_is_downloaded_then_it_is_checked_before_it_is_run(self):
+        checks = [self.script.index(marker) for marker in ("Get-FileHash", "Get-AuthenticodeSignature")]
+        self.assertLess(max(checks), self.script.index("Start-Process"))
+
+    def test_when_the_installer_is_checked_then_the_publisher_must_be_the_vendors(self):
+        self.assertIn("Pyrsys B.V.", self.script)
+        self.assertIn("'Valid'", self.script)
+
+    def test_when_the_installer_runs_then_it_is_silent(self):
+        for flag in ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"):
+            self.assertIn(flag, self.script)
+
+    def test_when_a_download_fails_then_it_is_retried(self):
+        self.assertRegex(self.script, r"(?s)for \(\$attempt = 1; \$attempt -le \d+; \$attempt\+\+\).*Invoke-WebRequest")
+
+    def test_when_the_workflow_compiles_an_installer_then_it_uses_the_pinned_compiler(self):
+        self.assertEqual(self.workflow.count("scripts/release/install-inno-setup.ps1"), 2)
+        self.assertNotIn("Inno Setup 6", self.workflow)
+        self.assertNotIn("choco install innosetup", self.workflow)
+
+    def test_when_the_docs_name_the_compiler_then_they_say_version_7(self):
+        for name in ("docs/installation.md", "docs/releases.md", "README.md"):
+            text = (REPO_ROOT / name).read_text(encoding="utf-8")
+            # assertFalse, not assertNotIn: its failure message would print the whole file.
+            self.assertFalse("Inno Setup 6" in text, f"{name} still names Inno Setup 6")
+        self.assertTrue(
+            "Inno Setup 7" in (REPO_ROOT / "docs" / "installation.md").read_text(encoding="utf-8"),
+            "docs/installation.md does not name Inno Setup 7",
+        )
+
+    def test_when_the_script_is_parsed_by_powershell_then_it_has_no_syntax_errors(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if shell is None:
+            self.skipTest("no PowerShell on this machine")
+        command = (
+            "$errors = $null; "
+            f"[System.Management.Automation.Language.Parser]::ParseFile('{self.SCRIPT}', [ref]$null, [ref]$errors) | Out-Null; "
+            "if ($errors.Count) { $errors | ForEach-Object { $_.Message }; exit 1 }"
+        )
+        result = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-Command", command], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class GivenTheRealCatalogueAndPackagingFiles(unittest.TestCase):
+    def test_when_the_catalogue_is_loaded_then_every_non_alpine_distro_depends_on_what_provides_useradd(self):
+        providers = {"passwd", "shadow-utils", "shadow"}
+        for entry in tool.load_distros(REAL_CATALOGUE):
+            if entry["format"] == "apk":
+                continue  # busybox has adduser and addgroup
+            self.assertTrue(providers & set(entry["depends"]), f"{entry['id']} lacks a package that provides useradd")
+
+    def test_when_the_catalogue_is_loaded_then_the_alpine_package_depends_on_openrc_because_it_ships_an_openrc_script(self):
+        for entry in tool.load_distros(REAL_CATALOGUE):
+            if entry["format"] == "apk":
+                self.assertIn("openrc", entry["depends"], entry["id"])
+
+    def test_when_the_smoke_scripts_are_parsed_by_a_posix_shell_then_they_have_no_syntax_errors(self):
+        for name in ("smoke-install.sh", "smoke-service.sh", "freebsd-smoke.sh", "freebsd-package.sh"):
+            for shell in ("dash", "sh"):
+                if shutil.which(shell):
+                    path = REPO_ROOT / "scripts" / "release" / name
+                    result = subprocess.run([shell, "-n", str(path)], capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, 0, f"{shell} -n {name}: {result.stderr}")
+
+    def test_when_the_release_workflow_runs_the_freebsd_job_then_the_packages_are_smoke_tested(self):
+        workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("sh scripts/release/freebsd-smoke.sh", workflow)
+
+    def test_when_the_release_workflow_installs_a_linux_package_then_the_service_setup_is_checked_too(self):
+        workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("sh /release/smoke-install.sh && sh /release/smoke-service.sh", workflow)
+        # The agent package can only finish its setup when it is told where the server is.
+        self.assertIn("--env THEWATCHER_SERVER=localhost --env ENROLLMENT_TOKEN=smoke-token", workflow)
+
+    def test_when_every_real_package_is_rendered_then_each_packaging_file_it_names_is_in_the_repository(self):
+        packaging_dir = REPO_ROOT / "packaging" / "linux"
+        for entry in tool.load_distros(REAL_CATALOGUE):
+            for component in ("server", "agent"):
+                config = json.loads(
+                    tool.render_nfpm_config(
+                        component, entry, "x86_64", "0.0.0", "1", "/stage", "/dash", "/repo/LICENSE",
+                        packaging_dir=packaging_dir.as_posix(), scripts_dir="/scripts",
+                    )
+                )
+                packaged = [c for c in config["contents"] if str(c["src"]).startswith(packaging_dir.as_posix())]
+                self.assertGreaterEqual(len(packaged), 2, f"{entry['id']} {component}: helper and service file")
+                for content in packaged:
+                    self.assertTrue(Path(content["src"]).is_file(), f"{entry['id']} {component}: {content['src']}")
 
 
 class GivenReleaseNotes(unittest.TestCase):
@@ -381,6 +670,47 @@ class GivenAStagedFreeBSDTree(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
             tool.render_freebsd_manifest("agent", "0.10.1", "7", tmp, "FreeBSD:14:amd64")
 
+    def manifest(self, component):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_tree(tmp, {"usr/local/bin/TheWatcherAgent": b"x"})
+            return json.loads(tool.render_freebsd_manifest(component, "0.10.1", "7", tmp, "FreeBSD:14:amd64"))
+
+    def test_when_rendered_then_pkg_sets_the_service_up_after_install_and_stops_it_before_removal(self):
+        scripts = self.manifest("agent")["scripts"]
+        self.assertEqual(sorted(scripts), ["post-install", "pre-deinstall"])
+        self.assertIn("/usr/local/libexec/thewatcher/service-setup agent setup", scripts["post-install"])
+        self.assertIn("/usr/local/libexec/thewatcher/service-setup agent stop", scripts["pre-deinstall"])
+
+    def test_when_rendered_for_the_server_then_the_scripts_call_the_helper_for_the_server(self):
+        scripts = self.manifest("server")["scripts"]
+        self.assertIn("service-setup server setup", scripts["post-install"])
+        self.assertIn("service-setup server stop", scripts["pre-deinstall"])
+
+    def test_when_a_script_is_rendered_then_it_is_a_posix_shell_script_with_unix_line_endings(self):
+        for text in tool.render_freebsd_scripts("server").values():
+            self.assertTrue(text.startswith("#!/bin/sh\n"))
+            self.assertNotIn("\r", text)
+
+    def test_when_the_component_is_unknown_then_no_scripts_are_rendered(self):
+        with self.assertRaises(ValueError):
+            tool.render_freebsd_scripts("dashboard")
+
+
+class GivenTheFreeBSDPackagingScript(unittest.TestCase):
+    """freebsd-package.sh only runs in the FreeBSD VM, so check here that it stages
+    what the manifest and the pkg scripts rely on."""
+
+    def setUp(self):
+        self.text = (REPO_ROOT / "scripts" / "release" / "freebsd-package.sh").read_text(encoding="utf-8")
+
+    def test_when_it_stages_a_package_then_the_helper_goes_where_the_pkg_scripts_call_it(self):
+        self.assertIn("packaging/freebsd/service-setup.sh", self.text)
+        self.assertIn("usr/local/libexec/thewatcher/service-setup", self.text)
+
+    def test_when_it_stages_a_package_then_the_rc_script_goes_in_the_rc_d_directory(self):
+        self.assertIn("packaging/freebsd/thewatcher_${component}", self.text)
+        self.assertIn("usr/local/etc/rc.d", self.text)
+
 
 class GivenTheCommandLine(unittest.TestCase):
     def test_when_the_matrix_command_runs_then_stdout_is_a_fromjson_include_list(self):
@@ -417,6 +747,29 @@ class GivenTheCommandLine(unittest.TestCase):
         self.assertEqual(code, 0)
         # existing.txt itself sits in --new-dir here, so it is "new"; only old.rpm is stale.
         self.assertEqual(out.split(), ["old.rpm"])
+
+    def test_when_the_package_scripts_command_runs_then_the_scripts_are_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "scripts"
+            code, _, err = run_cli(
+                "package-scripts", "--component", "server", "--format", "apk", "--out-dir", str(out_dir)
+            )
+            written = sorted(p.name for p in out_dir.iterdir())
+            executable = os.access(out_dir / "postinstall", os.X_OK)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(written, ["postinstall", "postupgrade", "preremove"])
+        self.assertTrue(executable or sys.platform == "win32")
+
+    def test_when_the_nfpm_config_command_runs_then_it_refers_to_the_scripts_and_packaging_directories(self):
+        code, out, err = run_cli(
+            "nfpm-config", "--component", "agent", "--distro", "debian-12", "--arch", "x86_64", "--version", "0.0.0",
+            "--release", "1", "--stage-dir", "stage", "--dashboard-dir", "dash", "--license-file", "LICENSE",
+            "--catalogue", str(REAL_CATALOGUE), "--packaging-dir", "packaging/linux", "--scripts-dir", "stage/scripts-agent",
+        )
+        self.assertEqual((code, err), (0, ""))
+        config = json.loads(out)
+        self.assertEqual(config["scripts"]["postinstall"], "stage/scripts-agent/postinstall")
+        self.assertIn("packaging/linux/service-setup.sh", {c["src"] for c in config["contents"]})
 
     def test_when_the_command_is_unknown_then_the_exit_code_is_2(self):
         code, _, err = run_cli("bogus")

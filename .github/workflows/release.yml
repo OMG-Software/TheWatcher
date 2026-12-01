@@ -46,6 +46,11 @@ jobs:
       - name: Test the release tooling
         run: python3 scripts/release/release_tool_test.py
 
+      - name: Test the Linux and FreeBSD service setup
+        run: |
+          python3 scripts/release/service_setup_test.py
+          python3 scripts/release/freebsd_setup_test.py
+
       - name: Read the version and build the Linux matrix
         id: meta
         run: |
@@ -140,12 +145,17 @@ jobs:
         run: |
           mkdir -p release-out
           for component in server agent; do
+            # The maintainer scripts set the service up when the package is installed.
+            python3 scripts/release/release_tool.py package-scripts \
+              --component "$component" --format "$FORMAT" \
+              --out-dir "release-stage/scripts-$component"
             python3 scripts/release/release_tool.py nfpm-config \
               --catalogue packaging/linux/distros.json \
               --component "$component" --distro "$DISTRO" --arch "$ARCH" \
               --version "$VERSION" --release "$RELEASE" \
               --stage-dir release-stage --dashboard-dir dashboard/dist \
-              --license-file LICENSE > "nfpm-$component.yaml"
+              --license-file LICENSE --packaging-dir packaging/linux \
+              --scripts-dir "release-stage/scripts-$component" > "nfpm-$component.yaml"
             asset="$(python3 scripts/release/release_tool.py asset-name \
               --component "$component" --platform "$DISTRO" --arch "$ARCH" --ext "$EXT")"
             nfpm package --config "nfpm-$component.yaml" --packager "$FORMAT" \
@@ -162,7 +172,8 @@ jobs:
             --volume "$PWD/release-out:/pkgs:ro" \
             --volume "$PWD/scripts/release:/release:ro" \
             --env INSTALL_CMD --env EXPECTED_VERSION="$VERSION" \
-            "$IMAGE" sh /release/smoke-install.sh
+            --env THEWATCHER_SERVER=localhost --env ENROLLMENT_TOKEN=smoke-token \
+            "$IMAGE" sh -c 'sh /release/smoke-install.sh && sh /release/smoke-service.sh'
 
       - uses: actions/upload-artifact@v4
         with:
@@ -207,12 +218,9 @@ jobs:
             Set-Content -Path $path -Value 'stand-in'
           }
 
-          # The runner image ships Inno Setup; install it if that ever changes.
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup --no-progress -y
-            if ($LASTEXITCODE -ne 0) { throw 'choco install innosetup failed' }
-          }
+          # The runner image only ships the previous major version (6). The installers
+          # are built with 7, installed from a pinned, verified download (docs/adr/0006).
+          $iscc = & scripts/release/install-inno-setup.ps1 -Destination "$env:RUNNER_TEMP\InnoSetup"
 
           $env:THEWATCHER_VERSION = $env:VERSION
           foreach ($component in 'server', 'agent') {
@@ -283,12 +291,9 @@ jobs:
           New-Item -ItemType Directory -Force release-stage/crt | Out-Null
           Copy-Item "$($crt.FullName)/*.dll" release-stage/crt
 
-          # The runner image may not ship Inno Setup.
-          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-          if (-not (Test-Path $iscc)) {
-            choco install innosetup --no-progress -y
-            if ($LASTEXITCODE -ne 0) { throw 'choco install innosetup failed' }
-          }
+          # Inno Setup 7 from a pinned, verified download (the image ships only 6;
+          # docs/adr/0006).
+          $iscc = & scripts/release/install-inno-setup.ps1 -Destination "$env:RUNNER_TEMP\InnoSetup"
 
           # TheWatcher.iss reads the version and the component from these
           # variables; it refuses to compile without a component.
@@ -303,6 +308,93 @@ jobs:
             Move-Item "packaging/windows/dist/TheWatcher-$component-$env:VERSION-windows.exe" "release-out/$asset"
           }
           Get-ChildItem release-out
+
+      # The installers must leave working services behind. Install them for real
+      # on the runner (an administrator), check the result, upgrade, then
+      # uninstall. Nothing here publishes anything.
+      - name: Install, upgrade and uninstall the installers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $configDir = Join-Path $env:ProgramData 'TheWatcher'
+          $rule = 'TheWatcher server (agents)'
+          $uninstallKey = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall'
+          $appIds = @{ server = '{B94E273C-BD27-4184-82A2-8F6726F6DE2E}'; agent = '{0EDA80FF-F84A-44C5-B376-F3017E8EE1E6}' }
+
+          function Assert-That([bool]$condition, [string]$message) {
+            if (-not $condition) { throw "FAIL: $message" }
+            Write-Host "ok   $message"
+          }
+
+          # Runs one installer silently and fails with its setup log on a non-zero exit.
+          function Install-Product([string]$name, [string[]]$extra = @()) {
+            $log = Join-Path $env:RUNNER_TEMP "$name-setup.log"
+            $installer = (Resolve-Path "release-out/thewatcher-$name-windows-x86_64.exe").Path
+            $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/LOG=$log") + $extra
+            $process = Start-Process -FilePath $installer -ArgumentList $arguments -Wait -PassThru
+            if ($process.ExitCode -ne 0) {
+              if (Test-Path $log) { Get-Content $log | Select-Object -Last 80 }
+              throw "FAIL: the $name installer exited with $($process.ExitCode)"
+            }
+          }
+
+          function Uninstall-Product([string]$name) {
+            $entry = Get-ItemProperty (Join-Path $uninstallKey "$($appIds[$name])_is1")
+            $uninstaller = $entry.UninstallString.Trim('"')
+            $process = Start-Process -FilePath $uninstaller -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+            Assert-That ($process.ExitCode -eq 0) "the $name uninstaller exits 0"
+          }
+
+          function Config-Lines([string]$file) { Get-Content (Join-Path $configDir $file) }
+
+          # ── Server: first install ────────────────────────────────────────────
+          Install-Product 'server'
+          Assert-That ((Get-Service TheWatcherServer).Status -eq 'Running') 'the server service is running after a first install'
+          $server = Config-Lines 'TheWatcherServer.conf'
+          Assert-That ($server -contains 'API_HOST=127.0.0.1') 'the server API listens on loopback only'
+          Assert-That (($server | Where-Object { $_ -match '^ENROLLMENT_TOKEN=[0-9a-f]{48}$' }).Count -eq 1) 'the server config has a generated enrollment token'
+          Assert-That (($server | Where-Object { $_ -match '^SERVER_SECRET_KEY=.{40}$' }).Count -eq 1) 'the server config has a CURVE secret key'
+          Assert-That ((sc.exe qfailure TheWatcherServer | Out-String) -match 'RESTART') 'the server service restarts on failure'
+
+          $firewall = Get-NetFirewallRule -DisplayName $rule
+          Assert-That (@($firewall).Count -eq 1) 'there is one firewall rule for the agents'
+          Assert-That ("$($firewall.Profile)" -eq 'Domain, Private') 'the rule covers only the Domain and Private profiles'
+          Assert-That ("$($firewall.Direction)" -eq 'Inbound' -and "$($firewall.Action)" -eq 'Allow') 'the rule allows inbound traffic'
+          $ports = @(($firewall | Get-NetFirewallPortFilter).LocalPort) | Sort-Object
+          Assert-That (($ports -join ',') -eq '5555,5556') 'the rule opens TCP 5555 and 5556'
+          $program = ($firewall | Get-NetFirewallApplicationFilter).Program
+          Assert-That ($program -like '*\TheWatcherServer.exe') 'the rule is tied to the server executable'
+
+          # ── Server: upgrade over itself ──────────────────────────────────────
+          $before = (Get-FileHash (Join-Path $configDir 'TheWatcherServer.conf')).Hash
+          Install-Product 'server'
+          Assert-That ((Get-Service TheWatcherServer).Status -eq 'Running') 'the server service is running again after an upgrade'
+          Assert-That ((Get-FileHash (Join-Path $configDir 'TheWatcherServer.conf')).Hash -eq $before) 'an upgrade leaves the server config unchanged'
+          Assert-That (@(Get-NetFirewallRule -DisplayName $rule).Count -eq 1) 'an upgrade does not add a second firewall rule'
+
+          # ── Agent: no server address ─────────────────────────────────────────
+          Install-Product 'agent'
+          $agent = Get-Service TheWatcherAgent
+          Assert-That ($agent.Status -eq 'Stopped') 'an agent without a server address is not started'
+          Assert-That ($agent.StartType -eq 'Manual') 'an agent without a server address does not start at boot'
+          Assert-That (-not (Test-Path (Join-Path $configDir 'TheWatcherAgent.conf'))) 'no agent config is made up without an address'
+
+          # ── Agent: finished later with /SERVER= ──────────────────────────────
+          Install-Product 'agent' @('/SERVER=localhost', '/TOKEN=smoke-token')
+          $agent = Get-Service TheWatcherAgent
+          Assert-That ($agent.Status -eq 'Running') 'the agent runs once it is given a server address'
+          Assert-That ($agent.StartType -eq 'Automatic') 'the agent starts at boot once it is configured'
+          $agentConf = Config-Lines 'TheWatcherAgent.conf'
+          Assert-That ($agentConf -contains 'THEWATCHER_SERVER=localhost') 'the agent config has the server address'
+          Assert-That ($agentConf -contains 'ENROLLMENT_TOKEN=smoke-token') 'the agent config has the enrollment token'
+
+          # ── Uninstall ────────────────────────────────────────────────────────
+          Uninstall-Product 'agent'
+          Uninstall-Product 'server'
+          Assert-That ($null -eq (Get-Service TheWatcherServer -ErrorAction SilentlyContinue)) 'the server service is removed'
+          Assert-That ($null -eq (Get-Service TheWatcherAgent -ErrorAction SilentlyContinue)) 'the agent service is removed'
+          Assert-That ($null -eq (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)) 'the firewall rule is removed'
+          Assert-That (Test-Path (Join-Path $configDir 'TheWatcherServer.conf')) 'uninstalling keeps the server config and its keys'
 
       - uses: actions/upload-artifact@v4
         with:
@@ -354,6 +446,8 @@ jobs:
             set -e
             sh ./meson-build-bsd.sh
             sh scripts/release/freebsd-package.sh
+            # Installs the packages and checks that the services come up.
+            sh scripts/release/freebsd-smoke.sh
 
       - uses: actions/upload-artifact@v4
         with:

@@ -1,0 +1,27 @@
+#!/sbin/openrc-run
+# TheWatcher agent on OpenRC (Alpine). Installed as /etc/init.d/thewatcher-agent.
+
+description="TheWatcher agent"
+command="/usr/bin/TheWatcherAgent"
+command_args="--config /etc/thewatcher-agent/TheWatcherAgent.conf"
+command_user="thewatcher-agent:thewatcher-agent"
+
+# An agent installed without a server address has no config yet. OpenRC refuses
+# to start it until one exists, instead of the agent creating a config that
+# points at 127.0.0.1.
+required_files="/etc/thewatcher-agent/TheWatcherAgent.conf"
+
+# Deliberately not supervised. supervise-daemon starts a process again however it
+# exits, which would undo the server's DISCONNECT command: that ends the agent on
+# purpose (issue #85). systemd's Restart=on-failure has no OpenRC equivalent, so
+# on Alpine a crashed agent stays down until it is started again.
+command_background=true
+pidfile="/run/${RC_SVCNAME}.pid"
+
+# The agent writes its own log file beside its config, so nothing is captured
+# from stdout.
+
+depend() {
+	need net
+	after firewall
+}

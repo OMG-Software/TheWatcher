@@ -5,8 +5,11 @@ operator setup is in [Installation](installation.md), [Configuration](configurat
 and [Running](running.md).
 
 For packaged Windows installs, use `packaging\windows\TheWatcher.iss` with
-Inno Setup. The installer runs the same service install/uninstall commands
-shown below and installs files under `C:\Program Files\TheWatcher`.
+Inno Setup. The installers run the same service install/uninstall commands
+shown below, and they also create the config, set the service to restart after
+a failure and start it, so after running one nothing is left to do by hand; see
+[Installation](installation.md#windows-exe-installers). Use the commands below
+only for a zip of the binaries or a build from source.
 
 The server and agent run in foreground mode by default. Use the service flags
 only when installing or running under Windows Service Control Manager.
@@ -102,3 +105,12 @@ The service flags return an explanatory error outside Windows. Linux and BSD
 service management should be handled by the host init system, such as systemd,
 rc.d, or another supervisor, using normal foreground mode and explicit
 `--config` paths.
+
+The [rolling-release packages](releases.md) do this for you: they install a
+systemd unit, OpenRC script or rc.d script, create the service user and the
+config, and enable and start the service; see
+[Installation](installation.md#installing-a-package). For a build from source,
+create the first config with `--init-config`
+([Creating the first config](configuration.md#creating-the-first-config)) and
+use the files under `packaging/linux/systemd`, `packaging/linux/openrc` and
+`packaging/freebsd` as the service definitions.

@@ -1,0 +1,206 @@
+#!/bin/sh
+# Set the installed TheWatcher component up as an rc.d service on FreeBSD.
+#
+# Installed as /usr/local/libexec/thewatcher/service-setup and called by the pkg
+# scripts of the server and agent packages (see scripts/release/release_tool.py):
+#
+#   service-setup server|agent setup   post-install: user, directories, config,
+#                                      rc.conf, start
+#   service-setup server|agent stop    pre-deinstall: stop the service
+#
+# pkg runs its old and new scripts in an order that differs between versions, and
+# an upgrade may stop the service before post-install runs. So `setup` decides
+# from state and not from which script called it:
+#
+#   * The service user is created if it is missing, the directories and config if
+#     they are missing; nothing that exists is changed.
+#   * thewatcher_<component>_enable in rc.conf is the administrator's choice. It
+#     is set to YES only when it has never been set (a first install, or an
+#     upgrade from a package that never set the service up). YES or NO that is
+#     already there is kept, so a service the administrator disabled stays down.
+#   * When it is YES the service is started, or restarted if it is running so it
+#     picks up the new binary.
+#   `stop` leaves rc.conf, the config and the user in place, so installing the
+#   package again starts it again.
+#
+# The agent needs the address of the server, which only the administrator knows:
+#   THEWATCHER_SERVER=<host>   host name or IP address of the TheWatcher server
+#   ENROLLMENT_TOKEN=<token>   the server's ENROLLMENT_TOKEN, if it sets one
+# are read from the environment, or an existing config is used. Without either,
+# the agent is enabled but not started, and the message printed says how to
+# finish. pkg may not pass the environment to its scripts, so run
+#   THEWATCHER_SERVER=<host> /usr/local/libexec/thewatcher/service-setup agent setup
+# after the install, or write the config first.
+#
+# Failing to create the user, directories or config is fatal. Failing to start the
+# service only warns, so a jail or an image build can still install the package.
+#
+# Plain POSIX sh. THEWATCHER_ROOT prefixes every absolute path so the tests can
+# run it against a scratch directory.
+
+set -eu
+
+HELPER_PATH=/usr/local/libexec/thewatcher/service-setup
+
+usage() {
+    echo "usage: $0 server|agent setup|stop" >&2
+    exit 2
+}
+
+[ $# -eq 2 ] || usage
+component=$1
+action=$2
+
+case "${component}" in
+    server)
+        service=thewatcher_server
+        user=thewatcher
+        binary_name=TheWatcherServer
+        config_dir=/usr/local/etc/thewatcher
+        config_name=TheWatcherServer.conf
+        data_dir=/var/db/thewatcher
+        comment="TheWatcher server"
+        ;;
+    agent)
+        service=thewatcher_agent
+        user=thewatcher-agent
+        binary_name=TheWatcherAgent
+        config_dir=/usr/local/etc/thewatcher-agent
+        config_name=TheWatcherAgent.conf
+        data_dir=
+        comment="TheWatcher agent"
+        ;;
+    *) usage ;;
+esac
+case "${action}" in
+    setup | stop) ;;
+    *) usage ;;
+esac
+
+root="${THEWATCHER_ROOT:-}"
+binary="${root}/usr/local/bin/${binary_name}"
+conf_dir="${root}${config_dir}"
+conf="${conf_dir}/${config_name}"
+rcvar="${service}_enable"
+
+say() { echo "${service}: $*"; }
+warn() { echo "${service}: warning: $*" >&2; }
+die() {
+    echo "${service}: $*" >&2
+    exit 1
+}
+
+service_running() {
+    service "${service}" onestatus >/dev/null 2>&1
+}
+
+# The administrator's rc.conf value, empty when the variable was never set.
+# sysrc fails (and complains) for an unknown variable.
+rc_value() {
+    sysrc -n "${rcvar}" 2>/dev/null || true
+}
+
+rc_enabled() {
+    case "$(rc_value)" in
+        [Yy][Ee][Ss] | [Tt][Rr][Uu][Ee] | [Oo][Nn] | 1) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+ensure_user() {
+    if id "${user}" >/dev/null 2>&1; then
+        return 0
+    fi
+    say "creating the system user ${user}"
+    # A group that already exists is fine; a real failure shows up in useradd.
+    pw groupadd -n "${user}" >/dev/null 2>&1 || true
+    pw useradd -n "${user}" -g "${user}" -c "${comment}" -d /nonexistent -s /usr/sbin/nologin ||
+        die "could not create the user ${user}"
+}
+
+# Creates the config with the binary's own --init-config, which writes the CURVE
+# key pair and the secure defaults and never overwrites an existing file. The
+# server always gets one. The agent needs the server's address, so without
+# THEWATCHER_SERVER (and without a config already in place) it gets none.
+create_config() {
+    if [ "${component}" = server ]; then
+        # The real path, not the THEWATCHER_ROOT-prefixed one: it is written into the config.
+        "${binary}" --init-config --config "${conf}" --db-path "${data_dir}/thewatcher.db" ||
+            die "could not create ${config_dir}/${config_name}"
+        return 0
+    fi
+    if [ -z "${THEWATCHER_SERVER:-}" ]; then
+        return 0
+    fi
+    if [ -n "${ENROLLMENT_TOKEN:-}" ]; then
+        "${binary}" --init-config --config "${conf}" --server-host "${THEWATCHER_SERVER}" \
+            --enrollment-token "${ENROLLMENT_TOKEN}" || die "could not create ${config_dir}/${config_name}"
+    else
+        "${binary}" --init-config --config "${conf}" --server-host "${THEWATCHER_SERVER}" ||
+            die "could not create ${config_dir}/${config_name}"
+    fi
+}
+
+# The server accepts a config directory owned by root or by the user it runs as,
+# so while --init-config runs as root the directory is root's; it is handed over
+# afterwards.
+prepare_files() {
+    mkdir -p "${conf_dir}"
+    chmod 0700 "${conf_dir}"
+    if [ -n "${data_dir}" ]; then
+        mkdir -p "${root}${data_dir}"
+        chmod 0750 "${root}${data_dir}"
+    fi
+    if [ ! -e "${conf}" ]; then
+        chown root:wheel "${conf_dir}"
+        create_config
+    fi
+    chown -R "${user}:${user}" "${conf_dir}"
+    if [ -e "${conf}" ]; then
+        chmod 0600 "${conf}"
+    fi
+    if [ -n "${data_dir}" ]; then
+        chown -R "${user}:${user}" "${root}${data_dir}"
+    fi
+}
+
+tell_agent_how_to_finish() {
+    say "enabled, but not started: no server address is set."
+    echo "  To finish, run this with your server's address (and its enrollment token, if it has one):"
+    echo "    THEWATCHER_SERVER=<host> ENROLLMENT_TOKEN=<token> ${HELPER_PATH} ${component} setup"
+    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=<host> and run:"
+    echo "    service ${service} start"
+}
+
+do_setup() {
+    ensure_user
+    prepare_files
+
+    if [ -z "$(rc_value)" ]; then
+        sysrc "${rcvar}=YES" >/dev/null || warn "could not set ${rcvar}=YES in rc.conf"
+        say "enabled in rc.conf (${rcvar}=YES)"
+    fi
+
+    if ! rc_enabled; then
+        say "disabled in rc.conf (${rcvar}); start it with: service ${service} onestart"
+    elif [ ! -e "${conf}" ]; then
+        tell_agent_how_to_finish
+    elif service_running; then
+        service "${service}" restart || warn "could not restart ${service}"
+    else
+        service "${service}" start || warn "could not start ${service}; see: service ${service} start"
+    fi
+}
+
+do_stop() {
+    if service_running; then
+        service "${service}" onestop >/dev/null 2>&1 || warn "could not stop ${service}"
+    fi
+    # rc.conf, the config and the user stay: they hold the CURVE keys and the database.
+}
+
+case "${action}" in
+    setup) do_setup ;;
+    stop) do_stop ;;
+esac
+exit 0

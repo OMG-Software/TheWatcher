@@ -125,4 +125,25 @@ inline std::string server_public_key_fingerprint(const std::string& public_key_z
     return out.str();
 }
 
+// Returns `byte_count` bytes from libsodium's CSPRNG as 2 * byte_count lowercase
+// hex characters. Used for secrets that are typed or pasted (the enrollment
+// token), where Z85 punctuation would be awkward. Throws std::invalid_argument
+// for 0 bytes (an empty token would switch the check off) or more than 1024.
+inline std::string generate_hex_token(std::size_t byte_count)
+{
+    constexpr std::size_t max_token_bytes = 1024;
+    if (byte_count == 0 || byte_count > max_token_bytes)
+        throw std::invalid_argument("Token length must be between 1 and 1024 bytes");
+
+    init();
+    std::string raw(byte_count, '\0');
+    randombytes_buf(raw.data(), raw.size());
+
+    std::ostringstream out;
+    out << std::hex << std::setfill('0');
+    for (const auto byte : raw)
+        out << std::setw(2) << static_cast<unsigned>(static_cast<unsigned char>(byte));
+    return out.str();
+}
+
 } // namespace thewatcher::crypto

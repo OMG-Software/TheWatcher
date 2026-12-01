@@ -780,3 +780,180 @@ SCENARIO("Agent config LOG_* keys control the log level and rotation (issue #99)
         fs::remove(path);
     }
 }
+
+// ── Package and installer config creation (--init-config) ────────────────────
+
+namespace
+{
+fs::path installed_config_dir(const char* name)
+{
+    auto dir = thewatcher::test::process_temp_dir().path() / name;
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    return dir;
+}
+
+std::string slurp(const fs::path& path)
+{
+    std::ifstream f(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>()};
+}
+} // namespace
+
+SCENARIO("A package creates the agent config from the server address it was given")
+{
+    GIVEN("a clean directory, a server host name and an enrollment token")
+    {
+        auto path = installed_config_dir("agent-installed-config") / "TheWatcherAgent.conf";
+
+        WHEN("the installer creates the config")
+        {
+            const bool created = AgentConfig::create_installed(path, "monitor.example.internal", "0123456789abcdef");
+
+            THEN("a file is created")
+            {
+                REQUIRE(created);
+                REQUIRE(fs::exists(path));
+            }
+
+            AND_THEN("the agent derives the data and enrollment endpoints from the host")
+            {
+                auto cfg = AgentConfig::load_or_create(path);
+                REQUIRE(cfg.server_address == "tcp://monitor.example.internal:5555");
+                REQUIRE(cfg.enrollment_address == "tcp://monitor.example.internal:5556");
+            }
+
+            AND_THEN("the enrollment token is stored")
+            {
+                REQUIRE(AgentConfig::load_or_create(path).enrollment_token == "0123456789abcdef");
+            }
+
+            AND_THEN("the agent has its own identity and CURVE keypair already")
+            {
+                auto cfg = AgentConfig::load_or_create(path);
+                REQUIRE_FALSE(cfg.agent_id.empty());
+                REQUIRE(cfg.agent_public_key.size() == 40);
+                REQUIRE(cfg.agent_secret_key.size() == 40);
+            }
+        }
+    }
+}
+
+SCENARIO("A package may create an agent config without an enrollment token")
+{
+    GIVEN("a clean directory and a server host but no token")
+    {
+        auto path = installed_config_dir("agent-installed-no-token") / "TheWatcherAgent.conf";
+
+        WHEN("the installer creates the config")
+        {
+            AgentConfig::create_installed(path, "monitor.example.internal", "");
+
+            THEN("no ENROLLMENT_TOKEN line is written, so a server without a token still accepts it")
+            {
+                REQUIRE(slurp(path).find("ENROLLMENT_TOKEN") == std::string::npos);
+            }
+        }
+    }
+}
+
+SCENARIO("A package upgrade never changes an existing agent config")
+{
+    GIVEN("an enrolled agent whose config holds the server key it learned")
+    {
+        auto path = installed_config_dir("agent-installed-existing") / "TheWatcherAgent.conf";
+        const std::string enrolled = "THEWATCHER_SERVER=old.example.internal\nSERVER_PUBLIC_KEY=pinned\n";
+        {
+            std::ofstream f(path, std::ios::binary);
+            f << enrolled;
+        }
+
+        WHEN("the installer asks for the config to be created with another host")
+        {
+            const bool created = AgentConfig::create_installed(path, "other.example.internal", "token");
+
+            THEN("nothing is created")
+            {
+                REQUIRE_FALSE(created);
+            }
+
+            AND_THEN("the file is byte for byte what the agent left")
+            {
+                REQUIRE(slurp(path) == enrolled);
+            }
+        }
+    }
+}
+
+SCENARIO("A package accepts a bracketed IPv6 server address")
+{
+    GIVEN("a clean directory and an IPv6 literal host")
+    {
+        auto path = installed_config_dir("agent-installed-ipv6") / "TheWatcherAgent.conf";
+
+        WHEN("the installer creates the config")
+        {
+            AgentConfig::create_installed(path, "[2001:db8::10]", "");
+
+            THEN("both endpoints keep the brackets")
+            {
+                auto cfg = AgentConfig::load_or_create(path);
+                REQUIRE(cfg.server_address == "tcp://[2001:db8::10]:5555");
+                REQUIRE(cfg.enrollment_address == "tcp://[2001:db8::10]:5556");
+            }
+        }
+    }
+}
+
+SCENARIO("A package refuses a server address or token that would corrupt the config")
+{
+    GIVEN("a clean directory")
+    {
+        auto path = installed_config_dir("agent-installed-invalid") / "TheWatcherAgent.conf";
+
+        WHEN("the host is empty")
+        {
+            THEN("it is refused and no file is written")
+            {
+                REQUIRE_THROWS(AgentConfig::create_installed(path, "", "token"));
+                REQUIRE_FALSE(fs::exists(path));
+            }
+        }
+
+        WHEN("the host contains a line break that would start a new KEY=VALUE line")
+        {
+            THEN("it is refused and no file is written")
+            {
+                REQUIRE_THROWS(AgentConfig::create_installed(path, "evil.example\nALLOW_INSECURE=1", ""));
+                REQUIRE_FALSE(fs::exists(path));
+            }
+        }
+
+        WHEN("the host contains a space")
+        {
+            THEN("it is refused, because it would make an unusable endpoint")
+            {
+                REQUIRE_THROWS(AgentConfig::create_installed(path, "monitor example", ""));
+                REQUIRE_FALSE(fs::exists(path));
+            }
+        }
+
+        WHEN("the host is an unbracketed IPv6 address")
+        {
+            THEN("it is refused as ambiguous with host:port (issue #98)")
+            {
+                REQUIRE_THROWS(AgentConfig::create_installed(path, "2001:db8::10", ""));
+                REQUIRE_FALSE(fs::exists(path));
+            }
+        }
+
+        WHEN("the token contains a line break")
+        {
+            THEN("it is refused and no file is written")
+            {
+                REQUIRE_THROWS(AgentConfig::create_installed(path, "monitor.example.internal", "a\nALLOW_INSECURE=1"));
+                REQUIRE_FALSE(fs::exists(path));
+            }
+        }
+    }
+}

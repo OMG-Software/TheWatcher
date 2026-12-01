@@ -46,6 +46,16 @@ namespace
         return buf;
     }
 
+    // Gives a new agent its own id and CURVE keypair. libsodium must already be
+    // initialised (thewatcher::crypto::init()).
+    void assign_new_identity(AgentConfig& cfg)
+    {
+        const auto kp = thewatcher::crypto::generate_curve_keypair();
+        cfg.agent_id = generate_uuid();
+        cfg.agent_public_key = kp.public_key_z85;
+        cfg.agent_secret_key = kp.secret_key_z85;
+    }
+
     std::string trim(std::string value)
     {
         while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front())))
@@ -247,16 +257,60 @@ AgentConfig AgentConfig::load_or_create(const std::filesystem::path& path)
     LOG_INFO("Agent config does not exist; creating a new config with generated identity");
     AgentConfig cfg;
     cfg.config_path = path.string();
-    cfg.agent_id = generate_uuid();
-    auto kp = thewatcher::crypto::generate_curve_keypair();
-    cfg.agent_public_key = kp.public_key_z85;
-    cfg.agent_secret_key = kp.secret_key_z85;
+    assign_new_identity(cfg);
 
     if (path.has_parent_path())
         std::filesystem::create_directories(path.parent_path());
     cfg.save(path);
     LOGF_DEBUG("Created agent config id=%s path=%s", cfg.agent_id.c_str(), path.string().c_str());
     return cfg;
+}
+
+// Package and installer entry point (--init-config). Package scripts run it on
+// every install and upgrade, so an existing file is never read or written: it
+// may hold the server key the agent learned at enrollment. The server address
+// is required because an agent that silently defaults to 127.0.0.1 looks
+// configured and monitors nothing. Everything is validated before the file is
+// written.
+bool AgentConfig::create_installed(const std::filesystem::path& path, const std::string& server_host,
+                                   const std::string& enrollment_token)
+{
+    LOG_FUNCTION_TRACE
+    std::error_code ec;
+    const auto existing = std::filesystem::status(path, ec);
+    // "Not found" is the answer we want; any other error means we cannot tell
+    // whether a config is there, and overwriting one would lose the identity.
+    if (ec && existing.type() != std::filesystem::file_type::not_found)
+        throw std::runtime_error("Cannot inspect " + path.string() + ": " + ec.message());
+    if (std::filesystem::exists(existing))
+    {
+        LOGF_INFO("Agent config %s already exists; leaving it unchanged", path.string().c_str());
+        return false;
+    }
+
+    const auto host = trim(server_host);
+    if (host.empty())
+        throw std::invalid_argument("The server host must not be empty");
+    // A line break would start a new KEY=VALUE line; a space or control
+    // character would make an endpoint ZeroMQ cannot connect to.
+    if (std::any_of(host.begin(), host.end(), [](unsigned char c) {
+            return std::isspace(c) != 0 || std::iscntrl(c) != 0;
+        }))
+        throw std::invalid_argument("The server host must not contain spaces or control characters");
+    require_single_line("ENROLLMENT_TOKEN", enrollment_token);
+
+    thewatcher::crypto::init();
+    AgentConfig cfg;
+    cfg.config_path = path.string();
+    // Throws std::invalid_argument for an unbracketed IPv6 address (issue #98).
+    cfg.server_address = endpoint_for_host(host, 5555);
+    cfg.enrollment_address = endpoint_for_host(host, 5556);
+    cfg.enrollment_token = enrollment_token;
+    assign_new_identity(cfg);
+
+    LOGF_INFO("Creating agent config %s for a new installation", path.string().c_str());
+    cfg.save(path);
+    return true;
 }
 
 // Applies the non-empty command-line overrides for this process and keeps the

@@ -54,6 +54,19 @@ struct AgentConfig
     void apply_cli_overrides(const std::string& server, const std::string& enrollment, const std::string& server_key);
 
     static AgentConfig load_or_create(const std::filesystem::path& path);
+    // For package and installer scripts (--init-config): creates the config at
+    // path for an agent that reports to server_host and returns true. The file
+    // has a new agent id and CURVE keypair, THEWATCHER_SERVER, and
+    // ENROLLMENT_TOKEN when enrollment_token is non-empty. An existing file is
+    // neither read nor written and the function returns false, so it is safe on
+    // every upgrade. server_host is a host name, an IPv4 address or a bracketed
+    // IPv6 address; a port or tcp:// prefix is accepted and ignored, as for
+    // THEWATCHER_SERVER. Throws std::invalid_argument for an empty host or one
+    // with whitespace or control characters or an unbracketed IPv6 address, and
+    // std::runtime_error for a token with a line break or a path that cannot be
+    // inspected or written. Nothing is written when it throws.
+    static bool create_installed(const std::filesystem::path& path, const std::string& server_host,
+                                 const std::string& enrollment_token);
     // Writes the config as KEY=VALUE lines, atomically: an owner-only temp file
     // in the same directory is flushed and renamed over the target (it holds
     // the CURVE secret key). Throws std::runtime_error if any value contains

@@ -46,14 +46,24 @@ Status: in progress.
   packages for the major Linux distros (x86_64 and aarch64), FreeBSD `.pkg`
   files, and separate Windows server and agent installers, so every platform
   has one server package and one agent package (see [Rolling Release](releases.md)).
+- An architecture decision record register (`docs/adr/`) holds the decisions
+  that would otherwise be easy to undo by accident; see [the index](adr/index.md).
+- Installing a package or installer sets the service up with no manual steps:
+  service user, config (`--init-config`: CURVE keys, loopback API, generated
+  enrollment token), systemd unit, OpenRC script, rc.d script or Windows
+  service, enabled and started, with the agent ports opened in a running Linux
+  firewall or the Windows firewall (see [Installation](installation.md)).
 
 ### TODO
 
 - Confirm the first runs of the rolling release workflow on GitHub (container
   builds, nfpm packaging, FreeBSD `pkg create`, publish) and fix what they
   turn up; the container and VM steps cannot run on a developer workstation.
-- Ship service units (systemd, OpenRC, rc.d) and a service user in the release
-  packages, and sign the packages and `SHA256SUMS`.
+- Confirm the first CI runs of the service setup (the distro container smoke
+  tests, the FreeBSD VM smoke test and the Windows install step). The Windows
+  installer script compiles with Inno Setup 6.7.4 and 7.1.1, but what the
+  installers do when run is only exercised in CI.
+- Sign the packages and `SHA256SUMS`.
 - Add a repeatable alpha smoke-test checklist that covers server startup, agent
   enrollment, metrics submission, dashboard login, alert creation, and command
   dispatch.

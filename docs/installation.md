@@ -100,9 +100,12 @@ are available for your deployment process.
 
 Every push to `main` publishes server and agent packages for Windows, FreeBSD
 and the major Linux distros to the rolling `latest` release on GitHub. Use them
-instead of building from source. [Rolling Release](releases.md) lists the
-assets, the install command for each package manager, and what the packages do
-not include yet (service units, signatures).
+instead of building from source. Installing one sets the service up: the
+service user, the config, the service definition and (when it can) the running
+service, with no manual steps. [Rolling Release](releases.md) lists the assets,
+the install command for each package manager and what each package does;
+[Windows EXE Installers](#windows-exe-installers) and
+[Linux And BSD](#linux-and-bsd) below cover the details and the options.
 
 ## Linux And BSD Dashboard Publishing
 
@@ -429,7 +432,18 @@ Prerequisites:
   builddir-release TheWatcherServer TheWatcherAgent`).
 - Build the dashboard with `npm.cmd run build` if the server installer should
   include static dashboard files.
-- Install Inno Setup 6 on the packaging machine.
+- Install Inno Setup 7 on the packaging machine. The release workflow uses
+  `scripts\release\install-inno-setup.ps1`, which downloads the pinned version
+  from the vendor's GitHub release, checks its SHA-256 and signature, and
+  installs it; run it yourself to get the same compiler (add `-CurrentUser` to
+  install without administrator rights):
+
+  ```powershell
+  $iscc = .\scripts\release\install-inno-setup.ps1 -Destination "$env:LOCALAPPDATA\InnoSetup7" -CurrentUser
+  ```
+
+  Use the path it prints in place of `iscc.exe` below. The script also compiles
+  unchanged with version 6.7, but 7 is what ships.
 
 Build both installers from the repository root (the path below is relative to
 it; if you built the dashboard, `cd ..` out of `dashboard` first):
@@ -443,47 +457,152 @@ foreach ($component in 'server', 'agent') {
 
 Each is written to `packaging\windows\dist\TheWatcher-<component>-<version>-windows.exe`.
 
+### What installing does
+
+Run an installer as Administrator. It sets its service up completely:
+
+| | Server installer | Agent installer |
+| --- | --- | --- |
+| Files | `C:\Program Files\TheWatcher\server` and `\dashboard` | `C:\Program Files\TheWatcher\agent` |
+| Config | `C:\ProgramData\TheWatcher\TheWatcherServer.conf`, created with a CURVE key pair, `API_HOST=127.0.0.1` and a random `ENROLLMENT_TOKEN` | `C:\ProgramData\TheWatcher\TheWatcherAgent.conf`, created from the server address and token you give it |
+| Service | `TheWatcherServer`, starts at boot, restarts after a failure | `TheWatcherAgent`, starts at boot, restarts after a failure |
+| Firewall | Inbound TCP 5555 and 5556 for the server program, on the Domain and Private profiles only | None (the agent only connects out) |
+| Started | Yes | Yes, once it has a server address |
+
+`C:\ProgramData\TheWatcher` is limited to SYSTEM and Administrators, because
+it holds the CURVE secret keys. The server config keeps the HTTP API on
+loopback: publish the dashboard through a TLS reverse proxy,
+or change `API_HOST` if you must. Read the `ENROLLMENT_TOKEN` line from the
+server config as an administrator and give it to every agent.
+
+**The agent asks where the server is.** The agent installer shows a page for the
+server host name or IP address and the enrollment token. For a silent install
+pass them on the command line:
+
+```powershell
+.\thewatcher-agent-windows-x86_64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SERVER=monitor.example.internal /TOKEN=<token>
+```
+
+`/TOKEN=` is optional, for a server that sets no `ENROLLMENT_TOKEN`. Neither
+value may contain spaces or quotation marks. Setup's `/LOG=` writes the whole
+command line to its log, token included, so delete the log or use a token you
+are about to retire. With no server address the agent service is installed with
+a manual start type and left stopped, because an agent started with no config
+would create one that points at `127.0.0.1`. Run the installer again with
+`/SERVER=` (and `/TOKEN=`) to finish: it creates the config, switches the
+service to automatic and starts it.
+
+**Upgrades.** Run a newer installer over the old one. It stops its own service,
+replaces the files, registers the service again and starts it again only if it
+was running. An existing config is never changed (`/SERVER=` and `/TOKEN=` are
+ignored, and the agent page is not shown), and an existing firewall rule is
+left as you set it: it is added on a first install only. A service you stopped
+yourself stays stopped.
+
+**Failures.** Setup exits with code `10` when the files were installed but the
+service could not be set up or started (the config could not be created, the
+service could not be registered, a firewall rule or recovery setting failed, or
+the service did not start). The finished page and the setup log name the
+problem; silent installs show nothing, so check the exit code.
+
+**Uninstall.** Settings, Apps, Installed apps. The service and the firewall rule
+are removed. `C:\ProgramData\TheWatcher` stays, so reinstalling keeps the same
+keys and agents do not have to enroll again. Delete it to start from nothing.
+
 **Upgrading from the old combined installer.** Earlier versions had one
 installer for both. Neither new installer reuses its identity, and both refuse
 to run while that installation is present, so uninstall it first (Settings,
 Apps, Installed apps). That removes both services and keeps the configuration
-in `C:\ProgramData\TheWatcher`. Then install the server and agent installers you
-need. A fresh install starts nothing, so afterwards start each service you
-installed, once its configuration is in place:
+in `C:\ProgramData\TheWatcher`. Then run the installers you need; they find the
+existing config, so the services start as soon as they are installed.
 
-```powershell
-sc.exe start TheWatcherServer
-sc.exe start TheWatcherAgent
-```
-
-The installers write application files under:
-
-```text
-C:\Program Files\TheWatcher
-```
-
-Both create `C:\ProgramData\TheWatcher`; the server installer installs
-`TheWatcherServer` as a Windows service and the agent installer installs
-`TheWatcherAgent`, each using its existing service install flags and removing
-its own service on uninstall. Since 0.8.0 the installers
-reset the config directory ACL to SYSTEM and Administrators only — earlier
-installers granted `Users:modify`, so upgrades should re-run the 0.8.0
-installer to pick up the restricted ACL. Edit
-`C:\ProgramData\TheWatcher\TheWatcherAgent.conf` after installation so
-`THEWATCHER_SERVER` points at the correct server before starting the agent
-service. The agent writes `SERVER_PUBLIC_KEY` and
-`SERVER_PUBLIC_KEY_FINGERPRINT` after the first approved enrollment.
+Since 0.8.0 the installers reset the config directory ACL to SYSTEM and
+Administrators only. Earlier installers granted `Users:modify`, so upgrades
+should re-run an installer of 0.8.0 or later to pick up the restricted ACL.
+The agent writes `SERVER_PUBLIC_KEY` and `SERVER_PUBLIC_KEY_FINGERPRINT` into its
+config after the first approved enrollment.
 
 ## Linux And BSD
 
-Linux and BSD builds use the same Meson targets. Run the binaries in
-foreground mode under a host supervisor such as systemd, rc.d, or another
-service manager. The Windows service flags intentionally return an
+Linux and BSD builds use the same Meson targets. The binaries run in foreground
+mode under a host supervisor. The Windows service flags intentionally return an
 explanatory error outside Windows.
 
-The [rolling-release packages](releases.md) install the binaries and the
-dashboard bundle but no service unit, so the supervisor definition is yours to
-write.
+### Installing a package
+
+The [rolling-release packages](releases.md) set the service up when you install
+them. Install the server package on the server host and the agent package on
+every monitored host; the packages are separate and independent.
+
+| | Server package | Agent package |
+| --- | --- | --- |
+| Service user | `thewatcher` | `thewatcher-agent` |
+| Config | `TheWatcherServer.conf`, created with a CURVE key pair, `API_HOST=127.0.0.1` and a random `ENROLLMENT_TOKEN`; `DB_PATH` in the data directory | `TheWatcherAgent.conf`, created from the server address and token you give it |
+| Config directory (mode 0700) | Linux `/etc/thewatcher`, FreeBSD `/usr/local/etc/thewatcher` | Linux `/etc/thewatcher-agent`, FreeBSD `/usr/local/etc/thewatcher-agent` |
+| Database | Linux `/var/lib/thewatcher`, FreeBSD `/var/db/thewatcher` | none |
+| Service | systemd unit `thewatcher-server` (deb, rpm, Arch), OpenRC `thewatcher-server` (Alpine), rc.d `thewatcher_server` (FreeBSD) | the same, named `thewatcher-agent` (rc.d `thewatcher_agent`) |
+| Firewall (Linux) | Opens TCP 5555 and 5556 when `ufw` or `firewalld` is running | none |
+
+The service is enabled for boot and started now, unless the host has no running
+init system (a container, a chroot, an image build). Then it is enabled and
+starts at the next boot.
+
+**Tell the agent where the server is.** An installer cannot know the server's
+address, so the agent package takes it from the environment, or from a config you
+wrote before installing:
+
+```bash
+# Linux (sudo -E or an assignment on the command line passes the variables on)
+sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN=<token> apt install ./thewatcher-agent-debian-12-x86_64.deb
+```
+
+`THEWATCHER_SERVER` is a host name or IP address; `ENROLLMENT_TOKEN` is the
+server's, if it sets one (read it from `TheWatcherServer.conf` as root). Without
+an address the service is enabled but not started, and the install prints how to
+finish. Some package managers do not pass the environment to install scripts. The
+setup is safe to repeat, so finish it by running the helper the packages
+install, with the same variables:
+
+```bash
+sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN=<token> /usr/lib/thewatcher/service-setup agent install
+# FreeBSD:
+sudo env THEWATCHER_SERVER=monitor.example.internal /usr/local/libexec/thewatcher/service-setup agent setup
+```
+
+The token is visible to other users on the host for the moment the command runs,
+as any command-line argument is, and enrollment still needs an administrator's
+approval in the dashboard.
+
+**Firewall.** The Linux server package opens TCP 5555 and 5556 for every source
+in `ufw` or `firewalld` when one is running. That is the minimum for agents to
+connect, but it is wider than most networks need: narrow the rule to the network
+your agents are on. The HTTP API port (8080) is never opened; the API listens on
+loopback and is published through a reverse proxy. FreeBSD
+packages and hosts with another firewall are left alone: open the ports yourself.
+
+**Upgrades.** Install the newer package. The service restarts only if it was
+running. An existing config is never changed, a service you disabled stays
+disabled, and a firewall rule you removed or narrowed is not added back. A
+package from before 0.10.3 never set the service up; upgrading from one sets it
+up as a first install and keeps the config it finds.
+
+**Removing a package** stops and disables the service. The config, the database
+and the service user stay, because they hold the CURVE keys and your data. After
+removing and installing a package again, enable the service with
+`sudo systemctl enable --now thewatcher-server` (FreeBSD starts it again by
+itself, because its `rc.conf` choice is kept).
+
+**Restarts.** The server is restarted after a failure on every platform. The
+agent is restarted after a failure by systemd only. A `DISCONNECT` command from
+the server ends the agent on purpose, and OpenRC's `supervise-daemon` and
+FreeBSD's `daemon -r` restart a process however it exits, which would undo it,
+so on Alpine and FreeBSD a crashed agent stays down until started again.
+
+**Other distros.** Packages exist only for the distros in the
+[release list](releases.md). Elsewhere, build from source and write the service
+definition yourself.
+
+### Building and running by hand
 
 Typical config paths:
 
@@ -493,7 +612,10 @@ Typical config paths:
 ```
 
 For daemon deployments, prefer explicit config paths owned by the service user
-and pass `--config <path>` in the service definition.
+and pass `--config <path>` in the service definition. To create the first config
+the way the packages do, run `TheWatcherServer --init-config --config <path>` or
+`TheWatcherAgent --init-config --config <path> --server-host <host>`; see
+[Configuration](configuration.md#creating-the-first-config).
 
 ## Network Ports
 

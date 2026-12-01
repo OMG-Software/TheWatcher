@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""Behaviour tests for packaging/freebsd/service-setup.sh and the rc.d scripts.
+
+The helper runs from the pkg scripts of the FreeBSD packages (post-install and
+pre-deinstall). Like service_setup_test.py, these run it against a fake root
+with stand-in pw, sysrc and service commands, so nothing on the machine is
+touched. FreeBSD's pkg runs its old and new scripts in an order that differs
+between versions, so the helper decides from state (is the user there? what does
+rc.conf say?) and the tests check exactly that. Each test is one
+GIVEN / WHEN / THEN case.
+
+Run directly (python3 scripts/release/freebsd_setup_test.py) or through
+`meson test --suite release`.
+"""
+
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import service_setup_test as common  # noqa: E402  (path set up above; module, so its tests are not collected here)
+
+HELPER = common.REPO_ROOT / "packaging" / "freebsd" / "service-setup.sh"
+RCD_DIR = common.REPO_ROOT / "packaging" / "freebsd"
+needs_posix_shell = common.needs_posix_shell
+
+# Variables live in $STATE/rc/<name>; an unset variable makes sysrc fail, as on a real host.
+STUBS = {
+    "id": '[ -e "$STATE/users/$1" ]',
+    "pw": """
+if [ "$1" = useradd ]; then
+  shift
+  while [ $# -gt 0 ]; do
+    [ "$1" = -n ] && { mkdir -p "$STATE/users"; : > "$STATE/users/$2"; }
+    shift
+  done
+fi
+exit 0
+""",
+    "chown": "exit 0",
+    "sysrc": """
+if [ "$1" = -n ]; then
+  [ -e "$STATE/rc/$2" ] && cat "$STATE/rc/$2" && exit 0
+  echo "sysrc: unknown variable '$2'" >&2
+  exit 1
+fi
+name="${1%%=*}"
+value="${1#*=}"
+mkdir -p "$STATE/rc"
+echo "$value" > "$STATE/rc/$name"
+""",
+    "service": """
+svc="$1"
+case "$2" in
+  onestatus) [ -e "$STATE/running/$svc" ] ;;
+  start|restart|onestart|onerestart)
+    [ -z "${FAIL_START:-}" ] || exit 1
+    mkdir -p "$STATE/running"; : > "$STATE/running/$svc" ;;
+  onestop|stop) rm -f "$STATE/running/$svc" ;;
+  *) exit 0 ;;
+esac
+""",
+}
+
+
+class FakeBSDHost:
+    def __init__(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="thewatcher-bsd-setup-"))
+        self.root = self.dir / "root"
+        self.state = self.dir / "state"
+        self.stubs = self.dir / "stubs"
+        self.call_log = self.dir / "calls.log"
+        self.call_log.write_text("", encoding="utf-8")
+        for component, name in (("server", "TheWatcherServer"), ("agent", "TheWatcherAgent")):
+            common.write_script(self.root / "usr/local/bin" / name, common.FAKE_BINARY)
+            common.write_script(self.root / "usr/local/etc/rc.d" / f"thewatcher_{component}", "exit 0")
+        for name, body in STUBS.items():
+            common.write_script(self.stubs / name, f'echo "{name} $*" >> "$CALL_LOG"\n{body}')
+
+    def cleanup(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def add_user(self, name):
+        (self.state / "users").mkdir(parents=True, exist_ok=True)
+        (self.state / "users" / name).write_text("", encoding="utf-8")
+
+    def set_rc(self, name, value):
+        (self.state / "rc").mkdir(parents=True, exist_ok=True)
+        # newline="\n": on Windows a CR written here would stay in the value the shell reads back.
+        (self.state / "rc" / name).write_text(value + "\n", encoding="utf-8", newline="\n")
+
+    def mark_running(self, service):
+        (self.state / "running").mkdir(parents=True, exist_ok=True)
+        (self.state / "running" / service).write_text("", encoding="utf-8")
+
+    def add_config(self, directory, name, text="edited by the administrator\n"):
+        path = self.root / directory / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def run(self, component, action, **env):
+        environment = dict(os.environ)
+        for name in ("THEWATCHER_SERVER", "ENROLLMENT_TOKEN"):
+            environment.pop(name, None)
+        environment.update(
+            {
+                "PATH": str(self.stubs) + os.pathsep + environment["PATH"],
+                "THEWATCHER_ROOT": str(self.root),
+                "STATE": str(self.state),
+                "CALL_LOG": str(self.call_log),
+            }
+        )
+        environment.update(env)
+        return subprocess.run(
+            ["sh", str(HELPER), component, action],
+            capture_output=True, text=True, env=environment, timeout=60, check=False,
+        )
+
+    def calls(self):
+        return self.call_log.read_text(encoding="utf-8").replace(chr(92), "/").splitlines()
+
+    def called(self, prefix):
+        prefix = prefix.replace(chr(92), "/")
+        return any(line == prefix or line.startswith(prefix + " ") for line in self.calls())
+
+    def calls_to(self, command):
+        return [line for line in self.calls() if line.split(" ", 1)[0] == command]
+
+    def rc(self, name):
+        path = self.state / "rc" / name
+        return path.read_text(encoding="utf-8").strip() if path.exists() else None
+
+
+class HostCase(unittest.TestCase):
+    def setUp(self):
+        self.host = FakeBSDHost()
+        self.addCleanup(self.host.cleanup)
+
+
+@needs_posix_shell
+class GivenAServerPackageJustInstalledOnFreeBSD(HostCase):
+    def test_when_it_is_installed_then_the_service_user_and_group_are_created(self):
+        result = self.host.run("server", "setup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("pw groupadd -n thewatcher"), self.host.calls())
+        user = self.host.calls_to("pw")[-1]
+        self.assertIn("useradd", user)
+        self.assertIn("-n thewatcher", user)
+        self.assertIn("/usr/sbin/nologin", user)
+
+    def test_when_it_is_installed_then_the_binary_creates_the_config_with_the_database_in_var_db(self):
+        self.host.run("server", "setup")
+        conf = self.host.root / "usr/local/etc/thewatcher/TheWatcherServer.conf"
+        self.assertTrue(conf.is_file())
+        self.assertTrue(
+            self.host.called(f"TheWatcherServer --init-config --config {conf} --db-path /var/db/thewatcher/thewatcher.db"),
+            self.host.calls(),
+        )
+
+    def test_when_it_is_installed_then_the_directories_belong_to_the_service_user(self):
+        self.host.run("server", "setup")
+        chowns = self.host.calls_to("chown")
+        self.assertTrue(any("thewatcher:thewatcher" in c and "usr/local/etc/thewatcher" in c for c in chowns), chowns)
+        self.assertTrue(any("thewatcher:thewatcher" in c and "var/db/thewatcher" in c for c in chowns), chowns)
+
+    def test_when_it_is_installed_for_the_first_time_then_it_is_enabled_in_rc_conf_and_started(self):
+        result = self.host.run("server", "setup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.host.rc("thewatcher_server_enable"), "YES")
+        self.assertTrue(self.host.called("service thewatcher_server start"), self.host.calls())
+
+    def test_when_it_is_set_up_twice_then_the_user_and_config_are_created_once(self):
+        self.host.run("server", "setup")
+        self.host.run("server", "setup")
+        self.assertEqual(len(self.host.calls_to("pw")), 2, "one groupadd and one useradd, from the first run only")
+        self.assertEqual(len([c for c in self.host.calls() if "--init-config" in c]), 1)
+
+
+@needs_posix_shell
+class GivenAServerPackageUpgradedOnFreeBSD(HostCase):
+    def setUp(self):
+        super().setUp()
+        self.host.add_user("thewatcher")
+        self.conf = self.host.add_config("usr/local/etc/thewatcher", "TheWatcherServer.conf")
+
+    def test_when_the_service_is_enabled_and_running_then_it_is_restarted_onto_the_new_binary(self):
+        self.host.set_rc("thewatcher_server_enable", "YES")
+        self.host.mark_running("thewatcher_server")
+        self.host.run("server", "setup")
+        self.assertTrue(self.host.called("service thewatcher_server restart"), self.host.calls())
+
+    def test_when_pkg_stopped_the_enabled_service_for_the_upgrade_then_it_is_started_again(self):
+        self.host.set_rc("thewatcher_server_enable", "YES")
+        self.host.run("server", "setup")
+        self.assertTrue(self.host.called("service thewatcher_server start"), self.host.calls())
+
+    def test_when_the_service_is_started_again_then_a_stopped_one_is_not_asked_to_restart(self):
+        self.host.set_rc("thewatcher_server_enable", "YES")
+        self.host.run("server", "setup")
+        self.assertFalse(self.host.called("service thewatcher_server restart"))
+
+    def test_when_the_administrator_disabled_the_service_then_it_stays_disabled_and_stopped(self):
+        self.host.set_rc("thewatcher_server_enable", "NO")
+        result = self.host.run("server", "setup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.host.rc("thewatcher_server_enable"), "NO")
+        self.assertFalse(self.host.called("service thewatcher_server start"))
+        self.assertFalse(self.host.called("service thewatcher_server restart"))
+
+    def test_when_the_service_was_never_enabled_then_this_is_treated_as_a_first_setup(self):
+        """Packages before 0.10.3 shipped only binaries, so rc.conf has no entry."""
+        self.host.run("server", "setup")
+        self.assertEqual(self.host.rc("thewatcher_server_enable"), "YES")
+        self.assertTrue(self.host.called("service thewatcher_server start"), self.host.calls())
+
+    def test_when_upgraded_then_the_existing_config_is_left_alone(self):
+        self.host.run("server", "setup")
+        self.assertEqual(self.conf.read_text(encoding="utf-8"), "edited by the administrator\n")
+        self.assertFalse(any("--init-config" in c for c in self.host.calls()))
+
+    def test_when_the_user_is_missing_but_a_config_exists_then_the_user_is_created_and_the_config_adopted(self):
+        shutil.rmtree(self.host.state / "users")
+        self.host.run("server", "setup")
+        self.assertTrue(self.host.called("pw groupadd -n thewatcher"))
+        self.assertTrue(any("thewatcher:thewatcher" in c and "usr/local/etc/thewatcher" in c for c in self.host.calls_to("chown")))
+        self.assertEqual(self.conf.read_text(encoding="utf-8"), "edited by the administrator\n")
+
+    def test_when_the_service_cannot_start_then_the_package_still_installs_with_a_warning(self):
+        self.host.set_rc("thewatcher_server_enable", "YES")
+        result = self.host.run("server", "setup", FAIL_START="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning", (result.stdout + result.stderr).lower())
+
+
+@needs_posix_shell
+class GivenAServerPackageThatCannotCreateItsConfigOnFreeBSD(HostCase):
+    def test_when_init_config_fails_then_setup_fails_and_nothing_is_started(self):
+        result = self.host.run("server", "setup", FAIL_INIT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.host.called("service thewatcher_server start"))
+        self.assertEqual(self.host.rc("thewatcher_server_enable"), None)
+
+
+@needs_posix_shell
+class GivenAServerPackageRemovedOnFreeBSD(HostCase):
+    def setUp(self):
+        super().setUp()
+        self.host.add_user("thewatcher")
+        self.conf = self.host.add_config("usr/local/etc/thewatcher", "TheWatcherServer.conf")
+        self.host.set_rc("thewatcher_server_enable", "YES")
+
+    def test_when_the_service_is_running_then_it_is_stopped(self):
+        self.host.mark_running("thewatcher_server")
+        result = self.host.run("server", "stop")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("service thewatcher_server onestop"), self.host.calls())
+
+    def test_when_the_service_is_not_running_then_nothing_is_stopped(self):
+        result = self.host.run("server", "stop")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.host.called("service thewatcher_server onestop"))
+
+    def test_when_stopped_then_the_rc_conf_choice_the_config_and_the_user_are_kept(self):
+        self.host.mark_running("thewatcher_server")
+        self.host.run("server", "stop")
+        self.assertEqual(self.host.rc("thewatcher_server_enable"), "YES")
+        self.assertTrue(self.conf.is_file())
+        self.assertFalse(self.host.called("pw userdel"))
+
+    def test_when_the_package_is_installed_again_then_the_kept_rc_conf_choice_starts_it(self):
+        self.host.mark_running("thewatcher_server")
+        self.host.run("server", "stop")
+        self.host.run("server", "setup")
+        self.assertTrue(self.host.called("service thewatcher_server start"), self.host.calls())
+
+
+@needs_posix_shell
+class GivenAnAgentPackageOnFreeBSD(HostCase):
+    def test_when_the_server_address_is_in_the_environment_then_the_config_is_created_and_the_agent_starts(self):
+        result = self.host.run("agent", "setup", THEWATCHER_SERVER="monitor.example.internal", ENROLLMENT_TOKEN="abc123")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        conf = self.host.root / "usr/local/etc/thewatcher-agent/TheWatcherAgent.conf"
+        self.assertTrue(
+            self.host.called(
+                f"TheWatcherAgent --init-config --config {conf} --server-host monitor.example.internal "
+                "--enrollment-token abc123"
+            ),
+            self.host.calls(),
+        )
+        self.assertEqual(self.host.rc("thewatcher_agent_enable"), "YES")
+        self.assertTrue(self.host.called("service thewatcher_agent start"), self.host.calls())
+
+    def test_when_the_agent_runs_then_it_has_its_own_user(self):
+        self.host.run("agent", "setup", THEWATCHER_SERVER="monitor.example.internal")
+        self.assertTrue(self.host.called("pw groupadd -n thewatcher-agent"), self.host.calls())
+        self.assertTrue(any("thewatcher-agent:thewatcher-agent" in c for c in self.host.calls_to("chown")))
+
+    def test_when_the_administrator_already_wrote_a_config_then_it_is_kept_and_used(self):
+        conf = self.host.add_config("usr/local/etc/thewatcher-agent", "TheWatcherAgent.conf", "THEWATCHER_SERVER=chosen.example\n")
+        self.host.run("agent", "setup")
+        self.assertEqual(conf.read_text(encoding="utf-8"), "THEWATCHER_SERVER=chosen.example\n")
+        self.assertFalse(any("--init-config" in c for c in self.host.calls()))
+        self.assertTrue(self.host.called("service thewatcher_agent start"), self.host.calls())
+
+    def test_when_the_server_address_is_unknown_then_it_is_enabled_but_not_started_and_the_message_says_how_to_finish(self):
+        result = self.host.run("agent", "setup")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.host.rc("thewatcher_agent_enable"), "YES")
+        self.assertFalse(self.host.called("service thewatcher_agent start"))
+        output = result.stdout + result.stderr
+        self.assertIn("THEWATCHER_SERVER=", output)
+        self.assertIn("/usr/local/libexec/thewatcher/service-setup agent setup", output)
+        self.assertIn("service thewatcher_agent start", output)
+
+    def test_when_the_setup_is_finished_later_with_the_server_address_then_the_agent_starts(self):
+        self.host.run("agent", "setup")
+        result = self.host.run("agent", "setup", THEWATCHER_SERVER="monitor.example.internal")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("service thewatcher_agent start"), self.host.calls())
+
+
+@needs_posix_shell
+class GivenBadArgumentsOnFreeBSD(HostCase):
+    def test_when_the_component_or_action_is_unknown_then_it_is_refused_before_anything_changes(self):
+        for component, action in (("proxy", "setup"), ("server", "install")):
+            result = self.host.run(component, action)
+            self.assertEqual(result.returncode, 2, f"{component} {action}")
+        self.assertEqual(self.host.calls(), [])
+
+
+@needs_posix_shell
+class GivenTheFreeBSDFiles(unittest.TestCase):
+    def files(self):
+        return [HELPER] + [RCD_DIR / f"thewatcher_{component}" for component in ("server", "agent")]
+
+    def test_when_they_are_parsed_by_a_posix_shell_then_they_have_no_syntax_errors(self):
+        for path in self.files():
+            result = subprocess.run(["sh", "-n", str(path)], capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 0, f"{path.name}: {result.stderr}")
+
+    def test_when_they_are_read_then_they_keep_unix_line_endings(self):
+        for path in self.files():
+            self.assertNotIn(bytes([13]), path.read_bytes(), path.name)
+
+    def test_when_the_helper_is_read_then_it_uses_no_bashisms(self):
+        text = HELPER.read_text(encoding="utf-8")
+        for bashism in ("[[", "function ", "local ", "source ", "<<<", "${!", "=~"):
+            self.assertNotIn(bashism, text)
+
+
+class GivenTheRcdScripts(unittest.TestCase):
+    def script(self, component):
+        return (RCD_DIR / f"thewatcher_{component}").read_text(encoding="utf-8")
+
+    def helper_setting(self, component, name):
+        text = HELPER.read_text(encoding="utf-8")
+        block = text.split(f"    {component})", 1)[1].split(";;", 1)[0]
+        for line in block.splitlines():
+            line = line.strip()
+            if line.startswith(name + "="):
+                return line.split("=", 1)[1].strip('"')
+        raise AssertionError(f"{name} not set for {component}")
+
+    def default(self, component, variable):
+        """The value of `: ${variable:="value"}` in an rc.d script."""
+        prefix = ': ${' + variable + ':="'
+        for line in self.script(component).splitlines():
+            if line.startswith(prefix):
+                return line[len(prefix):].split('"', 1)[0]
+        raise AssertionError(f"{variable} has no default in thewatcher_{component}")
+
+    def test_when_a_script_is_read_then_it_is_an_rc_subr_script_named_after_its_service(self):
+        for component in ("server", "agent"):
+            text = self.script(component)
+            self.assertTrue(text.startswith("#!/bin/sh\n"))
+            self.assertIn(f"# PROVIDE: thewatcher_{component}\n", text)
+            self.assertIn(f'name="thewatcher_{component}"\n', text)
+            self.assertIn(f'rcvar="thewatcher_{component}_enable"\n', text)
+            self.assertIn("run_rc_command", text)
+
+    def test_when_a_script_is_read_then_it_is_disabled_until_rc_conf_enables_it(self):
+        for component in ("server", "agent"):
+            self.assertEqual(self.default(component, f"thewatcher_{component}_enable"), "NO")
+
+    def test_when_a_script_is_read_then_it_runs_as_the_user_the_helper_creates(self):
+        for component in ("server", "agent"):
+            self.assertEqual(self.default(component, f"thewatcher_{component}_user"), self.helper_setting(component, "user"))
+
+    def test_when_a_script_is_read_then_it_uses_the_config_the_helper_creates(self):
+        for component in ("server", "agent"):
+            expected = "{}/{}".format(self.helper_setting(component, "config_dir"), self.helper_setting(component, "config_name"))
+            self.assertEqual(self.default(component, f"thewatcher_{component}_config"), expected)
+
+    def test_when_a_script_is_read_then_it_starts_the_installed_binary_under_daemon(self):
+        for component in ("server", "agent"):
+            text = self.script(component)
+            self.assertIn('command="/usr/sbin/daemon"', text)
+            self.assertIn("/usr/local/bin/" + self.helper_setting(component, "binary_name"), text)
+            self.assertIn("-u ${thewatcher_" + component + "_user}", text)
+
+    def test_when_the_agent_has_no_config_yet_then_rc_refuses_to_start_it(self):
+        self.assertIn('required_files="${thewatcher_agent_config}"', self.script("agent"))
+
+    def test_when_the_agent_is_stopped_by_the_server_then_it_is_not_restarted(self):
+        """A DISCONNECT command ends the agent on purpose (issue #85); daemon -r would bring it back."""
+        text = self.script("agent")
+        for flag in (" -r ", " -R "):
+            self.assertNotIn(flag, text.split("command_args=", 1)[1].split("\n", 1)[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

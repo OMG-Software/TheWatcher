@@ -64,6 +64,16 @@ struct ServerConfig
     // Unknown keys only warn (see unknown_keys). SEC-15: warns when group or
     // others can read an existing file.
     static ServerConfig load_or_create(const std::filesystem::path& path);
+    // For package and installer scripts (--init-config): creates the config at
+    // path when it does not exist and returns true. It has the generated CURVE
+    // keypair, API_HOST=127.0.0.1 (the HTTP API is plain HTTP) and a random
+    // ENROLLMENT_TOKEN. An existing file is neither read nor written and the
+    // function returns false, so it is safe on every upgrade. A non-empty
+    // database_path becomes DB_PATH instead of the default beside the config; it
+    // must be absolute and on one line (std::invalid_argument otherwise, and
+    // nothing is written). Throws std::runtime_error when the path cannot be
+    // inspected or written.
+    static bool create_installed_default(const std::filesystem::path& path, const std::string& database_path = {});
     // Writes the config to path atomically (SEC-15): an owner-only temp file is
     // flushed, then renamed over the target, so a crash cannot truncate an
     // existing config. On POSIX, directories created here are limited to the
