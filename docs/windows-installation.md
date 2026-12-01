@@ -259,7 +259,7 @@ Delete it yourself if you want the keys and database gone.
 | Port already in use | `Get-NetTCPConnection -LocalPort 5555,5556,8080 -State Listen` shows the owner. Change `BIND_ADDRESS`, `ENROLLMENT_ADDRESS` or `API_PORT`. |
 | Agent stays pending forever | Nobody approved it, or the `ENROLLMENT_TOKEN` values differ. Check the agent log. |
 | Agent cannot reach the server | `Test-NetConnection monitor.example.internal -Port 5555` (and `5556`) from the agent host; check the firewall on the server. |
-| Agent log says the enrollment reply has no key | The server runs without CURVE because its config has no key pair. Step 2.1 does not repair this: it loads an existing config as it is and generates keys only when there is no file. Stop the service, rename the config (`Rename-Item C:\ProgramData\TheWatcher\TheWatcherServer.conf TheWatcherServer.conf.bak`), repeat 2.1 to generate a new one, reapply the settings from 2.2, and start the service. Agents then enroll again and learn the new key. Do not use `--insecure` as a fix. |
+| Agent log says the enrollment reply has no key | The server runs without CURVE because its config has no key pair. Step 2.1 does not repair this: it loads an existing config as it is and generates keys only when there is no file. Stop the service, rename the config (`Rename-Item C:\ProgramData\TheWatcher\TheWatcherServer.conf TheWatcherServer.conf.bak`), repeat 2.1 to generate a new one, reapply the settings from 2.2, and start the service. If you have a backup of the original config, restore its `SERVER_PUBLIC_KEY` and `SERVER_SECRET_KEY` into the new file instead of keeping new keys, and agents carry on. With new keys, an agent that already pinned the old key rejects the new one: delete `SERVER_PUBLIC_KEY` and `SERVER_PUBLIC_KEY_FINGERPRINT` from its `TheWatcherAgent.conf` and restart the service, and it enrolls again and learns the new key (approve it again if it shows as pending). Do not use `--insecure` as a fix. |
 | Dashboard signs you out at once or every save fails with 403 | Not using HTTPS, or the proxy is not forwarding `Host` and `X-Forwarded-Proto`. See [Reverse proxy](reverse-proxy.md#troubleshooting). |
 
 ## Fixing a rejected config directory
@@ -308,11 +308,12 @@ folder and the account that can write to it. Fix only that, in this order.
    2. Remove them all: `icacls 'D:\Services' /remove:g 'CONTOSO\appteam'`.
    3. Add back each entry you wrote down, with the same flags and without the
       unsafe rights (here an entry `(OI)(CI)(M)` that was only a problem
-      because of `D` and `DC` becomes `(RX,W)`, which keeps the add and write
+      because of `D` and `DC` becomes read and execute (`RX`) plus write (`W`),
+      granted as two separate rights, which keeps the add and write
       rights the validator accepts):
 
       ```powershell
-      icacls 'D:\Services' /grant 'CONTOSO\appteam:(OI)(CI)(RX,W)'
+      icacls 'D:\Services' /grant 'CONTOSO\appteam:(OI)(CI)RX' /grant 'CONTOSO\appteam:(OI)(CI)W'
       ```
 
    An entry marked `(I)` is inherited and cannot be edited here; make the
