@@ -240,6 +240,13 @@ if python_exe.found()
     python_exe,
     args: [files('scripts/check_adr.py'), meson.project_source_root()],
   )
+  # The checker itself: each way a register can be wrong is rejected, and a very
+  # long index row does not slow it down.
+  test(
+    'adr_checker',
+    python_exe,
+    args: [files('scripts/check_adr_test.py')],
+  )
   # Package scripts and the Windows installers create the first config with
   # --init-config and rerun it on every upgrade (docs/releases.md).
   test(

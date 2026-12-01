@@ -30,9 +30,28 @@ STATUSES = ("Proposed", "Accepted", "Rejected", "Deprecated")
 SUPERSEDED = re.compile(r"^Superseded by ADR-(\d{4})$")
 FILE_NAME = re.compile(r"^(\d{4})-[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
 HEADING = re.compile(r"^# ADR-(\d{4}): (.+)$", re.M)
-INDEX_ROW = re.compile(r"^\|\s*\[(\d{4})\]\(([^)]+)\)\s*\|\s*(.+?)\s*\|\s*(.+?)\s*\|\s*(\S+)\s*\|\s*$", re.M)
+INDEX_LINK = re.compile(r"^\[(\d{4})\]\(([^)\s]+)\)$")
 
 problems = []
+
+
+def index_rows(text):
+    """(number, link target, title, status, date) of each index table row that links a record.
+
+    Rows are split on '|' and only the first cell is matched against a pattern. A
+    single pattern over the whole row needs several unbounded groups that can match
+    the same text, and backtracks in more than linear time on a long row that does
+    not fit (SonarCloud python:S8786).
+    """
+    for line in text.splitlines():
+        if not line.lstrip().startswith("|"):
+            continue
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) != 4:
+            continue
+        link = INDEX_LINK.match(cells[0])
+        if link:
+            yield link.group(1), link.group(2), cells[1], cells[2], cells[3]
 
 
 def problem(where, message):
@@ -137,7 +156,7 @@ def main(argv):
         problem("docs/adr/index.md", "is missing")
     else:
         listed = {}
-        for number, target, title, status, date in INDEX_ROW.findall(index.read_text(encoding="utf-8")):
+        for number, target, title, status, date in index_rows(index.read_text(encoding="utf-8")):
             listed[int(number)] = (target, title, status, date)
         for number, (path, title, status, date) in records.items():
             row = listed.get(number)

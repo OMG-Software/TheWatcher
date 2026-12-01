@@ -16,7 +16,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   agent and the installer compiler). `scripts/check_adr.py`
   (`meson test adr_register`) fails when a record lacks its status, date or
   sections, when the numbering has a gap, or when the index and the records
-  disagree.
+  disagree; `scripts/check_adr_test.py` (`meson test adr_checker`) tests the
+  checker itself. The index is parsed by splitting rows on `|`, not with one
+  regular expression over the whole row, whose backtracking grew quadratically
+  with the length of a row (SonarCloud `python:S8786`).
 - Installing a package or installer now sets the service up, with no manual
   steps (docs/installation.md, docs/releases.md):
   - **Linux packages** (deb, rpm, Arch, Alpine) create the service user
