@@ -719,6 +719,11 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
         body = self.function("SetUpAgent")
         self.assertLess(body.index("if FileExists(Conf) then"), body.index("AgentSettingsProblem()"))
 
+    def test_when_a_service_could_not_be_started_then_the_message_says_to_remove_its_reminder(self):
+        body = self.function("ReportPostInstallProblems")
+        self.assertIn("remove its reminder", body)
+        self.assertIn(".pending", body)
+
     def test_when_the_recovery_commands_are_given_then_they_remove_the_reminder_after_the_start(self):
         body = self.function("RecoveryCommands")
         self.assertIn("PendingFile(Name)", body)

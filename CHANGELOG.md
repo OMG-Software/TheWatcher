@@ -44,8 +44,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     in `rc.conf` when they were never set. They do not start the service: `pkg`
     ends every process a package script leaves running, so a service started
     there was dead before the install finished. Start it with
-    `service thewatcher_server start` afterwards, or `service thewatcher_server
-    onestart` when `rc.conf` has it set to `NO` or empty (rc.subr refuses a plain
+    `service thewatcher_server start` afterwards (for a configured agent,
+    `service thewatcher_agent start`), or `onestart` instead of `start` when
+    `rc.conf` has the service set to `NO` or empty (rc.subr refuses a plain
     `start` for a service that is not enabled). The `rc.conf` value is the
     administrator's choice: `NO` is kept, and so is an empty value.
     When `rc.conf` cannot be written (an image build, a restricted jail) the
@@ -131,9 +132,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   too, and a removal that fails while the port is still open is reported and keeps
   the record, while one that fails because the port is gone is not an error.
 - Linux: a firewall rule that could not be added at install is remembered in a file
-  of its own (`<component>.firewall-pending`) and retried by the next upgrade, which
-  changes nothing else about the service, so a service the administrator stopped or
-  disabled stays that way. The install only says a port is open from anywhere when
+  of its own (`<component>.firewall-pending`, one failed port per line) and retried by
+  the next upgrade for exactly those ports, which changes nothing else about the
+  service, so a service the administrator stopped or disabled stays that way and a
+  rule they removed for a port that did open is not added back. An upgrade that finds
+  no firewall running keeps the list. The install only says a port is open from anywhere when
   this run opened it. `ufw` outbound and routed rules (`ALLOW OUT`, `ALLOW FWD`) no
   longer count as the inbound rule. A firewalld query that fails is "unknown", not
   "absent": the port is opened where needed but not recorded as the package's, and a

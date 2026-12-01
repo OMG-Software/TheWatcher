@@ -357,6 +357,35 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp", FW_RUN_HAS="5555/tcp")
         self.assertFalse(any("--add-port=5555/tcp" in call for call in self.host.calls()), self.host.calls())
 
+    def test_when_only_one_port_failed_then_the_retry_opens_only_that_port(self):
+        """5555 opened and 5556 failed. The administrator may have removed the 5555 rule since, and
+        that choice must stand: only the failed port is tried again."""
+        write_script(
+            self.host.stubs / "ufw",
+            'echo "ufw $*" >> "$CALL_LOG"' + chr(10) + '[ "$1" = status ] && echo "Status: active"' + chr(10)
+            + '[ "$1" = allow ] && [ "$2" = 5556/tcp ] && exit 1' + chr(10) + 'exit 0',
+        )
+        self.host.run("server", "install")
+        pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5556"])
+        write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"' + chr(10) + '[ "$1" = status ] && echo "Status: active"' + chr(10) + "exit 0")
+        before = [c for c in self.host.calls() if c.startswith("ufw allow")]
+        self.host.run("server", "upgrade", UFW_STATE="active")
+        retried = [c for c in self.host.calls() if c.startswith("ufw allow")][len(before):]
+        self.assertEqual(retried, ["ufw allow 5556/tcp comment TheWatcher agents"], retried)
+
+    def test_when_no_firewall_is_running_at_the_retry_then_the_failed_ports_are_kept(self):
+        write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"' + chr(10) + '[ "$1" = status ] && echo "Status: active"' + chr(10) + '[ "$1" = status ] || exit 1')
+        self.host.run("server", "install")
+        pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
+        self.assertTrue(pending.exists())
+        # The upgrade finds neither ufw nor firewalld running: nothing could be tried.
+        write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"' + chr(10) + 'case "$1" in status) echo "Status: ${UFW_STATE:-inactive}" ;; *) exit 0 ;; esac')
+        result = self.host.run("server", "upgrade", UFW_STATE="inactive")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(pending.exists(), "the list was cleared although no rule was opened")
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "5556"])
+
     def test_when_ufw_only_has_outbound_or_routed_rules_for_a_port_then_the_inbound_rule_is_added(self):
         self.host.run("server", "install", UFW_STATE="active", UFW_RULES="5555/tcp ALLOW OUT Anywhere\n5556/tcp ALLOW FWD Anywhere")
         self.assertTrue(self.host.called("ufw allow 5555/tcp"), self.host.calls())

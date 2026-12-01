@@ -841,7 +841,9 @@ begin
     // #13#10 stays at the end of the line: the preprocessor reads a line that
     // starts with "#" as a directive ("Unknown preprocessor directive").
     Msg := Msg + 'These services could not be started: ' + StartError + '.' + #13#10 +
-           'Check the service log and the Windows event log, then start them with: sc.exe start <name>';
+           'Check the service log and the Windows event log, then start them with: sc.exe start <name>' + #13#10 +
+           'Once a service runs, remove its reminder, or the installer starts it again after you stop it:' + #13#10 +
+           ExpandConstant('del "{commonappdata}\TheWatcher\<name>.pending"');
   end;
   if Msg <> '' then
   begin

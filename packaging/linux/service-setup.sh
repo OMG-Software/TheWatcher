@@ -288,12 +288,16 @@ record_rule() {
     echo "$*" >>"${fw_record}"
 }
 
-# Set when a rule could not be added. The failure is remembered in a file of its own, so the
-# next upgrade tries the firewall again without enabling or starting a service the
-# administrator has since stopped or disabled, as the Windows installer does with its pending
-# firewall rule. The install marker is for failures that stop the service setup itself.
-fw_incomplete=
+# The ports whose rule could not be added are remembered, one per line, in a file of their
+# own: the next upgrade retries exactly those, without enabling or starting a service the
+# administrator has since stopped or disabled and without adding back a rule they removed
+# for a port that did open. The Windows installer keeps a pending firewall rule too. The
+# install marker is for failures that stop the service setup itself.
 fw_pending="${state_dir}/${component}.firewall-pending"
+fw_ports=
+fw_failed_ports=
+# Set while the upgrade retries: a run that finds no firewall running must keep the list.
+fw_retry=
 
 # True when ufw already has an allow rule for the port, from any source.
 ufw_has_rule() {
@@ -307,12 +311,19 @@ ufw_has_rule() {
 # What is said matches what happened: a refused rule is not reported as allowed, and a
 # port the firewall already allowed is left as it is and not recorded.
 open_firewall() {
+    # With no arguments, both agent ports; a retry names only the ports that failed.
+    if [ $# -eq 0 ]; then
+        set -- "${DATA_PORT}" "${ENROLLMENT_PORT}"
+    fi
+    fw_ports="$*"
     mkdir -p "${state_dir}"
-    fw_incomplete=
+    fw_failed_ports=
+    fw_acted=
     if ufw_active; then
+        fw_acted=1
         ufw_failed=
         ufw_opened=
-        for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
+        for port in ${fw_ports}; do
             if ufw_has_rule "${port}/tcp"; then
                 say "ufw already has a rule for ${port}/tcp; left as it is"
             elif ufw allow "${port}/tcp" comment "TheWatcher agents" >/dev/null; then
@@ -321,7 +332,7 @@ open_firewall() {
             else
                 warn "could not allow ${port}/tcp in ufw"
                 ufw_failed=1
-                fw_incomplete=1
+                fw_failed_ports="${fw_failed_ports} ${port}"
             fi
         done
         # Only what this run opened is called open from anywhere: a rule that was already there
@@ -331,11 +342,15 @@ open_firewall() {
         fi
     fi
     if firewalld_running; then
+        fw_acted=1
         open_firewalld
     fi
-    if [ -n "${fw_incomplete}" ]; then
-        : >"${fw_pending}"
-        warn "the firewall was not fully set up; the next upgrade of this package tries again"
+    if [ -n "${fw_failed_ports}" ]; then
+        printf '%s\n' ${fw_failed_ports} >"${fw_pending}"
+        warn "the firewall was not fully set up for${fw_failed_ports}; the next upgrade of this package tries again"
+    elif [ -n "${fw_retry}" ] && [ -z "${fw_acted}" ]; then
+        # Nothing could be tried: no firewall is running. Keep the list for the next upgrade.
+        warn "no firewall is running; the ports still to open are kept for the next upgrade of this package"
     else
         rm -f "${fw_pending}"
     fi
@@ -383,13 +398,14 @@ open_firewalld() {
     zone=$(firewall-cmd --get-default-zone 2>/dev/null) || zone=
     if [ -z "${zone}" ]; then
         warn "could not read the default zone of firewalld; ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp were not opened"
-        fw_incomplete=1
+        fw_failed_ports="${fw_ports}"
         return 0
     fi
     fw_failed=
     fw_opened=
-    for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
+    for port in ${fw_ports}; do
         spec="${port}/tcp"
+        port_failed=
         perm_rc=0
         run_rc=0
         fw_query permanent "${zone}" "${spec}" || perm_rc=$?
@@ -401,6 +417,7 @@ open_firewalld() {
         if [ "${perm_rc}" -ge 2 ] || [ "${run_rc}" -ge 2 ]; then
             warn "could not tell whether ${spec} is already open in firewalld zone ${zone}; it is opened where needed but not recorded, so removing the package leaves it"
             fw_failed=1
+            port_failed=1
         fi
         # What an earlier run of this install already added for the port.
         own_permanent=
@@ -421,6 +438,7 @@ open_firewalld() {
             else
                 warn "could not add ${spec} to the permanent configuration of firewalld zone ${zone}"
                 fw_failed=1
+                port_failed=1
             fi
         fi
         if [ "${run_rc}" -ne 0 ]; then
@@ -435,6 +453,7 @@ open_firewalld() {
             else
                 warn "could not open ${spec} in the running firewalld zone ${zone}"
                 fw_failed=1
+                port_failed=1
             fi
         fi
         if [ -n "${added}" ]; then
@@ -448,10 +467,11 @@ open_firewalld() {
             fi
             fw_opened="${fw_opened} ${spec}"
         fi
+        if [ -n "${port_failed}" ]; then
+            fw_failed_ports="${fw_failed_ports} ${port}"
+        fi
     done
-    if [ -n "${fw_failed}" ]; then
-        fw_incomplete=1
-    elif [ -n "${fw_opened}" ]; then
+    if [ -z "${fw_failed}" ] && [ -n "${fw_opened}" ]; then
         say "firewalld zone ${zone} allows${fw_opened} from anywhere; narrow them to your monitored network"
     fi
 }
@@ -628,9 +648,18 @@ do_upgrade() {
     # package version, and create nothing that exists.
     prepare_files
     reload_units
-    # A firewall rule refused at install is retried here; nothing else about the service changes.
+    # A firewall rule refused at install is retried here, only for the ports that failed;
+    # nothing else about the service changes.
     if [ "${component}" = server ] && [ -e "${fw_pending}" ]; then
-        open_firewall
+        retry_ports=
+        while read -r pending_port; do
+            case "${pending_port}" in
+                "${DATA_PORT}" | "${ENROLLMENT_PORT}") retry_ports="${retry_ports} ${pending_port}" ;;
+            esac
+        done <"${fw_pending}"
+        fw_retry=1
+        # shellcheck disable=SC2086  # a list of port numbers, checked above
+        open_firewall ${retry_ports}
     fi
     if service_active; then
         service_restart || warn "could not restart ${service} onto the new version; see: $(start_hint)"
