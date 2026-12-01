@@ -338,6 +338,56 @@ class GivenAnUpgradeFromAPackageThatNeverSetUpTheService(HostCase):
 
 
 @needs_posix_shell
+class GivenAnInstallThatFailedPartWay(HostCase):
+    """ensure_user runs before the config is created, so a failure to create the config leaves a
+    service user and no config. The package manager then retries, and a retry is an upgrade."""
+
+    def test_when_the_user_exists_but_the_config_was_never_created_then_a_retried_upgrade_finishes_the_install(self):
+        self.host.add_user("thewatcher")
+        result = self.host.run("server", "upgrade")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.host.root / "etc/thewatcher/TheWatcherServer.conf").is_file())
+        self.assertTrue(self.host.called("systemctl enable thewatcher-server"), self.host.calls())
+        self.assertTrue(self.host.called("systemctl start thewatcher-server"), self.host.calls())
+
+    def test_when_the_failed_install_is_retried_as_an_install_then_it_also_succeeds(self):
+        self.host.run("server", "install", FAIL_INIT="1")
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("systemctl enable thewatcher-server"), self.host.calls())
+
+    def test_when_the_failed_install_is_retried_as_an_upgrade_then_the_service_is_enabled_and_started(self):
+        first = self.host.run("server", "install", FAIL_INIT="1")
+        self.assertNotEqual(first.returncode, 0)
+        result = self.host.run("server", "upgrade")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(self.host.called("systemctl enable thewatcher-server"), self.host.calls())
+        self.assertTrue(self.host.called("systemctl start thewatcher-server"), self.host.calls())
+
+    def test_when_the_user_and_the_config_both_exist_then_an_upgrade_still_leaves_the_service_alone(self):
+        self.host.add_user("thewatcher")
+        self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+        self.host.run("server", "upgrade")
+        self.assertFalse(self.host.called("systemctl enable"))
+        self.assertFalse(self.host.called("systemctl start"))
+
+
+@needs_posix_shell
+class GivenTheCommandsTheHelperPrints(HostCase):
+    """A hint that is pasted into a shell must work there: an unquoted <host> is a redirection."""
+
+    def test_when_the_agent_has_no_server_address_then_the_command_it_prints_is_safe_to_paste(self):
+        result = self.host.run("agent", "install")
+        output = result.stdout + result.stderr
+        commands = [line for line in output.splitlines() if "service-setup-agent" in line]
+        self.assertTrue(commands, output)
+        for line in commands:
+            self.assertNotIn("<", line)
+            self.assertNotIn(">", line)
+        self.assertIn("/usr/lib/thewatcher/service-setup-agent agent install", output)
+
+
+@needs_posix_shell
 class GivenAServerPackageOnAHostWithoutARunningInitSystem(HostCase):
     """A container, a chroot or an image build: units can be enabled but nothing can start."""
 
@@ -654,6 +704,14 @@ class GivenTheOpenRCScripts(unittest.TestCase):
                 return line.split("=", 1)[1].strip().strip('"')
         raise AssertionError(f"{name} missing from the {component} OpenRC script")
 
+    def function(self, component, name):
+        """The body of a shell function defined at the left margin: 'name() {' to the closing '}'."""
+        lines = self.script(component).splitlines()
+        start = next((i for i, line in enumerate(lines) if line.startswith(name + "()")), None)
+        self.assertIsNotNone(start, f"{name}() missing from the {component} OpenRC script")
+        end = next(i for i in range(start + 1, len(lines)) if lines[i] == "}")
+        return "\n".join(lines[start:end + 1])
+
     def test_when_a_script_is_read_then_it_is_an_openrc_run_script(self):
         for component in ("server", "agent"):
             self.assertTrue(self.script(component).startswith("#!/sbin/openrc-run" + chr(10)))
@@ -684,10 +742,21 @@ class GivenTheOpenRCScripts(unittest.TestCase):
         self.assertEqual(self.setting("agent", "pidfile"), "/run/${RC_SVCNAME}.pid")
 
     def test_when_the_agent_has_no_config_yet_then_openrc_refuses_to_start_it(self):
-        self.assertEqual(
-            self.setting("agent", "required_files"),
-            "{}/{}".format(helper_setting("agent", "config_dir"), helper_setting("agent", "config_name")),
-        )
+        body = self.function("agent", "start_pre")
+        config = "{}/{}".format(helper_setting("agent", "config_dir"), helper_setting("agent", "config_name"))
+        self.assertIn(config, body)
+        self.assertIn("return 1", body)
+
+    def test_when_the_agent_script_is_read_then_it_has_no_required_files(self):
+        """openrc-run checks required_files for every command, stop and status included
+        (0.62.6, sh/openrc-run.sh.in). A missing config would then make `rc-service stop` fail
+        before it signals anything, and package removal ignores that failure and leaves the
+        agent running. Only start has to be refused."""
+        for component in ("server", "agent"):
+            self.assertFalse(
+                any(line.startswith("required_files") for line in self.script(component).splitlines()),
+                component,
+            )
 
     @needs_posix_shell
     def test_when_a_script_is_parsed_by_a_posix_shell_then_it_has_no_syntax_errors(self):

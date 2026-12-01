@@ -957,3 +957,59 @@ SCENARIO("A package refuses a server address or token that would corrupt the con
         }
     }
 }
+
+SCENARIO("A package refuses a server address that names no host")
+{
+    GIVEN("a clean directory")
+    {
+        auto path = installed_config_dir("agent-installed-no-host") / "TheWatcherAgent.conf";
+
+        WHEN("the address is only a port, only a scheme, or a scheme and a port")
+        {
+            THEN("it is refused instead of becoming the default 127.0.0.1, and no file is written")
+            {
+                for (const auto* address : {":5555", "tcp://", "tcp://:5555", "  :5555  "})
+                {
+                    INFO("address: '" << address << "'");
+                    REQUIRE_THROWS_AS(AgentConfig::create_installed(path, address, ""), std::invalid_argument);
+                    REQUIRE_FALSE(fs::exists(path));
+                }
+            }
+        }
+    }
+}
+
+SCENARIO("A package still accepts the supported forms of a server address")
+{
+    GIVEN("a clean directory")
+    {
+        auto path = installed_config_dir("agent-installed-forms") / "TheWatcherAgent.conf";
+
+        WHEN("the address is a tcp:// URL with a port")
+        {
+            AgentConfig::create_installed(path, "tcp://monitor.example.internal:6000", "");
+
+            THEN("the host is used and the agent's own ports apply")
+            {
+                auto cfg = AgentConfig::load_or_create(path);
+                REQUIRE(cfg.server_address == "tcp://monitor.example.internal:5555");
+                REQUIRE(cfg.enrollment_address == "tcp://monitor.example.internal:5556");
+            }
+        }
+    }
+
+    GIVEN("another clean directory")
+    {
+        auto path = installed_config_dir("agent-installed-forms-ipv4") / "TheWatcherAgent.conf";
+
+        WHEN("the address is an IPv4 address with a port")
+        {
+            AgentConfig::create_installed(path, "192.0.2.10:5555", "");
+
+            THEN("the address is used as the host")
+            {
+                REQUIRE(AgentConfig::load_or_create(path).server_address == "tcp://192.0.2.10:5555");
+            }
+        }
+    }
+}

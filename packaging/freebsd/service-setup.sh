@@ -1,12 +1,14 @@
 #!/bin/sh
 # Set the installed TheWatcher component up as an rc.d service on FreeBSD.
 #
-# Installed as /usr/local/libexec/thewatcher/service-setup and called by the pkg
-# scripts of the server and agent packages (see scripts/release/release_tool.py):
+# Installed by each package as /usr/local/libexec/thewatcher/service-setup-<component>
+# (a copy per package: the two are installed side by side, and pkg refuses a file
+# that two packages own) and called by the pkg scripts of the server and agent
+# packages (see scripts/release/release_tool.py):
 #
-#   service-setup server|agent setup   post-install: user, directories, config,
-#                                      rc.conf, start
-#   service-setup server|agent stop    pre-deinstall: stop the service
+#   service-setup-<component> server|agent setup   post-install: user,
+#                                      directories, config, rc.conf, start
+#   service-setup-<component> server|agent stop    pre-deinstall: stop the service
 #
 # pkg runs its old and new scripts in an order that differs between versions, and
 # an upgrade may stop the service before post-install runs. So `setup` decides
@@ -29,7 +31,7 @@
 # are read from the environment, or an existing config is used. Without either,
 # the agent is enabled but not started, and the message printed says how to
 # finish. pkg may not pass the environment to its scripts, so run
-#   THEWATCHER_SERVER=<host> /usr/local/libexec/thewatcher/service-setup agent setup
+#   THEWATCHER_SERVER=YOUR_SERVER /usr/local/libexec/thewatcher/service-setup-agent agent setup
 # after the install, or write the config first.
 #
 # Failing to create the user, directories or config is fatal. Failing to start the
@@ -39,8 +41,6 @@
 # run it against a scratch directory.
 
 set -eu
-
-HELPER_PATH=/usr/local/libexec/thewatcher/service-setup
 
 usage() {
     echo "usage: $0 server|agent setup|stop" >&2
@@ -77,6 +77,8 @@ case "${action}" in
     *) usage ;;
 esac
 
+# The copy of this helper that this component's package installs.
+helper_path="/usr/local/libexec/thewatcher/service-setup-${component}"
 root="${THEWATCHER_ROOT:-}"
 binary="${root}/usr/local/bin/${binary_name}"
 conf_dir="${root}${config_dir}"
@@ -167,8 +169,8 @@ prepare_files() {
 tell_agent_how_to_finish() {
     say "enabled, but not started: no server address is set."
     echo "  To finish, run this with your server's address (and its enrollment token, if it has one):"
-    echo "    THEWATCHER_SERVER=<host> ENROLLMENT_TOKEN=<token> ${HELPER_PATH} ${component} setup"
-    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=<host> and run:"
+    echo "    THEWATCHER_SERVER=YOUR_SERVER ENROLLMENT_TOKEN=YOUR_TOKEN ${helper_path} ${component} setup"
+    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER and run:"
     echo "    service ${service} start"
 }
 

@@ -62,7 +62,8 @@ struct AgentConfig
     // every upgrade. server_host is a host name, an IPv4 address or a bracketed
     // IPv6 address; a port or tcp:// prefix is accepted and ignored, as for
     // THEWATCHER_SERVER. Throws std::invalid_argument for an empty host or one
-    // with whitespace or control characters or an unbracketed IPv6 address, and
+    // with whitespace or control characters, a value that names no host (only a
+    // port or a scheme) or an unbracketed IPv6 address, and
     // std::runtime_error for a token with a line break or a path that cannot be
     // inspected or written. Nothing is written when it throws.
     static bool create_installed(const std::filesystem::path& path, const std::string& server_host,

@@ -20,7 +20,9 @@ set -eu
 
 : "${THEWATCHER_SERVER:?THEWATCHER_SERVER is required}"
 : "${ENROLLMENT_TOKEN:?ENROLLMENT_TOKEN is required}"
-helper=/usr/lib/thewatcher/service-setup
+# One helper per package, so that both can be installed together.
+server_helper=/usr/lib/thewatcher/service-setup-server
+agent_helper=/usr/lib/thewatcher/service-setup-agent
 server_conf=/etc/thewatcher/TheWatcherServer.conf
 agent_conf=/etc/thewatcher-agent/TheWatcherAgent.conf
 
@@ -29,7 +31,9 @@ fail() {
     exit 1
 }
 
-[ -x "${helper}" ] || fail "${helper} is missing from the packages"
+for helper in "${server_helper}" "${agent_helper}"; do
+    [ -x "${helper}" ] || fail "${helper} is missing from the packages"
+done
 
 for user in thewatcher thewatcher-agent; do
     id "${user}" >/dev/null 2>&1 || fail "the service user ${user} was not created"
@@ -40,7 +44,7 @@ done
 # printed for an agent without a server address tells an administrator to do.
 if [ ! -f "${agent_conf}" ]; then
     printf 'smoke-service: the install did not see THEWATCHER_SERVER; finishing the agent setup with the helper\n'
-    "${helper}" agent install
+    "${agent_helper}" agent install
 fi
 
 # Owner and octal mode; GNU and busybox stat both take -c.
@@ -81,36 +85,76 @@ else
     fail "the server package has no service definition"
 fi
 
-# Run a binary as its service user for a few seconds and keep what it printed.
-# timeout exits 124 when it had to stop the command, which is the normal end here.
-run_as() {
+# Run a binary as its service user in the background, for at most `seconds`, and
+# keep what it printed. timeout stops it then (exit 124), which is the normal end.
+# The pid of the background job is left in $!.
+start_as() {
     service_user=$1
     seconds=$2
     output=$3
     shift 3
     if command -v runuser >/dev/null 2>&1; then
-        timeout "${seconds}" runuser -u "${service_user}" -- "$@" >"${output}" 2>&1 || true
+        timeout "${seconds}" runuser -u "${service_user}" -- "$@" >"${output}" 2>&1 &
     else
         # busybox (Alpine): no runuser; su -s overrides the nologin shell.
-        timeout "${seconds}" su -s /bin/sh "${service_user}" -c "exec $*" >"${output}" 2>&1 || true
+        timeout "${seconds}" su -s /bin/sh "${service_user}" -c "exec $*" >"${output}" 2>&1 &
     fi
 }
 
-run_as thewatcher 8 /tmp/smoke-server.out /usr/bin/TheWatcherServer --config "${server_conf}"
-if ! grep -q 'Running' /tmp/smoke-server.out; then
+# Waits up to `seconds` for a file to contain a pattern.
+wait_for_text() {
+    i=0
+    while [ "${i}" -lt "$3" ]; do
+        grep -q "$2" "$1" 2>/dev/null && return 0
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+
+# The server and the agent have to talk to each other for this to mean anything:
+# an agent that was stopped while its enrollment was still being set up can print
+# "Running" without ever having reached a server. So the server runs as thewatcher
+# with the generated config, the agent runs as thewatcher-agent with its own, and
+# what is checked is that the server received the agent's enrollment request (which
+# it only logs after the enrollment token matches) and that the agent saw it pending.
+start_as thewatcher 30 /tmp/smoke-server.out /usr/bin/TheWatcherServer --config "${server_conf}"
+server_job=$!
+if ! wait_for_text /tmp/smoke-server.out 'Running' 15; then
     cat /tmp/smoke-server.out >&2
     fail "the server did not start as thewatcher with the generated config"
 fi
-run_as thewatcher-agent 5 /tmp/smoke-agent.out /usr/bin/TheWatcherAgent --config "${agent_conf}"
-if ! grep -q 'Running' /tmp/smoke-agent.out; then
+
+# The server made up its own token. Give the agent that one. cat > keeps the
+# file's owner and mode, which sed -i or mv would not.
+server_token="$(sed -n 's/^ENROLLMENT_TOKEN=//p' "${server_conf}")"
+agent_config_copy="$(mktemp)"
+sed "s/^ENROLLMENT_TOKEN=.*/ENROLLMENT_TOKEN=${server_token}/" "${agent_conf}" >"${agent_config_copy}"
+cat "${agent_config_copy}" >"${agent_conf}"
+rm -f "${agent_config_copy}"
+
+start_as thewatcher-agent 10 /tmp/smoke-agent.out /usr/bin/TheWatcherAgent --config "${agent_conf}"
+agent_job=$!
+wait "${agent_job}" || true
+kill "${server_job}" 2>/dev/null || true
+wait "${server_job}" || true
+
+if ! grep -q 'Enrollment request agent_id=' /tmp/smoke-server.out; then
+    cat /tmp/smoke-server.out /tmp/smoke-agent.out >&2
+    fail "the server never received an enrollment request from the agent"
+fi
+if grep -q 'bad enrollment token' /tmp/smoke-server.out; then
+    fail "the server rejected the agent's enrollment token"
+fi
+if ! grep -q 'Enrollment pending' /tmp/smoke-agent.out; then
     cat /tmp/smoke-agent.out >&2
-    fail "the agent did not start as thewatcher-agent with its config"
+    fail "the agent was not told its enrollment is pending approval"
 fi
 
 # An upgrade must leave the config alone: it holds the CURVE secret key, and a
 # new one would force every agent to enroll again.
 before="$(cksum <"${server_conf}")"
-"${helper}" server upgrade
+"${server_helper}" server upgrade
 [ "$(cksum <"${server_conf}")" = "${before}" ] || fail "an upgrade changed the server config"
 
 printf 'smoke-service: ok\n'

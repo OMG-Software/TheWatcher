@@ -477,24 +477,29 @@ server config as an administrator and give it to every agent.
 
 **The agent asks where the server is.** The agent installer shows a page for the
 server host name or IP address and the enrollment token. For a silent install
-pass them on the command line:
+pass the address as `/SERVER=` and the token in the `ENROLLMENT_TOKEN`
+environment variable:
 
 ```powershell
-.\thewatcher-agent-windows-x86_64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SERVER=monitor.example.internal /TOKEN=<token>
+$env:ENROLLMENT_TOKEN = 'paste-the-server-token-here'
+.\thewatcher-agent-windows-x86_64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SERVER=monitor.example.internal
 ```
 
-`/TOKEN=` is optional, for a server that sets no `ENROLLMENT_TOKEN`. Neither
-value may contain spaces or quotation marks. Setup's `/LOG=` writes the whole
-command line to its log, token included, so delete the log or use a token you
-are about to retire. With no server address the agent service is installed with
-a manual start type and left stopped, because an agent started with no config
-would create one that points at `127.0.0.1`. Run the installer again with
-`/SERVER=` (and `/TOKEN=`) to finish: it creates the config, switches the
-service to automatic and starts it.
+The token is optional, for a server that sets no `ENROLLMENT_TOKEN`. It is an
+environment variable and not a switch because Setup's `/LOG=` writes its whole
+command line to the log: a `/TOKEN=` switch would put the token in a file, while
+the environment is not logged. The server address may not contain spaces or
+quotation marks. The token may hold spaces and quotation marks (any single line
+the server accepts) and reaches the agent exactly as typed. With no server
+address the agent service is installed with a manual start type and left
+stopped, because an agent started with no config would create one that points at
+`127.0.0.1`. Run the installer again with `/SERVER=` (and the environment
+variable) to finish: it creates the config, switches the service to automatic and
+starts it.
 
 **Upgrades.** Run a newer installer over the old one. It stops its own service,
 replaces the files, registers the service again and starts it again only if it
-was running. An existing config is never changed (`/SERVER=` and `/TOKEN=` are
+was running. An existing config is never changed (`/SERVER=` and the token are
 ignored, and the agent page is not shown), and an existing firewall rule is
 left as you set it: it is added on a first install only. A service you stopped
 yourself stays stopped.
@@ -552,8 +557,9 @@ address, so the agent package takes it from the environment, or from a config yo
 wrote before installing:
 
 ```bash
-# Linux (sudo -E or an assignment on the command line passes the variables on)
-sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN=<token> apt install ./thewatcher-agent-debian-12-x86_64.deb
+# Linux (an assignment on the command line passes the variable on). Replace the
+# quoted text with the server's token; the quotes keep the shell from reading it.
+sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' apt install ./thewatcher-agent-debian-12-x86_64.deb
 ```
 
 `THEWATCHER_SERVER` is a host name or IP address; `ENROLLMENT_TOKEN` is the
@@ -564,9 +570,9 @@ setup is safe to repeat, so finish it by running the helper the packages
 install, with the same variables:
 
 ```bash
-sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN=<token> /usr/lib/thewatcher/service-setup agent install
-# FreeBSD:
-sudo env THEWATCHER_SERVER=monitor.example.internal /usr/local/libexec/thewatcher/service-setup agent setup
+sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' /usr/lib/thewatcher/service-setup-agent agent install
+# FreeBSD (omit ENROLLMENT_TOKEN only if the server sets none):
+sudo env THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' /usr/local/libexec/thewatcher/service-setup-agent agent setup
 ```
 
 The token is visible to other users on the host for the moment the command runs,
@@ -580,11 +586,22 @@ your agents are on. The HTTP API port (8080) is never opened; the API listens on
 loopback and is published through a reverse proxy. FreeBSD
 packages and hosts with another firewall are left alone: open the ports yourself.
 
-**Upgrades.** Install the newer package. The service restarts only if it was
-running. An existing config is never changed, a service you disabled stays
-disabled, and a firewall rule you removed or narrowed is not added back. A
-package from before 0.10.3 never set the service up; upgrading from one sets it
-up as a first install and keeps the config it finds.
+**Upgrades.** Install the newer package. An existing config is never changed
+and a firewall rule you removed or narrowed is not added back. What happens to
+the running service depends on the platform:
+
+- **Linux.** The service restarts only if it was running. A service you stopped
+  or disabled stays that way.
+- **FreeBSD.** The setup decides from `rc.conf`, because `pkg` may stop the
+  service during the upgrade before the new package's script runs. A service
+  with `thewatcher_server_enable=YES` (or `thewatcher_agent_enable=YES`) is
+  started, or restarted if it is running, **even if you had stopped it by hand**.
+  A service you set to `NO` stays down.
+
+A package from before 0.10.3 never set the service up, and an earlier install may
+have stopped part way (the user is created before the config). An upgrade that
+finds no service user or no config sets the service up as for a first install and
+keeps whatever it finds.
 
 **Removing a package** stops and disables the service. The config, the database
 and the service user stay, because they hold the CURVE keys and your data. After

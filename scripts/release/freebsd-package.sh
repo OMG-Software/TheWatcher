@@ -47,7 +47,9 @@ for component in server agent; do
     # and pre-deinstall scripts (in the manifest) call to set it up and stop it.
     install -d "${stage}/usr/local/etc/rc.d" "${stage}/usr/local/libexec/thewatcher"
     install -m 0555 "packaging/freebsd/thewatcher_${component}" "${stage}/usr/local/etc/rc.d/thewatcher_${component}"
-    install -m 0755 packaging/freebsd/service-setup.sh "${stage}/usr/local/libexec/thewatcher/service-setup"
+    # One copy per package: pkg refuses a package that ships a file another installed
+    # package owns, and both are installed on a host that monitors itself.
+    install -m 0755 packaging/freebsd/service-setup.sh "${stage}/usr/local/libexec/thewatcher/service-setup-${component}"
 
     if [ "${component}" = "server" ]; then
         mkdir -p "${stage}/usr/local/share/thewatcher"

@@ -6,10 +6,11 @@ command="/usr/bin/TheWatcherAgent"
 command_args="--config /etc/thewatcher-agent/TheWatcherAgent.conf"
 command_user="thewatcher-agent:thewatcher-agent"
 
-# An agent installed without a server address has no config yet. OpenRC refuses
-# to start it until one exists, instead of the agent creating a config that
-# points at 127.0.0.1.
-required_files="/etc/thewatcher-agent/TheWatcherAgent.conf"
+# An agent installed without a server address has no config yet. start_pre
+# refuses to start it until one exists, instead of the agent creating a config
+# that points at 127.0.0.1. It is not required_files: openrc-run checks that for
+# every command, stop and status included, so a missing config would make
+# `rc-service thewatcher-agent stop` fail before it signalled anything.
 
 # Deliberately not supervised. supervise-daemon starts a process again however it
 # exits, which would undo the server's DISCONNECT command: that ends the agent on
@@ -20,6 +21,13 @@ pidfile="/run/${RC_SVCNAME}.pid"
 
 # The agent writes its own log file beside its config, so nothing is captured
 # from stdout.
+
+start_pre() {
+	if [ ! -r "/etc/thewatcher-agent/TheWatcherAgent.conf" ]; then
+		eerror "/etc/thewatcher-agent/TheWatcherAgent.conf does not exist: set the server address first"
+		return 1
+	fi
+}
 
 depend() {
 	need net

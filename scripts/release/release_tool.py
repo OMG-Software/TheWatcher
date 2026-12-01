@@ -43,11 +43,14 @@ CHECKSUM_FILE = "SHA256SUMS"
 
 # Where the packages install packaging/linux/service-setup.sh. Every maintainer
 # script calls it, and it does the actual service setup (user, config, enable,
-# start, firewall); see the header of that file.
-SERVICE_HELPER_PATH = "/usr/lib/thewatcher/service-setup"
+# start, firewall); see the header of that file. Each package installs its own
+# copy under its own name: the server and the agent are installed side by side
+# on a host that monitors itself, and dpkg, pacman, apk and pkg refuse to install
+# a package that ships a file another installed package owns.
+SERVICE_HELPER_DIR = "/usr/lib/thewatcher"
 # The same for FreeBSD (packaging/freebsd/service-setup.sh), called from the pkg
 # scripts in the package manifest.
-FREEBSD_SERVICE_HELPER_PATH = "/usr/local/libexec/thewatcher/service-setup"
+FREEBSD_SERVICE_HELPER_DIR = "/usr/local/libexec/thewatcher"
 # Package format -> the init system its service definition is written for. The
 # service-setup helper manages whichever of the two the package ships.
 INIT_SYSTEMS = {"deb": "systemd", "rpm": "systemd", "archlinux": "systemd", "apk": "openrc"}
@@ -172,7 +175,21 @@ def _join(directory, name):
     return f"{str(directory).rstrip('/' + chr(92))}/{name}"
 
 
-def render_package_scripts(component, package_format, helper_path=SERVICE_HELPER_PATH):
+def service_helper_path(component):
+    """Where the Linux package of a component installs its setup helper."""
+    if component not in COMPONENTS:
+        raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
+    return f"{SERVICE_HELPER_DIR}/service-setup-{component}"
+
+
+def freebsd_service_helper_path(component):
+    """Where the FreeBSD package of a component installs its setup helper."""
+    if component not in COMPONENTS:
+        raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
+    return f"{FREEBSD_SERVICE_HELPER_DIR}/service-setup-{component}"
+
+
+def render_package_scripts(component, package_format, helper_path=None):
     """Maintainer scripts for one package: {nfpm script name: script text}.
 
     Every package manager calls its scripts differently, so each script only
@@ -188,6 +205,8 @@ def render_package_scripts(component, package_format, helper_path=SERVICE_HELPER
         raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
     if package_format not in INIT_SYSTEMS:
         raise ValueError(f"unknown package format {package_format!r}; choose from {sorted(INIT_SYSTEMS)}")
+    if helper_path is None:
+        helper_path = service_helper_path(component)
     if not _SAFE_SHELL_PATH.match(helper_path):
         raise ValueError(f"helper path {helper_path!r} is not an absolute path that is safe in a shell script")
 
@@ -271,7 +290,11 @@ def _service_contents(component, package_format, packaging_dir):
     unit (systemd) or init script (OpenRC) the format's distros use."""
     service = f"thewatcher-{component}"
     contents = [
-        {"src": _join(packaging_dir, "service-setup.sh"), "dst": SERVICE_HELPER_PATH, "file_info": {"mode": 0o755}},
+        {
+            "src": _join(packaging_dir, "service-setup.sh"),
+            "dst": service_helper_path(component),
+            "file_info": {"mode": 0o755},
+        },
     ]
     if INIT_SYSTEMS[package_format] == "systemd":
         contents.append(
@@ -371,7 +394,7 @@ def render_freebsd_scripts(component):
     """
     if component not in COMPONENTS:
         raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
-    call = f"{FREEBSD_SERVICE_HELPER_PATH} {component}"
+    call = f"{freebsd_service_helper_path(component)} {component}"
     return {
         "post-install": f"#!/bin/sh\n{call} setup\n",
         "pre-deinstall": f"#!/bin/sh\n{call} stop\n",

@@ -315,8 +315,16 @@ class GivenAnAgentPackageOnFreeBSD(HostCase):
         self.assertFalse(self.host.called("service thewatcher_agent start"))
         output = result.stdout + result.stderr
         self.assertIn("THEWATCHER_SERVER=", output)
-        self.assertIn("/usr/local/libexec/thewatcher/service-setup agent setup", output)
+        self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent setup", output)
         self.assertIn("service thewatcher_agent start", output)
+
+    def test_when_the_agent_has_no_server_address_then_the_command_it_prints_is_safe_to_paste(self):
+        result = self.host.run("agent", "setup")
+        commands = [line for line in (result.stdout + result.stderr).splitlines() if "service-setup-agent" in line]
+        self.assertTrue(commands)
+        for line in commands:
+            self.assertNotIn("<", line)
+            self.assertNotIn(">", line)
 
     def test_when_the_setup_is_finished_later_with_the_server_address_then_the_agent_starts(self):
         self.host.run("agent", "setup")
@@ -390,7 +398,7 @@ class GivenTheRcdScripts(unittest.TestCase):
 
     def test_when_a_script_is_read_then_it_runs_as_the_user_the_helper_creates(self):
         for component in ("server", "agent"):
-            self.assertEqual(self.default(component, f"thewatcher_{component}_user"), self.helper_setting(component, "user"))
+            self.assertEqual(self.default(component, f"thewatcher_{component}_account"), self.helper_setting(component, "user"))
 
     def test_when_a_script_is_read_then_it_uses_the_config_the_helper_creates(self):
         for component in ("server", "agent"):
@@ -402,7 +410,18 @@ class GivenTheRcdScripts(unittest.TestCase):
             text = self.script(component)
             self.assertIn('command="/usr/sbin/daemon"', text)
             self.assertIn("/usr/local/bin/" + self.helper_setting(component, "binary_name"), text)
-            self.assertIn("-u ${thewatcher_" + component + "_user}", text)
+            self.assertIn("-u ${thewatcher_" + component + "_account}", text)
+
+    def test_when_a_script_is_read_then_it_defines_no_name_user_variable(self):
+        """rc.subr treats ${name}_user specially: it runs the whole command through su(1)
+        (FreeBSD 14.2, libexec/rc/rc.subr, run_rc_command). daemon would then run as the service
+        user and could not create its pid file in /var/run, so the service would never start.
+        The account for daemon -u has a different name."""
+        for component in ("server", "agent"):
+            # Comments may name it (the one next to the account variable says why it is not
+            # called that); the code must not define or use it.
+            code = "\n".join(line for line in self.script(component).splitlines() if not line.lstrip().startswith("#"))
+            self.assertFalse(f"thewatcher_{component}_user" in code, f"thewatcher_{component}_user is used in the code")
 
     def test_when_the_agent_has_no_config_yet_then_rc_refuses_to_start_it(self):
         self.assertIn('required_files="${thewatcher_agent_config}"', self.script("agent"))

@@ -7,7 +7,7 @@
 # Add these to /etc/rc.conf (or use sysrc) to control the TheWatcher agent:
 #
 # thewatcher_agent_enable (bool):   Set to NO by default. Set it to YES to run the agent.
-# thewatcher_agent_user (str):      Account the agent runs as. Default: thewatcher-agent
+# thewatcher_agent_account (str):      Account the agent runs as. Default: thewatcher-agent
 # thewatcher_agent_config (str):    Config file. Default: /usr/local/etc/thewatcher-agent/TheWatcherAgent.conf
 
 . /etc/rc.subr
@@ -19,7 +19,11 @@ desc="TheWatcher monitoring agent"
 load_rc_config ${name}
 
 : ${thewatcher_agent_enable:="NO"}
-: ${thewatcher_agent_user:="thewatcher-agent"}
+# The account is deliberately not called thewatcher_agent_user: rc.subr runs the whole
+# command through su(1) for ${name}_user, so daemon would run as that account and
+# could not create its pid file in /var/run. daemon -u drops privileges for the
+# child only.
+: ${thewatcher_agent_account:="thewatcher-agent"}
 : ${thewatcher_agent_config:="/usr/local/etc/thewatcher-agent/TheWatcherAgent.conf"}
 
 # daemon(8) runs the agent in the background; -P is the supervisor's pid file
@@ -33,6 +37,6 @@ load_rc_config ${name}
 pidfile="/var/run/${name}.pid"
 required_files="${thewatcher_agent_config}"
 command="/usr/sbin/daemon"
-command_args="-P ${pidfile} -u ${thewatcher_agent_user} /usr/local/bin/TheWatcherAgent --config ${thewatcher_agent_config}"
+command_args="-P ${pidfile} -u ${thewatcher_agent_account} /usr/local/bin/TheWatcherAgent --config ${thewatcher_agent_config}"
 
 run_rc_command "$1"

@@ -33,21 +33,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     the config, data and user.
   - **FreeBSD packages** install an rc.d script and create the user and config;
     `pkg` post-install sets `thewatcher_server_enable` / `thewatcher_agent_enable`
-    in `rc.conf` when they were never set and starts the service. A stopped or
-    disabled choice is kept.
+    in `rc.conf` when they were never set and starts the service. The `rc.conf`
+    value is the administrator's choice: `NO` is kept, and a service set to `YES`
+    is started (or restarted) by an upgrade even if it had been stopped by hand.
   - **Windows installers** create the config, register the service with
     restart-on-failure recovery actions and start it on a first install. The
     server installer adds an inbound firewall rule for TCP 5555 and 5556 on the
     Domain and Private profiles for the server program (first install only; the
     uninstaller removes it). The agent installer has a wizard page for the server
-    address and enrollment token, and `/SERVER=` and `/TOKEN=` for silent installs.
+    address and enrollment token, and `/SERVER=` plus the `ENROLLMENT_TOKEN`
+    environment variable for silent installs (not a switch: Setup's `/LOG=`
+    writes its whole command line to the log).
   - The agent needs the server address: Linux and FreeBSD packages read
     `THEWATCHER_SERVER` and `ENROLLMENT_TOKEN` from the environment or use an
     existing config. Without an address the agent service is enabled but not
     started (a manual start type on Windows), and the install says how to finish.
-    `/usr/lib/thewatcher/service-setup agent install` (FreeBSD:
-    `/usr/local/libexec/thewatcher/service-setup agent setup`) can be run again
-    at any time to finish it.
+    `/usr/lib/thewatcher/service-setup-agent agent install` (FreeBSD:
+    `/usr/local/libexec/thewatcher/service-setup-agent agent setup`) can be run
+    again at any time to finish it. Each package installs its own copy of the
+    helper, because the server and the agent are installed side by side and
+    `dpkg`, `pacman`, `apk` and `pkg` refuse a file two packages own.
 - `TheWatcherServer --init-config` and `TheWatcherAgent --init-config` create
   the config file when it does not exist and exit. An existing config is never
   changed, so the command is safe to run on every package upgrade. The server
@@ -87,8 +92,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   would also restart it after a `DISCONNECT` command, which ends it on purpose
   (issue #85), so on Alpine and FreeBSD a crashed agent stays down.
 - After removing a package and installing it again on Linux, run
-  `systemctl enable --now` (FreeBSD starts it again by itself).
-- `/LOG=` on a silent Windows agent install records `/TOKEN=` in the setup log.
+  `systemctl enable --now thewatcher-server.service` (or
+  `thewatcher-agent.service` for the agent package). FreeBSD starts it again by
+  itself.
 
 ## [0.10.1] - 2026-11-30
 

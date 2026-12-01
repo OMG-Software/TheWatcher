@@ -1,10 +1,12 @@
 #!/bin/sh
 # Set the installed TheWatcher component up as a service.
 #
-# Installed as /usr/lib/thewatcher/service-setup and called by the maintainer
-# scripts of every Linux package (see scripts/release/release_tool.py):
+# Installed by each package as /usr/lib/thewatcher/service-setup-<component> (a
+# copy per package: the two are installed side by side, and dpkg, pacman and apk
+# refuse a file that two packages own) and called by the maintainer scripts of
+# every Linux package (see scripts/release/release_tool.py):
 #
-#   service-setup server|agent install|upgrade|remove
+#   service-setup-<component> server|agent install|upgrade|remove
 #
 #   install   First install: create the service user and directories, create the
 #             config, enable the service, start it, and (server) open the agent
@@ -12,8 +14,11 @@
 #   upgrade   A newer package over an older one: restart the service only if it
 #             is running. Never enables a service the administrator disabled,
 #             never re-adds a firewall rule they removed, never touches the
-#             config. An upgrade from a package that never set the service up
-#             (no service user yet) is run as an install.
+#             config. An upgrade with no service user or no config is run as an
+#             install: either the package never set the service up, or an
+#             earlier install stopped part way (the user is created before the
+#             config, so a failure to create the config leaves a user and no
+#             config, and the package manager then retries as an upgrade).
 #   remove    Stop and disable the service. Config, data and the user are kept.
 #
 # The agent needs the address of the server, which only the administrator knows:
@@ -34,7 +39,6 @@
 
 set -eu
 
-HELPER_PATH=/usr/lib/thewatcher/service-setup
 DATA_PORT=5555
 ENROLLMENT_PORT=5556
 
@@ -71,6 +75,8 @@ case "${action}" in
     *) usage ;;
 esac
 
+# The copy of this helper that this component's package installs.
+helper_path="/usr/lib/thewatcher/service-setup-${component}"
 root="${THEWATCHER_ROOT:-}"
 binary="${root}/usr/bin/${binary_name}"
 conf_dir="${root}${config_dir}"
@@ -244,8 +250,8 @@ open_firewall() {
 tell_agent_how_to_finish() {
     say "enabled, but not started: no server address is set."
     echo "  To finish, run this with your server's address (and its enrollment token, if it has one):"
-    echo "    sudo THEWATCHER_SERVER=<host> ENROLLMENT_TOKEN=<token> ${HELPER_PATH} agent install"
-    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=<host> and run:"
+    echo "    sudo THEWATCHER_SERVER=YOUR_SERVER ENROLLMENT_TOKEN=YOUR_TOKEN ${helper_path} agent install"
+    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER and run:"
     echo "    $(start_hint)"
 }
 
@@ -293,11 +299,15 @@ do_remove() {
     # Config, data and the user stay: they hold the CURVE keys and the database.
 }
 
-# An upgrade from a package that installed only the binaries has no service
-# user, so there is nothing to keep: set the service up as a new install.
-if [ "${action}" = upgrade ] && ! service_user_exists; then
-    say "no service has been set up yet; setting it up"
-    action=install
+# An upgrade with no service user or no config has nothing to keep: the package
+# never set the service up, or an earlier install failed before it finished. Set
+# it up as a new install. Both existing means someone (this package, or an
+# administrator by hand) did it, and that is left alone.
+if [ "${action}" = upgrade ]; then
+    if ! service_user_exists || [ ! -e "${conf}" ]; then
+        say "the service has not been fully set up yet; setting it up"
+        action=install
+    fi
 fi
 
 case "${action}" in

@@ -98,9 +98,10 @@ namespace
     // Extracts the host from "host", "host:port", "tcp://host:port" or the
     // IPv6 forms "[addr]" / "[addr]:port". The result keeps the brackets so it
     // can be put straight back into an endpoint. An unbracketed IPv6 address
-    // is ambiguous with host:port and is rejected (issue #98). Throws
+    // is ambiguous with host:port and is rejected (issue #98). The result is
+    // empty when the value names no host (":5555", "tcp://"). Throws
     // std::invalid_argument.
-    std::string host_from_server_value(const std::string& value)
+    std::string parse_server_host(const std::string& value)
     {
         auto host = trim(value);
         constexpr std::string_view tcp_prefix = "tcp://";
@@ -125,6 +126,16 @@ namespace
             throw std::invalid_argument("IPv6 server addresses must be written in brackets, e.g. [::1]:5555: " + value);
         if (colons == 1)
             host = host.substr(0, host.find(':'));
+        return host;
+    }
+
+    // parse_server_host with the long-standing THEWATCHER_SERVER rule: a value
+    // that names no host means this machine. The installer does not use it,
+    // because an agent pointed at 127.0.0.1 by accident looks configured and
+    // monitors nothing (create_installed).
+    std::string host_from_server_value(const std::string& value)
+    {
+        const auto host = parse_server_host(value);
         return host.empty() ? "127.0.0.1" : host;
     }
 
@@ -299,12 +310,18 @@ bool AgentConfig::create_installed(const std::filesystem::path& path, const std:
         throw std::invalid_argument("The server host must not contain spaces or control characters");
     require_single_line("ENROLLMENT_TOKEN", enrollment_token);
 
+    // Throws std::invalid_argument for an unbracketed IPv6 address (issue #98).
+    // A value with only a port or a scheme names no host; THEWATCHER_SERVER would
+    // read that as 127.0.0.1, but an installer must not guess.
+    const auto parsed_host = parse_server_host(host);
+    if (parsed_host.empty())
+        throw std::invalid_argument("The server host names no host (only a port or a scheme was given)");
+
     thewatcher::crypto::init();
     AgentConfig cfg;
     cfg.config_path = path.string();
-    // Throws std::invalid_argument for an unbracketed IPv6 address (issue #98).
-    cfg.server_address = endpoint_for_host(host, 5555);
-    cfg.enrollment_address = endpoint_for_host(host, 5556);
+    cfg.server_address = endpoint_for_host(parsed_host, 5555);
+    cfg.enrollment_address = endpoint_for_host(parsed_host, 5556);
     cfg.enrollment_token = enrollment_token;
     assign_new_identity(cfg);
 

@@ -287,7 +287,7 @@ class GivenAServerPackageForADistro(unittest.TestCase):
         self.assertEqual(config["depends"], ["libc6", "libstdc++6", "libpq5"])
 
     def test_when_rendered_then_the_service_helper_is_installed_executable(self):
-        helper = self.destinations(self.render("server"))["/usr/lib/thewatcher/service-setup"]
+        helper = self.destinations(self.render("server"))["/usr/lib/thewatcher/service-setup-server"]
         self.assertEqual(helper["src"], "/repo/packaging/linux/service-setup.sh")
         self.assertEqual(helper["file_info"]["mode"], 0o755)
 
@@ -377,7 +377,9 @@ class GivenAnAgentPackageForADistro(unittest.TestCase):
 
     def test_when_rendered_then_it_has_the_service_helper_and_the_install_scripts(self):
         config = self.render()
-        self.assertIn("/usr/lib/thewatcher/service-setup", {c["dst"] for c in config["contents"]})
+        destinations = {c["dst"] for c in config["contents"]}
+        self.assertIn("/usr/lib/thewatcher/service-setup-agent", destinations)
+        self.assertNotIn("/usr/lib/thewatcher/service-setup-server", destinations)
         self.assertEqual(config["scripts"], {"postinstall": "/scripts/postinstall", "preremove": "/scripts/preremove"})
 
 
@@ -475,7 +477,8 @@ class GivenTheGeneratedScriptSet(unittest.TestCase):
 
     def test_when_the_default_helper_path_is_used_then_it_is_where_the_package_installs_it(self):
         text = tool.render_package_scripts("server", "deb")["postinstall"]
-        self.assertIn("/usr/lib/thewatcher/service-setup", text)
+        self.assertIn("/usr/lib/thewatcher/service-setup-server", text)
+        self.assertNotIn("/usr/lib/thewatcher/service-setup-agent", text)
 
     def test_when_the_format_or_component_is_unknown_then_value_error_is_raised(self):
         with self.assertRaises(ValueError):
@@ -560,6 +563,54 @@ class GivenTheInnoSetupCompiler(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class GivenTheAgentInstallerArguments(unittest.TestCase):
+    """Inno Setup is not available here, so these read the script (CI compiles it and runs the
+    installers). The quoting was checked against the real agent with awkward tokens when it was
+    written; these keep the properties that check relied on."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = (REPO_ROOT / "packaging" / "windows" / "TheWatcher.iss").read_text(encoding="utf-8")
+        cls.workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    def function(self, name):
+        match = re.search(rf"^(?:function|procedure) {name}\b.*?^end;", self.script, re.S | re.M)
+        self.assertIsNotNone(match, f"{name} is not in TheWatcher.iss")
+        return match.group(0)
+
+    def test_when_the_arguments_are_quoted_then_the_backslash_literals_are_intact(self):
+        """A tool that strips backslashes turns '\\' into '' and the function into a no-op that still compiles."""
+        body = self.function("QuoteArgument")
+        self.assertIn("if C = '\\' then", body)
+        self.assertEqual(body.count("StringOfChar('\\', "), 3)
+        self.assertNotIn("''", body.replace("Result := '\"'", ""))
+
+    def test_when_an_argument_is_quoted_then_a_quote_is_escaped_and_the_trailing_backslashes_are_doubled(self):
+        body = self.function("QuoteArgument")
+        self.assertIn("Backslashes * 2 + 1", body)  # backslashes before a quote, plus the escape
+        self.assertIn("Backslashes * 2) + '\"'", body)  # backslashes before the closing quote
+
+    def test_when_the_agent_is_set_up_then_every_value_on_its_command_line_is_quoted_by_the_function(self):
+        body = self.function("SetUpAgent")
+        for value in ("Conf", "AgentHost", "AgentToken"):
+            self.assertIn(f"QuoteArgument({value})", body)
+        self.assertNotIn("--enrollment-token \"'", body)
+
+    def test_when_a_token_is_validated_then_spaces_and_quotes_are_allowed_but_line_breaks_are_not(self):
+        token = self.function("TokenProblem")
+        self.assertIn("< 32", token)
+        self.assertNotIn("<= 32", token)
+        self.assertNotIn("'\"'", token)
+        self.assertIn("<= 32", self.function("HostProblem"))
+
+    def test_when_the_token_is_taken_then_it_comes_from_the_environment_and_never_from_a_switch(self):
+        self.assertIn("GetEnv('ENROLLMENT_TOKEN')", self.script)
+        self.assertNotIn("{param:TOKEN", self.script)
+        # Setup's /LOG= writes its whole command line to the log, which a switch would put the token in.
+        self.assertNotIn("/TOKEN=", self.workflow)
+        self.assertIn("the setup log does not contain the enrollment token", self.workflow)
+
+
 class GivenTheRealCatalogueAndPackagingFiles(unittest.TestCase):
     def test_when_the_catalogue_is_loaded_then_every_non_alpine_distro_depends_on_what_provides_useradd(self):
         providers = {"passwd", "shadow-utils", "shadow"}
@@ -567,6 +618,23 @@ class GivenTheRealCatalogueAndPackagingFiles(unittest.TestCase):
             if entry["format"] == "apk":
                 continue  # busybox has adduser and addgroup
             self.assertTrue(providers & set(entry["depends"]), f"{entry['id']} lacks a package that provides useradd")
+
+    def test_when_both_packages_of_a_distro_are_rendered_then_no_file_is_shipped_by_both(self):
+        """The server and the agent are installed side by side on a host that monitors itself, and
+        dpkg, pacman, apk and pkg refuse to install a package that ships a file another installed
+        package owns (rpm only tolerates it when the contents match). The smoke test installs both."""
+        for entry in tool.load_distros(REAL_CATALOGUE):
+            destinations = {}
+            for component in ("server", "agent"):
+                config = json.loads(
+                    tool.render_nfpm_config(
+                        component, entry, "x86_64", "0.0.0", "1", "/stage", "/dash", "/repo/LICENSE",
+                        packaging_dir="/repo/packaging/linux", scripts_dir="/scripts",
+                    )
+                )
+                destinations[component] = {c["dst"] for c in config["contents"]}
+            shared = destinations["server"] & destinations["agent"]
+            self.assertEqual(shared, set(), f"{entry['id']}: both packages ship {sorted(shared)}")
 
     def test_when_the_catalogue_is_loaded_then_the_alpine_package_depends_on_openrc_because_it_ships_an_openrc_script(self):
         for entry in tool.load_distros(REAL_CATALOGUE):
@@ -678,13 +746,13 @@ class GivenAStagedFreeBSDTree(unittest.TestCase):
     def test_when_rendered_then_pkg_sets_the_service_up_after_install_and_stops_it_before_removal(self):
         scripts = self.manifest("agent")["scripts"]
         self.assertEqual(sorted(scripts), ["post-install", "pre-deinstall"])
-        self.assertIn("/usr/local/libexec/thewatcher/service-setup agent setup", scripts["post-install"])
-        self.assertIn("/usr/local/libexec/thewatcher/service-setup agent stop", scripts["pre-deinstall"])
+        self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent setup", scripts["post-install"])
+        self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent stop", scripts["pre-deinstall"])
 
     def test_when_rendered_for_the_server_then_the_scripts_call_the_helper_for_the_server(self):
         scripts = self.manifest("server")["scripts"]
-        self.assertIn("service-setup server setup", scripts["post-install"])
-        self.assertIn("service-setup server stop", scripts["pre-deinstall"])
+        self.assertIn("service-setup-server server setup", scripts["post-install"])
+        self.assertIn("service-setup-server server stop", scripts["pre-deinstall"])
 
     def test_when_a_script_is_rendered_then_it_is_a_posix_shell_script_with_unix_line_endings(self):
         for text in tool.render_freebsd_scripts("server").values():
@@ -705,7 +773,15 @@ class GivenTheFreeBSDPackagingScript(unittest.TestCase):
 
     def test_when_it_stages_a_package_then_the_helper_goes_where_the_pkg_scripts_call_it(self):
         self.assertIn("packaging/freebsd/service-setup.sh", self.text)
-        self.assertIn("usr/local/libexec/thewatcher/service-setup", self.text)
+        # One helper per package: pkg refuses to install a package that ships a file
+        # another installed package already owns, and both are installed on one host.
+        self.assertIn("usr/local/libexec/thewatcher/service-setup-${component}", self.text)
+
+    def test_when_the_two_packages_are_staged_then_their_pkg_scripts_call_different_helpers(self):
+        server = tool.render_freebsd_scripts("server")["post-install"]
+        agent = tool.render_freebsd_scripts("agent")["post-install"]
+        self.assertIn("/usr/local/libexec/thewatcher/service-setup-server ", server)
+        self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent ", agent)
 
     def test_when_it_stages_a_package_then_the_rc_script_goes_in_the_rc_d_directory(self):
         self.assertIn("packaging/freebsd/thewatcher_${component}", self.text)

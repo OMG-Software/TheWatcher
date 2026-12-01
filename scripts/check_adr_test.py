@@ -123,6 +123,34 @@ class GivenAMisnumberedRegister(RegisterCase):
         self.assertRejected("template.md: is missing")
 
 
+class GivenTwoRecordsWithTheSameNumber(RegisterCase):
+    def test_when_two_files_share_a_number_then_the_second_is_not_silently_dropped(self):
+        """Without this check the later file replaces the earlier in the checker's table, the
+        numbering still looks gapless, and an index that lists only one of them still passes."""
+        original = self.register.record(3)
+        twin = original.with_name("0003-a-second-decision.md")
+        twin.write_text(original.read_text(encoding="utf-8").replace("closed by default", "something else"), encoding="utf-8")
+        self.assertRejected("has the same number as docs/adr/0003-a-fresh-install-is-closed-by-default.md")
+
+    def test_when_the_duplicate_comes_first_alphabetically_then_it_is_still_rejected(self):
+        original = self.register.record(3)
+        twin = original.with_name("0003-0-an-earlier-name.md")
+        twin.write_text(original.read_text(encoding="utf-8"), encoding="utf-8")
+        self.assertRejected("has the same number as")
+
+
+class GivenAnIndexThatListsARecordTwice(RegisterCase):
+    def test_when_a_stale_row_precedes_the_correct_one_then_it_is_rejected(self):
+        stale = "| [0000](0000-record-architecture-decisions.md) | An old title | Accepted | 2026-12-01 |\n"
+        self.register.edit("index.md", lambda t: t.replace("| [0000]", stale + "| [0000]", 1))
+        self.assertRejected("lists ADR-0000 more than once")
+
+    def test_when_the_same_row_is_repeated_then_it_is_rejected(self):
+        row = next(line for line in (self.register.dir / "index.md").read_text(encoding="utf-8").splitlines() if "[0002]" in line)
+        self.register.edit("index.md", lambda t: t.rstrip("\n") + "\n" + row + "\n")
+        self.assertRejected("lists ADR-0002 more than once")
+
+
 class GivenAnIndexThatDisagrees(RegisterCase):
     def test_when_a_record_is_not_listed_then_it_is_rejected(self):
         self.register.edit("index.md", lambda t: "\n".join(l for l in t.splitlines() if "[0003]" not in l) + "\n")

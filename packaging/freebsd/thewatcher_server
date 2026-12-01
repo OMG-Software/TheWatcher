@@ -7,7 +7,7 @@
 # Add these to /etc/rc.conf (or use sysrc) to control the TheWatcher server:
 #
 # thewatcher_server_enable (bool):   Set to NO by default. Set it to YES to run the server.
-# thewatcher_server_user (str):      Account the server runs as. Default: thewatcher
+# thewatcher_server_account (str):      Account the server runs as. Default: thewatcher
 # thewatcher_server_config (str):    Config file. Default: /usr/local/etc/thewatcher/TheWatcherServer.conf
 
 . /etc/rc.subr
@@ -19,7 +19,11 @@ desc="TheWatcher monitoring server"
 load_rc_config ${name}
 
 : ${thewatcher_server_enable:="NO"}
-: ${thewatcher_server_user:="thewatcher"}
+# The account is deliberately not called thewatcher_server_user: rc.subr runs the whole
+# command through su(1) for ${name}_user, so daemon would run as that account and
+# could not create its pid file in /var/run. daemon -u drops privileges for the
+# child only.
+: ${thewatcher_server_account:="thewatcher"}
 : ${thewatcher_server_config:="/usr/local/etc/thewatcher/TheWatcherServer.conf"}
 
 # daemon(8) supervises the server: -R 5 starts it again five seconds after it
@@ -29,6 +33,6 @@ load_rc_config ${name}
 pidfile="/var/run/${name}.pid"
 required_files="${thewatcher_server_config}"
 command="/usr/sbin/daemon"
-command_args="-R 5 -P ${pidfile} -u ${thewatcher_server_user} /usr/local/bin/TheWatcherServer --config ${thewatcher_server_config}"
+command_args="-R 5 -P ${pidfile} -u ${thewatcher_server_account} /usr/local/bin/TheWatcherServer --config ${thewatcher_server_config}"
 
 run_rc_command "$1"

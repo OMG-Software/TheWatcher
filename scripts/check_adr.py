@@ -126,7 +126,13 @@ def main(argv):
             problem(name, f"date '{date}' is not a YYYY-MM-DD date")
 
         check_sections(name, text)
-        records[number] = (path, title, status, date)
+        if number in records:
+            # Storing it would replace the first record in this table, the numbering
+            # would still look gapless, and an index that lists only one of the two
+            # would still match.
+            problem(name, f"has the same number as docs/adr/{records[number][0].name}")
+        else:
+            records[number] = (path, title, status, date)
 
     numbers = sorted(records)
     if numbers and numbers != list(range(len(numbers))):
@@ -157,6 +163,11 @@ def main(argv):
     else:
         listed = {}
         for number, target, title, status, date in index_rows(index.read_text(encoding="utf-8")):
+            if int(number) in listed:
+                # A stale row left above the correct one would otherwise be discarded
+                # here, and the index would still show two rows for one record.
+                problem("docs/adr/index.md", f"lists ADR-{number} more than once")
+                continue
             listed[int(number)] = (target, title, status, date)
         for number, (path, title, status, date) in records.items():
             row = listed.get(number)

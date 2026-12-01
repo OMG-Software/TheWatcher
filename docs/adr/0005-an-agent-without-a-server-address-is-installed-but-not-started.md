@@ -21,14 +21,20 @@ installer is interactive unless run silent.
 
 - The agent's server address and enrollment token come from, in this order, an
   existing config; the environment (`THEWATCHER_SERVER`, `ENROLLMENT_TOKEN`) on
-  Linux and FreeBSD; the wizard page or `/SERVER=` and `/TOKEN=` on Windows.
+  Linux and FreeBSD; the wizard page, or `/SERVER=` and the `ENROLLMENT_TOKEN`
+  environment variable, on Windows. The token is never a Windows switch: Setup's
+  `/LOG=` writes its whole command line to the log, which would put the token in a
+  file (checked: the switch's value appears in the log's `Setup command line`).
 - With none of them, the agent is **installed and enabled but not started**, and
   the install says in one message how to finish. Running the setup again with the
   address finishes it. It is safe to repeat.
 - A config that is missing keeps the service from starting at all: a systemd
-  `ConditionPathExists`, OpenRC and rc.d `required_files`, and on Windows a manual
-  start type until a config exists. Without that, the next boot would start the
-  agent and create the default config this record is avoiding.
+  `ConditionPathExists`, an OpenRC `start_pre`, an rc.d `required_files`, and on
+  Windows a manual start type until a config exists. Without that, the next boot
+  would start the agent and create the default config this record is avoiding.
+  OpenRC uses `start_pre` and not `required_files` because openrc-run checks
+  `required_files` for every command, so `rc-service stop` would fail on an agent
+  whose config was removed; rc.subr on FreeBSD checks it for `start` only.
 - `TheWatcherAgent --init-config` requires `--server-host` and refuses to guess.
 
 ## Alternatives considered

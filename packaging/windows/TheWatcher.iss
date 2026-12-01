@@ -12,7 +12,9 @@
 ;           TCP 5555 and 5556 for the agents on the Domain and Private firewall
 ;           profiles (first install only), and starts it.
 ;   agent   asks for the server address and enrollment token on a wizard page, or
-;           takes /SERVER=<host> and /TOKEN=<token> for a silent install, creates
+;           takes /SERVER=<host> and the ENROLLMENT_TOKEN environment variable for
+;           a silent install (never a /TOKEN= switch: Setup's /LOG= writes its whole
+;           command line to the log), creates
 ;           its config, registers the service and starts it. Without an address
 ;           the service is registered with a manual start type and not started.
 ; An upgrade keeps every existing config and firewall rule and restarts only the
@@ -118,7 +120,8 @@ var
   // registered with a manual start type and left stopped.
   AgentNeedsConfig: Boolean;
   // The server address and enrollment token the agent is set up with: the wizard
-  // page, or /SERVER= and /TOKEN= for a silent install.
+  // page, or /SERVER= and the ENROLLMENT_TOKEN environment variable for a silent
+  // install.
   AgentHost, AgentToken: String;
   AgentPage: TInputQueryWizardPage;
   // Text for the finished page that is not an error (shown, and logged).
@@ -406,10 +409,39 @@ begin
   end;
 end;
 
-// Why a server address or token cannot be used, or ''. A space, a control
-// character or a quotation mark would break the command line or start a new
-// KEY=VALUE line in the config; the agent applies the same rules.
-function CharProblem(const Value, Name: String): String;
+// Quotes one command-line argument so the program receives exactly Value:
+// wrapped in double quotes, a double quote written as \", and the backslashes in
+// front of a double quote (or of the closing quote) doubled. That is what
+// CommandLineToArgvW and the MSVC runtime read back. Without it a token that ends
+// in a backslash would swallow the closing quote and arrive changed.
+function QuoteArgument(const Value: String): String;
+var
+  I, Backslashes: Integer;
+  C: Char;
+begin
+  Result := '"';
+  Backslashes := 0;
+  for I := 1 to Length(Value) do
+  begin
+    C := Value[I];
+    if C = '\' then
+      Backslashes := Backslashes + 1
+    else
+    begin
+      if C = '"' then
+        Result := Result + StringOfChar('\', Backslashes * 2 + 1)
+      else
+        Result := Result + StringOfChar('\', Backslashes);
+      Result := Result + C;
+      Backslashes := 0;
+    end;
+  end;
+  Result := Result + StringOfChar('\', Backslashes * 2) + '"';
+end;
+
+// Why a server address cannot be used, or ''. A host name or address never holds
+// a space, a control character or a quotation mark, and the agent refuses them.
+function HostProblem(const Value: String): String;
 var
   I: Integer;
 begin
@@ -417,16 +449,33 @@ begin
   for I := 1 to Length(Value) do
     if (Ord(Value[I]) <= 32) or (Value[I] = '"') then
     begin
-      Result := 'The ' + Name + ' must not contain spaces, control characters or quotation marks.';
+      Result := 'The server address must not contain spaces, control characters or quotation marks.';
+      Exit;
+    end;
+end;
+
+// Why an enrollment token cannot be used, or ''. The server accepts any single
+// line, spaces and quotation marks included, and QuoteArgument passes them on, so
+// only a line break (which would start a new KEY=VALUE line in the config) or
+// another control character is refused.
+function TokenProblem(const Value: String): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 1 to Length(Value) do
+    if (Ord(Value[I]) < 32) or (Ord(Value[I]) = 127) then
+    begin
+      Result := 'The enrollment token must not contain line breaks or other control characters.';
       Exit;
     end;
 end;
 
 function AgentSettingsProblem(): String;
 begin
-  Result := CharProblem(AgentHost, 'server address');
+  Result := HostProblem(AgentHost);
   if Result = '' then
-    Result := CharProblem(AgentToken, 'enrollment token');
+    Result := TokenProblem(AgentToken);
 end;
 
 // Server: create the config, register the service with its recovery actions.
@@ -440,7 +489,7 @@ begin
   Exe := ExpandConstant('{app}\server\TheWatcherServer.exe');
   Conf := ConfigPath();
   ServerConfigCreatedNow := not FileExists(Conf);
-  RunChecked(Exe, '--init-config --config "' + Conf + '"', 'create the server config');
+  RunChecked(Exe, '--init-config --config ' + QuoteArgument(Conf), 'create the server config');
   RegisterService('TheWatcherServer', Exe, Conf);
   SetRestartOnFailure('TheWatcherServer');
 end;
@@ -463,9 +512,9 @@ begin
   AgentConfigCreatedNow := False;
   if (not FileExists(Conf)) and (AgentHost <> '') then
   begin
-    Args := '--init-config --config "' + Conf + '" --server-host "' + AgentHost + '"';
+    Args := '--init-config --config ' + QuoteArgument(Conf) + ' --server-host ' + QuoteArgument(AgentHost);
     if AgentToken <> '' then
-      Args := Args + ' --enrollment-token "' + AgentToken + '"';
+      Args := Args + ' --enrollment-token ' + QuoteArgument(AgentToken);
     RunChecked(Exe, Args, 'create the agent config');
     AgentConfigCreatedNow := True;
   end;
@@ -479,8 +528,8 @@ begin
     RunChecked(ExpandConstant('{sys}\sc.exe'), 'config TheWatcherAgent start= demand',
                'set the agent service to start manually');
     PostInstallNote := 'The agent service is installed but not started, because no server address was given.' + #13#10 +
-                       'To finish, run the installer again with /SERVER=<host> (and /TOKEN=<token> if the server sets one), or run as Administrator:' + #13#10 +
-                       '"' + Exe + '" --init-config --config "' + Conf + '" --server-host <host>' + #13#10 +
+                       'To finish, run the installer again with /SERVER=YOUR_SERVER (and the ENROLLMENT_TOKEN environment variable set to the server''s token, if it has one), or run as Administrator:' + #13#10 +
+                       '"' + Exe + '" --init-config --config "' + Conf + '" --server-host YOUR_SERVER' + #13#10 +
                        'sc.exe config TheWatcherAgent start= auto' + #13#10 +
                        'sc.exe start TheWatcherAgent';
   end;
@@ -811,12 +860,15 @@ begin
   end;
 end;
 
-// The agent is told where the server is: from /SERVER= and /TOKEN= (a silent
-// install, or prefilled here) or from this page. Only the agent installer has it.
+// The agent is told where the server is: from /SERVER= and the ENROLLMENT_TOKEN
+// environment variable (a silent install, or prefilled here) or from this page.
+// Only the agent installer has the page. The token is deliberately not a switch:
+// Setup writes its whole command line to the log when /LOG= is used, and that
+// would put the token in a file. The environment is not logged.
 procedure InitializeWizard();
 begin
   AgentHost := Trim(ExpandConstant('{param:SERVER|}'));
-  AgentToken := Trim(ExpandConstant('{param:TOKEN|}'));
+  AgentToken := Trim(GetEnv('ENROLLMENT_TOKEN'));
   if InstallsAgent then
   begin
     AgentPage := CreateInputQueryPage(wpSelectDir, 'Server connection', 'Where is the TheWatcher server?',

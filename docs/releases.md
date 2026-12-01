@@ -89,8 +89,11 @@ server, which an installer cannot guess. Give it in the environment, as in
 [Installation](installation.md#installing-a-package):
 
 ```bash
-sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN=<token> apt install ./thewatcher-agent-debian-12-x86_64.deb
+sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' apt install ./thewatcher-agent-debian-12-x86_64.deb
 ```
+
+Replace the quoted text with the server's token (the quotes stop the shell reading
+it as something else). Leave `ENROLLMENT_TOKEN` out if the server sets none.
 
 Without `THEWATCHER_SERVER` the agent service is enabled but not started, and
 the install prints the command that finishes it.
@@ -98,8 +101,9 @@ the install prints the command that finishes it.
 On Windows, run `thewatcher-agent-windows-x86_64.exe` or
 `thewatcher-server-windows-x86_64.exe` as Administrator. Each creates its
 config, registers and starts only its own service and uninstalls independently.
-The agent installer asks for the server address (or takes `/SERVER=` and
-`/TOKEN=`); the server installer also opens its ports in the Windows firewall.
+The agent installer asks for the server address and token (or takes `/SERVER=`
+and the `ENROLLMENT_TOKEN` environment variable); the server installer also opens
+its ports in the Windows firewall.
 See [Installation](installation.md#windows-exe-installers).
 
 ## What is in the packages
@@ -110,7 +114,7 @@ See [Installation](installation.md#windows-exe-installers).
 | Agent binary | `/usr/bin/TheWatcherAgent` | `/usr/local/bin/TheWatcherAgent` |
 | Dashboard bundle (server package) | `/usr/share/thewatcher/dashboard` | `/usr/local/share/thewatcher/dashboard` |
 | Service definition | systemd unit `/usr/lib/systemd/system/thewatcher-<component>.service` (deb, rpm, Arch) or OpenRC script `/etc/init.d/thewatcher-<component>` (Alpine) | rc.d script `/usr/local/etc/rc.d/thewatcher_<component>` |
-| Setup helper | `/usr/lib/thewatcher/service-setup` | `/usr/local/libexec/thewatcher/service-setup` |
+| Setup helper (one copy per package, so both can be installed together) | `/usr/lib/thewatcher/service-setup-<component>` | `/usr/local/libexec/thewatcher/service-setup-<component>` |
 | Licence | `/usr/share/doc/thewatcher-<component>/` | `/usr/local/share/doc/thewatcher-<component>/` |
 
 The helper is what the packages' install scripts run (it creates the user and
@@ -148,7 +152,9 @@ and on pull requests that touch the release machinery. Only `main` publishes.
    `smoke-install.sh` checks that both binaries report the project version, and
    `smoke-service.sh` checks that the install created the service user, the
    config and its permissions and the enabled service, then runs the server and
-   the agent as their service users and runs an upgrade. `aarch64` jobs run
+   the agent as their service users and checks that the server receives the
+   agent's enrollment request (with the server's own token) and the agent sees
+   it pending, and finally runs an upgrade. `aarch64` jobs run
    natively on Arm runners.
 4. **installers** compiles both installer scripts against stand-in files in
    about a minute, so a script error fails fast. **windows** waits for it, then

@@ -494,7 +494,7 @@ sockets, writes no log file, and prints the path it created.
 
 ```bash
 TheWatcherServer --init-config --config /etc/thewatcher/TheWatcherServer.conf --db-path /var/lib/thewatcher/thewatcher.db
-TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.conf --server-host monitor.example.internal --enrollment-token <token>
+TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.conf --server-host monitor.example.internal --enrollment-token 'paste-the-server-token-here'
 ```
 
 - **An existing config is never read or changed.** The command prints that the

@@ -19,7 +19,9 @@ fail() {
 
 server_conf=/usr/local/etc/thewatcher/TheWatcherServer.conf
 agent_conf=/usr/local/etc/thewatcher-agent/TheWatcherAgent.conf
-helper=/usr/local/libexec/thewatcher/service-setup
+# One helper per package, so that both can be installed together.
+server_helper=/usr/local/libexec/thewatcher/service-setup-server
+agent_helper=/usr/local/libexec/thewatcher/service-setup-agent
 
 # The agent needs a server address, which an installer cannot know. pkg may not
 # pass the environment on to its scripts; the helper is run again below if so.
@@ -53,7 +55,7 @@ done
 
 if [ ! -f "${agent_conf}" ]; then
     printf 'freebsd-smoke: the install did not see THEWATCHER_SERVER; finishing the agent setup with the helper\n'
-    "${helper}" agent setup
+    "${agent_helper}" agent setup
 fi
 
 # Owner and octal mode.
@@ -79,11 +81,23 @@ grep -q '^THEWATCHER_SERVER=localhost$' "${agent_conf}" || fail "the agent confi
 # ── Running ───────────────────────────────────────────────────────────────────
 wait_for running thewatcher_server || fail "the server service is not running"
 wait_for running thewatcher_agent || fail "the agent service is not running"
-nc -z -w 3 127.0.0.1 8080 || fail "the server API does not answer on 127.0.0.1:8080"
+# `onestatus` only proves that the supervisor runs: it writes its pid file before
+# it starts the server, which then needs a moment to bind its ports. Retry the
+# probe for a bounded time instead of failing a valid install on one early try.
+wait_for_port() {
+    i=0
+    while [ "${i}" -lt 30 ]; do
+        nc -z -w 2 127.0.0.1 "$1" >/dev/null 2>&1 && return 0
+        sleep 1
+        i=$((i + 1))
+    done
+    return 1
+}
+wait_for_port 8080 || fail "the server API does not answer on 127.0.0.1:8080 after 30 seconds"
 
 # An upgrade must leave the config alone: it holds the CURVE secret key.
 before="$(cksum <"${server_conf}")"
-"${helper}" server setup
+"${server_helper}" server setup
 [ "$(cksum <"${server_conf}")" = "${before}" ] || fail "running the setup again changed the server config"
 wait_for running thewatcher_server || fail "the server service is not running after the setup was run again"
 

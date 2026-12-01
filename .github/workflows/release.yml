@@ -380,13 +380,21 @@ jobs:
           Assert-That (-not (Test-Path (Join-Path $configDir 'TheWatcherAgent.conf'))) 'no agent config is made up without an address'
 
           # ── Agent: finished later with /SERVER= ──────────────────────────────
-          Install-Product 'agent' @('/SERVER=localhost', '/TOKEN=smoke-token')
+          # The token goes in the environment, not in a switch: Setup's /LOG= writes its
+          # whole command line to the log. It has spaces and a trailing backslash on
+          # purpose; the installer must hand it to the agent exactly as given.
+          $token = 'correct horse battery staple\'
+          $env:ENROLLMENT_TOKEN = $token
+          Install-Product 'agent' @('/SERVER=localhost')
+          Remove-Item Env:ENROLLMENT_TOKEN
           $agent = Get-Service TheWatcherAgent
           Assert-That ($agent.Status -eq 'Running') 'the agent runs once it is given a server address'
           Assert-That ($agent.StartType -eq 'Automatic') 'the agent starts at boot once it is configured'
           $agentConf = Config-Lines 'TheWatcherAgent.conf'
           Assert-That ($agentConf -contains 'THEWATCHER_SERVER=localhost') 'the agent config has the server address'
-          Assert-That ($agentConf -contains 'ENROLLMENT_TOKEN=smoke-token') 'the agent config has the enrollment token'
+          Assert-That ($agentConf -contains "ENROLLMENT_TOKEN=$token") 'the agent config has the enrollment token exactly as given'
+          $setupLog = Get-Content (Join-Path $env:RUNNER_TEMP 'agent-setup.log') -Raw
+          Assert-That (-not $setupLog.Contains('horse battery')) 'the setup log does not contain the enrollment token'
 
           # ── Uninstall ────────────────────────────────────────────────────────
           Uninstall-Product 'agent'
