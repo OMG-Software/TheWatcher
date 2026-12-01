@@ -196,7 +196,7 @@ tell_agent_how_to_finish() {
     echo "    THEWATCHER_SERVER=YOUR_SERVER ENROLLMENT_TOKEN=YOUR_TOKEN ${helper_path} ${component} setup"
     echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER (and a line"
     echo "  ENROLLMENT_TOKEN=YOUR_TOKEN if the server has an enrollment token) and run:"
-    echo "    service ${service} start"
+    echo "    service ${service} onestart"
 }
 
 do_setup() {

@@ -24,7 +24,7 @@ pidfile="/run/${RC_SVCNAME}.pid"
 
 start_pre() {
 	if [ ! -r "/etc/thewatcher-agent/TheWatcherAgent.conf" ]; then
-		eerror "/etc/thewatcher-agent/TheWatcherAgent.conf does not exist: set the server address first"
+		eerror "/etc/thewatcher-agent/TheWatcherAgent.conf is missing or not readable: set the server address first"
 		return 1
 	fi
 }

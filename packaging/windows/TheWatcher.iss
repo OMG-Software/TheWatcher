@@ -526,7 +526,7 @@ begin
     // Say so when an address was given, or a silent /SERVER= that changed nothing looks like it worked.
     if AgentHost <> '' then
       PostInstallNote := 'The existing agent config was kept, so /SERVER= and the enrollment token were not applied.' + #13#10 +
-                         'To change the server, edit THEWATCHER_SERVER in ' + Conf + ', or delete that file and run the installer again (the agent then enrolls as a new agent).';
+                         'To change the server, edit THEWATCHER_SERVER in ' + Conf + ' and delete its SERVER_PUBLIC_KEY and SERVER_PUBLIC_KEY_FINGERPRINT lines (the agent pinned the old server''s key and would refuse the new one), or delete that file and run the installer again (the agent then enrolls as a new agent).';
   end
   else if AgentHost <> '' then
   begin

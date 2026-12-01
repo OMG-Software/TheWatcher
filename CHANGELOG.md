@@ -132,7 +132,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   whitespace (the loader would trim it and open another file); the smoke test
   compares the saved host and token literally and gives the server 40 seconds;
   the helper path check uses `fullmatch`; tests read fixtures as bytes and check
-  that an install finished before checking its cleanup.
+  that an install finished before checking its cleanup. The FreeBSD agent hint
+  uses `service <name> onestart` (rc.subr refuses a plain start while the service
+  is not enabled), the Windows kept-config note says to delete the pinned server
+  key lines when changing the server, and the OpenRC agent message says the
+  config is missing or not readable.
 - `scripts/release/freebsd-smoke.sh` prints the process list, service status,
   directory modes, service logs and a five-second foreground run of the server
   when a check fails, so a service that is "not running" on the FreeBSD runner

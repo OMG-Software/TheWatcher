@@ -437,7 +437,8 @@ class GivenAnAgentPackageOnFreeBSD(HostCase):
         output = result.stdout + result.stderr
         self.assertIn("THEWATCHER_SERVER=", output)
         self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent setup", output)
-        self.assertIn("service thewatcher_agent start", output)
+        # onestart: a plain start is refused by rc.subr while the service is not enabled.
+        self.assertIn("service thewatcher_agent onestart", output)
         self.assertIn("ENROLLMENT_TOKEN=YOUR_TOKEN", output)
 
     def test_when_the_agent_has_no_server_address_then_the_command_it_prints_is_safe_to_paste(self):
