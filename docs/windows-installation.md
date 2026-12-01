@@ -220,10 +220,30 @@ The agent enrolls and then keeps retrying until an operator approves it.
 files, registers the service again and starts it if it was running. Config,
 keys and the database in `C:\ProgramData\TheWatcher` are kept.
 
-**Back up** `C:\ProgramData\TheWatcher` (config, keys and database). The server
-config holds the CURVE secret key: restoring a database with a new key pair
-means every agent must be re-enrolled. Stop the server first or use a
-file-level backup that snapshots open files.
+**Back up** the config and the database together. The server config holds the
+CURVE secret key: restoring a database with a new key pair means every agent
+must be re-enrolled. The backup contains that key, so keep its permissions as
+restricted as the original.
+
+- **SQLite (the default).** The database is in `C:\ProgramData\TheWatcher`.
+  Copying it while the server writes can give a backup that will not restore,
+  so stop the server, copy the folder with its permissions, start it:
+
+  ```powershell
+  Stop-Service TheWatcherServer
+  robocopy C:\ProgramData\TheWatcher D:\Backups\TheWatcher /E /COPYALL
+  Start-Service TheWatcherServer
+  ```
+
+- **PostgreSQL (`DB_TYPE=postgres`, source builds only).** The data lives in
+  the PostgreSQL server, so the copy above does not include it. Back up the
+  database named by `POSTGRES_DSN` as well (the server can keep running), and
+  restore into an empty database with the server stopped:
+
+  ```powershell
+  pg_dump.exe --format=custom --file=thewatcher.dump "<POSTGRES_DSN>"
+  pg_restore.exe --dbname="<POSTGRES_DSN>" --clean --if-exists thewatcher.dump
+  ```
 
 **Uninstall.** Settings, Apps, Installed apps, then the TheWatcher server or
 agent entry. The service is removed; `C:\ProgramData\TheWatcher` is kept.
@@ -233,10 +253,10 @@ Delete it yourself if you want the keys and database gone.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| Server refuses to start naming a directory and a reason | The config directory (or one above it) allows other accounts to write. Reset it: `icacls C:\ProgramData\TheWatcher /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'`. |
+| Server refuses to start naming a directory and a reason | The config directory (or one above it) allows other accounts to write. `/inheritance:r` does not remove a grant made directly on the folder, so remove the broad groups as well: `icacls C:\ProgramData\TheWatcher /inheritance:r /remove:g '*S-1-5-32-545' '*S-1-5-11' '*S-1-1-0' /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'`, then `icacls C:\ProgramData\TheWatcher /T` and check that only Administrators and SYSTEM remain. If the error names a different folder, such as one above a custom config path, remove the write grants of other accounts there the same way; leave `C:\ProgramData` itself alone. More in [Installation](installation.md#recommended-windows-layout). |
 | `sc.exe start` reports error 1053 or the service stops at once | Read `TheWatcherServer.log` and the System event log. A bad config value stops startup with the key and line named. |
 | Port already in use | `Get-NetTCPConnection -LocalPort 5555,5556,8080 -State Listen` shows the owner. Change `BIND_ADDRESS`, `ENROLLMENT_ADDRESS` or `API_PORT`. |
 | Agent stays pending forever | Nobody approved it, or the `ENROLLMENT_TOKEN` values differ. Check the agent log. |
 | Agent cannot reach the server | `Test-NetConnection monitor.example.internal -Port 5555` (and `5556`) from the agent host; check the firewall on the server. |
-| Agent log says the enrollment reply has no key | The server runs without CURVE (its config had no key pair). Regenerate the server config as in 2.1; do not use `--insecure` as a fix. |
+| Agent log says the enrollment reply has no key | The server runs without CURVE because its config has no key pair. Step 2.1 does not repair this: it loads an existing config as it is and generates keys only when there is no file. Stop the service, rename the config (`Rename-Item C:\ProgramData\TheWatcher\TheWatcherServer.conf TheWatcherServer.conf.bak`), repeat 2.1 to generate a new one, reapply the settings from 2.2, and start the service. Agents then enroll again and learn the new key. Do not use `--insecure` as a fix. |
 | Dashboard signs you out at once or every save fails with 403 | Not using HTTPS, or the proxy is not forwarding `Host` and `X-Forwarded-Proto`. See [Reverse proxy](reverse-proxy.md#troubleshooting). |

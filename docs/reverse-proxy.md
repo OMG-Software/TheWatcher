@@ -281,7 +281,10 @@ Routing (ARR)**. These steps are the most involved of the four; use the
 
 1. Copy the bundle out of `Program Files` so IIS has its own folder and your
    `web.config` survives upgrades and uninstalls of TheWatcher. Repeat the
-   `robocopy` after upgrading the server.
+   `robocopy` after upgrading the server. It copies no security information by
+   default, so the `IIS_IUSRS` grant stays (`/MIR` is `/E /PURGE`); if the site
+   returns 403 after a copy, run the `icacls` line again, which is safe to
+   repeat.
 
    ```powershell
    robocopy "C:\Program Files\TheWatcher\dashboard" C:\inetpub\thewatcher /MIR /XF web.config
@@ -289,9 +292,12 @@ Routing (ARR)**. These steps are the most involved of the four; use the
    ```
 
 2. In IIS Manager, add a site named `TheWatcher` with physical path
-   `C:\inetpub\thewatcher`, host name `watcher.example.com`, and an **https**
-   binding on port 443 with your certificate. Remove the default `http`
-   binding, or add the redirect in `web.config` below.
+   `C:\inetpub\thewatcher`, host name `watcher.example.com`, and **two
+   bindings** for that host name: **https** on port 443 with your certificate,
+   and **http** on port 80. The `http` binding is what lets the redirect rule in
+   `web.config` below send visitors to HTTPS. If you do not want port 80 open,
+   leave it out and delete the `HTTPS redirect` rule; check 2 below then fails
+   with a refused connection, which is expected.
 
 3. Turn on the proxy and make it keep the browser's `Host` header (without
    this the API sees `127.0.0.1:8080` and rejects writes with 403), and allow

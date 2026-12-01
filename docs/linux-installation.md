@@ -69,7 +69,7 @@ other than its owner (see [Config directory permissions](configuration.md#config
 so give the directory to the service user and keep it `0700`.
 
 ```bash
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin thewatcher
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin thewatcher
 
 # Config, log and key material: private to the service user
 sudo install -d -m 0700 -o thewatcher -g thewatcher /etc/thewatcher
@@ -215,7 +215,7 @@ the agent shares a host with the server, use a separate directory and user: the
 server directory is private to the server user.
 
 ```bash
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin thewatcher-agent
+sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin thewatcher-agent
 sudo install -d -m 0700 -o thewatcher-agent -g thewatcher-agent /etc/thewatcher-agent
 ```
 
@@ -317,9 +317,29 @@ sudo apt install ./thewatcher-server-debian-12-x86_64.deb
 sudo systemctl restart thewatcher-server
 ```
 
-**Back up** `/etc/thewatcher` and `/var/lib/thewatcher` together. The server
-config holds the CURVE secret key: restoring a database with a new key pair
-means every agent must be re-enrolled.
+**Back up** the config and the database together. The server config holds the
+CURVE secret key: restoring a database with a new key pair means every agent
+must be re-enrolled. The backup contains that key, so keep it owner-only.
+
+- **SQLite (the default).** Copying the database while the server writes to it
+  can give a backup that will not restore, and the database can have `-wal` and
+  `-shm` companion files. Stop the server, copy both directories, start it:
+
+  ```bash
+  sudo systemctl stop thewatcher-server
+  sudo tar -C / -czf thewatcher-backup-$(date +%F).tar.gz etc/thewatcher var/lib/thewatcher
+  sudo systemctl start thewatcher-server
+  ```
+
+- **PostgreSQL (`DB_TYPE=postgres`).** The data lives in the PostgreSQL server,
+  not in `/var/lib/thewatcher`, so the commands above do not cover it. Back up
+  the database named by `POSTGRES_DSN` as well (the server can keep running),
+  and restore into an empty database with the server stopped:
+
+  ```bash
+  pg_dump --format=custom --file=thewatcher.dump "<POSTGRES_DSN>"
+  pg_restore --dbname="<POSTGRES_DSN>" --clean --if-exists thewatcher.dump
+  ```
 
 **Uninstall.**
 
@@ -340,5 +360,5 @@ Package removal leaves config and data in place. Delete `/etc/thewatcher*`,
 | `Address already in use` | Something else holds `5555`, `5556` or `8080`: `sudo ss -ltnp`. Change `BIND_ADDRESS`, `ENROLLMENT_ADDRESS` or `API_PORT`. |
 | Agent stays pending forever | Nobody approved it, or the `ENROLLMENT_TOKEN` values differ. Check the agent log for a token rejection. |
 | Agent cannot reach the server | `nc -vz monitor.example.internal 5555` and `5556` from the agent host; check the firewall. |
-| Agent log says the enrollment reply has no key | The server runs without CURVE (its config had no key pair). Regenerate the server config as in 2.2; do not use `--insecure` as a fix. |
+| Agent log says the enrollment reply has no key | The server runs without CURVE because its config has no key pair. Step 2.2 does not repair this: it loads an existing config as it is and generates keys only when there is no file. Stop the server, move the config aside (`sudo mv /etc/thewatcher/TheWatcherServer.conf /etc/thewatcher/TheWatcherServer.conf.bak`), run the step 2.2 command to generate a new one, reapply the settings from 2.3, and start the server. Agents then enroll again and learn the new key. Do not use `--insecure` as a fix. |
 | Dashboard signs you out at once or every save fails with 403 | Not using HTTPS, or the proxy is not forwarding `Host` and `X-Forwarded-Proto`. See [Reverse proxy](reverse-proxy.md#troubleshooting). |
