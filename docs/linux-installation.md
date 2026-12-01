@@ -324,14 +324,14 @@ must be re-enrolled. The backup contains that key, so keep it owner-only.
 - **SQLite (the default).** Copying the database while the server writes to it
   can give a backup that will not restore, and the database can have `-wal` and
   `-shm` companion files. Stop the server, copy both directories, start it.
-  The archive holds the secret key, so write it into a root-only directory
-  with a `0600` file mode (the directory protects it even if the file name
-  already exists):
+  The archive holds the secret key, so it goes into a root-only directory,
+  and `install -m 0600` creates the file empty with that mode (replacing any
+  earlier file of the same name) before `tar` writes into it:
 
   ```bash
   sudo install -d -m 0700 /var/backups/thewatcher
   sudo systemctl stop thewatcher-server
-  sudo sh -c 'umask 077; tar -C / -czf /var/backups/thewatcher/thewatcher-$(date +%F).tar.gz etc/thewatcher var/lib/thewatcher'
+  sudo sh -c 'f=/var/backups/thewatcher/thewatcher-$(date +%F).tar.gz; install -m 0600 /dev/null "$f" && tar -C / -czf - etc/thewatcher var/lib/thewatcher > "$f"'
   sudo systemctl start thewatcher-server
   ```
 
