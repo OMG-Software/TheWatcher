@@ -281,13 +281,15 @@ Routing (ARR)**. These steps are the most involved of the four; use the
 
 1. Copy the bundle out of `Program Files` so IIS has its own folder and your
    `web.config` survives upgrades and uninstalls of TheWatcher. Repeat the
-   `robocopy` after upgrading the server. It copies no security information by
-   default, so the `IIS_IUSRS` grant stays (`/MIR` is `/E /PURGE`); if the site
-   returns 403 after a copy, run the `icacls` line again, which is safe to
+   two commands
+   below after upgrading the server. `/E /PURGE` copies subfolders and removes
+   files that no longer exist in the bundle without replacing the destination
+   folder's permissions, and the `icacls` line grants IIS read access again, so
+   a copy that dropped it cannot leave the site unreadable. Both are safe to
    repeat.
 
    ```powershell
-   robocopy "C:\Program Files\TheWatcher\dashboard" C:\inetpub\thewatcher /MIR /XF web.config
+   robocopy "C:\Program Files\TheWatcher\dashboard" C:\inetpub\thewatcher /E /PURGE /XF web.config
    icacls C:\inetpub\thewatcher /grant 'IIS_IUSRS:(OI)(CI)RX'
    ```
 
