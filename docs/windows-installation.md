@@ -57,8 +57,8 @@ the exact command to run. Details are in
 | Services | `TheWatcherServer`, `TheWatcherAgent` |
 
 A fresh install registers the service but does **not** start it. Step 2.1 starts
-it once, briefly, to generate its config; do not leave it running, or start the
-agent service, until the config below is in place.
+it once, briefly, to generate its config; do not leave it running until the
+config below is in place.
 
 Not using the installers (a zip of the binaries, or a build from source)? Copy
 the binaries anywhere, then follow
