@@ -56,8 +56,9 @@ the exact command to run. Details are in
 | Config and logs | `C:\ProgramData\TheWatcher` (SYSTEM and Administrators only) |
 | Services | `TheWatcherServer`, `TheWatcherAgent` |
 
-A fresh install registers the service but does **not** start it. Do not start
-it until the config below is in place.
+A fresh install registers the service but does **not** start it. Step 2.1 starts
+it once, briefly, to generate its config; do not leave it running, or start the
+agent service, until the config below is in place.
 
 Not using the installers (a zip of the binaries, or a build from source)? Copy
 the binaries anywhere, then follow
@@ -253,7 +254,7 @@ Delete it yourself if you want the keys and database gone.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| Server refuses to start naming a directory and a reason | The config directory (or one above it) allows other accounts to write. `/inheritance:r` does not remove a grant made directly on the folder, so remove the broad groups as well: `icacls C:\ProgramData\TheWatcher /inheritance:r /remove:g '*S-1-5-32-545' '*S-1-5-11' '*S-1-1-0' /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'`, then `icacls C:\ProgramData\TheWatcher /T` and check that only Administrators and SYSTEM remain. If the error names a different folder, such as one above a custom config path, remove the write grants of other accounts there the same way; leave `C:\ProgramData` itself alone. More in [Installation](installation.md#recommended-windows-layout). |
+| Server refuses to start naming a directory and a reason | The config directory (or one above it) allows other accounts to write. `/inheritance:r` does not remove a grant made directly on the folder, so remove the broad groups as well: `icacls C:\ProgramData\TheWatcher /inheritance:r /remove:g '*S-1-5-32-545' '*S-1-5-11' '*S-1-1-0' /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'`, then list the result with `icacls C:\ProgramData\TheWatcher`. Any other account that still has write, modify or full control must go: `icacls C:\ProgramData\TheWatcher /remove:g <account>`. Read-only entries are fine; the server rejects only accounts that can add files, write, delete or change permissions. If the error names a different folder, such as one above a custom config path, remove those write grants from that folder the same way. Do not reset the ACL of a system folder such as `C:\ProgramData` wholesale, because that can remove access Windows needs. More in [Installation](installation.md#recommended-windows-layout). |
 | `sc.exe start` reports error 1053 or the service stops at once | Read `TheWatcherServer.log` and the System event log. A bad config value stops startup with the key and line named. |
 | Port already in use | `Get-NetTCPConnection -LocalPort 5555,5556,8080 -State Listen` shows the owner. Change `BIND_ADDRESS`, `ENROLLMENT_ADDRESS` or `API_PORT`. |
 | Agent stays pending forever | Nobody approved it, or the `ENROLLMENT_TOKEN` values differ. Check the agent log. |
