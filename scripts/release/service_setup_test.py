@@ -357,21 +357,51 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp", FW_RUN_HAS="5555/tcp")
         self.assertFalse(any("--add-port=5555/tcp" in call for call in self.host.calls()), self.host.calls())
 
+    def test_when_ufw_only_has_outbound_or_routed_rules_for_a_port_then_the_inbound_rule_is_added(self):
+        self.host.run("server", "install", UFW_STATE="active", UFW_RULES="5555/tcp ALLOW OUT Anywhere\n5556/tcp ALLOW FWD Anywhere")
+        self.assertTrue(self.host.called("ufw allow 5555/tcp"), self.host.calls())
+        self.assertTrue(self.host.called("ufw allow 5556/tcp"), self.host.calls())
+
+    def test_when_the_permanent_rule_was_added_by_this_install_then_a_retry_records_the_running_rule_too(self):
+        """The permanent add worked and the running add failed, so only the permanent rule was
+        recorded. A retry must own the running rule it adds now, or removal leaves the port open."""
+        first = self.host.run("server", "install", FIREWALLD_STATE="running", FAIL_RUNTIME="1")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertEqual(self.record(), ["firewalld-permanent public 5555/tcp", "firewalld-permanent public 5556/tcp"])
+        # The retry: the permanent rule exists now (the stand-in is told so) and the running one is added.
+        self.host.run("server", "upgrade", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp 5556/tcp")
+        self.assertEqual(self.record(), ["firewalld public 5555/tcp", "firewalld public 5556/tcp"])
+
+    def test_when_firewalld_cannot_say_whether_a_port_is_open_then_it_is_not_recorded(self):
+        """A query that fails is not "absent": the rule may be the administrator's."""
+        result = self.host.run("server", "install", FIREWALLD_STATE="running", FW_QUERY_FAIL="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not tell whether 5555/tcp is already open", result.stderr)
+        self.assertEqual(self.record(), [])
+        self.assertTrue((self.host.root / "var/lib/thewatcher-setup/server.firewall-pending").exists())
+
     def test_when_every_port_already_has_a_rule_then_nothing_is_said_to_be_opened_from_anywhere(self):
         result = self.host.run("server", "install", UFW_STATE="active", UFW_RULES="5555/tcp ALLOW 10.0.0.0/8\n5556/tcp ALLOW 10.0.0.0/8")
         self.assertNotIn("from anywhere", result.stdout)
 
-    def test_when_a_firewall_rule_could_not_be_added_then_the_next_upgrade_tries_again(self):
-        """The install marker stays, so the package manager's next run is treated as the unfinished
-        install it is. Otherwise a refused rule would never be retried and agents could not enroll."""
+    def test_when_a_firewall_rule_could_not_be_added_then_the_next_upgrade_tries_again_without_enabling_the_service(self):
+        """The failure is remembered on its own. Otherwise a refused rule would never be retried
+        and agents could not enroll, and retrying the whole install would re-enable a service the
+        administrator has stopped."""
         write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"\n[ "$1" = status ] && echo "Status: active"\n[ "$1" = status ] || exit 1')
         first = self.host.run("server", "install")
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.assertTrue((self.host.root / "var/lib/thewatcher-setup/server.incomplete").exists())
+        self.assertTrue((self.host.root / "var/lib/thewatcher-setup/server.firewall-pending").exists())
+        self.assertFalse((self.host.root / "var/lib/thewatcher-setup/server.incomplete").exists())
         self.assertIn("tries again", first.stderr)
         before = len([c for c in self.host.calls() if c.startswith("ufw allow")])
+        enables = len([c for c in self.host.calls() if c.startswith("systemctl enable")])
+        # ufw works again by the time of the upgrade.
+        write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"\n[ "$1" = status ] && echo "Status: active"\nexit 0')
         self.host.run("server", "upgrade", UFW_STATE="active")
         self.assertGreater(len([c for c in self.host.calls() if c.startswith("ufw allow")]), before)
+        self.assertEqual(len([c for c in self.host.calls() if c.startswith("systemctl enable")]), enables)
+        self.assertFalse((self.host.root / "var/lib/thewatcher-setup/server.firewall-pending").exists())
 
     def test_when_the_http_api_port_is_considered_then_it_is_never_opened(self):
         self.host.run("server", "install", UFW_STATE="active", FIREWALLD_STATE="running")
@@ -615,7 +645,9 @@ class GivenAnAgentInstalledWithoutAServerAddress(HostCase):
     def test_when_the_agent_has_no_server_address_then_the_message_mentions_the_enrollment_token_for_the_manual_route(self):
         result = self.host.run("agent", "install")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("ENROLLMENT_TOKEN=YOUR_TOKEN", result.stdout + result.stderr)
+        # The manual alternative needs its own line for the token: the helper command above it
+        # already names the variable, so a bare containment check would pass without it.
+        self.assertRegex(result.stdout + result.stderr, r"or create [^\n]*\n[^\n]*ENROLLMENT_TOKEN=YOUR_TOKEN if the server has an enrollment token")
 
 
 @needs_posix_shell

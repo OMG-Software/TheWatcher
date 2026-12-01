@@ -25,8 +25,11 @@ covered in [Installation](installation.md#linux-and-bsd).
 > writes no config and does not start it: do step 3.2 to write the config, then
 > start it. After a package install, skip the rest of the manual steps (2.1 to 2.4,
 > 3.1 and 3.3) and use this guide to check the result, edit the config, approve
-> agents and troubleshoot. The manual steps are for a build from source, or a host
-> without a running init system.
+> agents and troubleshoot. The manual steps are for a build from source. On a host
+> without a running init system (a container, a chroot, an image build) the package
+> has already done them, and they would fail there (the user exists, `systemctl`
+> has nothing to talk to): the service is enabled and starts at the next boot, or
+> start it by hand once an init system runs.
 
 ## What talks to what
 
@@ -193,9 +196,11 @@ only the rules it added, so a rule you changed is left alone.
 
 ```bash
 # ufw (Debian, Ubuntu)
+# Each broad rule is deleted only after its restricted replacement was added.
 for port in 5555 5556; do
-  sudo ufw allow from 10.0.0.0/8 to any port "$port" proto tcp
-  sudo ufw delete allow "$port/tcp"
+  sudo ufw allow from 10.0.0.0/8 to any port "$port" proto tcp &&
+    sudo ufw delete allow "$port/tcp" ||
+    echo "port $port: not changed, check the rule" >&2
 done
 
 # firewalld (Fedora, Rocky, openSUSE): each rule goes into the running firewall and the
@@ -203,8 +208,10 @@ done
 # rules you added for other services). Removing a port that is not there only warns.
 for port in 5555 5556; do
   for scope in "" "--permanent"; do
-    sudo firewall-cmd $scope --add-rich-rule="rule family=\"ipv4\" source address=\"10.0.0.0/8\" port port=\"$port\" protocol=\"tcp\" accept"
-    sudo firewall-cmd $scope --remove-port="$port/tcp"
+    # The broad port is removed only if the restricted rule was added.
+    sudo firewall-cmd $scope --add-rich-rule="rule family=\"ipv4\" source address=\"10.0.0.0/8\" port port=\"$port\" protocol=\"tcp\" accept" &&
+      sudo firewall-cmd $scope --remove-port="$port/tcp" ||
+      echo "port $port ($scope): not changed, check the rules" >&2
   done
 done
 ```

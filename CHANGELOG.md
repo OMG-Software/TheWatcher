@@ -44,7 +44,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     in `rc.conf` when they were never set. They do not start the service: `pkg`
     ends every process a package script leaves running, so a service started
     there was dead before the install finished. Start it with
-    `service thewatcher_server start` afterwards. The `rc.conf` value is the
+    `service thewatcher_server start` afterwards, or `service thewatcher_server
+    onestart` when `rc.conf` has it set to `NO` or empty (rc.subr refuses a plain
+    `start` for a service that is not enabled). The `rc.conf` value is the
     administrator's choice: `NO` is kept, and so is an empty value.
     When `rc.conf` cannot be written (an image build, a restricted jail) the
     helper says so and how to enable the service by hand, instead of reporting it
@@ -128,13 +130,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   firewalld: a permanent rule that is not loaded is opened in the running firewall
   too, and a removal that fails while the port is still open is reported and keeps
   the record, while one that fails because the port is gone is not an error.
-- Linux: a firewall rule that could not be added at install keeps the install
-  marker, so the next upgrade of the package finishes it, and the install only
-  says a port is open from anywhere when this run opened it. Windows: a first
-  install whose setup stopped after the service was registered still owes the
-  firewall rule, and the recovery advice says to start the service only once its
-  config exists. The smoke tests give the agent 20 seconds and the server 50, and
-  the FreeBSD one starts and checks the agent after the reinstall too.
+- Linux: a firewall rule that could not be added at install is remembered in a file
+  of its own (`<component>.firewall-pending`) and retried by the next upgrade, which
+  changes nothing else about the service, so a service the administrator stopped or
+  disabled stays that way. The install only says a port is open from anywhere when
+  this run opened it. `ufw` outbound and routed rules (`ALLOW OUT`, `ALLOW FWD`) no
+  longer count as the inbound rule. A firewalld query that fails is "unknown", not
+  "absent": the port is opened where needed but not recorded as the package's, and a
+  retry after a permanent add that worked and a running add that failed now owns the
+  running rule too.
+- Windows: a first install whose setup stopped after the service was registered
+  still owes the firewall rule; the recovery advice starts the service only once its
+  config exists and then removes the `.pending` reminder; the kept-config note names
+  `SERVER_ADDRESS` and `ENROLLMENT_ADDRESS` as well as `THEWATCHER_SERVER`; and the
+  agent address and token are only checked when a config is being created, so an
+  upgrade is not stopped by an environment variable it does not use.
+- The smoke tests give the agent 20 seconds and the server 50, and the FreeBSD one
+  starts and checks the agent after the reinstall too.
 - Linux firewall removal rewrites the record so it names only what could not be
   taken back (a port, and only the configuration that failed or whose state is
   unknown), instead of keeping every entry after a partial failure.

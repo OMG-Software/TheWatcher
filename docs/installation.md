@@ -519,6 +519,8 @@ starting services (a container, an image build) is honoured. **FreeBSD is
 different:** `pkg` ends every process a package script leaves running, so the
 package enables the service in `rc.conf` but cannot leave it running; start it
 once the install has finished with `service thewatcher_server start`
+(`service thewatcher_server onestart` if `rc.conf` has it set to `NO` or empty,
+which rc.subr otherwise refuses)
 (`thewatcher_agent` for the agent).
 
 **Tell the agent where the server is.** An installer cannot know the server's
@@ -567,6 +569,7 @@ the running service depends on the platform:
 - **FreeBSD.** `pkg` stops the service before it replaces the package and ends
   any process a package script leaves running, so the upgrade leaves the service
   stopped. Start it again with `service thewatcher_server start`
+  (`onestart` for a service `rc.conf` has set to `NO`)
   (`thewatcher_agent` for the agent). The setup reads `rc.conf` (and
   `rc.conf.d/<service>`): a value that is already set, even an empty one, is kept,
   and a service you set to `NO` stays down. Run by hand, the helper starts or

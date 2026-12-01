@@ -713,6 +713,22 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
         self.assertIn("sc.exe failureflag", body)
         self.assertIn("sc.exe start", body)
 
+    def test_when_an_agent_already_has_a_config_then_the_address_and_token_are_not_validated(self):
+        """They are only used to create a config; a token inherited from the environment must not
+        stop the upgrade of an agent that does not use it, after the service was stopped."""
+        body = self.function("SetUpAgent")
+        self.assertLess(body.index("if FileExists(Conf) then"), body.index("AgentSettingsProblem()"))
+
+    def test_when_the_recovery_commands_are_given_then_they_remove_the_reminder_after_the_start(self):
+        body = self.function("RecoveryCommands")
+        self.assertIn("PendingFile(Name)", body)
+        self.assertLess(body.index("sc.exe start"), body.index("PendingFile(Name)"))
+
+    def test_when_the_server_of_an_existing_agent_is_to_change_then_all_three_endpoint_keys_are_named(self):
+        body = self.function("SetUpAgent")
+        for key in ("THEWATCHER_SERVER", "SERVER_ADDRESS", "ENROLLMENT_ADDRESS"):
+            self.assertIn(key, body)
+
     def test_when_a_token_has_a_character_outside_ascii_then_it_is_refused(self):
         """The agent reads its arguments through the process code page, which would change it."""
         body = self.function("TokenProblem")

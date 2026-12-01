@@ -515,9 +515,6 @@ var
 begin
   Exe := ExpandConstant('{app}\agent\TheWatcherAgent.exe');
   Conf := ConfigPath();
-  Problem := AgentSettingsProblem();
-  if Problem <> '' then
-    RaiseException(Problem);
 
   AgentConfigCreatedNow := False;
   if FileExists(Conf) then
@@ -526,10 +523,15 @@ begin
     // Say so when an address was given, or a silent /SERVER= that changed nothing looks like it worked.
     if AgentHost <> '' then
       PostInstallNote := 'The existing agent config was kept, so /SERVER= and the enrollment token were not applied.' + #13#10 +
-                         'To change the server, edit THEWATCHER_SERVER in ' + Conf + ' and delete its SERVER_PUBLIC_KEY and SERVER_PUBLIC_KEY_FINGERPRINT lines (the agent pinned the old server''s key and would refuse the new one), or delete that file and run the installer again (the agent then enrolls as a new agent).';
+                         'To change the server, edit THEWATCHER_SERVER, SERVER_ADDRESS and ENROLLMENT_ADDRESS in ' + Conf + ' (the last two win over THEWATCHER_SERVER) and delete its SERVER_PUBLIC_KEY and SERVER_PUBLIC_KEY_FINGERPRINT lines (the agent pinned the old server''s key and would refuse the new one), or delete that file and run the installer again (the agent then enrolls as a new agent).';
   end
   else if AgentHost <> '' then
   begin
+    // Only a config that is being created uses the address and the token, so an upgrade of an
+    // agent that already has one is not stopped by an environment variable it does not use.
+    Problem := AgentSettingsProblem();
+    if Problem <> '' then
+      RaiseException(Problem);
     Args := '--init-config --config ' + QuoteArgument(Conf) + ' --server-host ' + QuoteArgument(AgentHost);
     if AgentToken <> '' then
       Args := Args + ' --enrollment-token ' + QuoteArgument(AgentToken);
@@ -783,7 +785,9 @@ begin
   Result := 'sc.exe failure ' + Name + ' reset= 86400 actions= restart/5000/restart/5000/restart/30000' + #13#10 +
             'sc.exe failureflag ' + Name + ' 1' + #13#10 +
             'Then, once ' + Conf + ' exists, start the service:' + #13#10 +
-            'sc.exe start ' + Name;
+            'sc.exe start ' + Name + #13#10 +
+            'When it runs, remove the reminder that would start it again at the next install:' + #13#10 +
+            'del "' + PendingFile(Name) + '"';
 end;
 
 procedure AddStartError(const Name: String);

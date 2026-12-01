@@ -288,14 +288,17 @@ record_rule() {
     echo "$*" >>"${fw_record}"
 }
 
-# Set when a rule could not be added at install. The install marker then stays, so the
-# package manager's next run (an upgrade) is treated as the unfinished install it is and
-# tries again, as the Windows installer does with its pending firewall rule.
+# Set when a rule could not be added. The failure is remembered in a file of its own, so the
+# next upgrade tries the firewall again without enabling or starting a service the
+# administrator has since stopped or disabled, as the Windows installer does with its pending
+# firewall rule. The install marker is for failures that stop the service setup itself.
 fw_incomplete=
+fw_pending="${state_dir}/${component}.firewall-pending"
 
 # True when ufw already has an allow rule for the port, from any source.
 ufw_has_rule() {
-    ufw status 2>/dev/null | grep -Eq "^$1 +ALLOW"
+    # An outbound or routed rule ("ALLOW OUT", "ALLOW FWD") does not let an agent connect.
+    ufw status 2>/dev/null | grep -E "^$1 +ALLOW" | grep -Evq "^$1 +ALLOW +(OUT|FWD)"
 }
 
 # Opens the agent ports in a firewall that is running. Only on a first install:
@@ -305,6 +308,7 @@ ufw_has_rule() {
 # port the firewall already allowed is left as it is and not recorded.
 open_firewall() {
     mkdir -p "${state_dir}"
+    fw_incomplete=
     if ufw_active; then
         ufw_failed=
         ufw_opened=
@@ -329,11 +333,52 @@ open_firewall() {
     if firewalld_running; then
         open_firewalld
     fi
+    if [ -n "${fw_incomplete}" ]; then
+        : >"${fw_pending}"
+        warn "the firewall was not fully set up; the next upgrade of this package tries again"
+    else
+        rm -f "${fw_pending}"
+    fi
+}
+
+# Whether a port is open in one firewalld configuration, "running" or "permanent":
+# 0 when it is, 1 when it is not, 2 when that cannot be told (firewalld stopped answering).
+# An answer that cannot be told is never taken as "not open", or the install would claim a
+# rule that the administrator owns.
+fw_query() {
+    scope=$1
+    zone_name=$2
+    port_spec=$3
+    permanent_flag=
+    if [ "${scope}" = permanent ]; then
+        permanent_flag=--permanent
+    fi
+    query_rc=0
+    firewall-cmd ${permanent_flag} --zone="${zone_name}" --query-port="${port_spec}" >/dev/null 2>&1 || query_rc=$?
+    case "${query_rc}" in
+        0) return 0 ;;
+        1) return 1 ;;
+        *) return 2 ;;
+    esac
+}
+
+# True when the record already has a line of this kind for the zone and port.
+record_has() {
+    [ -f "${fw_record}" ] && grep -Eqx "$1 $2 $3" "${fw_record}"
+}
+
+# Drops every record line for a zone and port, so they can be written again as one.
+forget_port() {
+    if [ -f "${fw_record}" ]; then
+        grep -Evx "firewalld(-permanent|-runtime)? $1 $2" "${fw_record}" >"${fw_record}.new" || true
+        mv -f "${fw_record}.new" "${fw_record}"
+    fi
 }
 
 # firewalld: the default zone at this moment, written to the running rules and to the
 # permanent configuration separately. A reload would also throw away every runtime-only
-# change the administrator made for other services, so none is run.
+# change the administrator made for other services, so none is run. Ownership is recorded
+# for each configuration on its own, and only for a port that was confirmed absent there.
 open_firewalld() {
     zone=$(firewall-cmd --get-default-zone 2>/dev/null) || zone=
     if [ -z "${zone}" ]; then
@@ -344,55 +389,64 @@ open_firewalld() {
     fw_failed=
     fw_opened=
     for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
-        has_permanent=
-        has_running=
-        firewall-cmd --permanent --zone="${zone}" --query-port="${port}/tcp" >/dev/null 2>&1 && has_permanent=1
-        firewall-cmd --zone="${zone}" --query-port="${port}/tcp" >/dev/null 2>&1 && has_running=1
-        if [ -n "${has_permanent}" ] && [ -n "${has_running}" ]; then
-            say "firewalld zone ${zone} already allows ${port}/tcp; left as it is"
+        spec="${port}/tcp"
+        perm_rc=0
+        run_rc=0
+        fw_query permanent "${zone}" "${spec}" || perm_rc=$?
+        fw_query running "${zone}" "${spec}" || run_rc=$?
+        if [ "${perm_rc}" -eq 0 ] && [ "${run_rc}" -eq 0 ]; then
+            say "firewalld zone ${zone} already allows ${spec}; left as it is"
             continue
         fi
-        if [ -n "${has_permanent}" ]; then
-            # The administrator's permanent rule exists but is not loaded: make the running
-            # firewall match it. The rule is theirs, so it is not recorded and not removed later.
-            if firewall-cmd --zone="${zone}" --add-port="${port}/tcp" >/dev/null; then
-                say "firewalld zone ${zone} already allows ${port}/tcp in its permanent configuration; opened it in the running firewall too"
-            else
-                warn "could not open ${port}/tcp in the running firewalld zone ${zone}"
-                fw_failed=1
-            fi
-            continue
-        fi
-        added_permanent=
-        added_running=
-        if firewall-cmd --permanent --zone="${zone}" --add-port="${port}/tcp" >/dev/null; then
-            added_permanent=1
-        else
-            warn "could not add ${port}/tcp to the permanent configuration of firewalld zone ${zone}"
+        if [ "${perm_rc}" -ge 2 ] || [ "${run_rc}" -ge 2 ]; then
+            warn "could not tell whether ${spec} is already open in firewalld zone ${zone}; it is opened where needed but not recorded, so removing the package leaves it"
             fw_failed=1
         fi
-        # A running rule that was already there is the administrator's: it is not added again
-        # and, below, not recorded.
-        if [ -z "${has_running}" ]; then
-            if firewall-cmd --zone="${zone}" --add-port="${port}/tcp" >/dev/null; then
-                added_running=1
+        # What an earlier run of this install already added for the port.
+        own_permanent=
+        own_running=
+        if record_has "firewalld(-permanent)?" "${zone}" "${spec}"; then
+            own_permanent=1
+        fi
+        if record_has "firewalld(-runtime)?" "${zone}" "${spec}"; then
+            own_running=1
+        fi
+        added=
+        if [ "${perm_rc}" -ne 0 ]; then
+            if firewall-cmd --permanent --zone="${zone}" --add-port="${spec}" >/dev/null; then
+                if [ "${perm_rc}" -eq 1 ]; then
+                    own_permanent=1
+                    added=1
+                fi
             else
-                warn "could not open ${port}/tcp in the running firewalld zone ${zone}"
+                warn "could not add ${spec} to the permanent configuration of firewalld zone ${zone}"
                 fw_failed=1
             fi
         fi
-        # Each configuration is recorded on its own, so removal takes back only what this
-        # install added: a permanent rule that failed, or a running rule that was there already,
-        # may be the administrator's by the time the package is removed.
-        if [ -n "${added_permanent}" ] && [ -n "${added_running}" ]; then
-            record_rule "firewalld ${zone} ${port}/tcp"
-        elif [ -n "${added_permanent}" ]; then
-            record_rule "firewalld-permanent ${zone} ${port}/tcp"
-        elif [ -n "${added_running}" ]; then
-            record_rule "firewalld-runtime ${zone} ${port}/tcp"
+        if [ "${run_rc}" -ne 0 ]; then
+            if firewall-cmd --zone="${zone}" --add-port="${spec}" >/dev/null; then
+                # A running rule that was confirmed absent is ours unless the permanent rule is the
+                # administrator's (loading their rule is not ours to take back). The permanent rule
+                # is ours when this install added it, now or in an earlier run.
+                if [ "${run_rc}" -eq 1 ] && { [ "${perm_rc}" -eq 1 ] || [ -n "${own_permanent}" ]; }; then
+                    own_running=1
+                    added=1
+                fi
+            else
+                warn "could not open ${spec} in the running firewalld zone ${zone}"
+                fw_failed=1
+            fi
         fi
-        if [ -n "${added_permanent}" ] || [ -n "${added_running}" ]; then
-            fw_opened="${fw_opened} ${port}/tcp"
+        if [ -n "${added}" ]; then
+            forget_port "${zone}" "${spec}"
+            if [ -n "${own_permanent}" ] && [ -n "${own_running}" ]; then
+                record_rule "firewalld ${zone} ${spec}"
+            elif [ -n "${own_permanent}" ]; then
+                record_rule "firewalld-permanent ${zone} ${spec}"
+            else
+                record_rule "firewalld-runtime ${zone} ${spec}"
+            fi
+            fw_opened="${fw_opened} ${spec}"
         fi
     done
     if [ -n "${fw_failed}" ]; then
@@ -566,12 +620,7 @@ install_steps() {
 do_install() {
     begin_install
     install_steps
-    if [ -n "${fw_incomplete}" ]; then
-        # The marker stays: the next run of this package (an upgrade) finishes the install.
-        warn "the firewall was not fully set up; the next upgrade of this package tries again"
-    else
-        finish_install
-    fi
+    finish_install
 }
 
 do_upgrade() {
@@ -579,6 +628,10 @@ do_upgrade() {
     # package version, and create nothing that exists.
     prepare_files
     reload_units
+    # A firewall rule refused at install is retried here; nothing else about the service changes.
+    if [ "${component}" = server ] && [ -e "${fw_pending}" ]; then
+        open_firewall
+    fi
     if service_active; then
         service_restart || warn "could not restart ${service} onto the new version; see: $(start_hint)"
     fi
@@ -598,7 +651,7 @@ do_remove() {
     fi
     # Config, data and the user stay: they hold the CURVE keys and the database. The
     # marker of an install that never finished does not: nothing else would remove it.
-    rm -f "${marker}"
+    rm -f "${marker}" "${fw_pending}"
     rmdir "${state_dir}" 2>/dev/null || true
 }
 
