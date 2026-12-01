@@ -288,16 +288,20 @@ record_rule() {
     echo "$*" >>"${fw_record}"
 }
 
-# The ports whose rule could not be added are remembered, one per line, in a file of their
-# own: the next upgrade retries exactly those, without enabling or starting a service the
-# administrator has since stopped or disabled and without adding back a rule they removed
-# for a port that did open. The Windows installer keeps a pending firewall rule too. The
-# install marker is for failures that stop the service setup itself.
+# What could not be opened is remembered in a file of its own, one "<port> <scope>" line per
+# port (scope: both, permanent or running): the next upgrade retries exactly that, without
+# enabling or starting a service the administrator has since stopped or disabled and without
+# adding back a rule they removed for a port or a configuration that did work. The Windows
+# installer keeps a pending firewall rule too. The install marker is for failures that stop
+# the service setup itself.
 fw_pending="${state_dir}/${component}.firewall-pending"
 fw_ports=
-fw_failed_ports=
+fw_failed_lines=
+fw_retry_lines=
 # Set while the upgrade retries: a run that finds no firewall running must keep the list.
 fw_retry=
+NL='
+'
 
 # True when ufw already has an allow rule for the port, from any source.
 ufw_has_rule() {
@@ -305,19 +309,44 @@ ufw_has_rule() {
     ufw status 2>/dev/null | grep -E "^$1 +ALLOW" | grep -Evq "^$1 +ALLOW +(OUT|FWD)"
 }
 
-# Opens the agent ports in a firewall that is running. Only on a first install:
-# an administrator who closed or narrowed the rule keeps their choice on upgrade.
-# The HTTP API port is never opened: the server config binds it to loopback.
+# Which configuration of a pending port a retry works on: "both", "permanent" or "running".
+# A first run (no retry) works on both. A port that failed in one configuration only is
+# retried there only: the other configuration was done, and the administrator may have
+# changed it since.
+scope_wanted() {
+    wanted=both
+    if [ -n "${fw_retry_lines}" ]; then
+        if printf '%s\n' "${fw_retry_lines}" | grep -qx "$1 permanent"; then
+            wanted=permanent
+        elif printf '%s\n' "${fw_retry_lines}" | grep -qx "$1 running"; then
+            wanted=running
+        fi
+    fi
+    echo "${wanted}"
+}
+
+# Opens the agent ports in a firewall that is running. Only on a first install and for a retry
+# of what failed: an administrator who closed or narrowed the rule keeps their choice on
+# upgrade. The HTTP API port is never opened: the server config binds it to loopback.
 # What is said matches what happened: a refused rule is not reported as allowed, and a
 # port the firewall already allowed is left as it is and not recorded.
 open_firewall() {
-    # With no arguments, both agent ports; a retry names only the ports that failed.
-    if [ $# -eq 0 ]; then
-        set -- "${DATA_PORT}" "${ENROLLMENT_PORT}"
-    fi
-    fw_ports="$*"
     mkdir -p "${state_dir}"
-    fw_failed_ports=
+    # A retry reads what failed from the pending file: one "<port> <scope>" line per port.
+    fw_retry_lines=
+    if [ -n "${fw_retry}" ] && [ -f "${fw_pending}" ]; then
+        fw_retry_lines=$(cat "${fw_pending}")
+    fi
+    fw_ports=
+    for port in "${DATA_PORT}" "${ENROLLMENT_PORT}"; do
+        if [ -z "${fw_retry_lines}" ] || printf '%s\n' "${fw_retry_lines}" | grep -q "^${port} "; then
+            fw_ports="${fw_ports} ${port}"
+        fi
+    done
+    if [ -z "${fw_ports}" ]; then
+        fw_ports="${DATA_PORT} ${ENROLLMENT_PORT}"
+    fi
+    fw_failed_lines=
     fw_acted=
     if ufw_active; then
         fw_acted=1
@@ -332,7 +361,7 @@ open_firewall() {
             else
                 warn "could not allow ${port}/tcp in ufw"
                 ufw_failed=1
-                fw_failed_ports="${fw_failed_ports} ${port}"
+                fw_failed_lines="${fw_failed_lines}${port} both${NL}"
             fi
         done
         # Only what this run opened is called open from anywhere: a rule that was already there
@@ -345,9 +374,9 @@ open_firewall() {
         fw_acted=1
         open_firewalld
     fi
-    if [ -n "${fw_failed_ports}" ]; then
-        printf '%s\n' ${fw_failed_ports} >"${fw_pending}"
-        warn "the firewall was not fully set up for${fw_failed_ports}; the next upgrade of this package tries again"
+    if [ -n "${fw_failed_lines}" ]; then
+        printf '%s' "${fw_failed_lines}" >"${fw_pending}"
+        warn "the firewall was not fully set up; the next upgrade of this package tries again for what failed"
     elif [ -n "${fw_retry}" ] && [ -z "${fw_acted}" ]; then
         # Nothing could be tried: no firewall is running. Keep the list for the next upgrade.
         warn "no firewall is running; the ports still to open are kept for the next upgrade of this package"
@@ -358,8 +387,8 @@ open_firewall() {
 
 # Whether a port is open in one firewalld configuration, "running" or "permanent":
 # 0 when it is, 1 when it is not, 2 when that cannot be told (firewalld stopped answering).
-# An answer that cannot be told is never taken as "not open", or the install would claim a
-# rule that the administrator owns.
+# An answer that cannot be told is never taken as "not open", and nothing is added there:
+# a rule added blindly might be the administrator's own, or never be recorded as ours.
 fw_query() {
     scope=$1
     zone_name=$2
@@ -394,18 +423,22 @@ forget_port() {
 # permanent configuration separately. A reload would also throw away every runtime-only
 # change the administrator made for other services, so none is run. Ownership is recorded
 # for each configuration on its own, and only for a port that was confirmed absent there.
+# Each port's failure is remembered per configuration, so a retry does not redo, or add back
+# after the administrator removed it, the configuration that worked.
 open_firewalld() {
     zone=$(firewall-cmd --get-default-zone 2>/dev/null) || zone=
     if [ -z "${zone}" ]; then
-        warn "could not read the default zone of firewalld; ${DATA_PORT}/tcp and ${ENROLLMENT_PORT}/tcp were not opened"
-        fw_failed_ports="${fw_ports}"
+        warn "could not read the default zone of firewalld; ${fw_ports} were not opened"
+        for port in ${fw_ports}; do
+            fw_failed_lines="${fw_failed_lines}${port} both${NL}"
+        done
         return 0
     fi
     fw_failed=
     fw_opened=
     for port in ${fw_ports}; do
         spec="${port}/tcp"
-        port_failed=
+        want=$(scope_wanted "${port}")
         perm_rc=0
         run_rc=0
         fw_query permanent "${zone}" "${spec}" || perm_rc=$?
@@ -413,11 +446,6 @@ open_firewalld() {
         if [ "${perm_rc}" -eq 0 ] && [ "${run_rc}" -eq 0 ]; then
             say "firewalld zone ${zone} already allows ${spec}; left as it is"
             continue
-        fi
-        if [ "${perm_rc}" -ge 2 ] || [ "${run_rc}" -ge 2 ]; then
-            warn "could not tell whether ${spec} is already open in firewalld zone ${zone}; it is left alone for now and tried again at the next upgrade of this package"
-            fw_failed=1
-            port_failed=1
         fi
         # What an earlier run of this install already added for the port.
         own_permanent=
@@ -428,35 +456,61 @@ open_firewalld() {
         if record_has "firewalld(-runtime)?" "${zone}" "${spec}"; then
             own_running=1
         fi
+        # A retry for one configuration, when the administrator has since removed the other
+        # one this install added: that removal is a choice, so the port is not opened again.
+        if [ "${want}" = running ] && [ "${perm_rc}" -eq 1 ] && [ -n "${own_permanent}" ]; then
+            say "firewalld zone ${zone}: the permanent rule for ${spec} was removed since the install; ${spec} is left closed"
+            forget_port "${zone}" "${spec}"
+            continue
+        fi
+        if [ "${want}" = permanent ] && [ "${run_rc}" -eq 1 ] && [ -n "${own_running}" ]; then
+            say "firewalld zone ${zone}: the running rule for ${spec} was removed since the install; ${spec} is left closed"
+            forget_port "${zone}" "${spec}"
+            continue
+        fi
+        do_permanent=
+        do_running=
+        if [ "${want}" != running ]; then
+            do_permanent=1
+        fi
+        if [ "${want}" != permanent ]; then
+            do_running=1
+        fi
+        perm_failed=
+        run_failed=
         added=
-        # Only a configuration that was confirmed not to have the port gets the rule. One whose
-        # state is unknown is skipped: adding there could create a rule that is never recorded,
-        # and removal would leave it open. It stays on the pending list and is retried.
-        if [ "${perm_rc}" -eq 1 ]; then
-            if firewall-cmd --permanent --zone="${zone}" --add-port="${spec}" >/dev/null; then
-                if [ "${perm_rc}" -eq 1 ]; then
+        if [ -n "${do_permanent}" ]; then
+            if [ "${perm_rc}" -ge 2 ]; then
+                warn "could not tell whether ${spec} is already open in the permanent configuration of firewalld zone ${zone}; it is left alone for now and tried again at the next upgrade of this package"
+                perm_failed=1
+            elif [ "${perm_rc}" -eq 1 ]; then
+                if firewall-cmd --permanent --zone="${zone}" --add-port="${spec}" >/dev/null; then
                     own_permanent=1
                     added=1
+                else
+                    warn "could not add ${spec} to the permanent configuration of firewalld zone ${zone}"
+                    perm_failed=1
                 fi
-            else
-                warn "could not add ${spec} to the permanent configuration of firewalld zone ${zone}"
-                fw_failed=1
-                port_failed=1
             fi
         fi
-        if [ "${run_rc}" -eq 1 ]; then
-            if firewall-cmd --zone="${zone}" --add-port="${spec}" >/dev/null; then
-                # A running rule that was confirmed absent is ours unless the permanent rule is the
-                # administrator's (loading their rule is not ours to take back). The permanent rule
-                # is ours when this install added it, now or in an earlier run.
-                if [ "${run_rc}" -eq 1 ] && { [ "${perm_rc}" -eq 1 ] || [ -n "${own_permanent}" ]; }; then
-                    own_running=1
-                    added=1
+        if [ -n "${do_running}" ]; then
+            if [ "${run_rc}" -ge 2 ]; then
+                warn "could not tell whether ${spec} is already open in the running firewalld zone ${zone}; it is left alone for now and tried again at the next upgrade of this package"
+                run_failed=1
+            elif [ "${run_rc}" -eq 1 ]; then
+                if firewall-cmd --zone="${zone}" --add-port="${spec}" >/dev/null; then
+                    # A running rule confirmed absent is ours unless the permanent rule is the
+                    # administrator's (loading their rule is not ours to take back). The permanent
+                    # rule is ours when this install added it, now or in an earlier run; one whose
+                    # state could not be told does not make the running rule any less ours.
+                    if [ "${perm_rc}" -ne 0 ] || [ -n "${own_permanent}" ]; then
+                        own_running=1
+                        added=1
+                    fi
+                else
+                    warn "could not open ${spec} in the running firewalld zone ${zone}"
+                    run_failed=1
                 fi
-            else
-                warn "could not open ${spec} in the running firewalld zone ${zone}"
-                fw_failed=1
-                port_failed=1
             fi
         fi
         if [ -n "${added}" ]; then
@@ -470,8 +524,15 @@ open_firewalld() {
             fi
             fw_opened="${fw_opened} ${spec}"
         fi
-        if [ -n "${port_failed}" ]; then
-            fw_failed_ports="${fw_failed_ports} ${port}"
+        if [ -n "${perm_failed}" ] && [ -n "${run_failed}" ]; then
+            fw_failed=1
+            fw_failed_lines="${fw_failed_lines}${port} both${NL}"
+        elif [ -n "${perm_failed}" ]; then
+            fw_failed=1
+            fw_failed_lines="${fw_failed_lines}${port} permanent${NL}"
+        elif [ -n "${run_failed}" ]; then
+            fw_failed=1
+            fw_failed_lines="${fw_failed_lines}${port} running${NL}"
         fi
     done
     if [ -z "${fw_failed}" ] && [ -n "${fw_opened}" ]; then
@@ -654,15 +715,8 @@ do_upgrade() {
     # A firewall rule refused at install is retried here, only for the ports that failed;
     # nothing else about the service changes.
     if [ "${component}" = server ] && [ -e "${fw_pending}" ]; then
-        retry_ports=
-        while read -r pending_port; do
-            case "${pending_port}" in
-                "${DATA_PORT}" | "${ENROLLMENT_PORT}") retry_ports="${retry_ports} ${pending_port}" ;;
-            esac
-        done <"${fw_pending}"
         fw_retry=1
-        # shellcheck disable=SC2086  # a list of port numbers, checked above
-        open_firewall ${retry_ports}
+        open_firewall
     fi
     if service_active; then
         service_restart || warn "could not restart ${service} onto the new version; see: $(start_hint)"

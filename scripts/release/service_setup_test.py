@@ -101,6 +101,7 @@ esac
 case "$*" in
   *--query-port=*)
     [ -z "${FW_QUERY_FAIL:-}" ] || exit 252
+    case "$*" in *--permanent*) [ -z "${FW_PERM_QUERY_FAIL:-}" ] || exit 252 ;; esac
     all="$*"; port="${all##*--query-port=}"; port="${port%% *}"
     case "$*" in *--permanent*) has="${FW_PERM_HAS:-}" ;; *) has="${FW_RUN_HAS:-}" ;; esac
     case " $has " in *" $port "*) exit 0 ;; *) exit 1 ;; esac ;;
@@ -353,6 +354,36 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.host.run("server", "install", FIREWALLD_STATE="running", FAIL_PERMANENT="1")
         self.assertEqual(self.record(), ["firewalld-runtime public 5555/tcp", "firewalld-runtime public 5556/tcp"])
 
+    def test_when_only_the_running_rule_is_pending_then_a_removed_permanent_rule_is_not_added_back(self):
+        """The permanent rule worked and the running one failed. The administrator then removed the
+        permanent rule: that is a choice, so the retry neither adds it back nor opens the port."""
+        first = self.host.run("server", "install", FIREWALLD_STATE="running", FAIL_RUNTIME="1")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "running", "5556", "running"])
+        before = len(self.host.calls())
+        result = self.host.run("server", "upgrade", FIREWALLD_STATE="running")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(any("--add-port" in call for call in self.host.calls()[before:]), self.host.calls()[before:])
+        self.assertFalse(pending.exists())
+        self.assertEqual(self.record(), [])
+
+    def test_when_the_permanent_query_fails_but_the_running_one_says_absent_then_the_running_rule_is_recorded(self):
+        """The running rule was added by this install, so removal must take it back, and the
+        permanent configuration, whose state is unknown, stays pending until it can be told."""
+        first = self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_QUERY_FAIL="1")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        calls = self.host.calls()
+        self.assertIn("firewall-cmd --zone=public --add-port=5555/tcp", calls)
+        self.assertNotIn("firewall-cmd --permanent --zone=public --add-port=5555/tcp", calls)
+        self.assertEqual(self.record(), ["firewalld-runtime public 5555/tcp", "firewalld-runtime public 5556/tcp"])
+        pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "permanent", "5556", "permanent"])
+        # The retry works: the permanent rule is added and the record covers both configurations.
+        self.host.run("server", "upgrade", FIREWALLD_STATE="running", FW_RUN_HAS="5555/tcp 5556/tcp")
+        self.assertEqual(self.record(), ["firewalld public 5555/tcp", "firewalld public 5556/tcp"])
+        self.assertFalse(pending.exists())
+
     def test_when_both_configurations_already_allow_a_port_then_nothing_is_added(self):
         self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp", FW_RUN_HAS="5555/tcp")
         self.assertFalse(any("--add-port=5555/tcp" in call for call in self.host.calls()), self.host.calls())
@@ -367,7 +398,7 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         )
         self.host.run("server", "install")
         pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
-        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5556"])
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5556", "both"])
         write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"' + chr(10) + '[ "$1" = status ] && echo "Status: active"' + chr(10) + "exit 0")
         before = [c for c in self.host.calls() if c.startswith("ufw allow")]
         self.host.run("server", "upgrade", UFW_STATE="active")
@@ -384,7 +415,7 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         result = self.host.run("server", "upgrade", UFW_STATE="inactive")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(pending.exists(), "the list was cleared although no rule was opened")
-        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "5556"])
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "both", "5556", "both"])
 
     def test_when_ufw_only_has_outbound_or_routed_rules_for_a_port_then_the_inbound_rule_is_added(self):
         self.host.run("server", "install", UFW_STATE="active", UFW_RULES="5555/tcp ALLOW OUT Anywhere\n5556/tcp ALLOW FWD Anywhere")
@@ -410,7 +441,7 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.assertFalse(any("--add-port" in call for call in self.host.calls()), self.host.calls())
         self.assertEqual(self.record(), [])
         pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
-        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "5556"])
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "both", "5556", "both"])
 
     def test_when_a_failed_query_is_followed_by_a_successful_retry_then_the_rules_are_added_recorded_and_removable(self):
         self.host.run("server", "install", FIREWALLD_STATE="running", FW_QUERY_FAIL="1")

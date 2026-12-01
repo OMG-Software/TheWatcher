@@ -132,8 +132,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   too, and a removal that fails while the port is still open is reported and keeps
   the record, while one that fails because the port is gone is not an error.
 - Linux: a firewall rule that could not be added at install is remembered in a file
-  of its own (`<component>.firewall-pending`, one failed port per line) and retried by
-  the next upgrade for exactly those ports, which changes nothing else about the
+  of its own (`<component>.firewall-pending`, one `<port> <scope>` line per failed port,
+  scope `both`, `permanent` or `running`) and retried by the next upgrade for exactly
+  that port and configuration (a permanent rule an administrator removed since is not
+  added back, and the port is not opened because only the running add had failed), which changes nothing else about the
   service, so a service the administrator stopped or disabled stays that way and a
   rule they removed for a port that did open is not added back. An upgrade that finds
   no firewall running keeps the list. The install only says a port is open from anywhere when
