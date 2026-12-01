@@ -684,8 +684,13 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
         # A setup that stopped after the service was registered still owes the rule.
         self.assertIn("if (not ServerRegistered) and (not ServerExisted) then", body)
         # The marker is written before the attempt and removed only after the rule is in place.
-        self.assertLess(body.index("SetPending('TheWatcherFirewall', True)"), body.index("OpenFirewall("))
-        self.assertLess(body.index("OpenFirewall("), body.index("SetPending('TheWatcherFirewall', False)"))
+        # The write that matters is the last one before the call: an earlier one belongs to the
+        # failed-registration path and says nothing about a call that raises.
+        attempt = body.index("OpenFirewall(")
+        guard = body.index("if (not ServerExisted) or FileExists(PendingFile('TheWatcherFirewall'))")
+        before_attempt = body.rfind("SetPending('TheWatcherFirewall', True)", 0, attempt)
+        self.assertGreater(before_attempt, guard, "the marker is not written between the guard and the attempt")
+        self.assertLess(attempt, body.index("SetPending('TheWatcherFirewall', False)"))
 
     def test_when_setup_failed_after_registration_then_the_intent_to_start_is_kept_for_the_next_run(self):
         body = self.function("RegisterAll")
@@ -698,6 +703,9 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
                 cleared = body.index(f"SetPending('{service}', False)")
                 self.assertLess(first_marker, start)
                 self.assertLess(start, cleared)
+                # A start that failed writes the marker again, after the attempt: without it the
+                # next run, which sees a registered and stopped service, would never start it.
+                self.assertIn(f"SetPending('{service}', True)", body[start:], "the marker is not re-armed after a failed start")
 
     def test_when_the_service_is_already_registered_then_the_message_does_not_advise_registering_it_again(self):
         body = self.function("ReportPostInstallProblems")
@@ -717,7 +725,12 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
         """They are only used to create a config; a token inherited from the environment must not
         stop the upgrade of an agent that does not use it, after the service was stopped."""
         body = self.function("SetUpAgent")
-        self.assertLess(body.index("if FileExists(Conf) then"), body.index("AgentSettingsProblem()"))
+        creation = body.index("else if AgentHost <> '' then")
+        # Inside the branch that creates the config: after its opening and before the service is
+        # registered. Anywhere else it would run for an upgrade too.
+        self.assertGreater(body.index("AgentSettingsProblem()"), creation)
+        self.assertLess(body.index("AgentSettingsProblem()"), body.index("--init-config", creation))
+        self.assertLess(body.index("AgentSettingsProblem()"), body.index("RegisterService("))
 
     def test_when_a_service_could_not_be_started_then_the_message_says_to_remove_its_reminder(self):
         body = self.function("ReportPostInstallProblems")

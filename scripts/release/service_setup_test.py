@@ -398,12 +398,14 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         )
         self.host.run("server", "install")
         pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
-        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5556", "both"])
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5556", "ufw"])
         write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"' + chr(10) + '[ "$1" = status ] && echo "Status: active"' + chr(10) + "exit 0")
         before = [c for c in self.host.calls() if c.startswith("ufw allow")]
         self.host.run("server", "upgrade", UFW_STATE="active")
         retried = [c for c in self.host.calls() if c.startswith("ufw allow")][len(before):]
         self.assertEqual(retried, ["ufw allow 5556/tcp comment TheWatcher agents"], retried)
+        # The rule the retry added is recorded, or removing the package would leave it open.
+        self.assertEqual(self.record(), ["ufw 5555/tcp", "ufw 5556/tcp"])
 
     def test_when_no_firewall_is_running_at_the_retry_then_the_failed_ports_are_kept(self):
         write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"' + chr(10) + '[ "$1" = status ] && echo "Status: active"' + chr(10) + '[ "$1" = status ] || exit 1')
@@ -415,7 +417,29 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         result = self.host.run("server", "upgrade", UFW_STATE="inactive")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(pending.exists(), "the list was cleared although no rule was opened")
-        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "both", "5556", "both"])
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "ufw", "5556", "ufw"])
+
+    def test_when_only_firewalld_failed_then_the_retry_does_not_add_back_a_ufw_rule_the_administrator_deleted(self):
+        """ufw worked and firewalld's permanent add failed. The administrator then deleted the broad
+        ufw rule: the retry is about firewalld, so ufw is left alone."""
+        self.host.run("server", "install", UFW_STATE="active", FIREWALLD_STATE="running", FAIL_PERMANENT="1")
+        pending = self.host.root / "var/lib/thewatcher-setup/server.firewall-pending"
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "permanent", "5556", "permanent"])
+        before = len([c for c in self.host.calls() if c.startswith("ufw allow")])
+        # The administrator deleted the ufw rules (the stand-in lists none), then the upgrade runs.
+        self.host.run("server", "upgrade", UFW_STATE="active", FIREWALLD_STATE="running")
+        self.assertEqual(len([c for c in self.host.calls() if c.startswith("ufw allow")]), before)
+
+    def test_when_the_service_cannot_be_started_at_install_then_the_install_still_finishes_with_a_warning(self):
+        for environment in ({"DPKG_MAINTSCRIPT_NAME": "postinst"}, {}):
+            with self.subTest(environment=environment):
+                host = FakeHost("systemd", True)
+                self.addCleanup(host.cleanup)
+                result = host.run("server", "install", FAIL_START="1", **environment)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("could not start thewatcher-server", result.stderr)
+                # The install is complete, so no marker makes every later upgrade run it again.
+                self.assertFalse((host.root / "var/lib/thewatcher-setup/server.incomplete").exists())
 
     def test_when_ufw_only_has_outbound_or_routed_rules_for_a_port_then_the_inbound_rule_is_added(self):
         self.host.run("server", "install", UFW_STATE="active", UFW_RULES="5555/tcp ALLOW OUT Anywhere\n5556/tcp ALLOW FWD Anywhere")
@@ -475,6 +499,7 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.host.run("server", "upgrade", UFW_STATE="active")
         self.assertGreater(len([c for c in self.host.calls() if c.startswith("ufw allow")]), before)
         self.assertEqual(len([c for c in self.host.calls() if c.startswith("systemctl enable")]), enables)
+        self.assertEqual(self.record(), ["ufw 5555/tcp", "ufw 5556/tcp"], "the retried rules must be recorded for removal")
         self.assertFalse((self.host.root / "var/lib/thewatcher-setup/server.firewall-pending").exists())
 
     def test_when_the_http_api_port_is_considered_then_it_is_never_opened(self):
@@ -586,6 +611,19 @@ class GivenAServerPackageRemovedFromAHostWithAFirewall(HostCase):
         self.assertIn("could not close 5555/tcp in the running firewalld zone public", result.stderr)
         self.assertNotIn("removed 5555/tcp from firewalld", result.stdout)
         self.assertTrue(record.exists(), "the record is the only memory of what is still open")
+
+    def test_when_firewalld_is_not_running_at_removal_then_a_running_only_record_is_dropped_and_no_permanent_removal_is_advised(self):
+        record = self.write_record("firewalld-runtime public 5555/tcp")
+        result = self.host.run("server", "remove")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("--permanent", result.stderr)
+        self.assertFalse(record.exists(), "a running rule is gone with firewalld; nothing is left to take back")
+
+    def test_when_firewalld_is_not_running_at_removal_then_only_the_permanent_rule_stays_recorded(self):
+        record = self.write_record("firewalld public 5555/tcp")
+        result = self.host.run("server", "remove")
+        self.assertIn("firewall-cmd --permanent --zone=public --remove-port=5555/tcp", result.stderr)
+        self.assertEqual(record.read_text(encoding="utf-8").splitlines(), ["firewalld-permanent public 5555/tcp"])
 
     def test_when_only_the_running_rule_was_recorded_then_the_permanent_rule_is_left_alone(self):
         self.write_record("firewalld-runtime public 5555/tcp")

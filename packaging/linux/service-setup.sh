@@ -309,20 +309,35 @@ ufw_has_rule() {
     ufw status 2>/dev/null | grep -E "^$1 +ALLOW" | grep -Evq "^$1 +ALLOW +(OUT|FWD)"
 }
 
-# Which configuration of a pending port a retry works on: "both", "permanent" or "running".
-# A first run (no retry) works on both. A port that failed in one configuration only is
-# retried there only: the other configuration was done, and the administrator may have
-# changed it since.
+# Whether the pending file has a line for a port and a scope. The scopes are "ufw" and, for
+# firewalld, "both", "permanent" and "running".
+pending_has() {
+    printf '%s\n' "${fw_retry_lines}" | grep -qx "$1 $2"
+}
+
+# Whether a retry works on ufw for a port. A first run always does; a retry only when ufw is what
+# failed: a ufw rule that was added, and that the administrator has since deleted, is not added
+# back because firewalld failed.
+ufw_wanted() {
+    [ -z "${fw_retry_lines}" ] || pending_has "$1" ufw
+}
+
+# Which configuration of a pending port a retry works on in firewalld: "both", "permanent",
+# "running", or "none" when firewalld is not what failed. A first run works on both. A port
+# that failed in one configuration only is retried there only: the other configuration was
+# done, and the administrator may have changed it since.
 scope_wanted() {
-    wanted=both
-    if [ -n "${fw_retry_lines}" ]; then
-        if printf '%s\n' "${fw_retry_lines}" | grep -qx "$1 permanent"; then
-            wanted=permanent
-        elif printf '%s\n' "${fw_retry_lines}" | grep -qx "$1 running"; then
-            wanted=running
-        fi
+    if [ -z "${fw_retry_lines}" ]; then
+        echo both
+    elif pending_has "$1" both || { pending_has "$1" permanent && pending_has "$1" running; }; then
+        echo both
+    elif pending_has "$1" permanent; then
+        echo permanent
+    elif pending_has "$1" running; then
+        echo running
+    else
+        echo none
     fi
-    echo "${wanted}"
 }
 
 # Opens the agent ports in a firewall that is running. Only on a first install and for a retry
@@ -353,6 +368,9 @@ open_firewall() {
         ufw_failed=
         ufw_opened=
         for port in ${fw_ports}; do
+            if ! ufw_wanted "${port}"; then
+                continue
+            fi
             if ufw_has_rule "${port}/tcp"; then
                 say "ufw already has a rule for ${port}/tcp; left as it is"
             elif ufw allow "${port}/tcp" comment "TheWatcher agents" >/dev/null; then
@@ -361,7 +379,7 @@ open_firewall() {
             else
                 warn "could not allow ${port}/tcp in ufw"
                 ufw_failed=1
-                fw_failed_lines="${fw_failed_lines}${port} both${NL}"
+                fw_failed_lines="${fw_failed_lines}${port} ufw${NL}"
             fi
         done
         # Only what this run opened is called open from anywhere: a rule that was already there
@@ -439,6 +457,9 @@ open_firewalld() {
     for port in ${fw_ports}; do
         spec="${port}/tcp"
         want=$(scope_wanted "${port}")
+        if [ "${want}" = none ]; then
+            continue
+        fi
         perm_rc=0
         run_rc=0
         fw_query permanent "${zone}" "${spec}" || perm_rc=$?
@@ -593,8 +614,15 @@ close_firewall() {
                 ;;
             firewalld | firewalld-permanent | firewalld-runtime)
                 if ! firewalld_running; then
-                    warn "firewalld is not running; remove ${second} from zone ${first} by hand: firewall-cmd --permanent --zone=${first} --remove-port=${second}"
-                    echo "${kind} ${first} ${second}" >>"${fw_remaining}"
+                    if [ "${kind}" = firewalld-runtime ]; then
+                        # A running rule lives in firewalld's memory: with firewalld down it is gone,
+                        # and the permanent configuration was never this install's to touch.
+                        say "firewalld is not running, so the running rule for ${second} in zone ${first} is already gone"
+                    else
+                        warn "firewalld is not running; remove ${second} from the permanent configuration of zone ${first} by hand: firewall-cmd --permanent --zone=${first} --remove-port=${second}"
+                        # Only the permanent rule is left to take back.
+                        echo "firewalld-permanent ${first} ${second}" >>"${fw_remaining}"
+                    fi
                     continue
                 fi
                 # The zone recorded at install, not today's default zone. A removal that fails

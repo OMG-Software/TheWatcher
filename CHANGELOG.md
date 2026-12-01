@@ -145,6 +145,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   added, recorded and later removable once the query works, and a retry after a
   permanent add that worked and a running add that failed now owns the running rule
   too.
+- Linux: a retry works only on the firewall that failed (`ufw` lines are `<port> ufw`),
+  so a ufw rule the administrator deleted is not added back because firewalld failed;
+  with firewalld down at removal, a running-only record is dropped (that rule is gone
+  with firewalld) and no permanent removal is advised for it, and only the permanent
+  rule stays recorded for the rest.
 - Windows: a first install whose setup stopped after the service was registered
   still owes the firewall rule; the recovery advice starts the service only once its
   config exists and then removes the `.pending` reminder; the kept-config note names
