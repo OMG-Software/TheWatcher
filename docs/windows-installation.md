@@ -254,10 +254,59 @@ Delete it yourself if you want the keys and database gone.
 
 | Symptom | Cause and fix |
 | --- | --- |
-| Server refuses to start naming a directory and a reason | The config directory (or one above it) allows other accounts to write. `/inheritance:r` does not remove a grant made directly on the folder, so remove the broad groups as well: `icacls C:\ProgramData\TheWatcher /inheritance:r /remove:g '*S-1-5-32-545' '*S-1-5-11' '*S-1-1-0' /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'`, then list the result with `icacls C:\ProgramData\TheWatcher`. The error names the folder and the account that can write. Change only that account: `icacls <folder> /grant:r '<DOMAINccount>:(OI)(CI)RX'` replaces its grant with read and execute, so the access it needs stays and the write rights go. This works for the config folder and for a parent folder the error names. Leave trusted accounts (SYSTEM, Administrators, TrustedInstaller, the account running the service) and every other entry alone, and never reset the ACL of a system folder wholesale. If the account only has an inherited grant, fix it on the parent folder it comes from. More in [Installation](installation.md#recommended-windows-layout). |
+| Server refuses to start naming a directory and a reason | The config directory, or one above it, lets another account write. See [Fixing a rejected config directory](#fixing-a-rejected-config-directory). |
 | `sc.exe start` reports error 1053 or the service stops at once | Read `TheWatcherServer.log` and the System event log. A bad config value stops startup with the key and line named. |
 | Port already in use | `Get-NetTCPConnection -LocalPort 5555,5556,8080 -State Listen` shows the owner. Change `BIND_ADDRESS`, `ENROLLMENT_ADDRESS` or `API_PORT`. |
 | Agent stays pending forever | Nobody approved it, or the `ENROLLMENT_TOKEN` values differ. Check the agent log. |
 | Agent cannot reach the server | `Test-NetConnection monitor.example.internal -Port 5555` (and `5556`) from the agent host; check the firewall on the server. |
 | Agent log says the enrollment reply has no key | The server runs without CURVE because its config has no key pair. Step 2.1 does not repair this: it loads an existing config as it is and generates keys only when there is no file. Stop the service, rename the config (`Rename-Item C:\ProgramData\TheWatcher\TheWatcherServer.conf TheWatcherServer.conf.bak`), repeat 2.1 to generate a new one, reapply the settings from 2.2, and start the service. Agents then enroll again and learn the new key. Do not use `--insecure` as a fix. |
 | Dashboard signs you out at once or every save fails with 403 | Not using HTTPS, or the proxy is not forwarding `Host` and `X-Forwarded-Proto`. See [Reverse proxy](reverse-proxy.md#troubleshooting). |
+
+## Fixing a rejected config directory
+
+When the server refuses to start because of permissions, the error names the
+folder and the account that can write to it. Fix only that, in this order.
+
+1. **Inspect the folder the error names.** The entry for the named account
+   shows its rights and inheritance flags, for example `(OI)(CI)(M)`:
+
+   ```powershell
+   icacls 'C:\ProgramData\TheWatcher'
+   ```
+
+   Rights that make a folder unsafe are write (`W`, `WD`, `AD`, `WEA`, `WA`),
+   delete (`D`, `DC`), change permissions (`WDAC`), take ownership (`WO`),
+   modify (`M`) and full control (`F`). Read and execute (`R`, `RX`) are fine,
+   and so are entries for SYSTEM, Administrators and the account that runs
+   the service.
+
+2. **The config folder itself** (`C:\ProgramData\TheWatcher` or the folder your
+   `--config` path points into). You own this folder, so reset it to the
+   installer's permissions. This stops inheriting from the parent, removes
+   the Users, Authenticated Users and Everyone grants, and grants
+   Administrators and SYSTEM full control:
+
+   ```powershell
+   icacls 'C:\ProgramData\TheWatcher' /inheritance:r /remove:g '*S-1-5-32-545' '*S-1-5-11' '*S-1-1-0' /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
+   ```
+
+   Any other account that still has an unsafe right in the step 1 listing has
+   a direct grant; apply step 3 to it.
+
+3. **Any other folder the error names** (for example a folder above a custom
+   config path). Do not reset it: other software may rely on its permissions.
+   Change only the named account's entry. `/grant:r` replaces that account's
+   explicit entry, so write out the rights and flags from step 1 without the
+   unsafe right. An entry shown as `(OI)(CI)(M)` becomes read and execute with
+   the same flags:
+
+   ```powershell
+   icacls 'D:\Services' /grant:r 'CONTOSO\appteam:(OI)(CI)RX'
+   ```
+
+   An entry marked `(I)` is inherited and cannot be edited here; make the
+   change on the parent folder it comes from, or move the config to a folder
+   you control and pass `--config`. Leave every other entry alone.
+
+4. **Check** by running step 1 again, then start the service. Read-only
+   entries for other accounts are accepted.
