@@ -448,8 +448,30 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         result = self.host.run("server", "upgrade", FIREWALLD_STATE="running")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any("--add-port" in call for call in self.host.calls()), self.host.calls())
-        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "permanent", "public"])
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "permanent", "public", "runtime-gone"])
         self.assertIn("a reload or a removal", result.stderr)
+        # The running rule is confirmed absent, so it is no longer owned: an administrator who adds
+        # it later must not lose it when the package is removed.
+        self.assertFalse((self.host.root / "var/lib/thewatcher-setup/server.firewall").exists() and self.record(), self.record())
+
+    def test_when_the_running_rule_stays_gone_then_the_permanent_retry_keeps_waiting(self):
+        self.prepare_upgrade()
+        pending = self.write_pending("5555 permanent public runtime-gone")
+        self.host.run("server", "upgrade", FIREWALLD_STATE="running")
+        self.assertFalse(any("--add-port" in call for call in self.host.calls()), self.host.calls())
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "permanent", "public", "runtime-gone"])
+
+    def test_when_the_administrator_adds_the_running_rule_later_then_it_is_not_owned_and_the_permanent_retry_proceeds(self):
+        self.prepare_upgrade()
+        self.write_pending("5555 permanent public runtime-gone")
+        self.host.run("server", "upgrade", FIREWALLD_STATE="running", FW_RUN_HAS="5555/tcp")
+        calls = self.host.calls()
+        self.assertIn("firewall-cmd --permanent --zone=public --add-port=5555/tcp", calls)
+        self.assertNotIn("firewall-cmd --zone=public --add-port=5555/tcp", calls)
+        self.assertEqual(self.record(), ["firewalld-permanent public 5555/tcp"])
+        # Removing the package takes back the permanent rule only: the running one is the administrator's.
+        self.host.run("server", "remove", FIREWALLD_STATE="running")
+        self.assertNotIn("firewall-cmd --zone=public --remove-port=5555/tcp", self.host.calls())
 
     def test_when_both_configurations_already_allow_a_port_then_nothing_is_added(self):
         self.host.run("server", "install", FIREWALLD_STATE="running", FW_PERM_HAS="5555/tcp", FW_RUN_HAS="5555/tcp")

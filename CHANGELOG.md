@@ -157,6 +157,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   permanent rule cannot be queried; and a permanent retry whose running rule is gone
   waits too (a firewalld reload drops running rules as well as a removal does), with a
   warning, instead of opening the port or cancelling the retry.
+  Once the running rule is confirmed absent the install stops owning it (the record is
+  trimmed) and the pending entry carries a `runtime-gone` flag instead, so a rule the
+  administrator adds later is never removed with the package.
 - Windows: a first install whose setup stopped after the service was registered
   still owes the firewall rule; the recovery advice starts the service only once its
   config exists and then removes the `.pending` reminder; the kept-config note names

@@ -309,11 +309,18 @@ ufw_has_rule() {
     ufw status 2>/dev/null | grep -E "^$1 +ALLOW" | grep -Evq "^$1 +ALLOW +(OUT|FWD)"
 }
 
-# The pending file has one "<port> <scope> [<zone>]" line per piece of firewall work that could
-# not be done. The scope is "ufw" or, for firewalld, "both", "permanent" or "running"; the zone is
-# the firewalld zone the work was started in, once it is known.
+# The pending file has one "<port> <scope> [<zone> [<flag>]]" line per piece of firewall work
+# that could not be done. The scope is "ufw" or, for firewalld, "both", "permanent" or "running";
+# the zone is the firewalld zone the work was started in, once it is known; the flag
+# "runtime-gone" says a permanent retry found the running rule this install added absent. That
+# is kept here and not in the ownership record, which must stop naming a rule that is gone:
+# an administrator may add the same rule later, and removal must not take it away.
 pending_has() {
     printf '%s\n' "${fw_retry_lines}" | grep -Eq "^$1 $2( |\$)"
+}
+
+pending_has_flag() {
+    printf '%s\n' "${fw_retry_lines}" | grep -Eq "^$1 [^ ]+ [^ ]+ $2\$"
 }
 
 # The firewalld zone an earlier attempt for the port used, empty when none was known.
@@ -399,7 +406,7 @@ open_firewall() {
     # each entry is cleared only by its own firewall.
     fw_carried=
     if [ -n "${fw_retry_lines}" ]; then
-        while read -r carried_port carried_scope carried_zone; do
+        while read -r carried_port carried_scope carried_zone carried_flag; do
             if [ -z "${carried_port}" ]; then
                 continue
             fi
@@ -408,7 +415,7 @@ open_firewall() {
                     fw_carried="${fw_carried}${carried_port} ufw${NL}"
                 fi
             elif ! firewalld_running; then
-                fw_carried="${fw_carried}${carried_port} ${carried_scope}${carried_zone:+ ${carried_zone}}${NL}"
+                fw_carried="${fw_carried}${carried_port} ${carried_scope}${carried_zone:+ ${carried_zone}}${carried_flag:+ ${carried_flag}}${NL}"
             fi
         done <<CARRY_EOF
 ${fw_retry_lines}
@@ -456,6 +463,17 @@ forget_port() {
     if [ -f "${fw_record}" ]; then
         grep -Evx "firewalld(-permanent|-runtime)? $1 $2" "${fw_record}" >"${fw_record}.new" || true
         mv -f "${fw_record}.new" "${fw_record}"
+    fi
+}
+
+# The running rule this install added is confirmed absent, so the install no longer owns it:
+# the record keeps only what is still ours (the permanent rule, if it was recorded).
+drop_running_ownership() {
+    if record_has "firewalld-runtime" "$1" "$2"; then
+        forget_port "$1" "$2"
+    elif record_has "firewalld" "$1" "$2"; then
+        forget_port "$1" "$2"
+        record_rule "firewalld-permanent $1 $2"
     fi
 }
 
@@ -520,14 +538,27 @@ open_firewalld() {
                 continue
             fi
         fi
-        if [ "${want}" = permanent ] && [ -n "${own_running}" ] && [ "${run_rc}" -ne 0 ]; then
+        if [ "${want}" = permanent ] && [ "${run_rc}" -ne 0 ] && { [ -n "${own_running}" ] || pending_has_flag "${port}" runtime-gone; }; then
             # A running rule is lost at a firewalld reload as well as by an administrator removing
             # it, and the two cannot be told apart. Opening the port could undo a removal and
             # cancelling would leave it closed after a reload, so nothing is done and the permanent
             # rule stays pending.
-            warn "the running rule for ${spec} in firewalld zone ${zone} is gone (a reload or a removal); the permanent rule stays pending and ${spec} is not opened"
             fw_failed=1
-            fw_failed_lines="${fw_failed_lines}${port} permanent ${zone}${NL}"
+            if [ "${run_rc}" -eq 1 ]; then
+                # Its absence is confirmed, so the install stops owning it: if the administrator adds
+                # the same rule later, removal must not delete it. That the rule was ours stays in the
+                # pending entry, apart from the ownership record.
+                drop_running_ownership "${zone}" "${spec}"
+                warn "the running rule for ${spec} in firewalld zone ${zone} is gone (a reload or a removal); the permanent rule stays pending and ${spec} is not opened"
+                fw_failed_lines="${fw_failed_lines}${port} permanent ${zone} runtime-gone${NL}"
+            else
+                warn "could not tell whether the running rule for ${spec} in firewalld zone ${zone} is still there; the permanent rule stays pending"
+                if pending_has_flag "${port}" runtime-gone; then
+                    fw_failed_lines="${fw_failed_lines}${port} permanent ${zone} runtime-gone${NL}"
+                else
+                    fw_failed_lines="${fw_failed_lines}${port} permanent ${zone}${NL}"
+                fi
+            fi
             continue
         fi
         do_permanent=
