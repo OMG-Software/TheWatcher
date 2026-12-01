@@ -415,20 +415,33 @@ def render_freebsd_scripts(component):
 
 # The files are gone by the time post-deinstall runs, so it can use neither the rc script nor
 # the helper. It signals the supervisor that daemon(8) recorded in the pid file, which forwards
-# SIGTERM to the service: what `service ... stop` sends. THEWATCHER_ROOT is for the tests.
+# SIGTERM to the service: what `service ... stop` sends. THEWATCHER_ROOT and
+# THEWATCHER_STOP_WAIT (seconds, default 30) are for the tests.
 _FREEBSD_STOP_SCRIPT = """#!/bin/sh
 pidfile="${THEWATCHER_ROOT:-}/var/run/thewatcher_@COMPONENT@.pid"
 [ -r "${pidfile}" ] || exit 0
 pid=$(cat "${pidfile}")
 case "${pid}" in '' | *[!0-9]*) exit 0 ;; esac
-# A pid file left by a crash or a power cut can name an unrelated process that has the number now.
+# A pid file left by a crash or a power cut can name an unrelated process that has the number now,
+# even another service's daemon(8). The supervisor of this service was started with this pid file
+# as its -P argument, which another service's supervisor was not.
 [ "$(ps -o comm= -p "${pid}" 2>/dev/null)" = daemon ] || exit 0
+case "$(ps -ww -o command= -p "${pid}" 2>/dev/null)" in
+    *" -P /var/run/thewatcher_@COMPONENT@.pid "*) ;;
+    *) exit 0 ;;
+esac
 kill -TERM "${pid}" 2>/dev/null || exit 0
+limit="${THEWATCHER_STOP_WAIT:-30}"
 i=0
-while kill -0 "${pid}" 2>/dev/null && [ "${i}" -lt 30 ]; do
+while kill -0 "${pid}" 2>/dev/null && [ "${i}" -lt "${limit}" ]; do
     sleep 1
     i=$((i + 1))
 done
+if kill -0 "${pid}" 2>/dev/null; then
+    # Removing the package must not fail because of this, but the service is still running with its
+    # files gone, and the rc script that could stop it is gone too.
+    echo "thewatcher_@COMPONENT@: the service (supervisor pid ${pid}) did not stop within ${limit} seconds; stop it with: kill -TERM ${pid}" >&2
+fi
 exit 0
 """
 

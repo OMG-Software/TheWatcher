@@ -342,7 +342,9 @@ begin
   if ServiceExists(Name) then
   begin
     // Before the old registration goes, so a replacement that stops half way is still an upgrade next time.
-    SaveStringToFile(ReplacingFile(Name), 'replacing', False);
+    // Checked: without the marker a replacement that stops half way would look like a first install.
+    if not SaveStringToFile(ReplacingFile(Name), 'replacing', False) then
+      RaiseException('Could not record that the ' + Name + ' service is being replaced (' + ReplacingFile(Name) + '), so the existing service was left as it is.');
     if not Exec(Exe, '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
        or (ResultCode <> 0) then
       RaiseException('Could not remove the existing ' + Name + ' service (exit code ' + IntToStr(ResultCode) + ').');

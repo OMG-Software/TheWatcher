@@ -414,6 +414,30 @@ class GivenAServerPackageInstalledOnAHostWithAFirewall(HostCase):
         self.host.run("server", "upgrade", FIREWALLD_STATE="running", UFW_STATE="inactive", FAIL_PERMANENT="1")
         self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5555", "ufw", "5556", "permanent", "public"])
 
+    def test_when_ufw_starts_between_the_check_and_the_end_of_the_run_then_its_entry_is_still_kept(self):
+        """ufw was not running when the run looked, so its entry was not tried. That it is running a moment
+        later must not make the run think the entry was handled and drop it."""
+        self.prepare_upgrade()
+        pending = self.write_pending("5556 ufw")
+        write_script(
+            self.host.stubs / "ufw",
+            'echo "ufw $*" >> "$CALL_LOG"' + chr(10) + 'mkdir -p "$STATE"' + chr(10)
+            + 'case "$1" in status) n=$(cat "$STATE/ufw-calls" 2>/dev/null || echo 0); echo $((n + 1)) > "$STATE/ufw-calls";'
+            + ' if [ "$n" -eq 0 ]; then echo "Status: inactive"; else echo "Status: active"; fi ;; *) exit 0 ;; esac',
+        )
+        result = self.host.run("server", "upgrade", FIREWALLD_STATE="running")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(pending.read_text(encoding="utf-8").split(), ["5556", "ufw"])
+        self.assertFalse(self.host.called("ufw allow"), self.host.calls())
+
+    def test_when_ports_are_opened_in_different_zones_then_each_is_reported_with_its_own_zone(self):
+        self.prepare_upgrade()
+        self.write_pending("5555 running internal", "5556 running public")
+        result = self.host.run("server", "upgrade", FIREWALLD_STATE="running", FW_ZONE="public")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("5555/tcp (zone internal)", result.stdout)
+        self.assertIn("5556/tcp (zone public)", result.stdout)
+
     def test_when_the_default_zone_cannot_be_read_then_a_retry_keeps_its_original_scope(self):
         self.prepare_upgrade()
         pending = self.write_pending("5555 running")

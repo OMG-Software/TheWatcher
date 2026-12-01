@@ -575,7 +575,8 @@ the running service depends on the platform:
   (it stops the service only when the package is removed). A running service keeps
   running on the binary it was started from, and the install says how to restart it
   onto the new one: `service thewatcher_server restart` (`thewatcher_agent` for the
-  agent). `pkg` does that itself with `HANDLE_RC_SCRIPTS=YES` in `pkg.conf`; the
+  agent; `onerestart` for a service you started with `onestart` while `rc.conf` has it
+  set to `NO`, which rc.subr refuses a plain `restart` for). `pkg` does that itself with `HANDLE_RC_SCRIPTS=YES` in `pkg.conf`; the
   default is `NO`. A service that was stopped stays stopped: start it with
   `service thewatcher_server start` (`onestart` for a service `rc.conf` has set to
   `NO`). The setup reads `rc.conf` (and

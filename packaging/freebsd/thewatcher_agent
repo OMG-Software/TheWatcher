@@ -41,8 +41,19 @@ load_rc_config ${name}
 # to start it until one exists, instead of the agent creating a config that
 # points at 127.0.0.1.
 pidfile="/var/run/${name}.pid"
-required_files="${thewatcher_agent_config}"
+# The config is checked in start_precmd, not in required_files, and passed to the binary as one
+# quoted argument: rc.subr splits required_files and the evaluated command line on spaces, so a
+# configured path with a space in it would otherwise be refused or cut in two. A config that is
+# not readable still stops the start.
+start_precmd="thewatcher_agent_prestart"
+thewatcher_agent_prestart()
+{
+    if [ ! -r "${thewatcher_agent_config}" ]; then
+        warn "${thewatcher_agent_config} is not readable"
+        return 1
+    fi
+}
 command="/usr/sbin/daemon"
-command_args="-f -S -m 2 -s err -T ${name} -P ${pidfile} -u ${thewatcher_agent_account} /usr/local/bin/TheWatcherAgent --config ${thewatcher_agent_config}"
+command_args="-f -S -m 2 -s err -T ${name} -P ${pidfile} -u ${thewatcher_agent_account} /usr/local/bin/TheWatcherAgent --config \"${thewatcher_agent_config}\""
 
 run_rc_command "$1"

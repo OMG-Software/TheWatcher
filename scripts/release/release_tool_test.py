@@ -774,8 +774,11 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
 
     def test_when_a_registration_is_replaced_then_the_marker_outlives_the_old_one_and_goes_with_the_new_one(self):
         body = self.function("RegisterService")
-        # Before the old registration is removed ...
-        self.assertLess(body.index("ReplacingFile(Name)"), body.index("--uninstall-service"))
+        # Before the old registration is removed ... and written for real: a log line naming the file would
+        # not do, and a write that fails must stop the replacement before anything is removed.
+        self.assertIn("if not SaveStringToFile(ReplacingFile(Name)", body)
+        self.assertLess(body.index("SaveStringToFile(ReplacingFile(Name)"), body.index("RaiseException('Could not record"))
+        self.assertLess(body.index("RaiseException('Could not record"), body.index("--uninstall-service"))
         # ... and dropped only once the new one is in place, after the check that raises when it is not.
         self.assertGreater(body.rindex("DeleteFile(ReplacingFile(Name))"), body.index("Could not register"))
 
@@ -1134,40 +1137,51 @@ class GivenAPackageRemovedWhileItsServiceRuns(unittest.TestCase):
     supervisor daemon(8) recorded in the pid file, which forwards SIGTERM to the service. These run the
     real generated text against a fake root and a real background process."""
 
-    def run_script(self, component, state, comm="daemon"):
-        """Runs post-deinstall with a pid file in `state` (live: names a running process, junk: holds no
-        number, none: absent); returns (the script's exit status, whether that process was still alive)."""
+    def run_script(self, component, state, comm="daemon", command=None, wait=None):
+        """Runs post-deinstall with a pid file in `state` (live: names a running process, stubborn: names one
+        that ignores SIGTERM, junk: holds no number, none: absent); returns (the script's exit status, whether
+        that process was still alive). What the script wrote to stderr is left in self.stderr. `comm` and
+        `command` are what ps reports for that process: the supervisor of this service by default."""
         sh = shutil.which("sh")
         self.assertIsNotNone(sh, "no sh on PATH")
         text = tool.render_freebsd_scripts(component)["post-deinstall"]
+        if command is None:
+            command = f"/usr/sbin/daemon -f -S -m 2 -s err -T thewatcher_{component} -P /var/run/thewatcher_{component}.pid -u x /usr/local/bin/TheWatcher"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "root"
             (root / "var" / "run").mkdir(parents=True)
             stubs = Path(tmp) / "bin"
             stubs.mkdir()
-            # ps -o comm= -p <pid>: what the process is called, to tell a pid file left behind from a live one.
-            (stubs / "ps").write_bytes(b'#!/bin/sh\necho "${STUB_COMM}"\n')
+            # ps -o comm= -p <pid> and ps -ww -o command= -p <pid>: what the process is called and how it was
+            # started, to tell a pid file left behind from a live one, and another service's supervisor from ours.
+            (stubs / "ps").write_bytes(b'#!/bin/sh\ncase "$*" in *command=*) echo "${STUB_COMMAND}" ;; *) echo "${STUB_COMM}" ;; esac\n')
             (stubs / "ps").chmod(0o755)
             script = Path(tmp) / "post-deinstall"
             script.write_bytes(text.encode("utf-8"))
+            errors = Path(tmp) / "stderr"
+            # The process runs under a subshell that waits for it, so it is reaped the moment it dies: a
+            # process whose parent has gone and that nothing reaps stays a zombie, and kill -0 still finds it.
             driver = (
                 'pidfile="$1/var/run/thewatcher_$5.pid"\n'
                 'case "$4" in\n'
-                # The sleeper's parent exits at once, so it is not a zombie of this shell after it dies.
-                '  live) ( sleep 300 >/dev/null 2>&1 </dev/null & echo $! >"$pidfile" ) ;;\n'
+                '  live) ( sleep 300 >/dev/null 2>&1 </dev/null & spid=$!; echo $spid >"$pidfile"; wait $spid ) & ;;\n'
+                "  stubborn) ( sh -c 'trap \"\" TERM; while :; do sleep 1; done' >/dev/null 2>&1 </dev/null & spid=$!; echo $spid >\"$pidfile\"; wait $spid ) & ;;\n"
                 '  junk) echo "not a pid" >"$pidfile" ;;\n'
                 'esac\n'
+                'n=0; while [ "$4" != none ] && [ ! -s "$pidfile" ] && [ "$n" -lt 50 ]; do n=$((n + 1)); sleep 0.1; done\n'
                 'pid=$(cat "$pidfile" 2>/dev/null || true)\n'
-                'THEWATCHER_ROOT="$1" PATH="$2:$PATH" STUB_COMM="$6" sh "$3"\n'
+                'THEWATCHER_ROOT="$1" PATH="$2:$PATH" STUB_COMM="$6" STUB_COMMAND="$7" THEWATCHER_STOP_WAIT="$8" sh "$3" 2>"$9"\n'
                 'status=$?\n'
                 'lived=no\n'
-                'case "$pid" in ""|*[!0-9]*) ;; *) if kill -0 "$pid" 2>/dev/null; then lived=yes; kill "$pid" 2>/dev/null; fi ;; esac\n'
+                'case "$pid" in ""|*[!0-9]*) ;; *) if kill -0 "$pid" 2>/dev/null; then lived=yes; kill -KILL "$pid" 2>/dev/null; fi ;; esac\n'
                 'echo "status=$status lived=$lived"\n'
             )
             result = subprocess.run(
-                [sh, "-c", driver, "driver", shell_path(root), shell_path(stubs), shell_path(script), state, component, comm],
-                capture_output=True, text=True, timeout=60, check=False,
+                [sh, "-c", driver, "driver", shell_path(root), shell_path(stubs), shell_path(script), state, component, comm,
+                 command, str(wait if wait is not None else 30), shell_path(errors)],
+                capture_output=True, text=True, timeout=120, check=False,
             )
+            self.stderr = errors.read_text(encoding="utf-8") if errors.exists() else ""
         self.assertEqual(result.returncode, 0, result.stderr)
         fields = dict(part.split("=") for part in result.stdout.split())
         return int(fields["status"]), fields["lived"] == "yes"
@@ -1185,6 +1199,27 @@ class GivenAPackageRemovedWhileItsServiceRuns(unittest.TestCase):
         status, lived = self.run_script("server", "live", comm="sleep")
         self.assertEqual(status, 0)
         self.assertTrue(lived, "a process that is not a daemon was killed")
+
+    def test_when_the_pid_file_names_another_services_supervisor_then_it_is_left_alone(self):
+        """comm is "daemon" for every daemon(8) supervisor, so a stale pid file whose number now belongs to
+        another service's supervisor passes that check. Its command line names its own -P file, not ours."""
+        other = "/usr/sbin/daemon -f -P /var/run/other_service.pid -u x /usr/local/bin/other"
+        status, lived = self.run_script("server", "live", command=other)
+        self.assertEqual(status, 0)
+        self.assertTrue(lived, "another service's supervisor was signalled")
+
+    def test_when_the_service_does_not_stop_then_removal_goes_on_but_says_so(self):
+        """If the service ignores SIGTERM the package is still removed (its files and rc script go), so the
+        administrator is told how to stop it instead of finding it running with its binary deleted."""
+        status, lived = self.run_script("server", "stubborn", wait=2)
+        self.assertEqual(status, 0)
+        self.assertTrue(lived)
+        self.assertIn("did not stop within 2 seconds", self.stderr)
+        self.assertIn("kill -TERM", self.stderr)
+
+    def test_when_the_service_stops_in_time_then_nothing_is_said(self):
+        self.run_script("agent", "live")
+        self.assertEqual(self.stderr, "")
 
     def test_when_there_is_no_pid_file_then_removal_goes_on(self):
         self.assertEqual(self.run_script("agent", "none")[0], 0)

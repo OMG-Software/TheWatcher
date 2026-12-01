@@ -554,7 +554,21 @@ class GivenTheRcdScripts(unittest.TestCase):
             self.assertFalse(f"thewatcher_{component}_user" in code, f"thewatcher_{component}_user is used in the code")
 
     def test_when_the_agent_has_no_config_yet_then_rc_refuses_to_start_it(self):
-        self.assertIn('required_files="${thewatcher_agent_config}"', self.script("agent"))
+        text = self.script("agent")
+        self.assertIn('start_precmd="thewatcher_agent_prestart"', text)
+        self.assertIn('[ ! -r "${thewatcher_agent_config}" ]', text)
+
+    def test_when_a_config_path_has_a_space_then_it_is_checked_and_passed_as_one_word(self):
+        """rc.subr splits required_files and the evaluated command line on spaces, so a path under
+        /usr/local/etc/site config/ would be refused or cut in two. The path is read quoted and given to
+        the binary as one quoted --config argument."""
+        for component in ("server", "agent"):
+            with self.subTest(component=component):
+                text = self.script(component)
+                self.assertNotIn("required_files=", "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#")))
+                self.assertIn(f'[ ! -r "${{thewatcher_{component}_config}}" ]', text)
+                line = next(line for line in text.splitlines() if line.startswith("command_args="))
+                self.assertIn(f'--config \\"${{thewatcher_{component}_config}}\\"', line)
 
     def test_when_the_agent_is_stopped_by_the_server_then_it_is_not_restarted(self):
         """A DISCONNECT command ends the agent on purpose (issue #85); daemon -r would bring it back."""

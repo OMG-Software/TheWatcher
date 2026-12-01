@@ -375,7 +375,10 @@ open_firewall() {
         fw_ports="${DATA_PORT} ${ENROLLMENT_PORT}"
     fi
     fw_failed_lines=
+    ufw_ran=
+    fwd_ran=
     if ufw_active; then
+        ufw_ran=1
         ufw_failed=
         ufw_opened=
         for port in ${fw_ports}; do
@@ -400,10 +403,12 @@ open_firewall() {
         fi
     fi
     if firewalld_running; then
+        fwd_ran=1
         open_firewalld
     fi
-    # What could not be tried because its firewall is not running is carried over as it was:
-    # each entry is cleared only by its own firewall.
+    # What could not be tried because its firewall did not run is carried over as it was: each
+    # entry is cleared only by its own firewall. Whether a firewall ran is what was recorded above,
+    # not asked again here: one that starts or stops in between must not drop or restore work.
     fw_carried=
     if [ -n "${fw_retry_lines}" ]; then
         while read -r carried_port carried_scope carried_zone carried_flag; do
@@ -411,10 +416,10 @@ open_firewall() {
                 continue
             fi
             if [ "${carried_scope}" = ufw ]; then
-                if ! ufw_active; then
+                if [ -z "${ufw_ran}" ]; then
                     fw_carried="${fw_carried}${carried_port} ufw${NL}"
                 fi
-            elif ! firewalld_running; then
+            elif [ -z "${fwd_ran}" ]; then
                 fw_carried="${fw_carried}${carried_port} ${carried_scope}${carried_zone:+ ${carried_zone}}${carried_flag:+ ${carried_flag}}${NL}"
             fi
         done <<CARRY_EOF
@@ -615,8 +620,7 @@ open_firewalld() {
             else
                 record_rule "firewalld-runtime ${zone} ${spec}"
             fi
-            fw_opened="${fw_opened} ${spec}"
-            fw_opened_zone=${zone}
+            fw_opened="${fw_opened} ${spec} (zone ${zone})"
         fi
         if [ -n "${perm_failed}" ] && [ -n "${run_failed}" ]; then
             fw_failed=1
@@ -630,7 +634,7 @@ open_firewalld() {
         fi
     done
     if [ -z "${fw_failed}" ] && [ -n "${fw_opened}" ]; then
-        say "firewalld zone ${fw_opened_zone} allows${fw_opened} from anywhere; narrow them to your monitored network"
+        say "firewalld allows${fw_opened} from anywhere; narrow them to your monitored network"
     fi
 }
 

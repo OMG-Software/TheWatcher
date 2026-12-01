@@ -37,8 +37,19 @@ load_rc_config ${name}
 # it refuses, an argument it does not know) would be lost with them, so -S -m 2 -s err
 # sends stderr alone to syslog; everything else it prints is in its own log.
 pidfile="/var/run/${name}.pid"
-required_files="${thewatcher_server_config}"
+# The config is checked in start_precmd, not in required_files, and passed to the binary as one
+# quoted argument: rc.subr splits required_files and the evaluated command line on spaces, so a
+# configured path with a space in it would otherwise be refused or cut in two. A config that is
+# not readable still stops the start.
+start_precmd="thewatcher_server_prestart"
+thewatcher_server_prestart()
+{
+    if [ ! -r "${thewatcher_server_config}" ]; then
+        warn "${thewatcher_server_config} is not readable"
+        return 1
+    fi
+}
 command="/usr/sbin/daemon"
-command_args="-f -S -m 2 -s err -T ${name} -R 5 -P ${pidfile} -u ${thewatcher_server_account} /usr/local/bin/TheWatcherServer --config ${thewatcher_server_config}"
+command_args="-f -S -m 2 -s err -T ${name} -R 5 -P ${pidfile} -u ${thewatcher_server_account} /usr/local/bin/TheWatcherServer --config \"${thewatcher_server_config}\""
 
 run_rc_command "$1"

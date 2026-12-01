@@ -177,6 +177,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `SERVER_ADDRESS` and `ENROLLMENT_ADDRESS` as well as `THEWATCHER_SERVER`; and the
   agent address and token are only checked when a config is being created, so an
   upgrade is not stopped by an environment variable it does not use.
+- FreeBSD: the rc scripts check the configured config path in `start_precmd` and pass it
+  as one quoted argument, so a path with a space works (rc.subr splits `required_files`
+  and the evaluated command line on spaces). The package removal hook stops a service
+  only when the pid file's process is a `daemon(8)` started with that component's own
+  `-P` file (another service's supervisor is left alone), and says how to stop it when
+  it is still running after 30 seconds. The install notes give `onerestart` for a service
+  started with `onestart`. Linux firewall retries remember which firewall ran during the
+  run (one that starts or stops in between neither drops nor restores entries), and the
+  firewalld message names each port's zone. The Windows installer stops a replacement
+  before anything is removed if the replacement marker cannot be written.
 - The nfpm and wrap downloads retry six times with curl's doubling wait (about a minute)
   instead of five times 2 seconds apart, which a GitHub release download answering HTTP 500 for
   longer than ten seconds failed the whole fedora-43 release job.
