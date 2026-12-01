@@ -128,6 +128,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   firewalld: a permanent rule that is not loaded is opened in the running firewall
   too, and a removal that fails while the port is still open is reported and keeps
   the record, while one that fails because the port is gone is not an error.
+- Linux firewall removal rewrites the record so it names only what could not be
+  taken back (a port, and only the configuration that failed or whose state is
+  unknown), instead of keeping every entry after a partial failure.
 - Linux firewalld: the running and the permanent rule are recorded separately
   (`firewalld`, `firewalld-permanent`, `firewalld-runtime`), so removal takes back
   only what the install added, and a removal whose result cannot be told because

@@ -481,6 +481,24 @@ class GivenAServerPackageRemovedFromAHostWithAFirewall(HostCase):
         self.assertNotIn("removed 5555/tcp from firewalld", result.stdout)
         self.assertTrue(record.exists())
 
+    def test_when_one_configuration_fails_to_clear_then_only_that_one_stays_in_the_record(self):
+        """The running rule is gone, so the record must not claim it: an administrator may add
+        it again, and a later removal would delete it."""
+        record = self.write_record("firewalld public 5555/tcp")
+        self.host.run("server", "remove", FIREWALLD_STATE="running", FAIL_PERMANENT="1", FW_PERM_HAS="5555/tcp")
+        self.assertEqual(record.read_text(encoding="utf-8").splitlines(), ["firewalld-permanent public 5555/tcp"])
+
+    def test_when_one_port_fails_then_the_port_that_was_removed_leaves_the_record(self):
+        record = self.write_record("firewalld public 5555/tcp", "firewalld public 5556/tcp")
+        self.host.run("server", "remove", FIREWALLD_STATE="running", FAIL_RUNTIME="1", FW_RUN_HAS="5556/tcp")
+        self.assertEqual(record.read_text(encoding="utf-8").splitlines(), ["firewalld-runtime public 5556/tcp"])
+
+    def test_when_a_ufw_rule_cannot_be_deleted_then_it_stays_in_the_record(self):
+        record = self.write_record("ufw 5555/tcp")
+        write_script(self.host.stubs / "ufw", 'echo "ufw $*" >> "$CALL_LOG"\n[ "$1" = status ] && echo "Status: active"\n[ "$1" = status ] || exit 1')
+        self.host.run("server", "remove")
+        self.assertEqual(record.read_text(encoding="utf-8").splitlines(), ["ufw 5555/tcp"])
+
     def test_when_the_port_is_already_gone_then_a_failing_removal_is_not_reported(self):
         self.write_record("firewalld public 5555/tcp")
         result = self.host.run("server", "remove", FIREWALLD_STATE="running", FAIL_RUNTIME="1", FAIL_PERMANENT="1")

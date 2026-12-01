@@ -417,16 +417,21 @@ close_firewall() {
     if [ ! -f "${fw_record}" ]; then
         return 0
     fi
-    fw_kept=
+    # What could not be taken back is written to a new record, so a later removal still knows it
+    # is ours, and what was taken back is not claimed any more: a rule an administrator adds
+    # afterwards must not be deleted because an old record still names it.
+    fw_remaining="${fw_record}.remaining"
+    : >"${fw_remaining}"
     while read -r kind first second; do
         case "${kind}" in
             ufw)
                 if ! ufw_active; then
                     warn "ufw is not running; remove the rule for ${first} by hand: ufw delete allow ${first}"
-                    fw_kept=1
+                    echo "ufw ${first}" >>"${fw_remaining}"
                 # --force: without it ufw asks for a confirmation that no package script can answer.
                 elif ! ufw --force delete allow "${first}" >/dev/null 2>&1; then
                     warn "could not remove the ufw rule for ${first}"
+                    echo "ufw ${first}" >>"${fw_remaining}"
                 else
                     say "removed the ufw rule for ${first}"
                 fi
@@ -434,13 +439,14 @@ close_firewall() {
             firewalld | firewalld-permanent | firewalld-runtime)
                 if ! firewalld_running; then
                     warn "firewalld is not running; remove ${second} from zone ${first} by hand: firewall-cmd --permanent --zone=${first} --remove-port=${second}"
-                    fw_kept=1
+                    echo "${kind} ${first} ${second}" >>"${fw_remaining}"
                     continue
                 fi
                 # The zone recorded at install, not today's default zone. A removal that fails
                 # because the port is already gone is not a failure; one that fails while the
-                # port is still there is, and is said, so the rule is never left open unreported.
-                removed=1
+                # port is still there, or whose result cannot be told, is said and kept.
+                left_running=
+                left_permanent=
                 # The kind says which configuration this install added the port to: "firewalld-
                 # permanent" was already open in the running firewall, "firewalld-runtime" had no
                 # permanent rule added. Only what was added is taken back.
@@ -451,13 +457,11 @@ close_firewall() {
                         0) ;;
                         1)
                             warn "could not close ${second} in the running firewalld zone ${first}: firewall-cmd --zone=${first} --remove-port=${second}"
-                            removed=
-                            fw_kept=1
+                            left_running=1
                             ;;
                         *)
                             warn "could not tell whether ${second} is still open in the running firewalld zone ${first}: firewall-cmd --zone=${first} --query-port=${second}"
-                            removed=
-                            fw_kept=1
+                            left_running=1
                             ;;
                     esac
                 fi
@@ -468,24 +472,30 @@ close_firewall() {
                         0) ;;
                         1)
                             warn "could not remove ${second} from the permanent configuration of firewalld zone ${first}: firewall-cmd --permanent --zone=${first} --remove-port=${second}"
-                            removed=
-                            fw_kept=1
+                            left_permanent=1
                             ;;
                         *)
                             warn "could not tell whether ${second} is still in the permanent configuration of firewalld zone ${first}: firewall-cmd --permanent --zone=${first} --query-port=${second}"
-                            removed=
-                            fw_kept=1
+                            left_permanent=1
                             ;;
                     esac
                 fi
-                if [ -n "${removed}" ]; then
+                if [ -n "${left_running}" ] && [ -n "${left_permanent}" ]; then
+                    echo "firewalld ${first} ${second}" >>"${fw_remaining}"
+                elif [ -n "${left_running}" ]; then
+                    echo "firewalld-runtime ${first} ${second}" >>"${fw_remaining}"
+                elif [ -n "${left_permanent}" ]; then
+                    echo "firewalld-permanent ${first} ${second}" >>"${fw_remaining}"
+                else
                     say "removed ${second} from firewalld zone ${first}"
                 fi
                 ;;
         esac
     done <"${fw_record}"
-    if [ -z "${fw_kept}" ]; then
-        rm -f "${fw_record}"
+    if [ -s "${fw_remaining}" ]; then
+        mv -f "${fw_remaining}" "${fw_record}"
+    else
+        rm -f "${fw_remaining}" "${fw_record}"
     fi
 }
 
