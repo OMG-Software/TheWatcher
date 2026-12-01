@@ -267,18 +267,22 @@ Delete it yourself if you want the keys and database gone.
 When the server refuses to start because of permissions, the error names the
 folder and the account that can write to it. Fix only that, in this order.
 
-1. **Inspect the folder the error names.** The entry for the named account
-   shows its rights and inheritance flags, for example `(OI)(CI)(M)`:
+1. **Inspect the folder the error names.** The entries for the named account
+   show its rights and inheritance flags, for example `(OI)(CI)(M)`. An account
+   can have several entries with different flags; read all of them:
 
    ```powershell
    icacls 'C:\ProgramData\TheWatcher'
    ```
 
-   Rights that make a folder unsafe are write (`W`, `WD`, `AD`, `WEA`, `WA`),
-   delete (`D`, `DC`), change permissions (`WDAC`), take ownership (`WO`),
-   modify (`M`) and full control (`F`). Read and execute (`R`, `RX`) are fine,
-   and so are entries for SYSTEM, Administrators and the account that runs
-   the service.
+   What counts as unsafe depends on the folder:
+
+   | Folder | Unsafe for any account except SYSTEM, Administrators and the account running the service |
+   | --- | --- |
+   | The config folder itself | Anything that writes or changes it: `W`, `WD`, `AD`, `WEA`, `WA`, `D`, `DC`, `WDAC`, `WO`, `M`, `F` |
+   | A folder above it | Only what lets someone replace the config folder: `D`, `DC`, `WDAC`, `WO`, `F`. The right to add files or folders (`WD`, `AD`) is accepted there, and so are entries that apply only to children (`IO`) |
+
+   Read and execute (`R`, `RX`) are always fine.
 
 2. **The config folder itself** (`C:\ProgramData\TheWatcher` or the folder your
    `--config` path points into). You own this folder, so reset it to the
@@ -290,23 +294,30 @@ folder and the account that can write to it. Fix only that, in this order.
    icacls 'C:\ProgramData\TheWatcher' /inheritance:r /remove:g '*S-1-5-32-545' '*S-1-5-11' '*S-1-1-0' /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F'
    ```
 
-   Any other account that still has an unsafe right in the step 1 listing has
-   a direct grant; apply step 3 to it.
+   If the step 1 listing still shows another account with an unsafe right, it
+   has a direct grant; remove it with `icacls <folder> /remove:g <account>`.
 
 3. **Any other folder the error names** (for example a folder above a custom
-   config path). Do not reset it: other software may rely on its permissions.
-   Change only the named account's entry. `/grant:r` replaces that account's
-   explicit entry, so write out the rights and flags from step 1 without the
-   unsafe right. An entry shown as `(OI)(CI)(M)` becomes read and execute with
-   the same flags:
+   config path). Do not reset it: other software may rely on its permissions,
+   and only the rights in the second row of the table are a problem. `/grant:r`
+   and `/remove:g` both act on **all** of an account's explicit entries, so
+   keep what you want to preserve:
 
-   ```powershell
-   icacls 'D:\Services' /grant:r 'CONTOSO\appteam:(OI)(CI)RX'
-   ```
+   1. From the step 1 listing, write down every entry for the named account,
+      with its flags.
+   2. Remove them all: `icacls 'D:\Services' /remove:g 'CONTOSO\appteam'`.
+   3. Add back each entry you wrote down, with the same flags and without the
+      unsafe rights (here an entry `(OI)(CI)(M)` that was only a problem
+      because of `D` and `DC` becomes `(RX,W)`, which keeps the add and write
+      rights the validator accepts):
+
+      ```powershell
+      icacls 'D:\Services' /grant 'CONTOSO\appteam:(OI)(CI)(RX,W)'
+      ```
 
    An entry marked `(I)` is inherited and cannot be edited here; make the
    change on the parent folder it comes from, or move the config to a folder
-   you control and pass `--config`. Leave every other entry alone.
+   you control and pass `--config`. Leave every other account's entries alone.
 
 4. **Check** by running step 1 again, then start the service. Read-only
    entries for other accounts are accepted.
