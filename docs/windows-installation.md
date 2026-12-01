@@ -280,9 +280,11 @@ folder and the account that can write to it. Fix only that, in this order.
    | Folder | Unsafe for any account except SYSTEM, Administrators and the account running the service |
    | --- | --- |
    | The config folder itself | Anything that writes or changes it: `W`, `WD`, `AD`, `WEA`, `WA`, `D`, `DC`, `WDAC`, `WO`, `M`, `F` |
-   | A folder above it | Only what lets someone replace the config folder: `D`, `DC`, `WDAC`, `WO`, `F`. The right to add files or folders (`WD`, `AD`) is accepted there, and so are entries that apply only to children (`IO`) |
+   | A folder above it | Only what lets someone replace the config folder: `D`, `DC`, `WDAC`, `WO`, `M` (it contains `D`), `F`. The right to add files or folders (`WD`, `AD`) is accepted there, and so are entries that apply only to children (`IO`) |
 
-   Read and execute (`R`, `RX`) are always fine.
+   Read and execute (`R`, `RX`) are always fine. An entry on a folder above that
+   the config folder inherits (flags `OI` or `CI`) counts for the config folder
+   too, so judge it by the first row.
 
 2. **The config folder itself** (`C:\ProgramData\TheWatcher` or the folder your
    `--config` path points into). You own this folder, so reset it to the
@@ -307,13 +309,13 @@ folder and the account that can write to it. Fix only that, in this order.
       with its flags.
    2. Remove them all: `icacls 'D:\Services' /remove:g 'CONTOSO\appteam'`.
    3. Add back each entry you wrote down, with the same flags and without the
-      unsafe rights (here an entry `(OI)(CI)(M)` that was only a problem
-      because of `D` and `DC` becomes read and execute (`RX`) plus write (`W`),
-      granted as two separate rights, which keeps the add and write
-      rights the validator accepts):
+      unsafe rights. Here an entry `(OI)(CI)(M)`, a problem because of `D`
+      and `DC`, becomes read and execute with the same flags, plus write for
+      that folder only. Write carries no `OI` or `CI`, because the config
+      folder would inherit it and the first row forbids it there:
 
       ```powershell
-      icacls 'D:\Services' /grant 'CONTOSO\appteam:(OI)(CI)RX' /grant 'CONTOSO\appteam:(OI)(CI)W'
+      icacls 'D:\Services' /grant 'CONTOSO\appteam:(OI)(CI)RX' /grant 'CONTOSO\appteam:W'
       ```
 
    An entry marked `(I)` is inherited and cannot be edited here; make the
