@@ -31,7 +31,7 @@ fetch() {
         # Every wrap URL is HTTPS; refuse to follow a redirect to anything else.
         # --retry-all-errors: GitHub's CDN sometimes answers with a non-standard
         # status (618, "jwt:expired") that plain --retry does not retry.
-        curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL --retry 5 --retry-all-errors --retry-delay 2 \
+        curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fL --retry 6 --retry-all-errors \
             --output "${dest}" "${url}"
     fi
     if [[ -n "${hash}" ]]; then

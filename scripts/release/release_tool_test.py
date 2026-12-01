@@ -1632,6 +1632,11 @@ class GivenTheReleaseScripts(unittest.TestCase):
                     # only retries 408/429/5xx, so a download that is fine a
                     # second later would fail the build.
                     self.assertIn("--retry-all-errors", line)
+                    # A fixed --retry-delay gives up after a few seconds; without it curl doubles the
+                    # wait, so six retries ride out a minute-long GitHub error (a 500 from a release
+                    # download failed a whole release job).
+                    self.assertNotIn("--retry-delay", line)
+                    self.assertRegex(line, r"--retry [6-9] ")
 
 
 class GivenThePythonSources(unittest.TestCase):

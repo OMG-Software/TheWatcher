@@ -166,6 +166,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `SERVER_ADDRESS` and `ENROLLMENT_ADDRESS` as well as `THEWATCHER_SERVER`; and the
   agent address and token are only checked when a config is being created, so an
   upgrade is not stopped by an environment variable it does not use.
+- The nfpm and wrap downloads retry six times with curl's doubling wait (about a minute)
+  instead of five times 2 seconds apart, which a GitHub release download answering HTTP 500 for
+  longer than ten seconds failed the whole fedora-43 release job.
 - The smoke tests give the agent 20 seconds and the server 50, and the FreeBSD one
   starts and checks the agent after the reinstall too.
 - Linux firewall removal rewrites the record so it names only what could not be
