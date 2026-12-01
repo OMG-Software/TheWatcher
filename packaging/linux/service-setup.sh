@@ -87,7 +87,12 @@ conf="${conf_dir}/${config_name}"
 # installed without a server address) and from a setup made by hand (leave it alone):
 # the user and the config alone cannot, because an install can stop with both in place,
 # for example when handing the directories to the service user fails.
-marker="${conf_dir}/.setup-incomplete"
+#
+# It is kept in a directory only root can write, never in the config or data directory:
+# those are handed to the service user, which could plant a symlink named like the marker,
+# and the next upgrade (running as root) would then truncate whatever the link names.
+state_dir="${root}/var/lib/thewatcher-setup"
+marker="${state_dir}/${component}.incomplete"
 
 say() { echo "${service}: $*"; }
 warn() { echo "${service}: warning: $*" >&2; }
@@ -263,8 +268,10 @@ tell_agent_how_to_finish() {
 }
 
 begin_install() {
-    mkdir -p "${conf_dir}"
-    chmod 0700 "${conf_dir}"
+    # chmod because the caller's umask is not ours to trust: this directory must not be
+    # writable by anyone but root.
+    mkdir -p "${state_dir}"
+    chmod 0755 "${state_dir}"
     : >"${marker}"
 }
 
@@ -322,7 +329,10 @@ do_remove() {
             rc-update del "${service}" default >/dev/null 2>&1 || true
             ;;
     esac
-    # Config, data and the user stay: they hold the CURVE keys and the database.
+    # Config, data and the user stay: they hold the CURVE keys and the database. The
+    # marker of an install that never finished does not: nothing else would remove it.
+    rm -f "${marker}"
+    rmdir "${state_dir}" 2>/dev/null || true
 }
 
 # An upgrade has nothing to keep when the package never set the service up (no

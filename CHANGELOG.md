@@ -19,7 +19,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   disagree; `scripts/check_adr_test.py` (`meson test adr_checker`) tests the
   checker itself. The index is parsed by splitting rows on `|`, not with one
   regular expression over the whole row, whose backtracking grew quadratically
-  with the length of a row (SonarCloud `python:S8786`).
+  with the length of a row (SonarCloud `python:S8786`). A row that links a record
+  but does not have its four columns is reported, not skipped, so a stale extra
+  row beside the correct one cannot pass.
 - Installing a package or installer now sets the service up, with no manual
   steps (docs/installation.md, docs/releases.md):
   - **Linux packages** (deb, rpm, Arch, Alpine) create the service user
@@ -29,10 +31,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     running; and open TCP 5555 and 5556 in a running `ufw` or `firewalld` (server
     first install only). Upgrades restart a running service, never change the
     config, never enable a service the administrator disabled and never add a
-    removed firewall rule back. An install that stops part way leaves a
-    `.setup-incomplete` marker in the config directory, so the package manager's
-    retry (an upgrade) finishes it. Removal stops and disables the service and
-    keeps the config, data and user.
+    removed firewall rule back. An install that stops part way leaves a marker
+    (`/var/lib/thewatcher-setup/<server|agent>.incomplete`, a directory only root
+    can write, because the service user owns its config directory and could aim a
+    symlink there at a file root would truncate), so the package manager's retry
+    (an upgrade) finishes it. Removal stops and disables the service and keeps the
+    config, data and user.
   - **FreeBSD packages** install an rc.d script and create the user and config;
     `pkg` post-install sets `thewatcher_server_enable` / `thewatcher_agent_enable`
     in `rc.conf` when they were never set and starts the service. The `rc.conf`
@@ -93,10 +97,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The agent is restarted after a failure by systemd only. OpenRC and FreeBSD
   would also restart it after a `DISCONNECT` command, which ends it on purpose
   (issue #85), so on Alpine and FreeBSD a crashed agent stays down.
-- After removing a package and installing it again on Linux, run
-  `systemctl enable --now thewatcher-server.service` (or
-  `thewatcher-agent.service` for the agent package). FreeBSD starts it again by
-  itself.
+- On Debian and Ubuntu, installing a package again after `apt remove` counts as
+  an upgrade (dpkg remembers the removed version), so the service stays disabled:
+  run `systemctl enable --now thewatcher-server.service` (or
+  `thewatcher-agent.service` for the agent package). RPM, Arch and Alpine
+  packages and FreeBSD set the service up again by themselves, as a new install.
 
 ## [0.10.1] - 2026-11-30
 

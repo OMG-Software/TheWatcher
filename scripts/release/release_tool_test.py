@@ -610,6 +610,47 @@ class GivenTheAgentInstallerArguments(unittest.TestCase):
         self.assertNotIn("/TOKEN=", self.workflow)
         self.assertIn("the setup log does not contain the enrollment token", self.workflow)
 
+    def test_when_no_server_address_was_given_then_the_manual_steps_offer_the_token_and_keep_the_plain_command_valid(self):
+        """The agent reads its token from --enrollment-token only, never from ENROLLMENT_TOKEN, so a
+        config made by the manual command alone has an empty token, and rerunning the installer keeps it."""
+        body = self.function("SetUpAgent")
+        self.assertIn("--enrollment-token YOUR_TOKEN", body)
+        commands = [line for line in body.splitlines() if "--server-host YOUR_SERVER" in line]
+        self.assertTrue(commands, "the manual command is gone")
+        for line in commands:
+            # Pasted as it is, the command must work for a server that has no token.
+            self.assertNotIn("YOUR_TOKEN", line)
+            self.assertNotIn("[", line)
+
+
+class GivenTheReinstallGuidance(unittest.TestCase):
+    """Removing a package and installing it again: dpkg remembers the removed version and reports the
+    install as an upgrade, which leaves the service as removal left it. RPM, Arch and Alpine run the
+    install again and enable the service. Alpine has no systemctl, so the command is not for it."""
+
+    FILES = ("CHANGELOG.md", "docs/installation.md")
+
+    def command_sentence(self, name):
+        text = (REPO_ROOT / name).read_text(encoding="utf-8")
+        block = next((b for b in re.split(r"\n\s*\n", text) if "enable --now thewatcher-server" in b), None)
+        self.assertIsNotNone(block, f"{name} no longer says how to enable the service after a reinstall")
+        flat = " ".join(block.split())
+        return next(s for s in re.split(r"(?<=[.;])\s+", flat) if "systemctl" in s)
+
+    def test_when_the_systemctl_command_is_given_then_it_is_for_debian_and_ubuntu_only(self):
+        for name in self.FILES:
+            with self.subTest(file=name):
+                sentence = self.command_sentence(name)
+                self.assertIn("Debian", sentence)
+                for other in ("Alpine", "RPM", "Arch", "Fedora"):
+                    self.assertNotIn(other, sentence)
+
+    def test_when_a_package_is_installed_again_then_the_guidance_says_the_other_formats_set_it_up_again(self):
+        for name in self.FILES:
+            with self.subTest(file=name):
+                text = " ".join((REPO_ROOT / name).read_text(encoding="utf-8").split())
+                self.assertRegex(text, r"(RPM, Arch and Alpine|Alpine, RPM and Arch)[^.]*(again|new install)")
+
 
 @needs_posix_shell
 class GivenTheServiceSmokeScript(unittest.TestCase):

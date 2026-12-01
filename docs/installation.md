@@ -599,20 +599,28 @@ the running service depends on the platform:
   A service you set to `NO` stays down.
 
 A package from before 0.10.3 never set the service up, and an install can stop
-part way (a full disk, a failed `chown`). On Linux an install writes
-`.setup-incomplete` in the config directory first and removes it last, and the
-package manager retries a failed install as an upgrade, so an upgrade that finds no
-service user, or that marker, sets the service up as for a first install and keeps
-whatever it finds. A service user and a config without the marker (a finished install,
-or a setup you made by hand) are left alone, including an agent that has no config
-because it was installed without a server address. If you see the marker in a config
-directory, an install did not finish: run the package's setup helper again (see above).
+part way (a full disk, a failed `chown`). On Linux an install writes a marker,
+`/var/lib/thewatcher-setup/server.incomplete` (`agent.incomplete` for the agent),
+first and removes it last, and the package manager retries a failed install as an
+upgrade, so an upgrade that finds no service user, or that marker, sets the service
+up as for a first install and keeps whatever it finds. A service user and a config
+without the marker (a finished install, or a setup you made by hand) are left alone,
+including an agent that has no config because it was installed without a server
+address. The marker is in a directory only root can write, not in the config
+directory: the service user owns that one, and a file it could replace with a symlink
+would make the upgrade, which runs as root, truncate the file the link names. If you
+see the marker, an install did not finish: run the package's setup helper again (see
+above).
 
 **Removing a package** stops and disables the service. The config, the database
-and the service user stay, because they hold the CURVE keys and your data. After
-removing and installing a package again, enable the service with
-`sudo systemctl enable --now thewatcher-server` (FreeBSD starts it again by
-itself, because its `rc.conf` choice is kept).
+and the service user stay, because they hold the CURVE keys and your data.
+Installing the package again sets the service up again on RPM, Arch and Alpine
+(the package manager reports a new install, so the install steps run) and on
+FreeBSD (its `rc.conf` choice is kept). On Debian and Ubuntu, `apt remove` leaves
+dpkg's record of the removed version, so the next install counts as an upgrade and
+the service stays disabled: enable it with
+`sudo systemctl enable --now thewatcher-server` (`thewatcher-agent` for the agent
+package).
 
 **Restarts.** The server is restarted after a failure on every platform. The
 agent is restarted after a failure by systemd only. A `DISCONNECT` command from

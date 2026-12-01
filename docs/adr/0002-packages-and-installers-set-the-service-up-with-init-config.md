@@ -39,13 +39,17 @@ Two facts about the server constrain how a config can be created:
   The FreeBSD helper decides from state instead of from which `pkg` script called
   it. Both can be run again by hand to finish a setup.
 - The Linux helper tells an interrupted install from a finished one by a marker, not
-  by what exists. An install writes `<config dir>/.setup-incomplete` first and removes
-  it last, and an upgrade that finds the marker (or no service user) runs as an
-  install. The package manager retries a failed install as an upgrade, and neither the
-  user nor the config says whether the last one finished: an install can stop with both
-  in place, and an agent installed without a server address legitimately has no config.
-  Without the marker the helper would either leave an unenabled service or re-enable
-  one an administrator disabled.
+  by what exists. An install writes `/var/lib/thewatcher-setup/<component>.incomplete`
+  first and removes it last, and an upgrade that finds the marker (or no service user)
+  runs as an install. The package manager retries a failed install as an upgrade, and
+  neither the user nor the config says whether the last one finished: an install can
+  stop with both in place, and an agent installed without a server address legitimately
+  has no config. Without the marker the helper would either leave an unenabled service
+  or re-enable one an administrator disabled.
+- The marker is kept in a directory only root can write, not in the config directory.
+  That directory is handed to the service user, which could replace the marker with a
+  symlink to a file root owns, and the next upgrade, running as root, would truncate
+  it. Removing the package removes the marker.
 - The helper runs `--init-config` as root in a root-owned directory and hands the
   directory to the service user afterwards.
 

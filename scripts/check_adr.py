@@ -14,7 +14,8 @@ usual way it stops being. This fails when:
   * a status is not one of Proposed, Accepted, Rejected, Deprecated or
     "Superseded by ADR-NNNN" naming a record that exists;
   * docs/adr/index.md does not list every record, lists one that does not exist,
-    or shows a title, status or date that differs from the record's own;
+    shows a title, status or date that differs from the record's own, or has a row
+    for a record that does not have its four columns;
   * docs/adr/template.md is missing or lacks the required sections.
 
 Usage: check_adr.py [<repository root>]   (default: the parent of this script's directory)
@@ -42,16 +43,23 @@ def index_rows(text):
     single pattern over the whole row needs several unbounded groups that can match
     the same text, and backtracks in more than linear time on a long row that does
     not fit (SonarCloud python:S8786).
+
+    A row whose first cell links a record but that does not have four columns is
+    reported, not skipped: skipped, a stale extra row beside the correct one would
+    pass unchecked. Rows with no record link (the header, the separator) are not
+    records and are ignored whatever their shape.
     """
     for line in text.splitlines():
         if not line.lstrip().startswith("|"):
             continue
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if len(cells) != 4:
-            continue
         link = INDEX_LINK.match(cells[0])
-        if link:
-            yield link.group(1), link.group(2), cells[1], cells[2], cells[3]
+        if not link:
+            continue
+        if len(cells) != 4:
+            problem("docs/adr/index.md", f"the row for ADR-{link.group(1)} has {len(cells)} columns, expected 4")
+            continue
+        yield link.group(1), link.group(2), cells[1], cells[2], cells[3]
 
 
 def problem(where, message):

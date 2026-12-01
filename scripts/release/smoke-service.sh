@@ -40,8 +40,9 @@ for user in thewatcher thewatcher-agent; do
 done
 
 # An install leaves a marker while it is in progress and removes it when it finishes.
-# One left behind would make every later upgrade run as a first install.
-for marker in /etc/thewatcher/.setup-incomplete /etc/thewatcher-agent/.setup-incomplete; do
+# One left behind would make every later upgrade run as a first install. It lives in a
+# directory only root can write, not in the config directory the service user owns.
+for marker in /var/lib/thewatcher-setup/server.incomplete /var/lib/thewatcher-setup/agent.incomplete; do
     [ ! -e "${marker}" ] || fail "the install did not finish: ${marker} is still there"
 done
 

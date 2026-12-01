@@ -184,16 +184,38 @@ class GivenAnIndexThatDisagrees(RegisterCase):
 
 
 class GivenAnIndexWithAVeryLongRow(RegisterCase):
-    def test_when_a_row_has_thousands_of_cells_then_the_check_still_finishes_at_once(self):
+    def test_when_a_row_has_thousands_of_cells_then_the_check_still_finishes_at_once_and_rejects_it(self):
         """A row with no valid ending must not make the checker's parsing grow faster than the
         row does (SonarCloud python:S8786: a regular expression with super-linear backtracking)."""
         row = "| [0000](0000-record-architecture-decisions.md) |" + " a |" * 12000 + " b\n"
         self.register.edit("index.md", lambda t: t + row)
         try:
-            code, errors = self.register.run(timeout=10)
+            self.assertRejected("ADR-0000 has 12002 columns", timeout=10)
         except subprocess.TimeoutExpired:
             self.fail("the checker took more than 10 seconds on one long index row")
-        # The long row is not a valid row, so the register is still true.
+
+
+class GivenAnIndexRowOfTheWrongShape(RegisterCase):
+    """A row that names a record but does not have its four columns used to be dropped before
+    anything was checked, so a stale extra row beside the correct one passed."""
+
+    STALE_EXTRA_COLUMN = "| [0000](0000-record-architecture-decisions.md) | Stale title | Accepted | 2026-12-01 | extra |\n"
+
+    def test_when_a_second_row_for_a_record_has_an_extra_column_then_it_is_rejected(self):
+        self.register.edit("index.md", lambda t: t + self.STALE_EXTRA_COLUMN)
+        self.assertRejected("ADR-0000 has 5 columns, expected 4")
+
+    def test_when_a_record_row_lacks_its_date_column_then_it_is_rejected_for_its_shape(self):
+        self.register.edit(
+            "index.md",
+            lambda t: re.sub(r"^(\| \[0001\]\([^)]*\) \|[^|]*\|[^|]*)\|[^|]*\|$", r"\1|", t, flags=re.M),
+        )
+        self.assertRejected("ADR-0001 has 3 columns, expected 4")
+
+    def test_when_a_row_has_no_record_link_then_it_is_ignored_whatever_its_columns(self):
+        """The header, the separator and any prose table are not records."""
+        self.register.edit("index.md", lambda t: t + "| a note | with | five | whole | columns |\n| --- | --- |\n")
+        code, errors = self.register.run()
         self.assertEqual((code, errors), (0, ""))
 
 

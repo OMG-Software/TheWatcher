@@ -530,6 +530,7 @@ begin
     PostInstallNote := 'The agent service is installed but not started, because no server address was given.' + #13#10 +
                        'To finish, run the installer again with /SERVER=YOUR_SERVER (and the ENROLLMENT_TOKEN environment variable set to the server''s token, if it has one), or run as Administrator:' + #13#10 +
                        '"' + Exe + '" --init-config --config "' + Conf + '" --server-host YOUR_SERVER' + #13#10 +
+                       '(if the server has an enrollment token, add --enrollment-token YOUR_TOKEN to that command)' + #13#10 +
                        'sc.exe config TheWatcherAgent start= auto' + #13#10 +
                        'sc.exe start TheWatcherAgent';
   end;

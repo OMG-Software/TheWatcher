@@ -346,7 +346,7 @@ class GivenAnInstallThatFailedPartWay(HostCase):
     """ensure_user runs before the config is created, so a failure to create the config leaves a
     service user and no config. The package manager then retries, and a retry is an upgrade."""
 
-    MARKER = "etc/thewatcher/.setup-incomplete"
+    MARKER = "var/lib/thewatcher-setup/server.incomplete"
 
     def test_when_the_user_was_made_by_hand_and_has_no_config_then_an_upgrade_adds_a_secure_config_but_enables_nothing(self):
         """No marker: nothing here says this package began an install, so what the administrator
@@ -390,7 +390,7 @@ class GivenAnInstallThatFailedPartWay(HostCase):
     def test_when_an_agent_without_a_server_address_was_installed_and_then_disabled_then_an_upgrade_does_not_enable_it_again(self):
         """No config is the normal state of that agent, so it cannot be the sign of an unfinished install."""
         self.host.run("agent", "install")
-        self.assertFalse((self.host.root / "etc/thewatcher-agent/.setup-incomplete").exists())
+        self.assertFalse((self.host.root / "var/lib/thewatcher-setup/agent.incomplete").exists())
         enables = len([c for c in self.host.calls() if c == "systemctl enable thewatcher-agent"])
         self.assertEqual(enables, 1)
         # The administrator disables it; nothing the helper sees records that, so the point is
@@ -418,6 +418,77 @@ class GivenAnInstallThatFailedPartWay(HostCase):
         self.host.run("server", "upgrade")
         self.assertFalse(self.host.called("systemctl enable"))
         self.assertFalse(self.host.called("systemctl start"))
+
+
+@needs_posix_shell
+class GivenAServiceUserThatCanWriteItsOwnDirectories(HostCase):
+    """The service user owns its config and data directories, so a path inside them that root
+    writes to or reads is one the service user can aim: a symlink named like the file turns a root
+    `: > file` into truncating whatever the link names. The install marker therefore lives where
+    only root can write."""
+
+    STATE_DIR = "var/lib/thewatcher-setup"
+
+    def state_dir(self):
+        return self.host.root / self.STATE_DIR
+
+    def test_when_an_install_fails_then_the_marker_is_outside_the_directories_given_to_the_service_user(self):
+        self.host.run("server", "install", FAIL_INIT="1")
+        marker = self.state_dir() / "server.incomplete"
+        self.assertTrue(marker.exists())
+        for owned in ("etc/thewatcher", "var/lib/thewatcher"):
+            self.assertNotIn(self.host.root / owned, marker.parents)
+        for call in self.host.calls_to("chown"):
+            # The fake host's own temp directory is also called thewatcher-setup-*, so match the real path.
+            self.assertNotIn(self.STATE_DIR, call, "the marker's directory must stay root's")
+
+    def test_when_the_service_user_plants_a_file_named_like_the_old_marker_then_an_upgrade_ignores_it(self):
+        self.host.add_user("thewatcher")
+        self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+        self.host.add_config("etc/thewatcher", ".setup-incomplete", "")
+        result = self.host.run("server", "upgrade")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.host.called("systemctl enable"), "a file the service user can create started an install")
+
+    def test_when_the_service_user_plants_a_symlink_named_like_the_old_marker_then_the_file_it_names_is_left_alone(self):
+        for action in ("upgrade", "install"):
+            with self.subTest(action=action):
+                victim = self.host.root / "etc/passwd"  # stands in for any file only root may change
+                victim.parent.mkdir(parents=True, exist_ok=True)
+                victim.write_text("root:x:0:0:root:/root:/bin/sh\n", encoding="utf-8")
+                self.host.add_user("thewatcher")
+                self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+                link = self.host.root / "etc/thewatcher/.setup-incomplete"
+                link.unlink(missing_ok=True)
+                try:
+                    link.symlink_to(victim)
+                except (OSError, NotImplementedError):
+                    self.skipTest("this host cannot create symbolic links")
+                result = self.host.run("server", action)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(victim.read_text(encoding="utf-8"), "root:x:0:0:root:/root:/bin/sh\n")
+
+    @unittest.skipIf(sys.platform == "win32", "Windows has no POSIX file modes")
+    def test_when_the_marker_directory_is_created_then_no_one_but_root_can_write_to_it_whatever_the_umask(self):
+        previous = os.umask(0)
+        self.addCleanup(os.umask, previous)
+        self.host.run("server", "install", FAIL_INIT="1")
+        self.assertEqual(stat.S_IMODE(self.state_dir().stat().st_mode) & 0o022, 0)
+
+    def test_when_a_package_with_an_unfinished_install_is_removed_then_its_marker_and_the_empty_directory_go(self):
+        self.host.run("server", "install", FAIL_INIT="1")
+        self.assertTrue((self.state_dir() / "server.incomplete").exists(), "the install left no marker to remove")
+        result = self.host.run("server", "remove")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((self.state_dir() / "server.incomplete").exists())
+        self.assertFalse(self.state_dir().exists())
+
+    def test_when_one_of_two_packages_is_removed_then_the_other_ones_marker_stays(self):
+        self.host.run("server", "install", FAIL_INIT="1")
+        self.host.run("agent", "install", FAIL_INIT="1", THEWATCHER_SERVER="monitor.example")
+        self.host.run("server", "remove")
+        self.assertFalse((self.state_dir() / "server.incomplete").exists())
+        self.assertTrue((self.state_dir() / "agent.incomplete").exists())
 
 
 @needs_posix_shell
