@@ -838,8 +838,9 @@ begin
     AgentOwed := AgentWasRunning;
     Result := Result + RestartStoppedService('TheWatcherServer', ServerWasRunning) +
               RestartStoppedService('TheWatcherAgent', AgentWasRunning);
-    // A start recorded above (the server's, when the agent's could not be) is not owed once the service
-    // is running again. Cleared before the flags are, since DeinitializeSetup will not do it for us.
+    // A start recorded above is not owed once the service is running again. Each installer handles one
+    // component, so this is a safeguard for a step added after the records are written: it is cleared
+    // before the flags are reset, since DeinitializeSetup would not do it for us.
     if ServerOwed and ServiceIsRunning('TheWatcherServer') then
       SetPending('TheWatcherServer', False);
     if AgentOwed and ServiceIsRunning('TheWatcherAgent') then

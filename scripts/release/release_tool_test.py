@@ -753,8 +753,9 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
         self.assertLess(self.script.index("function PendingFile("), self.script.index("function PrepareToInstall("))
 
     def test_when_a_later_step_fails_after_a_start_was_recorded_then_the_restart_clears_it(self):
-        """The server's marker is written first. If the agent's cannot be written, both services are started
-        again and the server's marker must go with them: DeinitializeSetup finds the flags already reset."""
+        """A failed prepare starts the stopped services again and resets the flags, so DeinitializeSetup finds
+        nothing to clear: the restart has to clear what was recorded. (Each installer handles one component, so
+        this guards a step added after the records are written, not a two-service case.)"""
         body = self.function("PrepareToInstall")
         restart = body.index("RestartStoppedService('TheWatcherServer', ServerWasRunning)")
         for service, owed in (("TheWatcherServer", "ServerOwed"), ("TheWatcherAgent", "AgentOwed")):
