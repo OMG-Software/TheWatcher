@@ -568,7 +568,35 @@ class GivenTheRcdScripts(unittest.TestCase):
                 self.assertNotIn("required_files=", "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#")))
                 self.assertIn(f'[ ! -r "${{thewatcher_{component}_config}}" ]', text)
                 line = next(line for line in text.splitlines() if line.startswith("command_args="))
-                self.assertIn(f'--config \\"${{thewatcher_{component}_config}}\\"', line)
+                self.assertIn(f'--config \\"${{thewatcher_{component}_config_escaped}}\\"', line)
+
+    def test_when_a_config_path_has_shell_characters_then_the_evaluated_command_line_keeps_it_literal(self):
+        """rc.subr evaluates command_args, so a path with a dollar sign, a quote, a backtick or a backslash
+        would be expanded inside the double quotes unless it is escaped first. This runs the escaping line
+        from each script and evaluates the quoted argument the way rc.subr does."""
+        sh = shutil.which("sh")
+        for component in ("server", "agent"):
+            with self.subTest(component=component):
+                variable = f"thewatcher_{component}_config"
+                escaping = next(line for line in self.script(component).splitlines() if line.startswith(f"{variable}_escaped="))
+                for path in ("/usr/local/etc/site config/a.conf", "/usr/local/etc/site $prod/a.conf", "/etc/q\"x/`id`/a\\b.conf"):
+                    program = (
+                        f"{variable}=$WATCHER_CONFIG_PATH\n{escaping}\n"
+                        f'eval "set -- --config \\"${{{variable}_escaped}}\\""\n'
+                        'printf "%s|%s" "$1" "$2"\n'
+                    )
+                    # From a file, not "sh -c": on Windows the command line of a spawned MSYS shell loses doubled
+                    # backslashes, which are exactly what the escaping adds.
+                    with tempfile.TemporaryDirectory() as tmp:
+                        program_file = Path(tmp) / "escape.sh"
+                        program_file.write_bytes(program.encode("utf-8"))
+                        result = subprocess.run(
+                            [sh, str(program_file)], capture_output=True, text=True, timeout=30, check=False,
+                            # In the environment, not argv: Windows rewrites a double quote in an argument.
+                            env=dict(os.environ, WATCHER_CONFIG_PATH=path),
+                        )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(result.stdout, f"--config|{path}")
 
     def test_when_the_agent_is_stopped_by_the_server_then_it_is_not_restarted(self):
         """A DISCONNECT command ends the agent on purpose (issue #85); daemon -r would bring it back."""

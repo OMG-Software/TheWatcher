@@ -781,6 +781,8 @@ end;
 // the *WasRunning flag of the other stays False, so every restart below is a
 // no-op for it.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ServerOwed, AgentOwed: Boolean;
 begin
   AgentWasRunning := False;
   ServerWasRunning := False;
@@ -832,8 +834,16 @@ begin
   // cleared so DeinitializeSetup does not try again.
   if Result <> '' then
   begin
+    ServerOwed := ServerWasRunning;
+    AgentOwed := AgentWasRunning;
     Result := Result + RestartStoppedService('TheWatcherServer', ServerWasRunning) +
               RestartStoppedService('TheWatcherAgent', AgentWasRunning);
+    // A start recorded above (the server's, when the agent's could not be) is not owed once the service
+    // is running again. Cleared before the flags are, since DeinitializeSetup will not do it for us.
+    if ServerOwed and ServiceIsRunning('TheWatcherServer') then
+      SetPending('TheWatcherServer', False);
+    if AgentOwed and ServiceIsRunning('TheWatcherAgent') then
+      SetPending('TheWatcherAgent', False);
     ServerWasRunning := False;
     AgentWasRunning := False;
   end;

@@ -179,7 +179,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   upgrade is not stopped by an environment variable it does not use.
 - FreeBSD: the rc scripts check the configured config path in `start_precmd` and pass it
   as one quoted argument, so a path with a space works (rc.subr splits `required_files`
-  and the evaluated command line on spaces). The package removal hook stops a service
+  and the evaluated command line on spaces). The path is also escaped for the evaluation (a dollar sign,
+  backtick, quote or backslash in it stays literal). The package removal hook stops a service
   only when the pid file's process is a `daemon(8)` whose retitled process name
   (`daemon: /usr/local/bin/TheWatcher<Component>[<pid>] (daemon)`) names that component's
   binary (another service's supervisor is left alone; the `-P` argument is not in what
@@ -188,7 +189,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   started with `onestart`. Linux firewall retries remember which firewall ran during the
   run (one that starts or stops in between neither drops nor restores entries), and the
   firewalld message names each port's zone. The Windows installer stops a replacement
-  before anything is removed if the replacement marker cannot be written.
+  before anything is removed if the replacement marker cannot be written, and a setup that
+  fails after recording a start restarts the services and clears those records.
   A service that was running is recorded as owed a start (its `.pending` file) before the old
   registration is removed, not only when its start fails, so a setup cut off in between does
   not leave it mistaken for one the administrator stopped; a cancelled install clears it

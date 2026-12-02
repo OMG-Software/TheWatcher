@@ -50,6 +50,9 @@ thewatcher_server_prestart()
     fi
 }
 command="/usr/sbin/daemon"
-command_args="-f -S -m 2 -s err -T ${name} -R 5 -P ${pidfile} -u ${thewatcher_server_account} /usr/local/bin/TheWatcherServer --config \"${thewatcher_server_config}\""
+# rc.subr evaluates command_args, so the path is escaped for the double quotes below: a backslash,
+# a double quote, a dollar sign or a backtick in it stays literal and is not expanded.
+thewatcher_server_config_escaped=$(printf '%s' "${thewatcher_server_config}" | sed 's/[\\"$`]/\\&/g')
+command_args="-f -S -m 2 -s err -T ${name} -R 5 -P ${pidfile} -u ${thewatcher_server_account} /usr/local/bin/TheWatcherServer --config \"${thewatcher_server_config_escaped}\""
 
 run_rc_command "$1"

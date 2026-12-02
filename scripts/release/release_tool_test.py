@@ -752,6 +752,18 @@ class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
         # It is used before it is defined otherwise.
         self.assertLess(self.script.index("function PendingFile("), self.script.index("function PrepareToInstall("))
 
+    def test_when_a_later_step_fails_after_a_start_was_recorded_then_the_restart_clears_it(self):
+        """The server's marker is written first. If the agent's cannot be written, both services are started
+        again and the server's marker must go with them: DeinitializeSetup finds the flags already reset."""
+        body = self.function("PrepareToInstall")
+        restart = body.index("RestartStoppedService('TheWatcherServer', ServerWasRunning)")
+        for service, owed in (("TheWatcherServer", "ServerOwed"), ("TheWatcherAgent", "AgentOwed")):
+            with self.subTest(service=service):
+                clear = f"if {owed} and ServiceIsRunning('{service}') then"
+                self.assertIn(clear, body)
+                self.assertGreater(body.index(clear), restart)
+                self.assertLess(body.index(clear), body.rindex("ServerWasRunning := False;"))
+
     def test_when_the_install_is_cancelled_before_the_files_are_replaced_then_the_recorded_start_is_cleared(self):
         body = self.function("DeinitializeSetup")
         for service, owed in (("TheWatcherServer", "ServerOwed"), ("TheWatcherAgent", "AgentOwed")):
