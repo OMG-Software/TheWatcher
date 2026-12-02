@@ -78,12 +78,33 @@ sudo pkg add ./thewatcher-agent-freebsd-14-amd64.pkg
 ```
 
 Package managers install the dependencies listed in the package (the C++
-runtime and, for the server on Linux, `libpq`).
+runtime, the package that provides `useradd` (or `openrc` on Alpine) and, for
+the server on Linux, `libpq`).
+
+**Installing sets the service up.** The package creates the service user and the
+config, installs a service definition, enables it, starts it, and, for the
+server on Linux, opens the agent ports in a running `ufw` or `firewalld`. There
+is nothing to configure first, except that an **agent** needs the address of its
+server, which an installer cannot guess. Give it in the environment, as in
+[Installation](installation.md#installing-a-package):
+
+```bash
+sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' apt install ./thewatcher-agent-debian-12-x86_64.deb
+```
+
+Replace the quoted text with the server's token (the quotes stop the shell reading
+it as something else). Leave `ENROLLMENT_TOKEN` out if the server sets none.
+
+Without `THEWATCHER_SERVER` the agent service is enabled but not started, and
+the install prints the command that finishes it.
 
 On Windows, run `thewatcher-agent-windows-x86_64.exe` or
-`thewatcher-server-windows-x86_64.exe` as Administrator. Each installs and
-registers only its own service and uninstalls independently; see
-[Installation](installation.md#windows-exe-installers).
+`thewatcher-server-windows-x86_64.exe` as Administrator. Each creates its
+config, registers and starts only its own service and uninstalls independently.
+The agent installer asks for the server address and token (or takes `/SERVER=`
+and the `ENROLLMENT_TOKEN` environment variable); the server installer also opens
+its ports in the Windows firewall.
+See [Installation](installation.md#windows-exe-installers).
 
 ## What is in the packages
 
@@ -92,19 +113,18 @@ registers only its own service and uninstalls independently; see
 | Server binary | `/usr/bin/TheWatcherServer` | `/usr/local/bin/TheWatcherServer` |
 | Agent binary | `/usr/bin/TheWatcherAgent` | `/usr/local/bin/TheWatcherAgent` |
 | Dashboard bundle (server package) | `/usr/share/thewatcher/dashboard` | `/usr/local/share/thewatcher/dashboard` |
+| Service definition | systemd unit `/usr/lib/systemd/system/thewatcher-<component>.service` (deb, rpm, Arch) or OpenRC script `/etc/init.d/thewatcher-<component>` (Alpine) | rc.d script `/usr/local/etc/rc.d/thewatcher_<component>` |
+| Setup helper (one copy per package, so both can be installed together) | `/usr/lib/thewatcher/service-setup-<component>` | `/usr/local/libexec/thewatcher/service-setup-<component>` |
 | Licence | `/usr/share/doc/thewatcher-<component>/` | `/usr/local/share/doc/thewatcher-<component>/` |
+
+The helper is what the packages' install scripts run (it creates the user and
+config and enables and starts the service) and what you run to finish an agent
+setup; see [Installation](installation.md#linux-and-bsd). The config, the
+database and the service user are created at install time, not shipped in the
+package, so removing a package keeps them.
 
 Not included yet:
 
-- **Service units.** There are no systemd, OpenRC or rc.d files and no service
-  user. Run the binaries under your own supervisor; the
-  [Linux Installation Guide](linux-installation.md) has systemd units, and
-  [Installation](installation.md#linux-and-bsd) covers the rest. Windows has
-  `--install-service`, and its installers register the services.
-- **Configuration.** Create the config files yourself; see
-  [Linux](linux-installation.md), [Windows](windows-installation.md) and
-  [Configuration](configuration.md). To publish the dashboard, see
-  [Reverse Proxy](reverse-proxy.md).
 - **Signatures.** Packages and `SHA256SUMS` are unsigned.
 
 Database support differs by platform. The Linux server is built with
@@ -117,22 +137,39 @@ source for PostgreSQL there.
 `.github/workflows/release.yml` runs on pushes to `main`, on manual dispatch,
 and on pull requests that touch the release machinery. Only `main` publishes.
 
-1. **prepare** runs the tooling tests, reads the version from `meson.build`,
-   and expands `packaging/linux/distros.json` into the build matrix.
+1. **prepare** runs the tooling tests (`release_tool_test.py`, and the tests of
+   the service setup helpers, `service_setup_test.py` and
+   `freebsd_setup_test.py`, which run them against a fake root with stand-in
+   commands), reads the version from `meson.build`, and expands
+   `packaging/linux/distros.json` into the build matrix.
 2. **dashboard** builds `dashboard/dist` once.
 3. **linux** (one job per distro and architecture) builds and runs the full
    `meson test` inside that distro's container with
    `scripts/release/linux-build.sh`, packages with a pinned, checksum-verified
-   [nfpm](https://nfpm.goreleaser.com), then installs the packages into a clean
-   container of the same distro and checks that both binaries report the
-   project version. `aarch64` jobs run natively on Arm runners.
+   [nfpm](https://nfpm.goreleaser.com) (`release_tool.py package-scripts`
+   writes the maintainer scripts, `nfpm-config` the package definition), then
+   installs the packages into a clean container of the same distro. There
+   `smoke-install.sh` checks that both binaries report the project version, and
+   `smoke-service.sh` checks that the install created the service user, the
+   config and its permissions and the enabled service, then runs the server and
+   the agent as their service users and checks that the server receives the
+   agent's enrollment request (with the server's own token) and the agent sees
+   it pending, and finally runs an upgrade. `aarch64` jobs run
+   natively on Arm runners.
 4. **installers** compiles both installer scripts against stand-in files in
    about a minute, so a script error fails fast. **windows** waits for it, then
    builds and tests with `meson-build.cmd`, stages the MSVC runtime DLLs and
    builds one Inno Setup installer per component from
    `packaging/windows/TheWatcher.iss` (selected with `THEWATCHER_COMPONENT`).
+   The compiler is Inno Setup 7, installed by
+   `scripts/release/install-inno-setup.ps1` from a pinned, checksum- and
+   signature-verified download, because the runner image only ships version 6.
+   It then installs both installers on the runner, checks the running services,
+   configs and firewall rule, upgrades the server over itself, and uninstalls.
 5. **freebsd** builds and tests in a FreeBSD 14 VM with `meson-build-bsd.sh`
-   and creates the `.pkg` files with `pkg create`.
+   and creates the `.pkg` files with `pkg create`, then installs them in the VM
+   and checks the running services, a removal and a reinstall
+   (`scripts/release/freebsd-smoke.sh`).
 6. **publish** needs every job above. It writes `SHA256SUMS`, uploads the
    assets, and only then moves the `latest` tag and rewrites the release notes,
    so a failed upload never advertises a build whose assets did not arrive.
@@ -182,6 +219,13 @@ too old for the Meson that script installs.
 To change the nfpm version, update `NFPM_VERSION` and both tarball checksums in
 `scripts/release/install-nfpm.sh` together; the values are in the release's
 `checksums.txt`.
+
+To change the Inno Setup version, update `$Version` and `$Sha256` in
+`scripts/release/install-inno-setup.ps1` together. The hash is the installer's
+digest on the release page at <https://github.com/jrsoftware/issrc/releases>;
+check the file with `gh release verify-asset is-<major>_<minor>_<patch>
+innosetup-<version>-x64.exe --repo jrsoftware/issrc` first. Then compile both
+installers (`docs/installation.md#windows-exe-installers`) before pushing.
 
 Third-party actions (`ilammy/msvc-dev-cmd`, `vmactions/freebsd-vm`) are pinned
 to a full commit SHA with the release tag in a trailing comment, so their

@@ -40,6 +40,11 @@ static void print_usage(const char* prog)
               << "  --log-level <l>   Log file level: trace, debug, info, notice, warning, error,\n"
               << "                    critical or off (overrides LOG_LEVEL in the config)\n"
               << "  --genkey          Generate a CURVE keypair and print it, then exit\n"
+              << "  --init-config     Create the config if it does not exist, then exit. Needs\n"
+              << "                    --server-host. An existing config is never changed.\n"
+              << "  --server-host <h> With --init-config: host name or IP address of the server\n"
+              << "                    (the agent uses ports 5555 and 5556 on it)\n"
+              << "  --enrollment-token <t> With --init-config: the server's ENROLLMENT_TOKEN\n"
               << "  --service         Run under Windows Service Control Manager\n"
               << "  --service-name <n> Service name (default: TheWatcherAgent)\n"
               << "  --install-service Install the Windows service and exit\n"
@@ -67,7 +72,10 @@ int main(int argc, char* argv[])
     std::string override_server_key;
     std::string cli_log_level;
     std::string service_name = "TheWatcherAgent";
+    std::string init_server_host;
+    std::string init_enrollment_token;
     bool do_genkey = false;
+    bool init_config = false;
     bool allow_insecure = false;
     bool service_mode = false;
     bool install_service = false;
@@ -89,6 +97,18 @@ int main(int argc, char* argv[])
         else if (arg == "--genkey")
         {
             do_genkey = true;
+        }
+        else if (arg == "--init-config")
+        {
+            init_config = true;
+        }
+        else if (arg == "--server-host" && i + 1 < argc)
+        {
+            init_server_host = argv[++i];
+        }
+        else if (arg == "--enrollment-token" && i + 1 < argc)
+        {
+            init_enrollment_token = argv[++i];
         }
         else if (arg == "--service")
         {
@@ -147,7 +167,40 @@ int main(int argc, char* argv[])
         return 0;
     }
 
+    // The host and token only mean something to --init-config; ignoring them
+    // would leave an administrator believing the agent was pointed somewhere.
+    if (!init_config && (!init_server_host.empty() || !init_enrollment_token.empty()))
+    {
+        std::cerr << "--server-host and --enrollment-token can only be used with --init-config\n";
+        return 1;
+    }
+
     fs::path cfg_path = config_path.empty() ? AgentConfig::default_path() : fs::path(config_path);
+
+    // Package scripts and installers run this on every install and upgrade. It
+    // comes before the log file is opened so that a script running as root
+    // leaves nothing behind that the service user cannot write.
+    if (init_config)
+    {
+        if (init_server_host.empty())
+        {
+            std::cerr << "--init-config needs --server-host <host>\n";
+            return 1;
+        }
+        try
+        {
+            const bool created = AgentConfig::create_installed(cfg_path, init_server_host, init_enrollment_token);
+            std::cout << (created ? "Created " : "Config already exists, left unchanged: ") << cfg_path.string()
+                      << "\n";
+            return 0;
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << "Cannot create the config: " << e.what() << "\n";
+            return 1;
+        }
+    }
+
     auto log_path = log_path_for_config(cfg_path, "TheWatcherAgent.log");
     auto& logger = thewatcher::logging::SingleLog::GetInstance();
     logger.SetConsoleLogLevel(thewatcher::logging::LogLevel::L_INFO);

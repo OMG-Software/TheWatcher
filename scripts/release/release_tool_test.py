@@ -5,6 +5,7 @@ Run directly (python3 scripts/release/release_tool_test.py) or through
 `meson test --suite release`. Each test is one GIVEN / WHEN / THEN case.
 """
 
+import ast
 import hashlib
 import io
 import json
@@ -31,6 +32,14 @@ needs_posix_shell = unittest.skipIf(
     sys.platform == "win32" and not os.environ.get("RELEASE_TOOL_SHELL_TESTS"),
     "needs a POSIX shell; set RELEASE_TOOL_SHELL_TESTS=1 to run with Git Bash",
 )
+
+def shell_path(path):
+    """A path as the POSIX shell sees it: C:/dir becomes /c/dir under Git Bash on Windows."""
+    text = Path(path).as_posix()
+    if len(text) > 1 and text[1] == ":":
+        text = "/" + text[0].lower() + text[2:]
+    return text
+
 
 # A stand-in for the GitHub CLI: logs every call and answers the few the publish
 # script depends on. FAKE_LOOKUP chooses what a release lookup returns.
@@ -249,6 +258,8 @@ class GivenAServerPackageForADistro(unittest.TestCase):
                 stage_dir="/stage",
                 dashboard_dir="/dash",
                 license_file="/repo/LICENSE",
+                packaging_dir="/repo/packaging/linux",
+                scripts_dir="/scripts",
             )
         )
 
@@ -275,6 +286,44 @@ class GivenAServerPackageForADistro(unittest.TestCase):
     def test_when_rendered_then_the_server_depends_on_the_distro_libraries_and_libpq(self):
         config = self.render("server")
         self.assertEqual(config["depends"], ["libc6", "libstdc++6", "libpq5"])
+
+    def test_when_rendered_then_the_service_helper_is_installed_executable(self):
+        helper = self.destinations(self.render("server"))["/usr/lib/thewatcher/service-setup-server"]
+        self.assertEqual(helper["src"], "/repo/packaging/linux/service-setup.sh")
+        self.assertEqual(helper["file_info"]["mode"], 0o755)
+
+    def test_when_the_format_is_deb_rpm_or_archlinux_then_a_systemd_unit_is_installed(self):
+        for package_format in ("deb", "rpm", "archlinux"):
+            dst = self.destinations(self.render("server", distro(format=package_format)))
+            unit = dst["/usr/lib/systemd/system/thewatcher-server.service"]
+            self.assertEqual(unit["src"], "/repo/packaging/linux/systemd/thewatcher-server.service", package_format)
+            self.assertEqual(unit["file_info"]["mode"], 0o644, package_format)
+            self.assertNotIn("/etc/init.d/thewatcher-server", dst, package_format)
+
+    def test_when_the_format_is_apk_then_an_openrc_script_is_installed_instead(self):
+        dst = self.destinations(self.render("server", distro(format="apk")))
+        script = dst["/etc/init.d/thewatcher-server"]
+        self.assertEqual(script["src"], "/repo/packaging/linux/openrc/thewatcher-server")
+        self.assertEqual(script["file_info"]["mode"], 0o755)
+        self.assertNotIn("/usr/lib/systemd/system/thewatcher-server.service", dst)
+
+    def test_when_rendered_then_the_install_and_remove_scripts_are_attached(self):
+        scripts = self.render("server")["scripts"]
+        self.assertEqual(scripts, {"postinstall": "/scripts/postinstall", "preremove": "/scripts/preremove"})
+
+    def test_when_the_format_is_deb_or_rpm_then_one_postinstall_script_covers_install_and_upgrade(self):
+        for package_format in ("deb", "rpm"):
+            config = self.render("server", distro(format=package_format))
+            self.assertNotIn("apk", config, package_format)
+            self.assertNotIn("archlinux", config, package_format)
+
+    def test_when_the_format_is_apk_then_a_separate_upgrade_script_is_attached(self):
+        config = self.render("server", distro(format="apk"))
+        self.assertEqual(config["apk"]["scripts"], {"postupgrade": "/scripts/postupgrade"})
+
+    def test_when_the_format_is_archlinux_then_a_separate_upgrade_script_is_attached(self):
+        config = self.render("server", distro(format="archlinux"))
+        self.assertEqual(config["archlinux"]["scripts"], {"postupgrade": "/scripts/postupgrade"})
 
     def test_when_the_arch_is_aarch64_then_nfpm_gets_arm64(self):
         self.assertEqual(self.render("server", arch="aarch64")["arch"], "arm64")
@@ -303,6 +352,8 @@ class GivenAnAgentPackageForADistro(unittest.TestCase):
                 stage_dir="/stage",
                 dashboard_dir="/dash",
                 license_file="/repo/LICENSE",
+                packaging_dir="/repo/packaging/linux",
+                scripts_dir="/scripts",
             )
         )
 
@@ -316,6 +367,707 @@ class GivenAnAgentPackageForADistro(unittest.TestCase):
 
     def test_when_rendered_then_it_does_not_depend_on_libpq(self):
         self.assertEqual(self.render()["depends"], ["libc6", "libstdc++6"])
+
+    def test_when_rendered_then_it_installs_the_agent_unit_and_never_the_server_one(self):
+        dst = {c["dst"]: c for c in self.render()["contents"]}
+        self.assertEqual(
+            dst["/usr/lib/systemd/system/thewatcher-agent.service"]["src"],
+            "/repo/packaging/linux/systemd/thewatcher-agent.service",
+        )
+        self.assertNotIn("/usr/lib/systemd/system/thewatcher-server.service", dst)
+
+    def test_when_rendered_then_it_has_the_service_helper_and_the_install_scripts(self):
+        config = self.render()
+        destinations = {c["dst"] for c in config["contents"]}
+        self.assertIn("/usr/lib/thewatcher/service-setup-agent", destinations)
+        self.assertNotIn("/usr/lib/thewatcher/service-setup-server", destinations)
+        self.assertEqual(config["scripts"], {"postinstall": "/scripts/postinstall", "preremove": "/scripts/preremove"})
+
+
+@needs_posix_shell
+class GivenTheMaintainerScriptsOfAPackage(unittest.TestCase):
+    """Each package manager calls its scripts differently; the service helper only
+    knows install, upgrade and remove. These run the generated scripts against a
+    stand-in helper that records how it was called."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="thewatcher-scripts-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.helper = self.tmp / "service-setup"
+        self.log = Path(str(self.helper) + ".log")
+        self.write_helper('echo "$*" >> "$0.log"')
+
+    def write_helper(self, body):
+        self.helper.write_bytes(("#!/bin/sh\n" + body + "\n").encode("utf-8"))
+        self.helper.chmod(0o755)
+
+    def run_script(self, package_format, name, *args, component="server", expect=0):
+        """Run one generated script with the package manager's arguments; return what the helper saw."""
+        scripts = tool.render_package_scripts(component, package_format, helper_path=shell_path(self.helper))
+        path = self.tmp / f"{package_format}-{name}"
+        path.write_bytes(scripts[name].encode("utf-8"))
+        self.log.unlink(missing_ok=True)
+        result = subprocess.run(["sh", shell_path(path), *args], capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, expect, result.stderr)
+        return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+
+    def test_when_dpkg_configures_a_package_with_no_earlier_version_then_it_is_an_install(self):
+        self.assertEqual(self.run_script("deb", "postinstall", "configure"), ["server install"])
+
+    def test_when_dpkg_configures_over_an_earlier_version_then_it_is_an_upgrade(self):
+        self.assertEqual(self.run_script("deb", "postinstall", "configure", "0.10.1"), ["server upgrade"])
+
+    def test_when_dpkg_runs_postinst_for_anything_but_configure_then_nothing_happens(self):
+        for action in ("abort-upgrade", "abort-remove", "abort-deconfigure"):
+            self.assertEqual(self.run_script("deb", "postinstall", action, "0.10.1"), [], action)
+
+    def test_when_dpkg_removes_the_package_then_the_service_is_stopped_and_disabled(self):
+        self.assertEqual(self.run_script("deb", "preremove", "remove"), ["server remove"])
+
+    def test_when_dpkg_upgrades_the_package_then_the_old_prerm_leaves_the_service_running(self):
+        self.assertEqual(self.run_script("deb", "preremove", "upgrade", "0.10.3"), [])
+
+    def test_when_dpkg_deconfigures_the_package_then_the_service_and_its_firewall_rules_are_left_alone(self):
+        # "prerm deconfigure" can be undone by "postinst abort-deconfigure", which does
+        # nothing here, so a removal on deconfigure would leave the service off for good.
+        self.assertEqual(self.run_script("deb", "preremove", "deconfigure", "in-favour", "other", "1.0"), [])
+
+    def test_when_the_helper_path_ends_in_a_newline_then_it_is_refused(self):
+        # The regex must match the whole path: a trailing newline would end the
+        # command and put the component and action on the next shell line.
+        with self.assertRaises(ValueError):
+            tool.render_package_scripts("server", "deb", helper_path="/usr/lib/thewatcher/helper\n")
+
+    def test_when_rpm_installs_the_first_copy_then_it_is_an_install(self):
+        self.assertEqual(self.run_script("rpm", "postinstall", "1"), ["server install"])
+
+    def test_when_rpm_installs_a_second_copy_during_an_upgrade_then_it_is_an_upgrade(self):
+        self.assertEqual(self.run_script("rpm", "postinstall", "2"), ["server upgrade"])
+
+    def test_when_rpm_erases_the_last_copy_then_the_service_is_stopped_and_disabled(self):
+        self.assertEqual(self.run_script("rpm", "preremove", "0"), ["server remove"])
+
+    def test_when_rpm_removes_the_old_copy_during_an_upgrade_then_the_service_is_left_alone(self):
+        self.assertEqual(self.run_script("rpm", "preremove", "1"), [])
+
+    def test_when_apk_or_pacman_installs_then_the_postinstall_script_is_an_install(self):
+        for package_format in ("apk", "archlinux"):
+            self.assertEqual(self.run_script(package_format, "postinstall"), ["server install"], package_format)
+
+    def test_when_apk_or_pacman_upgrades_then_the_postupgrade_script_is_an_upgrade(self):
+        for package_format in ("apk", "archlinux"):
+            self.assertEqual(self.run_script(package_format, "postupgrade"), ["server upgrade"], package_format)
+
+    def test_when_apk_or_pacman_removes_then_the_preremove_script_is_a_remove(self):
+        for package_format in ("apk", "archlinux"):
+            self.assertEqual(self.run_script(package_format, "preremove"), ["server remove"], package_format)
+
+    def test_when_the_package_is_the_agent_then_the_helper_is_called_for_the_agent(self):
+        self.assertEqual(self.run_script("rpm", "postinstall", "1", component="agent"), ["agent install"])
+
+    def test_when_the_helper_fails_then_the_script_fails_so_the_package_manager_notices(self):
+        self.write_helper("exit 3")
+        self.run_script("deb", "postinstall", "configure", expect=3)
+
+
+class GivenTheGeneratedScriptSet(unittest.TestCase):
+    def test_when_the_format_has_no_separate_upgrade_hook_then_no_postupgrade_script_is_made(self):
+        for package_format in ("deb", "rpm"):
+            self.assertEqual(sorted(tool.render_package_scripts("server", package_format)), ["postinstall", "preremove"])
+
+    def test_when_the_format_has_a_separate_upgrade_hook_then_a_postupgrade_script_is_made(self):
+        for package_format in ("apk", "archlinux"):
+            self.assertEqual(
+                sorted(tool.render_package_scripts("server", package_format)), ["postinstall", "postupgrade", "preremove"]
+            )
+
+    def test_when_a_script_is_made_then_it_is_a_posix_shell_script_with_unix_line_endings(self):
+        for package_format in ("deb", "rpm", "apk", "archlinux"):
+            for text in tool.render_package_scripts("agent", package_format).values():
+                self.assertTrue(text.startswith("#!/bin/sh\n"))
+                self.assertNotIn("\r", text)
+
+    def test_when_the_default_helper_path_is_used_then_it_is_where_the_package_installs_it(self):
+        text = tool.render_package_scripts("server", "deb")["postinstall"]
+        self.assertIn("/usr/lib/thewatcher/service-setup-server", text)
+        self.assertNotIn("/usr/lib/thewatcher/service-setup-agent", text)
+
+    def test_when_the_format_or_component_is_unknown_then_value_error_is_raised(self):
+        with self.assertRaises(ValueError):
+            tool.render_package_scripts("server", "msi")
+        with self.assertRaises(ValueError):
+            tool.render_package_scripts("dashboard", "deb")
+
+    def test_when_a_helper_path_could_break_out_of_the_script_then_it_is_refused(self):
+        for bad in ("/tmp/a b", "/tmp/a;rm -rf /", "/tmp/$(id)", "relative/helper"):
+            with self.assertRaises(ValueError, msg=bad):
+                tool.render_package_scripts("server", "deb", helper_path=bad)
+
+
+class GivenTheInnoSetupCompiler(unittest.TestCase):
+    """The Windows installers are compiled with a pinned, verified Inno Setup 7. The
+    runner image only ships Inno Setup 6, and a download that is not pinned could
+    change what ships between two runs (docs/adr/0006)."""
+
+    SCRIPT = REPO_ROOT / "scripts" / "release" / "install-inno-setup.ps1"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = cls.SCRIPT.read_text(encoding="utf-8")
+        cls.workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    def setting(self, name):
+        match = re.search(r"\$" + name + r"\s*=\s*'([^']*)'", self.script)
+        self.assertIsNotNone(match, f"${name} is not set to a literal in {self.SCRIPT.name}")
+        return match.group(1)
+
+    def test_when_the_compiler_is_pinned_then_it_is_inno_setup_7(self):
+        self.assertRegex(self.setting("Version"), r"^7\.\d+\.\d+$")
+
+    def test_when_the_checksum_is_pinned_then_it_is_a_sha256(self):
+        self.assertRegex(self.setting("Sha256"), r"^[0-9A-Fa-f]{64}$")
+
+    def test_when_the_download_is_made_then_it_is_https_from_the_vendors_release_of_the_pinned_version(self):
+        self.assertIn("https://github.com/jrsoftware/issrc/releases/download/is-$($Version -replace '\\.', '_')/", self.script)
+        self.assertIn("innosetup-$Version-x64.exe", self.script)
+        self.assertNotIn("http://", self.script)
+
+    def test_when_the_installer_is_downloaded_then_it_is_checked_before_it_is_run(self):
+        checks = [self.script.index(marker) for marker in ("Get-FileHash", "Get-AuthenticodeSignature")]
+        self.assertLess(max(checks), self.script.index("Start-Process"))
+
+    def test_when_the_installer_is_checked_then_the_publisher_must_be_the_vendors(self):
+        self.assertIn("Pyrsys B.V.", self.script)
+        self.assertIn("'Valid'", self.script)
+
+    def test_when_the_installer_runs_then_it_is_silent(self):
+        for flag in ("/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"):
+            self.assertIn(flag, self.script)
+
+    def test_when_a_download_fails_then_it_is_retried(self):
+        self.assertRegex(self.script, r"(?s)for \(\$attempt = 1; \$attempt -le \d+; \$attempt\+\+\).*Invoke-WebRequest")
+
+    def test_when_the_workflow_compiles_an_installer_then_it_uses_the_pinned_compiler(self):
+        self.assertEqual(self.workflow.count("scripts/release/install-inno-setup.ps1"), 2)
+        self.assertNotIn("Inno Setup 6", self.workflow)
+        self.assertNotIn("choco install innosetup", self.workflow)
+
+    def test_when_the_docs_name_the_compiler_then_they_say_version_7(self):
+        for name in ("docs/installation.md", "docs/releases.md", "README.md"):
+            text = (REPO_ROOT / name).read_text(encoding="utf-8")
+            # assertFalse, not assertNotIn: its failure message would print the whole file.
+            self.assertFalse("Inno Setup 6" in text, f"{name} still names Inno Setup 6")
+        self.assertTrue(
+            "Inno Setup 7" in (REPO_ROOT / "docs" / "installation.md").read_text(encoding="utf-8"),
+            "docs/installation.md does not name Inno Setup 7",
+        )
+
+    def test_when_the_script_is_parsed_by_powershell_then_it_has_no_syntax_errors(self):
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        if shell is None:
+            self.skipTest("no PowerShell on this machine")
+        command = (
+            "$errors = $null; "
+            "[System.Management.Automation.Language.Parser]::ParseFile($env:THEWATCHER_ISS, [ref]$null, [ref]$errors) | Out-Null; "
+            "if ($errors.Count) { $errors | ForEach-Object { $_.Message }; exit 1 }"
+        )
+        # The path travels as data in the environment: a checkout directory such as
+        # "Developer's Checkout" would break a single-quoted PowerShell string.
+        environment = dict(os.environ, THEWATCHER_ISS=str(self.SCRIPT))
+        result = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-Command", command],
+            capture_output=True, text=True, check=False, env=environment,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class GivenTheAgentInstallerArguments(unittest.TestCase):
+    """Inno Setup is not available here, so these read the script (CI compiles it and runs the
+    installers). The quoting was checked against the real agent with awkward tokens when it was
+    written; these keep the properties that check relied on."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = (REPO_ROOT / "packaging" / "windows" / "TheWatcher.iss").read_text(encoding="utf-8")
+        cls.workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    def function(self, name):
+        match = re.search(rf"^(?:function|procedure) {name}\b.*?^end;", self.script, re.S | re.M)
+        self.assertIsNotNone(match, f"{name} is not in TheWatcher.iss")
+        return match.group(0)
+
+    def test_when_the_arguments_are_quoted_then_the_backslash_literals_are_intact(self):
+        """A tool that strips backslashes turns '\\' into '' and the function into a no-op that still compiles."""
+        body = self.function("QuoteArgument")
+        self.assertIn("if C = '\\' then", body)
+        self.assertEqual(body.count("StringOfChar('\\', "), 3)
+        self.assertNotIn("''", body.replace("Result := '\"'", ""))
+
+    def test_when_an_argument_is_quoted_then_a_quote_is_escaped_and_the_trailing_backslashes_are_doubled(self):
+        body = self.function("QuoteArgument")
+        self.assertIn("Backslashes * 2 + 1", body)  # backslashes before a quote, plus the escape
+        self.assertIn("Backslashes * 2) + '\"'", body)  # backslashes before the closing quote
+
+    def test_when_the_agent_is_set_up_then_every_value_on_its_command_line_is_quoted_by_the_function(self):
+        body = self.function("SetUpAgent")
+        for value in ("Conf", "AgentHost", "AgentToken"):
+            self.assertIn(f"QuoteArgument({value})", body)
+        self.assertNotIn("--enrollment-token \"'", body)
+
+    def test_when_a_token_is_validated_then_spaces_and_quotes_are_allowed_but_line_breaks_are_not(self):
+        token = self.function("TokenProblem")
+        self.assertIn("< 32", token)
+        self.assertNotIn("<= 32", token)
+        self.assertNotIn("'\"'", token)
+        self.assertIn("<= 32", self.function("HostProblem"))
+
+    def test_when_the_token_is_taken_then_it_comes_from_the_environment_and_never_from_a_switch(self):
+        self.assertIn("GetEnv('ENROLLMENT_TOKEN')", self.script)
+        self.assertNotIn("{param:TOKEN", self.script)
+        # Setup's /LOG= writes its whole command line to the log, which a switch would put the token in.
+        self.assertNotIn("/TOKEN=", self.workflow)
+        self.assertIn("the setup log does not contain the enrollment token", self.workflow)
+
+    def test_when_no_server_address_was_given_then_the_manual_steps_offer_the_token_and_keep_the_plain_command_valid(self):
+        """The agent reads its token from --enrollment-token only, never from ENROLLMENT_TOKEN, so a
+        config made by the manual command alone has an empty token, and rerunning the installer keeps it."""
+        body = self.function("SetUpAgent")
+        self.assertIn("--enrollment-token YOUR_TOKEN", body)
+        commands = [line for line in body.splitlines() if "--server-host YOUR_SERVER" in line]
+        self.assertTrue(commands, "the manual command is gone")
+        for line in commands:
+            # Pasted as it is, the command must work for a server that has no token.
+            self.assertNotIn("YOUR_TOKEN", line)
+            self.assertNotIn("[", line)
+
+    def test_when_a_config_exists_and_a_server_address_is_given_then_the_installer_says_it_was_not_applied(self):
+        """An upgrade keeps the config, which holds the agent's identity. A /SERVER= that is dropped
+        without a word looks like it worked: exit code 0, and a service still on the old server."""
+        body = self.function("SetUpAgent")
+        note = "The existing agent config was kept"
+        self.assertIn(note, body)
+        before = body[: body.index(note)]
+        guard = before[-400:]
+        self.assertIn("FileExists(Conf)", guard)
+        self.assertIn("AgentHost <> ''", guard)
+        self.assertIn("/SERVER=", body[body.index(note):][:200])
+
+    def test_when_setup_fails_before_the_service_is_registered_then_the_advice_creates_the_config_first(self):
+        """--install-service registers a service and nothing else: after a failed --init-config, or a token
+        refused before anything was written, it would leave a registered service with no config."""
+        body = self.function("ReportPostInstallProblems")
+        # The command fragments, not the bare options: a comment may name them too.
+        self.assertIn("--init-config --config", body)
+        self.assertIn("FileExists(", body, "the config step is advised even when the config exists")
+        self.assertLess(body.index("--init-config --config"), body.index("--install-service --config"))
+        self.assertIn("--server-host YOUR_SERVER", body)
+        self.assertIn("--enrollment-token YOUR_TOKEN", body)
+
+
+class GivenTheInstallerRemembersUnfinishedSteps(unittest.TestCase):
+    """Inno Setup is not available here, so these read the script (CI compiles it and runs the
+    installers). A step that failed after the service was registered must be finished by the
+    next run, which sees an existing service and would otherwise treat it as an upgrade."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.script = (REPO_ROOT / "packaging" / "windows" / "TheWatcher.iss").read_text(encoding="utf-8")
+        cls.workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+
+    def function(self, name):
+        match = re.search(rf"^(?:function|procedure) {name}\b.*?^end;", self.script, re.S | re.M)
+        self.assertIsNotNone(match, f"{name} is not in TheWatcher.iss")
+        return match.group(0)
+
+    def test_when_the_firewall_rule_failed_then_the_next_run_tries_again(self):
+        body = self.function("RegisterAll")
+        self.assertIn("PendingFile('TheWatcherFirewall')", body)
+        # A setup that stopped after the service was registered still owes the rule.
+        self.assertIn("if (not ServerRegistered) and (not ServerExisted) then", body)
+        # The marker is written before the attempt and removed only after the rule is in place.
+        # The write that matters is the last one before the call: an earlier one belongs to the
+        # failed-registration path and says nothing about a call that raises.
+        attempt = body.index("OpenFirewall(")
+        guard = body.index("if (not ServerExisted) or FileExists(PendingFile('TheWatcherFirewall'))")
+        before_attempt = body.rfind("SetPending('TheWatcherFirewall', True)", 0, attempt)
+        self.assertGreater(before_attempt, guard, "the marker is not written between the guard and the attempt")
+        self.assertLess(attempt, body.index("SetPending('TheWatcherFirewall', False)"))
+
+    def test_when_setup_failed_after_registration_then_the_intent_to_start_is_kept_for_the_next_run(self):
+        body = self.function("RegisterAll")
+        for service in ("TheWatcherServer", "TheWatcherAgent"):
+            with self.subTest(service=service):
+                self.assertIn(f"FileExists(PendingFile('{service}'))", body)
+                # The marker is written before the start is tried and cleared only after it worked.
+                first_marker = body.index(f"SetPending('{service}', True)")
+                start = body.index(f"StartServiceAgain('{service}')")
+                cleared = body.index(f"SetPending('{service}', False)")
+                self.assertLess(first_marker, start)
+                self.assertLess(start, cleared)
+                # A start that failed writes the marker again, in the failure branch: without it the
+                # next run, which sees a registered and stopped service, would never start it. A
+                # write on the success path only (before the marker is cleared) must not pass.
+                branch = body[start:body.index(f"AddStartError('{service}')", start)]
+                self.assertIn("else", branch, "the start has no failure branch")
+                failure = branch[branch.index("else"):]
+                self.assertIn(f"SetPending('{service}', True)", failure, "the marker is not re-armed after a failed start")
+                self.assertNotIn(f"SetPending('{service}', False)", failure)
+
+    def test_when_the_service_is_already_registered_then_the_message_does_not_advise_registering_it_again(self):
+        body = self.function("ReportPostInstallProblems")
+        self.assertIn("if not ServiceExists('TheWatcherServer') then", body)
+        self.assertIn("if not ServiceExists('TheWatcherAgent') then", body)
+        self.assertIn("RecoveryCommands('TheWatcherServer', ", body)
+        self.assertIn("RecoveryCommands('TheWatcherAgent', ", body)
+
+    def test_when_the_recovery_commands_are_given_then_they_include_the_failure_actions_and_the_start(self):
+        body = self.function("RecoveryCommands")
+        # "sc.exe failureflag" contains "sc.exe failure": the command itself needs its own check.
+        self.assertRegex(body, r"sc\.exe failure(?!flag) ")
+        self.assertIn("sc.exe failureflag", body)
+        self.assertIn("sc.exe start", body)
+
+    def test_when_an_agent_already_has_a_config_then_the_address_and_token_are_not_validated(self):
+        """They are only used to create a config; a token inherited from the environment must not
+        stop the upgrade of an agent that does not use it, after the service was stopped."""
+        body = self.function("SetUpAgent")
+        creation = body.index("else if AgentHost <> '' then")
+        # Inside the branch that creates the config: after its opening and before the service is
+        # registered. Anywhere else it would run for an upgrade too.
+        self.assertGreater(body.index("AgentSettingsProblem()"), creation)
+        self.assertLess(body.index("AgentSettingsProblem()"), body.index("--init-config", creation))
+        self.assertLess(body.index("AgentSettingsProblem()"), body.index("RegisterService("))
+
+    def test_when_a_running_service_is_stopped_for_the_upgrade_then_its_start_is_recorded_before_anything_is_replaced(self):
+        """A setup cut off after the old registration was removed leaves a service that is not running, which
+        the next run cannot tell from one the administrator stopped, unless the owed start was written first."""
+        body = self.function("PrepareToInstall")
+        for service, flag in (("TheWatcherServer", "ServerWasRunning"), ("TheWatcherAgent", "AgentWasRunning")):
+            with self.subTest(service=service):
+                write = f"SaveStringToFile(PendingFile('{service}')"
+                self.assertIn(write, body)
+                # Only for a service that was running: one the administrator had stopped stays stopped.
+                self.assertLess(body.rindex(f"if {flag} then", 0, body.index(write)), body.index(write))
+                self.assertGreater(body.index(write), body.index("SecureConfigDir()"))
+        # It is used before it is defined otherwise.
+        self.assertLess(self.script.index("function PendingFile("), self.script.index("function PrepareToInstall("))
+
+    def test_when_a_later_step_fails_after_a_start_was_recorded_then_the_restart_clears_it(self):
+        """A failed prepare starts the stopped services again and resets the flags, so DeinitializeSetup finds
+        nothing to clear: the restart has to clear what was recorded. (Each installer handles one component, so
+        this guards a step added after the records are written, not a two-service case.)"""
+        body = self.function("PrepareToInstall")
+        restart = body.index("RestartStoppedService('TheWatcherServer', ServerWasRunning)")
+        for service, owed in (("TheWatcherServer", "ServerOwed"), ("TheWatcherAgent", "AgentOwed")):
+            with self.subTest(service=service):
+                clear = f"if {owed} and ServiceIsRunning('{service}') then"
+                self.assertIn(clear, body)
+                self.assertGreater(body.index(clear), restart)
+                self.assertLess(body.index(clear), body.rindex("ServerWasRunning := False;"))
+
+    def test_when_the_install_is_cancelled_before_the_files_are_replaced_then_the_recorded_start_is_cleared(self):
+        body = self.function("DeinitializeSetup")
+        for service, owed in (("TheWatcherServer", "ServerOwed"), ("TheWatcherAgent", "AgentOwed")):
+            with self.subTest(service=service):
+                clear = f"SetPending('{service}', False)"
+                self.assertIn(clear, body)
+                # Cleared only for a service that is positively running again: RestartStoppedService returns a
+                # message whether or not the start worked, and "not stopped" would also be true when the query
+                # itself failed. A failed restart, or a state that cannot be told, keeps the reminder.
+                guard = f"if {owed} and ServiceIsRunning('{service}') then"
+                self.assertIn(guard, body)
+                self.assertLess(body.index(guard), body.index(clear))
+        self.assertNotIn("Note = ''", body)
+        self.assertNotIn("not ServiceIsStopped", body)
+        running = self.function("ServiceIsRunning")
+        self.assertIn('find "RUNNING"', running)
+        self.assertIn("ResultCode = 0", running)
+
+    def test_when_a_service_could_not_be_started_then_the_message_says_to_remove_its_reminder(self):
+        body = self.function("ReportPostInstallProblems")
+        self.assertIn("remove its reminder", body)
+        self.assertIn(".pending", body)
+
+    def test_when_the_recovery_commands_are_given_then_they_remove_the_reminder_after_the_start(self):
+        body = self.function("RecoveryCommands")
+        self.assertIn("PendingFile(Name)", body)
+        self.assertLess(body.index("sc.exe start"), body.index("PendingFile(Name)"))
+
+    def test_when_the_server_of_an_existing_agent_is_to_change_then_all_three_endpoint_keys_are_named(self):
+        body = self.function("SetUpAgent")
+        for key in ("THEWATCHER_SERVER", "SERVER_ADDRESS", "ENROLLMENT_ADDRESS"):
+            self.assertIn(key, body)
+
+    def test_when_a_token_has_a_character_outside_ascii_then_it_is_refused(self):
+        """The agent reads its arguments through the process code page, which would change it."""
+        body = self.function("TokenProblem")
+        self.assertIn("> 127", body)
+        self.assertIn("ASCII", body)
+
+    def test_when_a_replacement_stopped_half_way_then_the_next_run_still_counts_as_an_upgrade(self):
+        """RegisterService tells the administrator to close services.msc and run the installer again. By
+        then the old service is gone, and a run that went by the service alone would take itself for a
+        first install: it would put back a firewall rule the administrator narrowed and start a service
+        they had stopped."""
+        was = self.function("WasInstalled")
+        self.assertIn("ServiceExists(Name)", was)
+        self.assertIn("FileExists(ReplacingFile(Name))", was)
+        prepare = self.function("PrepareToInstall")
+        self.assertIn("WasInstalled('TheWatcherServer')", prepare)
+        self.assertIn("WasInstalled('TheWatcherAgent')", prepare)
+        self.assertNotIn("ServiceExists('TheWatcherServer')", prepare, "an upgrade is still told by the service alone")
+
+    def test_when_a_registration_is_replaced_then_the_marker_outlives_the_old_one_and_goes_with_the_new_one(self):
+        body = self.function("RegisterService")
+        # Before the old registration is removed ... and written for real: a log line naming the file would
+        # not do, and a write that fails must stop the replacement before anything is removed.
+        self.assertIn("if not SaveStringToFile(ReplacingFile(Name)", body)
+        self.assertLess(body.index("SaveStringToFile(ReplacingFile(Name)"), body.index("RaiseException('Could not record"))
+        self.assertLess(body.index("RaiseException('Could not record"), body.index("--uninstall-service"))
+        # ... and dropped only once the new one is in place, after the check that raises when it is not.
+        self.assertGreater(body.rindex("DeleteFile(ReplacingFile(Name))"), body.index("Could not register"))
+
+    def test_when_the_installer_is_uninstalled_then_a_leftover_replacement_marker_goes_with_it(self):
+        section = self.script.split("[UninstallDelete]", 1)[1].split("\n[", 1)[0]
+        self.assertIn(".replacing", section)
+
+    def test_when_the_windows_job_installs_over_a_replaced_service_then_it_checks_the_narrowed_rule_stays(self):
+        self.assertIn("an interrupted replacement keeps the firewall rule the administrator narrowed", self.workflow)
+
+
+class GivenTheReinstallGuidance(unittest.TestCase):
+    """Removing a package and installing it again: dpkg remembers the removed version and reports the
+    install as an upgrade, which leaves the service as removal left it. RPM, Arch and Alpine run the
+    install again and enable the service. Alpine has no systemctl, so the command is not for it."""
+
+    FILES = ("CHANGELOG.md", "docs/installation.md")
+
+    def command_sentence(self, name):
+        text = (REPO_ROOT / name).read_text(encoding="utf-8")
+        block = next((b for b in re.split(r"\n\s*\n", text) if "enable --now thewatcher-server" in b), None)
+        self.assertIsNotNone(block, f"{name} no longer says how to enable the service after a reinstall")
+        flat = " ".join(block.split())
+        return next(s for s in re.split(r"(?<=[.;])\s+", flat) if "systemctl" in s)
+
+    def test_when_the_systemctl_command_is_given_then_it_is_for_debian_and_ubuntu_only(self):
+        for name in self.FILES:
+            with self.subTest(file=name):
+                sentence = self.command_sentence(name)
+                self.assertIn("Debian", sentence)
+                for other in ("Alpine", "RPM", "Arch", "Fedora"):
+                    self.assertNotIn(other, sentence)
+
+    def test_when_a_package_is_installed_again_then_the_guidance_says_the_other_formats_set_it_up_again(self):
+        for name in self.FILES:
+            with self.subTest(file=name):
+                text = " ".join((REPO_ROOT / name).read_text(encoding="utf-8").split())
+                self.assertRegex(text, r"(RPM, Arch and Alpine|Alpine, RPM and Arch)[^.]*(again|new install)")
+
+
+class GivenTheRestartPolicyGuidance(unittest.TestCase):
+    """The Windows installers register restart-on-failure recovery actions for the agent too, so a
+    sentence saying only systemd restarts it is wrong for anyone reading on Windows."""
+
+    FILES = ("CHANGELOG.md", "docs/installation.md")
+
+    def test_when_the_agent_restart_policy_is_described_then_it_names_systemd_and_the_windows_recovery_actions(self):
+        for name in self.FILES:
+            with self.subTest(file=name):
+                text = " ".join((REPO_ROOT / name).read_text(encoding="utf-8").split())
+                self.assertNotIn("by systemd only", text)
+                match = re.search(r"The agent is restarted after a failure by [^.]*\.", text)
+                self.assertIsNotNone(match, f"{name} no longer describes when the agent is restarted")
+                self.assertIn("systemd", match.group(0))
+                self.assertIn("Windows", match.group(0))
+
+
+class GivenTheRemovalGuidance(unittest.TestCase):
+    """Removing the Linux server package takes back the firewall rules the install added, like the
+    Windows uninstaller; the guidance has to say so, or an administrator looks for rules that are gone."""
+
+    def test_when_a_package_is_removed_then_the_guidance_says_the_firewall_rules_it_added_are_removed(self):
+        for name in ("CHANGELOG.md", "docs/installation.md"):
+            with self.subTest(file=name):
+                text = " ".join((REPO_ROOT / name).read_text(encoding="utf-8").split())
+                self.assertRegex(text, r"(?i)removal[^.]*(ufw|firewall)|removing[^.]*(ufw|firewall)[^.]*(rules|ports)")
+
+
+@needs_posix_shell
+class GivenTheServiceSmokeScript(unittest.TestCase):
+    """smoke-service.sh runs the installed binaries as their service users inside a clean
+    container, and a minimal image may have only some of the tools that can do that: Fedora's has
+    neither runuser nor su (the first CI run failed with "failed to run command 'su'"). start_as
+    is run here with only the named tools on PATH, and `timeout` replaced by one that records
+    what it was asked to run."""
+
+    SCRIPT = REPO_ROOT / "scripts" / "release" / "smoke-service.sh"
+
+    def run_start_as(self, tools):
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        function = re.search(r"^start_as\(\) \{.*?^\}", text, re.S | re.M)
+        self.assertIsNotNone(function, "start_as is not in smoke-service.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_dir = Path(tmp) / "bin"
+            bin_dir.mkdir()
+            log = Path(tmp) / "timeout.log"
+            for name, body in [("timeout", '#!/bin/sh\necho "$*" >> "$TIMEOUT_LOG"\n')] + [(t, "#!/bin/sh\nexit 0\n") for t in tools]:
+                stub = bin_dir / name
+                stub.write_bytes(body.encode("utf-8"))
+                stub.chmod(0o755)
+            script = (
+                'fail() { echo "smoke-service: $*" >&2; exit 1; }\n'
+                + function.group(0)
+                + '\nstart_as thewatcher 5 "$OUT" /usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf\nwait\n'
+            )
+            env = {"PATH": shell_path(bin_dir), "TIMEOUT_LOG": shell_path(log), "OUT": shell_path(Path(tmp) / "out")}
+            # An absolute path: with env= given, POSIX looks a bare "sh" up in the child's PATH, which
+            # here holds only the stubs (Windows uses the parent's, which hid this until Linux CI).
+            sh = shutil.which("sh")
+            self.assertIsNotNone(sh, "no sh on PATH")
+            result = subprocess.run([sh, "-c", script], env=env, capture_output=True, text=True, check=False)
+            ran = log.read_text(encoding="utf-8").strip() if log.exists() else ""
+        return result, ran
+
+    # A /proc/net/tcp as the kernel writes it: state 0A is LISTEN, 01 is ESTABLISHED.
+    PROC_NET_TCP = (
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 00000000:15B4 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 11111 1 0000 100 0 0 10 0\n"
+        "   1: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000   998        0 22222 1 0000 100 0 0 10 0\n"
+        "   2: 0100007F:15B3 0100007F:A2C4 01 00000000:00000000 00:00000000 00000000   998        0 33333 1 0000 100 0 0 10 0\n"
+    )
+    PROC_NET_TCP6 = (
+        "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+        "   0: 00000000000000000000000000000000:2328 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 44444 1 0000 100 0 0 10 0\n"
+    )
+
+    def is_listening(self, port, *tables):
+        """Whether the script's is_listening sees `port` in the given /proc/net/tcp-style tables."""
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        function = re.search(r"^is_listening\(\) \{.*?^\}", text, re.S | re.M)
+        self.assertIsNotNone(function, "is_listening is not in smoke-service.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for index, content in enumerate(tables):
+                path = Path(tmp) / f"tcp{index}"
+                path.write_bytes(content.encode("utf-8"))
+                paths.append(shell_path(path))
+            script = function.group(0) + f"\nis_listening {port} " + " ".join(f"'{p}'" for p in paths) + "\n"
+            return subprocess.run(["sh", "-c", script], capture_output=True, text=True, check=False).returncode == 0
+
+    def test_when_a_socket_is_listening_on_the_port_then_it_is_seen(self):
+        self.assertTrue(self.is_listening(5556, self.PROC_NET_TCP))  # on every interface
+        self.assertTrue(self.is_listening(8080, self.PROC_NET_TCP))  # on loopback only
+
+    def test_when_the_only_socket_on_the_port_is_an_established_connection_then_it_is_not_listening(self):
+        self.assertFalse(self.is_listening(5555, self.PROC_NET_TCP))
+
+    def test_when_nothing_uses_the_port_then_it_is_not_listening(self):
+        self.assertFalse(self.is_listening(9999, self.PROC_NET_TCP))
+
+    def test_when_the_socket_is_in_the_ipv6_table_then_it_is_seen(self):
+        self.assertTrue(self.is_listening(9000, self.PROC_NET_TCP, self.PROC_NET_TCP6))  # 0x2328
+
+    def test_when_a_table_cannot_be_read_then_it_is_skipped_and_the_port_is_not_listening(self):
+        self.assertFalse(self.is_listening(5556))
+
+    def test_when_the_server_is_waited_for_then_the_script_does_not_depend_on_a_flushed_info_line(self):
+        """The logger flushes only NOTICE and above at once (common/SingleLog.hpp), so INFO lines such
+        as "Running" stay in a buffer while stdout is redirected to a file, and a wait for them fails on
+        a healthy server."""
+        text = self.SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("wait_for_text /tmp/smoke-server.out 'Running'", text)
+        self.assertIn("wait_for_listen 5556", text)
+
+    def test_when_runuser_exists_then_it_is_used(self):
+        result, ran = self.run_start_as(["runuser", "su", "chroot"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            ran, "5 runuser -u thewatcher -- /usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf"
+        )
+
+    def test_when_only_su_exists_then_it_is_used_as_on_alpine(self):
+        result, ran = self.run_start_as(["su"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(ran.startswith("5 su -s /bin/sh thewatcher -c exec /usr/bin/TheWatcherServer"), ran)
+
+    def test_when_neither_runuser_nor_su_exists_then_coreutils_chroot_runs_it_as_the_user(self):
+        """The Fedora container: coreutils is there, util-linux's runuser and su are not."""
+        result, ran = self.run_start_as(["chroot"])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            ran,
+            "5 chroot --userspec=thewatcher:thewatcher / /usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf",
+        )
+
+    def test_when_no_tool_can_switch_user_then_it_fails_and_says_so_instead_of_running_as_root(self):
+        result, ran = self.run_start_as([])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no way to run", result.stderr)
+        self.assertEqual(ran, "", "a command must never be run as root when the user switch is impossible")
+
+
+class GivenTheRealCatalogueAndPackagingFiles(unittest.TestCase):
+    def test_when_the_catalogue_is_loaded_then_every_non_alpine_distro_depends_on_what_provides_useradd(self):
+        providers = {"passwd", "shadow-utils", "shadow"}
+        for entry in tool.load_distros(REAL_CATALOGUE):
+            if entry["format"] == "apk":
+                continue  # busybox has adduser and addgroup
+            self.assertTrue(providers & set(entry["depends"]), f"{entry['id']} lacks a package that provides useradd")
+
+    def test_when_both_packages_of_a_distro_are_rendered_then_no_file_is_shipped_by_both(self):
+        """The server and the agent are installed side by side on a host that monitors itself, and
+        dpkg, pacman, apk and pkg refuse to install a package that ships a file another installed
+        package owns (rpm only tolerates it when the contents match). The smoke test installs both."""
+        for entry in tool.load_distros(REAL_CATALOGUE):
+            destinations = {}
+            for component in ("server", "agent"):
+                config = json.loads(
+                    tool.render_nfpm_config(
+                        component, entry, "x86_64", "0.0.0", "1", "/stage", "/dash", "/repo/LICENSE",
+                        packaging_dir="/repo/packaging/linux", scripts_dir="/scripts",
+                    )
+                )
+                destinations[component] = {c["dst"] for c in config["contents"]}
+            shared = destinations["server"] & destinations["agent"]
+            self.assertEqual(shared, set(), f"{entry['id']}: both packages ship {sorted(shared)}")
+
+    def test_when_the_catalogue_is_loaded_then_the_alpine_package_depends_on_openrc_because_it_ships_an_openrc_script(self):
+        for entry in tool.load_distros(REAL_CATALOGUE):
+            if entry["format"] == "apk":
+                self.assertIn("openrc", entry["depends"], entry["id"])
+
+    def test_when_the_smoke_scripts_are_parsed_by_a_posix_shell_then_they_have_no_syntax_errors(self):
+        for name in ("smoke-install.sh", "smoke-service.sh", "freebsd-smoke.sh", "freebsd-package.sh"):
+            for shell in ("dash", "sh"):
+                if shutil.which(shell):
+                    path = REPO_ROOT / "scripts" / "release" / name
+                    result = subprocess.run([shell, "-n", str(path)], capture_output=True, text=True, check=False)
+                    self.assertEqual(result.returncode, 0, f"{shell} -n {name}: {result.stderr}")
+
+    def test_when_the_release_workflow_runs_the_freebsd_job_then_the_packages_are_smoke_tested(self):
+        workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("sh scripts/release/freebsd-smoke.sh", workflow)
+
+    def test_when_the_release_workflow_installs_a_linux_package_then_the_service_setup_is_checked_too(self):
+        workflow = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("sh /release/smoke-install.sh && sh /release/smoke-service.sh", workflow)
+        # The agent package can only finish its setup when it is told where the server is.
+        self.assertIn("--env THEWATCHER_SERVER=localhost --env ENROLLMENT_TOKEN=smoke-token", workflow)
+
+    def test_when_every_real_package_is_rendered_then_each_packaging_file_it_names_is_in_the_repository(self):
+        packaging_dir = REPO_ROOT / "packaging" / "linux"
+        for entry in tool.load_distros(REAL_CATALOGUE):
+            for component in ("server", "agent"):
+                config = json.loads(
+                    tool.render_nfpm_config(
+                        component, entry, "x86_64", "0.0.0", "1", "/stage", "/dash", "/repo/LICENSE",
+                        packaging_dir=packaging_dir.as_posix(), scripts_dir="/scripts",
+                    )
+                )
+                packaged = [c for c in config["contents"] if str(c["src"]).startswith(packaging_dir.as_posix())]
+                self.assertGreaterEqual(len(packaged), 2, f"{entry['id']} {component}: helper and service file")
+                for content in packaged:
+                    self.assertTrue(Path(content["src"]).is_file(), f"{entry['id']} {component}: {content['src']}")
 
 
 class GivenReleaseNotes(unittest.TestCase):
@@ -381,6 +1133,190 @@ class GivenAStagedFreeBSDTree(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, self.assertRaises(ValueError):
             tool.render_freebsd_manifest("agent", "0.10.1", "7", tmp, "FreeBSD:14:amd64")
 
+    def manifest(self, component):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_tree(tmp, {"usr/local/bin/TheWatcherAgent": b"x"})
+            return json.loads(tool.render_freebsd_manifest(component, "0.10.1", "7", tmp, "FreeBSD:14:amd64"))
+
+    def test_when_rendered_then_pkg_sets_the_service_up_after_install_and_stops_it_after_removal(self):
+        scripts = self.manifest("agent")["scripts"]
+        self.assertEqual(sorted(scripts), ["post-deinstall", "post-install"])
+        self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent setup", scripts["post-install"])
+        # pkg kills what a script leaves running, so the hook asks the helper not to start it.
+        self.assertIn("THEWATCHER_NO_START=1 /usr/local/libexec", scripts["post-install"])
+
+    def test_when_a_package_is_upgraded_then_no_script_stops_the_service(self):
+        """pkg-script(5): an upgrade runs the new pre-install, the OLD pre-deinstall, replaces the files and
+        runs the new post-install; the old post-deinstall does not run. post-install cannot start the
+        service again (pkg kills what a script leaves running), so a stop in pre-deinstall would leave
+        every upgraded service down until an administrator notices. Only a removal may stop it."""
+        for component in ("server", "agent"):
+            self.assertNotIn("pre-deinstall", self.manifest(component)["scripts"])
+
+    def test_when_the_package_is_removed_then_the_service_is_stopped_through_the_pid_file_not_through_removed_files(self):
+        for component in ("server", "agent"):
+            text = self.manifest(component)["scripts"]["post-deinstall"]
+            # The rc script and the helper are package files, gone before post-deinstall runs.
+            self.assertNotIn("service-setup", text)
+            self.assertNotIn("service thewatcher", text)
+            self.assertIn(f"/var/run/thewatcher_{component}.pid", text)
+
+    def test_when_rendered_for_the_server_then_the_scripts_call_the_helper_for_the_server(self):
+        scripts = self.manifest("server")["scripts"]
+        self.assertIn("service-setup-server server setup", scripts["post-install"])
+
+    def test_when_a_script_is_rendered_then_it_is_a_posix_shell_script_with_unix_line_endings(self):
+        for text in tool.render_freebsd_scripts("server").values():
+            self.assertTrue(text.startswith("#!/bin/sh\n"))
+            self.assertNotIn("\r", text)
+
+    def test_when_the_component_is_unknown_then_no_scripts_are_rendered(self):
+        with self.assertRaises(ValueError):
+            tool.render_freebsd_scripts("dashboard")
+
+
+@needs_posix_shell
+class GivenAPackageRemovedWhileItsServiceRuns(unittest.TestCase):
+    """The generated post-deinstall script is what stops a FreeBSD service when its package is removed.
+    It runs after pkg deleted the files, so it cannot use the rc script or the helper: it signals the
+    supervisor daemon(8) recorded in the pid file, which forwards SIGTERM to the service. These run the
+    real generated text against a fake root and a real background process."""
+
+    def run_script(self, component, state, comm="daemon", command=None, wait=None):
+        """Runs post-deinstall with a pid file in `state` (live: names a running process, stubborn: names one
+        that ignores SIGTERM, junk: holds no number, none: absent); returns (the script's exit status, whether
+        that process was still alive). What the script wrote to stderr is left in self.stderr. `comm` and
+        `command` are what ps reports for that process: the supervisor of this service by default."""
+        sh = shutil.which("sh")
+        self.assertIsNotNone(sh, "no sh on PATH")
+        text = tool.render_freebsd_scripts(component)["post-deinstall"]
+        if command is None:
+            # What FreeBSD's ps shows for a daemon(8) supervisor: daemon retitles itself, so the -P argument
+            # is not in it (the first version of this hook looked for it, and left every service running).
+            command = f"daemon: /usr/local/bin/TheWatcher{component.capitalize()}[1234] (daemon)"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            (root / "var" / "run").mkdir(parents=True)
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            # ps -o comm= -p <pid> and ps -ww -o command= -p <pid>: what the process is called and how it was
+            # started, to tell a pid file left behind from a live one, and another service's supervisor from ours.
+            (stubs / "ps").write_bytes(b'#!/bin/sh\ncase "$*" in *command=*) echo "${STUB_COMMAND}" ;; *) echo "${STUB_COMM}" ;; esac\n')
+            (stubs / "ps").chmod(0o755)
+            script = Path(tmp) / "post-deinstall"
+            script.write_bytes(text.encode("utf-8"))
+            errors = Path(tmp) / "stderr"
+            # The process runs under a subshell that waits for it, so it is reaped the moment it dies: a
+            # process whose parent has gone and that nothing reaps stays a zombie, and kill -0 still finds it.
+            driver = (
+                'pidfile="$1/var/run/thewatcher_$5.pid"\n'
+                'case "$4" in\n'
+                '  live) ( sleep 300 >/dev/null 2>&1 </dev/null & spid=$!; echo $spid >"$pidfile"; wait $spid ) & ;;\n'
+                "  stubborn) ( sh -c 'trap \"\" TERM; while :; do sleep 1; done' >/dev/null 2>&1 </dev/null & spid=$!; echo $spid >\"$pidfile\"; wait $spid ) & ;;\n"
+                '  junk) echo "not a pid" >"$pidfile" ;;\n'
+                'esac\n'
+                'n=0; while [ "$4" != none ] && [ ! -s "$pidfile" ] && [ "$n" -lt 50 ]; do n=$((n + 1)); sleep 0.1; done\n'
+                'pid=$(cat "$pidfile" 2>/dev/null || true)\n'
+                'THEWATCHER_ROOT="$1" PATH="$2:$PATH" STUB_COMM="$6" STUB_COMMAND="$7" THEWATCHER_STOP_WAIT="$8" sh "$3" 2>"$9"\n'
+                'status=$?\n'
+                'lived=no\n'
+                'case "$pid" in ""|*[!0-9]*) ;; *) if kill -0 "$pid" 2>/dev/null; then lived=yes; kill -KILL "$pid" 2>/dev/null; fi ;; esac\n'
+                'echo "status=$status lived=$lived"\n'
+            )
+            result = subprocess.run(
+                [sh, "-c", driver, "driver", shell_path(root), shell_path(stubs), shell_path(script), state, component, comm,
+                 command, str(wait if wait is not None else 30), shell_path(errors)],
+                capture_output=True, text=True, timeout=120, check=False,
+            )
+            self.stderr = errors.read_text(encoding="utf-8") if errors.exists() else ""
+        self.assertEqual(result.returncode, 0, result.stderr)
+        fields = dict(part.split("=") for part in result.stdout.split())
+        return int(fields["status"]), fields["lived"] == "yes"
+
+    def test_when_the_service_runs_then_its_supervisor_is_stopped(self):
+        for component in ("server", "agent"):
+            with self.subTest(component=component):
+                status, lived = self.run_script(component, "live")
+                self.assertEqual(status, 0)
+                self.assertFalse(lived, "the process named in the pid file was left running")
+
+    def test_when_the_pid_file_names_something_else_then_it_is_left_alone(self):
+        """A pid file the service did not remove (a crash, a power cut) can name a process that
+        has the same number now; it is only signalled when it is a daemon."""
+        status, lived = self.run_script("server", "live", comm="sleep")
+        self.assertEqual(status, 0)
+        self.assertTrue(lived, "a process that is not a daemon was killed")
+
+    def test_when_the_pid_file_names_another_services_supervisor_then_it_is_left_alone(self):
+        """comm is "daemon" for every daemon(8) supervisor, so a stale pid file whose number now belongs to
+        another service's supervisor passes that check. Its title names the program it runs, not ours."""
+        other = "daemon: /usr/local/bin/other_service[99] (daemon)"
+        status, lived = self.run_script("server", "live", command=other)
+        self.assertEqual(status, 0)
+        self.assertTrue(lived, "another service's supervisor was signalled")
+
+    def test_when_the_service_does_not_stop_then_removal_goes_on_but_says_so(self):
+        """If the service ignores SIGTERM the package is still removed (its files and rc script go), so the
+        administrator is told how to stop it instead of finding it running with its binary deleted."""
+        status, lived = self.run_script("server", "stubborn", wait=2)
+        self.assertEqual(status, 0)
+        self.assertTrue(lived)
+        self.assertIn("did not stop within 2 seconds", self.stderr)
+        self.assertIn("kill -TERM", self.stderr)
+
+    def test_when_the_service_stops_in_time_then_nothing_is_said(self):
+        self.run_script("agent", "live")
+        self.assertEqual(self.stderr, "")
+
+    def test_when_there_is_no_pid_file_then_removal_goes_on(self):
+        self.assertEqual(self.run_script("agent", "none")[0], 0)
+
+    def test_when_the_pid_file_holds_no_number_then_removal_goes_on(self):
+        self.assertEqual(self.run_script("agent", "junk")[0], 0)
+
+
+class GivenTheFreeBSDSmokeScript(unittest.TestCase):
+    """freebsd-smoke.sh only runs in the FreeBSD VM. Two things it has to do were found there."""
+
+    def setUp(self):
+        self.text = (REPO_ROOT / "scripts" / "release" / "freebsd-smoke.sh").read_text(encoding="utf-8")
+
+    def test_when_a_package_is_installed_over_itself_then_a_running_service_is_still_running(self):
+        """pkg runs the old pre-deinstall during an upgrade; a package that stopped the service there left
+        every upgraded service down. `pkg add -f` takes the same upgrade path for a package that is installed."""
+        self.assertRegex(self.text, r"pkg add -f ")
+        self.assertIn("still running after the packages were installed over themselves", self.text)
+
+    def test_when_the_test_is_over_then_the_services_are_stopped_so_the_vm_session_can_end(self):
+        """A service that is left running can hold the session's output open, and the job then waits for it
+        for as long as the job lasts (the first full run did, for 75 minutes, after the test had passed)."""
+        tail = self.text[self.text.rindex("freebsd-smoke: ok") - 400 :]
+        self.assertIn("onestop", tail)
+
+
+class GivenTheFreeBSDPackagingScript(unittest.TestCase):
+    """freebsd-package.sh only runs in the FreeBSD VM, so check here that it stages
+    what the manifest and the pkg scripts rely on."""
+
+    def setUp(self):
+        self.text = (REPO_ROOT / "scripts" / "release" / "freebsd-package.sh").read_text(encoding="utf-8")
+
+    def test_when_it_stages_a_package_then_the_helper_goes_where_the_pkg_scripts_call_it(self):
+        self.assertIn("packaging/freebsd/service-setup.sh", self.text)
+        # One helper per package: pkg refuses to install a package that ships a file
+        # another installed package already owns, and both are installed on one host.
+        self.assertIn("usr/local/libexec/thewatcher/service-setup-${component}", self.text)
+
+    def test_when_the_two_packages_are_staged_then_their_pkg_scripts_call_different_helpers(self):
+        server = tool.render_freebsd_scripts("server")["post-install"]
+        agent = tool.render_freebsd_scripts("agent")["post-install"]
+        self.assertIn("/usr/local/libexec/thewatcher/service-setup-server ", server)
+        self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent ", agent)
+
+    def test_when_it_stages_a_package_then_the_rc_script_goes_in_the_rc_d_directory(self):
+        self.assertIn("packaging/freebsd/thewatcher_${component}", self.text)
+        self.assertIn("usr/local/etc/rc.d", self.text)
+
 
 class GivenTheCommandLine(unittest.TestCase):
     def test_when_the_matrix_command_runs_then_stdout_is_a_fromjson_include_list(self):
@@ -417,6 +1353,29 @@ class GivenTheCommandLine(unittest.TestCase):
         self.assertEqual(code, 0)
         # existing.txt itself sits in --new-dir here, so it is "new"; only old.rpm is stale.
         self.assertEqual(out.split(), ["old.rpm"])
+
+    def test_when_the_package_scripts_command_runs_then_the_scripts_are_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "scripts"
+            code, _, err = run_cli(
+                "package-scripts", "--component", "server", "--format", "apk", "--out-dir", str(out_dir)
+            )
+            written = sorted(p.name for p in out_dir.iterdir())
+            executable = os.access(out_dir / "postinstall", os.X_OK)
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(written, ["postinstall", "postupgrade", "preremove"])
+        self.assertTrue(executable or sys.platform == "win32")
+
+    def test_when_the_nfpm_config_command_runs_then_it_refers_to_the_scripts_and_packaging_directories(self):
+        code, out, err = run_cli(
+            "nfpm-config", "--component", "agent", "--distro", "debian-12", "--arch", "x86_64", "--version", "0.0.0",
+            "--release", "1", "--stage-dir", "stage", "--dashboard-dir", "dash", "--license-file", "LICENSE",
+            "--catalogue", str(REAL_CATALOGUE), "--packaging-dir", "packaging/linux", "--scripts-dir", "stage/scripts-agent",
+        )
+        self.assertEqual((code, err), (0, ""))
+        config = json.loads(out)
+        self.assertEqual(config["scripts"]["postinstall"], "stage/scripts-agent/postinstall")
+        self.assertIn("packaging/linux/service-setup.sh", {c["src"] for c in config["contents"]})
 
     def test_when_the_command_is_unknown_then_the_exit_code_is_2(self):
         code, _, err = run_cli("bogus")
@@ -882,7 +1841,31 @@ class GivenTheReleaseScripts(unittest.TestCase):
                     # only retries 408/429/5xx, so a download that is fine a
                     # second later would fail the build.
                     self.assertIn("--retry-all-errors", line)
+                    # A fixed --retry-delay gives up after a few seconds; without it curl doubles the
+                    # wait, so six retries ride out a minute-long GitHub error (a 500 from a release
+                    # download failed a whole release job).
+                    self.assertNotIn("--retry-delay", line)
+                    self.assertRegex(line, r"--retry [6-9] ")
 
+
+class GivenThePythonSources(unittest.TestCase):
+    """Rocky 9 runs these scripts on Python 3.9: nothing may need a newer one."""
+
+    def test_when_a_script_reads_or_writes_text_then_it_does_not_pass_newline(self):
+        # Path.write_text and Path.read_text only accept newline= from Python 3.10.
+        # A Windows host that writes text turns line feeds into CRLF, so write bytes.
+        offenders = []
+        for source in sorted((REPO_ROOT / "scripts").rglob("*.py")):
+            tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+            for node in ast.walk(tree):
+                if (
+                    isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute)
+                    and node.func.attr in ("write_text", "read_text")
+                    and any(keyword.arg == "newline" for keyword in node.keywords)
+                ):
+                    offenders.append(f"{source.relative_to(REPO_ROOT)}:{node.lineno}")
+        self.assertEqual([], offenders)
 
 if __name__ == "__main__":
     unittest.main()

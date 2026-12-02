@@ -114,9 +114,12 @@ are available for your deployment process.
 
 Every push to `main` publishes server and agent packages for Windows, FreeBSD
 and the major Linux distros to the rolling `latest` release on GitHub. Use them
-instead of building from source. [Rolling Release](releases.md) lists the
-assets, the install command for each package manager, and what the packages do
-not include yet (service units, signatures).
+instead of building from source. Installing one sets the service up: the
+service user, the config, the service definition and (when it can) the running
+service, with no manual steps. [Rolling Release](releases.md) lists the assets,
+the install command for each package manager and what each package does;
+[Windows EXE Installers](#windows-exe-installers) and
+[Linux And BSD](#linux-and-bsd) below cover the details and the options.
 
 ## Dashboard Publishing
 
@@ -293,7 +296,11 @@ The steps are:
    finished page repeats them, and the setup process exits with code 10 (so
    silent installs can detect it; `/LOG` records the message). Close
    `services.msc` and run the installer again if the old service is still marked
-   for deletion. The services that were running before the upgrade are then
+   for deletion. That run is still an upgrade: before it removes the old
+   registration the installer leaves `<service>.replacing` in
+   `C:\ProgramData\TheWatcher` (deleted once the new one is in place), so a firewall
+   rule you narrowed stays and a service you had stopped stays stopped, although
+   the service is gone by then. The services that were running before the upgrade are then
    started; one that does not start is reported the same way (message,
    finished page, exit code 10), so check its log and the Windows event log
    and start it with `sc.exe start <name>`.
@@ -392,7 +399,18 @@ Prerequisites:
   builddir-release TheWatcherServer TheWatcherAgent`).
 - Build the dashboard with `npm.cmd run build` if the server installer should
   include static dashboard files.
-- Install Inno Setup 6 on the packaging machine.
+- Install Inno Setup 7 on the packaging machine. The release workflow uses
+  `scripts\release\install-inno-setup.ps1`, which downloads the pinned version
+  from the vendor's GitHub release, checks its SHA-256 and signature, and
+  installs it; run it yourself to get the same compiler (add `-CurrentUser` to
+  install without administrator rights):
+
+  ```powershell
+  $iscc = .\scripts\release\install-inno-setup.ps1 -Destination "$env:LOCALAPPDATA\InnoSetup7" -CurrentUser
+  ```
+
+  Use the path it prints in place of `iscc.exe` below. The script also compiles
+  unchanged with version 6.7, but 7 is what ships.
 
 Build both installers from the repository root (the path below is relative to
 it; if you built the dashboard, `cd ..` out of `dashboard` first):
@@ -406,49 +424,209 @@ foreach ($component in 'server', 'agent') {
 
 Each is written to `packaging\windows\dist\TheWatcher-<component>-<version>-windows.exe`.
 
+### What installing does
+
+Run an installer as Administrator. It sets its service up completely:
+
+| | Server installer | Agent installer |
+| --- | --- | --- |
+| Files | `C:\Program Files\TheWatcher\server` and `\dashboard` | `C:\Program Files\TheWatcher\agent` |
+| Config | `C:\ProgramData\TheWatcher\TheWatcherServer.conf`, created with a CURVE key pair, `API_HOST=127.0.0.1` and a random `ENROLLMENT_TOKEN` | `C:\ProgramData\TheWatcher\TheWatcherAgent.conf`, created from the server address and token you give it |
+| Service | `TheWatcherServer`, starts at boot, restarts after a failure | `TheWatcherAgent`, starts at boot, restarts after a failure |
+| Firewall | Inbound TCP 5555 and 5556 for the server program, on the Domain and Private profiles only | None (the agent only connects out) |
+| Started | Yes | Yes, once it has a server address |
+
+`C:\ProgramData\TheWatcher` is limited to SYSTEM and Administrators, because
+it holds the CURVE secret keys. The server config keeps the HTTP API on
+loopback: publish the dashboard through a TLS reverse proxy,
+or change `API_HOST` if you must. Read the `ENROLLMENT_TOKEN` line from the
+server config as an administrator and give it to every agent.
+
+**The agent asks where the server is.** The agent installer shows a page for the
+server host name or IP address and the enrollment token. For a silent install
+pass the address as `/SERVER=` and the token in the `ENROLLMENT_TOKEN`
+environment variable:
+
+```powershell
+$env:ENROLLMENT_TOKEN = 'paste-the-server-token-here'
+.\thewatcher-agent-windows-x86_64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SERVER=monitor.example.internal
+```
+
+The token is optional, for a server that sets no `ENROLLMENT_TOKEN`. It is an
+environment variable and not a switch because Setup's `/LOG=` writes its whole
+command line to the log: a `/TOKEN=` switch would put the token in a file, while
+the environment is not logged. The server address may not contain spaces or
+quotation marks. The token may hold spaces and quotation marks (any single line
+the server accepts) and reaches the agent exactly as typed. With no server
+address the agent service is installed with a manual start type and left
+stopped, because an agent started with no config would create one that points at
+`127.0.0.1`. Run the installer again with `/SERVER=` (and the environment
+variable) to finish: it creates the config, switches the service to automatic and
+starts it.
+
+**Upgrades.** Run a newer installer over the old one. It stops its own service,
+replaces the files, registers the service again and starts it again only if it
+was running. An existing config is never changed (`/SERVER=` and the token are
+ignored, and the agent page is not shown), and an existing firewall rule is
+left as you set it: it is added on a first install only. A service you stopped
+yourself stays stopped.
+
+**Failures.** Setup exits with code `10` when the files were installed but the
+service could not be set up or started (the config could not be created, the
+service could not be registered, a firewall rule or recovery setting failed, or
+the service did not start). The finished page and the setup log name the
+problem; silent installs show nothing, so check the exit code.
+
+**Uninstall.** Settings, Apps, Installed apps. The service and the firewall rule
+are removed. `C:\ProgramData\TheWatcher` stays, so reinstalling keeps the same
+keys and agents do not have to enroll again. Delete it to start from nothing.
+
 **Upgrading from the old combined installer.** Earlier versions had one
 installer for both. Neither new installer reuses its identity, and both refuse
 to run while that installation is present, so uninstall it first (Settings,
 Apps, Installed apps). That removes both services and keeps the configuration
-in `C:\ProgramData\TheWatcher`. Then install the server and agent installers you
-need. A fresh install starts nothing, so afterwards start each service you
-installed, once its configuration is in place:
+in `C:\ProgramData\TheWatcher`. Then run the installers you need; they find the
+existing config, so the services start as soon as they are installed.
 
-```powershell
-sc.exe start TheWatcherServer
-sc.exe start TheWatcherAgent
-```
-
-The installers write application files under:
-
-```text
-C:\Program Files\TheWatcher
-```
-
-Both create `C:\ProgramData\TheWatcher`; the server installer installs
-`TheWatcherServer` as a Windows service and the agent installer installs
-`TheWatcherAgent`, each using its existing service install flags and removing
-its own service on uninstall. Since 0.8.0 the installers
-reset the config directory ACL to SYSTEM and Administrators only — earlier
-installers granted `Users:modify`, so upgrades should re-run the 0.8.0
-installer to pick up the restricted ACL. Edit
-`C:\ProgramData\TheWatcher\TheWatcherAgent.conf` after installation so
-`THEWATCHER_SERVER` points at the correct server before starting the agent
-service. The agent writes `SERVER_PUBLIC_KEY` and
-`SERVER_PUBLIC_KEY_FINGERPRINT` after the first approved enrollment.
+Since 0.8.0 the installers reset the config directory ACL to SYSTEM and
+Administrators only. Earlier installers granted `Users:modify`, so upgrades
+should re-run an installer of 0.8.0 or later to pick up the restricted ACL.
+The agent writes `SERVER_PUBLIC_KEY` and `SERVER_PUBLIC_KEY_FINGERPRINT` into its
+config after the first approved enrollment.
 
 ## Linux And BSD
 
-Linux and BSD builds use the same Meson targets. Run the binaries in
-foreground mode under a host supervisor such as systemd, rc.d, or another
-service manager. The Windows service flags intentionally return an
+Linux and BSD builds use the same Meson targets. The binaries run in foreground
+mode under a host supervisor. The Windows service flags intentionally return an
 explanatory error outside Windows.
 
-The [rolling-release packages](releases.md) install the binaries and the
-dashboard bundle but no service unit. For Linux, the
-[Linux Installation Guide](linux-installation.md) has the service users, config
-and systemd units for the server and the agent. On the BSDs the supervisor
-definition (rc.d) is yours to write.
+### Installing a package
+
+The [rolling-release packages](releases.md) set the service up when you install
+them. Install the server package on the server host and the agent package on
+every monitored host; the packages are separate and independent.
+
+| | Server package | Agent package |
+| --- | --- | --- |
+| Service user | `thewatcher` | `thewatcher-agent` |
+| Config | `TheWatcherServer.conf`, created with a CURVE key pair, `API_HOST=127.0.0.1` and a random `ENROLLMENT_TOKEN`; `DB_PATH` in the data directory | `TheWatcherAgent.conf`, created from the server address and token you give it |
+| Config directory (mode 0700) | Linux `/etc/thewatcher`, FreeBSD `/usr/local/etc/thewatcher` | Linux `/etc/thewatcher-agent`, FreeBSD `/usr/local/etc/thewatcher-agent` |
+| Database | Linux `/var/lib/thewatcher`, FreeBSD `/var/db/thewatcher` | none |
+| Service | systemd unit `thewatcher-server` (deb, rpm, Arch), OpenRC `thewatcher-server` (Alpine), rc.d `thewatcher_server` (FreeBSD) | the same, named `thewatcher-agent` (rc.d `thewatcher_agent`) |
+| Firewall (Linux) | Opens TCP 5555 and 5556 when `ufw` or `firewalld` is running | none |
+
+On Linux the service is enabled for boot and started now, unless the host has no
+running init system (a container, a chroot, an image build). Then it is enabled and
+starts at the next boot. On Debian and Ubuntu the start goes through
+`deb-systemd-invoke` inside the package scripts, so a `policy-rc.d` that denies
+starting services (a container, an image build) is honoured. **FreeBSD is
+different:** `pkg` ends every process a package script leaves running, so the
+package enables the service in `rc.conf` but cannot leave it running; start it
+once the install has finished with `service thewatcher_server start`
+(`service thewatcher_server onestart` if `rc.conf` has it set to `NO` or empty,
+which rc.subr otherwise refuses)
+(`thewatcher_agent` for the agent).
+
+**Tell the agent where the server is.** An installer cannot know the server's
+address, so the agent package takes it from the environment, or from a config you
+wrote before installing:
+
+```bash
+# Linux (an assignment on the command line passes the variable on). Replace the
+# quoted text with the server's token; the quotes keep the shell from reading it.
+sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' apt install ./thewatcher-agent-debian-12-x86_64.deb
+```
+
+`THEWATCHER_SERVER` is a host name or IP address; `ENROLLMENT_TOKEN` is the
+server's, if it sets one (read it from `TheWatcherServer.conf` as root). Without
+an address the service is enabled but not started, and the install prints how to
+finish. Some package managers do not pass the environment to install scripts. The
+setup is safe to repeat, so finish it by running the helper the packages
+install, with the same variables:
+
+```bash
+sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' /usr/lib/thewatcher/service-setup-agent agent install
+# FreeBSD (omit ENROLLMENT_TOKEN only if the server sets none):
+sudo env THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' /usr/local/libexec/thewatcher/service-setup-agent agent setup
+```
+
+The token is visible to other users on the host for the moment the command runs,
+as any command-line argument is, and enrollment still needs an administrator's
+approval in the dashboard.
+
+**Firewall.** The Linux server package opens TCP 5555 and 5556 for every source
+in `ufw` or `firewalld` when one is running (in firewalld, the default zone, in the
+running and the permanent configuration, with no reload, so runtime-only rules for
+other services are kept). A port the firewall already allowed is left as it is. The
+package records what it added, and removing it takes back exactly that, in the zone
+it used. That is the minimum for agents to connect, but it is wider than most
+networks need: narrow the rule to the network your agents are on. The HTTP API port (8080) is never opened; the API listens on
+loopback and is published through a reverse proxy. FreeBSD
+packages and hosts with another firewall are left alone: open the ports yourself.
+
+**Upgrades.** Install the newer package. An existing config is never changed
+and a firewall rule you removed or narrowed is not added back. What happens to
+the running service depends on the platform:
+
+- **Linux.** The service restarts only if it was running. A service you stopped
+  or disabled stays that way.
+- **FreeBSD.** `pkg` ends any process a package script leaves running, so the
+  upgrade cannot start the service again, and the package does not stop it either
+  (it stops the service only when the package is removed). A running service keeps
+  running on the binary it was started from, and the install says how to restart it
+  onto the new one: `service thewatcher_server restart` (`thewatcher_agent` for the
+  agent; `onerestart` for a service you started with `onestart` while `rc.conf` has it
+  set to `NO`, which rc.subr refuses a plain `restart` for). `pkg` does that itself with `HANDLE_RC_SCRIPTS=YES` in `pkg.conf`; the
+  default is `NO`. A service that was stopped stays stopped: start it with
+  `service thewatcher_server start` (`onestart` for a service `rc.conf` has set to
+  `NO`). The setup reads `rc.conf` (and
+  `rc.conf.d/<service>`): a value that is already set, even an empty one, is kept,
+  and a service you set to `NO` stays down. Run by hand, the helper starts or
+  restarts an enabled service.
+
+A package from before 0.10.3 never set the service up, and an install can stop
+part way (a full disk, a failed `chown`). On Linux an install writes a marker,
+`/var/lib/thewatcher-setup/server.incomplete` (`agent.incomplete` for the agent),
+first and removes it last, and the package manager retries a failed install as an
+upgrade, so an upgrade that finds no service user, or that marker, sets the service
+up as for a first install and keeps whatever it finds. A service user and a config
+without the marker (a finished install, or a setup you made by hand) are left alone,
+including an agent that has no config because it was installed without a server
+address. The marker is in a directory only root can write, not in the config
+directory: the service user owns that one, and a file it could replace with a symlink
+would make the upgrade, which runs as root, truncate the file the link names. If you
+see the marker, an install did not finish: run the package's setup helper again (see
+above).
+
+**Removing a package** stops and disables the service and, for the server, takes
+back the ufw or firewalld rules for TCP 5555 and 5556 that the install added (a
+rule you narrowed or replaced is a different rule and stays, and a rule already
+gone is not an error). The config, the database and the service user stay,
+because they hold the CURVE keys and your data. Installing the package again sets the service up again on RPM, Arch and Alpine
+(the package manager reports a new install, so the install steps run) and on
+FreeBSD (its `rc.conf` choice is kept). On Debian and Ubuntu, `apt remove` leaves
+dpkg's record of the removed version, so the next install counts as an upgrade and
+the service stays disabled: enable it with
+`sudo systemctl enable --now thewatcher-server` (`thewatcher-agent` for the agent
+package).
+
+**Restarts.** The server is restarted after a failure on every platform. The
+agent is restarted after a failure by systemd and by the Windows service recovery
+actions. A `DISCONNECT` command from the server ends the agent on purpose, and
+OpenRC's `supervise-daemon` and FreeBSD's `daemon -r` restart a process however it
+exits, which would undo it, so Alpine and FreeBSD do not supervise the agent at
+all: a crashed agent stays down there until started again.
+
+**Other distros.** Packages exist only for the distros in the
+[release list](releases.md). Elsewhere, build from source and write the service
+definition yourself.
+
+### Building and running by hand
+
+The [Linux Installation Guide](linux-installation.md) and the
+[Windows Installation Guide](windows-installation.md) walk through the same setup
+step by step, including doing it by hand for a build from source.
+
 
 Typical config paths:
 
@@ -458,7 +636,10 @@ Typical config paths:
 ```
 
 For daemon deployments, prefer explicit config paths owned by the service user
-and pass `--config <path>` in the service definition.
+and pass `--config <path>` in the service definition. To create the first config
+the way the packages do, run `TheWatcherServer --init-config --config <path>` or
+`TheWatcherAgent --init-config --config <path> --server-host <host>`; see
+[Configuration](configuration.md#creating-the-first-config).
 
 ## Network Ports
 

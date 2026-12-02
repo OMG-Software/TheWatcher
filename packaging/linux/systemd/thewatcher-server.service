@@ -1,0 +1,25 @@
+[Unit]
+Description=TheWatcher server
+Documentation=https://github.com/OMG-Software/TheWatcher
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=thewatcher
+Group=thewatcher
+ExecStart=/usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf
+# The server exits 1 on a startup or fatal runtime failure and 0 on SIGTERM.
+Restart=on-failure
+RestartSec=5
+
+# Hardening: the server writes only its config directory (its log file is
+# beside the config) and its database.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/etc/thewatcher /var/lib/thewatcher
+
+[Install]
+WantedBy=multi-user.target

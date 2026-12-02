@@ -7,6 +7,7 @@ calls this file for everything that can be tested without a CI runner:
   version           print the project version from meson.build
   matrix            print the Linux build matrix as {"include": [...]} JSON
   nfpm-config       print the nfpm package configuration for one package
+  package-scripts   write the maintainer scripts that set the service up
   asset-name        print a release asset's file name
   checksums         print SHA256SUMS lines for every file in a directory
   stale-assets      print release assets the new build no longer produces
@@ -40,6 +41,23 @@ ARCHES = {
 BINARY_NAMES = {"server": "TheWatcherServer", "agent": "TheWatcherAgent"}
 CHECKSUM_FILE = "SHA256SUMS"
 
+# Where the packages install packaging/linux/service-setup.sh. Every maintainer
+# script calls it, and it does the actual service setup (user, config, enable,
+# start, firewall); see the header of that file. Each package installs its own
+# copy under its own name: the server and the agent are installed side by side
+# on a host that monitors itself, and dpkg, pacman, apk and pkg refuse to install
+# a package that ships a file another installed package owns.
+SERVICE_HELPER_DIR = "/usr/lib/thewatcher"
+# The same for FreeBSD (packaging/freebsd/service-setup.sh), called from the pkg
+# scripts in the package manifest.
+FREEBSD_SERVICE_HELPER_DIR = "/usr/local/libexec/thewatcher"
+# Package format -> the init system its service definition is written for. The
+# service-setup helper manages whichever of the two the package ships.
+INIT_SYSTEMS = {"deb": "systemd", "rpm": "systemd", "archlinux": "systemd", "apk": "openrc"}
+# These formats run a different script when a package is upgraded; deb and rpm
+# call the one postinstall script for both and say which through its arguments.
+SEPARATE_UPGRADE_SCRIPT_FORMATS = ("apk", "archlinux")
+
 HOMEPAGE = "https://github.com/OMG-Software/TheWatcher"
 VENDOR = "OMG-Software"
 # Placeholder until a real contact exists (tracked in the plan's follow-ups).
@@ -52,6 +70,8 @@ DESCRIPTIONS = {
 
 # Anything that ends up in a file name must match this: no slashes, spaces or "..".
 _SAFE_PART = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
+# An absolute path that is safe to put, unquoted, in a shell script.
+_SAFE_SHELL_PATH = re.compile(r"^/[A-Za-z0-9._/-]+$")
 _DISTRO_FIELDS = ("id", "image", "format", "arches", "depends", "server_depends", "install_cmd")
 # Same pattern scripts/check_version_consistency.py uses: meson.build is the
 # single source of truth for the version.
@@ -155,16 +175,167 @@ def _join(directory, name):
     return f"{str(directory).rstrip('/' + chr(92))}/{name}"
 
 
-def render_nfpm_config(component, distro, arch, version, release, stage_dir, dashboard_dir, license_file):
+def service_helper_path(component):
+    """Where the Linux package of a component installs its setup helper."""
+    if component not in COMPONENTS:
+        raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
+    return f"{SERVICE_HELPER_DIR}/service-setup-{component}"
+
+
+def freebsd_service_helper_path(component):
+    """Where the FreeBSD package of a component installs its setup helper."""
+    if component not in COMPONENTS:
+        raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
+    return f"{FREEBSD_SERVICE_HELPER_DIR}/service-setup-{component}"
+
+
+def render_package_scripts(component, package_format, helper_path=None):
+    """Maintainer scripts for one package: {nfpm script name: script text}.
+
+    Every package manager calls its scripts differently, so each script only
+    translates that into the three actions service-setup understands: install,
+    upgrade and remove. They always run the helper and return its status, so a
+    failure to create the user or the config is seen by the package manager.
+
+    deb and rpm run one postinstall script for both a first install and an
+    upgrade and say which through arguments ("configure <previous version>" and
+    the instance count). apk and Arch run a separate script on upgrade.
+    """
+    if component not in COMPONENTS:
+        raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
+    if package_format not in INIT_SYSTEMS:
+        raise ValueError(f"unknown package format {package_format!r}; choose from {sorted(INIT_SYSTEMS)}")
+    if helper_path is None:
+        helper_path = service_helper_path(component)
+    if not _SAFE_SHELL_PATH.fullmatch(helper_path):
+        raise ValueError(f"helper path {helper_path!r} is not an absolute path that is safe in a shell script")
+
+    call = f"{helper_path} {component}"
+    if package_format == "deb":
+        return {
+            "postinstall": (
+                "#!/bin/sh\n"
+                "set -e\n"
+                '# dpkg calls "postinst configure <previous version>"; the version is empty\n'
+                "# on a first install.\n"
+                'case "$1" in\n'
+                "    configure)\n"
+                '        if [ -z "${2:-}" ]; then\n'
+                f"            {call} install\n"
+                "        else\n"
+                f"            {call} upgrade\n"
+                "        fi\n"
+                "        ;;\n"
+                "esac\n"
+                "exit 0\n"
+            ),
+            "preremove": (
+                "#!/bin/sh\n"
+                "set -e\n"
+                '# "prerm upgrade" runs on the old version during an upgrade: leave the service\n'
+                "# alone, the new package's postinst restarts it. \"prerm deconfigure\" is left\n"
+                "# alone too: dpkg undoes it with \"postinst abort-deconfigure\", which does\n"
+                "# nothing, so stopping the service here could leave it off for good.\n"
+                'case "$1" in\n'
+                "    remove)\n"
+                f"        {call} remove\n"
+                "        ;;\n"
+                "esac\n"
+                "exit 0\n"
+            ),
+        }
+    if package_format == "rpm":
+        return {
+            "postinstall": (
+                "#!/bin/sh\n"
+                "# $1 is the number of copies of the package installed once this one is in\n"
+                "# place: 1 for a first install, 2 or more for an upgrade.\n"
+                'if [ "${1:-1}" -ge 2 ]; then\n'
+                f"    {call} upgrade\n"
+                "else\n"
+                f"    {call} install\n"
+                "fi\n"
+            ),
+            "preremove": (
+                "#!/bin/sh\n"
+                "# $1 is the number of copies left: 0 when the last one is erased, 1 while an\n"
+                "# upgrade removes the old one (the new package's script restarts the service).\n"
+                'if [ "${1:-}" = 0 ]; then\n'
+                f"    {call} remove\n"
+                "fi\n"
+            ),
+        }
+    # apk and Arch: one script per event; the upgrade and removal hooks never
+    # run together with a first install.
+    return {
+        "postinstall": f"#!/bin/sh\n{call} install\n",
+        "postupgrade": f"#!/bin/sh\n{call} upgrade\n",
+        "preremove": f"#!/bin/sh\n{call} remove\n",
+    }
+
+
+def write_package_scripts(component, package_format, out_dir):
+    """Write render_package_scripts' output into out_dir as executable files."""
+    scripts = render_package_scripts(component, package_format)
+    directory = Path(out_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, text in scripts.items():
+        path = directory / name
+        # Written as bytes so a Windows host cannot turn the line endings into
+        # CRLF, which breaks the interpreter line (Path.write_text(newline=)
+        # needs Python 3.10, and Rocky 9 has 3.9).
+        path.write_bytes(text.encode("utf-8"))
+        path.chmod(0o755)
+    return sorted(scripts)
+
+
+def _service_contents(component, package_format, packaging_dir):
+    """Files that make the package's service work: the setup helper and the
+    unit (systemd) or init script (OpenRC) the format's distros use."""
+    service = f"thewatcher-{component}"
+    contents = [
+        {
+            "src": _join(packaging_dir, "service-setup.sh"),
+            "dst": service_helper_path(component),
+            "file_info": {"mode": 0o755},
+        },
+    ]
+    if INIT_SYSTEMS[package_format] == "systemd":
+        contents.append(
+            {
+                "src": _join(packaging_dir, f"systemd/{service}.service"),
+                "dst": f"/usr/lib/systemd/system/{service}.service",
+                "file_info": {"mode": 0o644},
+            }
+        )
+    else:
+        contents.append(
+            {
+                "src": _join(packaging_dir, f"openrc/{service}"),
+                "dst": f"/etc/init.d/{service}",
+                "file_info": {"mode": 0o755},
+            }
+        )
+    return contents
+
+
+def render_nfpm_config(
+    component, distro, arch, version, release, stage_dir, dashboard_dir, license_file, packaging_dir, scripts_dir
+):
     """nfpm configuration for one package, as JSON (valid YAML nfpm reads with -f).
 
     JSON rather than hand-written YAML so quoting is never ambiguous and tests
-    can parse the result with the standard library.
+    can parse the result with the standard library. packaging_dir is
+    packaging/linux (the helper, units and OpenRC scripts); scripts_dir holds the
+    files write_package_scripts wrote for this component and format.
     """
     if component not in COMPONENTS:
         raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
     if arch not in ARCHES:
         raise ValueError(f"unknown arch {arch!r}; choose from {sorted(ARCHES)}")
+    package_format = distro["format"]
+    if package_format not in INIT_SYSTEMS:
+        raise ValueError(f"unknown package format {package_format!r}; choose from {sorted(INIT_SYSTEMS)}")
 
     binary = BINARY_NAMES[component]
     depends = list(distro["depends"])
@@ -172,6 +343,7 @@ def render_nfpm_config(component, distro, arch, version, release, stage_dir, das
         {"src": _join(stage_dir, binary), "dst": f"/usr/bin/{binary}"},
         {"src": str(license_file), "dst": f"/usr/share/doc/thewatcher-{component}/copyright"},
     ]
+    contents += _service_contents(component, package_format, packaging_dir)
     if component == "server":
         # PostgreSQL support is linked dynamically on Linux (see scripts/release/linux-build.sh).
         depends += distro["server_depends"]
@@ -192,7 +364,11 @@ def render_nfpm_config(component, distro, arch, version, release, stage_dir, das
         "description": DESCRIPTIONS[component],
         "depends": depends,
         "contents": contents,
+        "scripts": {"postinstall": _join(scripts_dir, "postinstall"), "preremove": _join(scripts_dir, "preremove")},
     }
+    if package_format in SEPARATE_UPGRADE_SCRIPT_FORMATS:
+        # apk and pacman run this on upgrade instead of postinstall.
+        config[package_format] = {"scripts": {"postupgrade": _join(scripts_dir, "postupgrade")}}
     return json.dumps(config, indent=2) + "\n"
 
 
@@ -210,6 +386,66 @@ def render_release_notes(version, sha, run_url, assets):
         f"{listing}\n"
         f"Verify a download with `sha256sum -c {CHECKSUM_FILE} --ignore-missing`.\n"
     )
+
+
+def render_freebsd_scripts(component):
+    """pkg scripts of a FreeBSD package: {script name: text}.
+
+    post-install sets the service up and post-deinstall stops it. The helper
+    decides from state (user, rc.conf) and not from which script called it,
+    because pkg's order of old and new scripts during an upgrade differs between
+    versions; see packaging/freebsd/service-setup.sh.
+
+    The stop is in post-deinstall, not pre-deinstall, on purpose. pkg-script(5):
+    an upgrade runs the new pre-install, the OLD pre-deinstall, replaces the files
+    and runs the new post-install, and never the old post-deinstall. post-install
+    cannot start the service again (pkg ends what a script leaves running), so a
+    stop in pre-deinstall left every upgraded service down. A removal runs both.
+    """
+    if component not in COMPONENTS:
+        raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
+    call = f"{freebsd_service_helper_path(component)} {component}"
+    return {
+        # pkg ends every process a script leaves running, so the service cannot be
+        # started from here: the helper only enables it and says how to start it.
+        "post-install": f"#!/bin/sh\nTHEWATCHER_NO_START=1 {call} setup\n",
+        "post-deinstall": _FREEBSD_STOP_SCRIPT.replace("@COMPONENT@", component).replace("@NAME@", component.capitalize()),
+    }
+
+
+# The files are gone by the time post-deinstall runs, so it can use neither the rc script nor
+# the helper. It signals the supervisor that daemon(8) recorded in the pid file, which forwards
+# SIGTERM to the service: what `service ... stop` sends. THEWATCHER_ROOT and
+# THEWATCHER_STOP_WAIT (seconds, default 30) are for the tests.
+_FREEBSD_STOP_SCRIPT = """#!/bin/sh
+pidfile="${THEWATCHER_ROOT:-}/var/run/thewatcher_@COMPONENT@.pid"
+[ -r "${pidfile}" ] || exit 0
+pid=$(cat "${pidfile}")
+case "${pid}" in '' | *[!0-9]*) exit 0 ;; esac
+# A pid file left by a crash or a power cut can name an unrelated process that has the number now,
+# even another service's daemon(8). daemon(8) retitles its own process (setproctitle) to
+# "daemon: <the program it runs>[<child pid>] (daemon)", so the supervisor of this service is the one
+# whose title names this service's binary, which another service's supervisor does not. Its original
+# argument list, with the -P file, is not what ps shows for it.
+[ "$(ps -o comm= -p "${pid}" 2>/dev/null)" = daemon ] || exit 0
+case "$(ps -ww -o command= -p "${pid}" 2>/dev/null)" in
+    "daemon: /usr/local/bin/TheWatcher@NAME@["*) ;;
+    *) exit 0 ;;
+esac
+kill -TERM "${pid}" 2>/dev/null || exit 0
+limit="${THEWATCHER_STOP_WAIT:-30}"
+i=0
+while kill -0 "${pid}" 2>/dev/null && [ "${i}" -lt "${limit}" ]; do
+    sleep 1
+    i=$((i + 1))
+done
+if kill -0 "${pid}" 2>/dev/null; then
+    # Removing the package must not fail because of this, but the service is still running with its
+    # files gone, and the rc script that could stop it is gone too.
+    echo "thewatcher_@COMPONENT@: the service (supervisor pid ${pid}) did not stop within ${limit} seconds; stop it with: kill -TERM ${pid}" >&2
+fi
+exit 0
+"""
 
 
 def render_freebsd_manifest(component, version, release, stage_dir, abi):
@@ -242,6 +478,7 @@ def render_freebsd_manifest(component, version, release, stage_dir, abi):
         "licenses": ["GPLv3"],
         "flatsize": sum(p.stat().st_size for p in files),
         "files": {"/" + p.relative_to(root).as_posix(): _sha256(p) for p in files},
+        "scripts": render_freebsd_scripts(component),
     }
     return json.dumps(manifest, indent=2) + "\n"
 
@@ -268,9 +505,13 @@ def _cmd_nfpm_config(args):
     sys.stdout.write(
         render_nfpm_config(
             args.component, by_id[args.distro], args.arch, args.version, args.release,
-            args.stage_dir, args.dashboard_dir, args.license_file,
+            args.stage_dir, args.dashboard_dir, args.license_file, args.packaging_dir, args.scripts_dir,
         )
     )
+
+
+def _cmd_package_scripts(args):
+    write_package_scripts(args.component, args.format, args.out_dir)
 
 
 def _cmd_asset_name(args):
@@ -312,7 +553,9 @@ def build_parser():
     command(
         "nfpm-config", _cmd_nfpm_config,
         "component", "distro", "arch", "version", "release", "stage-dir", "dashboard-dir", "license-file", "catalogue",
+        "packaging-dir", "scripts-dir",
     )
+    command("package-scripts", _cmd_package_scripts, "component", "format", "out-dir")
     command("asset-name", _cmd_asset_name, "component", "platform", "arch", "ext")
     command("checksums", _cmd_checksums, positional=("directory",))
     command("stale-assets", _cmd_stale_assets, "existing", "new-dir")

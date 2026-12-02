@@ -3,6 +3,10 @@
 TheWatcher has four primary runtime pieces: server, agent, common protocol, and
 dashboard.
 
+This document describes how the system works. Why it is not built another way,
+where that would otherwise be easy to undo by accident, is in the
+[architecture decision records](adr/index.md).
+
 ## Server
 
 Files:

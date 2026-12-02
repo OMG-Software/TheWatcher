@@ -35,6 +35,11 @@ static void print_usage(const char* prog)
               << "  --log-level <l>   Log file level: trace, debug, info, notice, warning, error,\n"
               << "                    critical or off (overrides LOG_LEVEL in the config)\n"
               << "  --genkey          Print a new CURVE keypair and exit\n"
+              << "  --init-config     Create the config if it does not exist, then exit. The new\n"
+              << "                    config has a CURVE keypair, API_HOST=127.0.0.1 and a random\n"
+              << "                    ENROLLMENT_TOKEN. An existing config is never changed.\n"
+              << "  --db-path <path>  With --init-config: absolute path of the SQLite database\n"
+              << "                    (default: thewatcher.db beside the config)\n"
               << "  --service         Run under Windows Service Control Manager\n"
               << "  --service-name <n> Service name (default: TheWatcherServer)\n"
               << "  --install-service Install the Windows service and exit\n"
@@ -55,7 +60,9 @@ int main(int argc, char* argv[])
     std::string config_path;
     std::string cli_log_level;
     std::string service_name = "TheWatcherServer";
+    std::string init_db_path;
     bool do_genkey = false;
+    bool init_config = false;
     bool service_mode = false;
     bool install_service = false;
     bool uninstall_service = false;
@@ -81,6 +88,14 @@ int main(int argc, char* argv[])
         else if (arg == "--genkey")
         {
             do_genkey = true;
+        }
+        else if (arg == "--init-config")
+        {
+            init_config = true;
+        }
+        else if (arg == "--db-path" && i + 1 < argc)
+        {
+            init_db_path = argv[++i];
         }
         else if (arg == "--service")
         {
@@ -132,6 +147,13 @@ int main(int argc, char* argv[])
         return thewatcher::service::uninstall_windows_service(service_name);
     }
 
+    // Ignoring it would leave an administrator believing the database was moved.
+    if (!init_config && !init_db_path.empty())
+    {
+        std::cerr << "--db-path can only be used with --init-config\n";
+        return 1;
+    }
+
     fs::path cfg_path;
     try
     {
@@ -156,6 +178,25 @@ int main(int argc, char* argv[])
         std::cerr << e.what() << "\n";
         return 1;
     }
+    // Package scripts and installers run this on every install and upgrade. It
+    // comes before the log file is opened so that a script running as root
+    // leaves nothing behind that the service user cannot write.
+    if (init_config)
+    {
+        try
+        {
+            const bool created = ServerConfig::create_installed_default(cfg_path, init_db_path);
+            std::cout << (created ? "Created " : "Config already exists, left unchanged: ") << cfg_path.string()
+                      << "\n";
+            return 0;
+        }
+        catch (const std::exception& e)
+        {
+            std::cerr << "Cannot create the config: " << e.what() << "\n";
+            return 1;
+        }
+    }
+
     auto log_path = log_path_for_config(cfg_path, "TheWatcherServer.log");
     auto& logger = thewatcher::logging::SingleLog::GetInstance();
     logger.SetConsoleLogLevel(thewatcher::logging::LogLevel::L_INFO);

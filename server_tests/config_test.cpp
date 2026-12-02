@@ -2,11 +2,13 @@
 #include "test_support/temp_dir.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_string.hpp>
 
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 using namespace thewatcher::server;
@@ -24,6 +26,16 @@ std::filesystem::path unique_temp_dir(const char* name)
 std::string read_file(const std::filesystem::path& path)
 {
     std::ifstream f(path);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+// The exact bytes. On Windows a text-mode read turns CRLF into LF, so a rewrite that only changed
+// the line endings would still compare equal to the LF file a test wrote.
+std::string read_bytes(const std::filesystem::path& path)
+{
+    std::ifstream f(path, std::ios::binary);
     std::stringstream ss;
     ss << f.rdbuf();
     return ss.str();
@@ -663,6 +675,259 @@ SCENARIO("A preferred config path wins over the legacy one, which is used only w
             THEN("the preferred path is chosen so it gets created there")
             {
                 REQUIRE(ServerConfig::existing_path_or_legacy(preferred, legacy) == preferred);
+            }
+        }
+    }
+}
+
+SCENARIO("A package-created server config is loopback only and requires an enrollment token")
+{
+    GIVEN("a config path in a clean directory")
+    {
+        auto dir = unique_temp_dir("server-config-installed-default");
+        auto path = dir / "TheWatcherServer.conf";
+
+        WHEN("the installer creates the config")
+        {
+            const bool created = ServerConfig::create_installed_default(path);
+
+            THEN("the file was created")
+            {
+                REQUIRE(created);
+                REQUIRE(std::filesystem::exists(path));
+            }
+
+            AND_THEN("the plain HTTP API listens on loopback only")
+            {
+                auto cfg = ServerConfig::load_or_create(path);
+                REQUIRE(cfg.api_host == "127.0.0.1");
+            }
+
+            AND_THEN("a random 48 character hexadecimal enrollment token is set")
+            {
+                auto cfg = ServerConfig::load_or_create(path);
+                REQUIRE(cfg.enrollment_token.size() == 48);
+                REQUIRE(cfg.enrollment_token.find_first_not_of("0123456789abcdef") == std::string::npos);
+            }
+
+            AND_THEN("a matching CURVE keypair is present, so the data port is encrypted")
+            {
+                // load_or_create throws when the keypair is half set or mismatched.
+                auto cfg = ServerConfig::load_or_create(path);
+                REQUIRE(cfg.server_public_key.size() == 40);
+                REQUIRE(cfg.server_secret_key.size() == 40);
+            }
+
+#ifndef _WIN32
+            AND_THEN("only the owner can read the file")
+            {
+                const auto perms = std::filesystem::status(path).permissions();
+                REQUIRE((perms & (std::filesystem::perms::group_all | std::filesystem::perms::others_all)) ==
+                        std::filesystem::perms::none);
+            }
+#endif
+        }
+    }
+}
+
+SCENARIO("A package upgrade never changes an existing server config")
+{
+    GIVEN("a config an administrator has edited")
+    {
+        auto dir = unique_temp_dir("server-config-installed-existing");
+        auto path = dir / "TheWatcherServer.conf";
+        const std::string edited = "API_HOST=10.1.2.3\nAPI_PORT=9090\n";
+        {
+            std::ofstream f(path, std::ios::binary);
+            f << edited;
+        }
+
+        WHEN("the installer asks for the config to be created")
+        {
+            const bool created = ServerConfig::create_installed_default(path);
+
+            THEN("nothing is created")
+            {
+                REQUIRE_FALSE(created);
+            }
+
+            AND_THEN("the file is byte for byte what the administrator left")
+            {
+                REQUIRE(read_bytes(path) == edited);
+            }
+        }
+    }
+}
+
+SCENARIO("A package refuses to guess when it cannot tell whether a server config exists")
+{
+    GIVEN("a config path that cannot be inspected, because it is a symbolic link to itself")
+    {
+        auto dir = unique_temp_dir("server-config-installed-uninspectable");
+        auto path = dir / "TheWatcherServer.conf";
+        // Following the link never ends, so stat fails with a loop error rather than "no such
+        // file". That is the case where creating a config could overwrite one that is there,
+        // and the config holds the CURVE key pair every agent has pinned.
+        std::error_code link_error;
+        std::filesystem::create_symlink(path.filename(), path, link_error);
+        if (link_error)
+            SKIP("this host cannot create symbolic links: " << link_error.message());
+
+        WHEN("the installer asks for the config to be created")
+        {
+            THEN("it is refused, and the message says the path could not be inspected")
+            {
+                REQUIRE_THROWS_WITH(ServerConfig::create_installed_default(path),
+                                    Catch::Matchers::ContainsSubstring("Cannot inspect"));
+            }
+
+            AND_THEN("the link is still there: nothing was created over it")
+            {
+                REQUIRE_THROWS(ServerConfig::create_installed_default(path));
+                REQUIRE(std::filesystem::is_symlink(path));
+            }
+        }
+    }
+}
+
+// Kept apart from the scenario above, whose symbolic link may be impossible to make (Windows
+// without the privilege): a skip there must not hide this one.
+SCENARIO("A config path with no file is an ordinary first server install, not a failure to inspect")
+{
+    GIVEN("a config path whose file simply does not exist yet")
+    {
+        auto path = unique_temp_dir("server-config-installed-not-yet-there") / "TheWatcherServer.conf";
+
+        WHEN("the installer asks for the config to be created")
+        {
+            THEN("the config is created")
+            {
+                REQUIRE(ServerConfig::create_installed_default(path));
+                REQUIRE(std::filesystem::exists(path));
+            }
+        }
+    }
+}
+
+SCENARIO("Every package-created server config gets its own enrollment token")
+{
+    GIVEN("two clean config directories")
+    {
+        auto first_path = unique_temp_dir("server-config-installed-token-a") / "TheWatcherServer.conf";
+        auto second_path = unique_temp_dir("server-config-installed-token-b") / "TheWatcherServer.conf";
+
+        WHEN("the installer creates both")
+        {
+            ServerConfig::create_installed_default(first_path);
+            ServerConfig::create_installed_default(second_path);
+
+            THEN("the tokens and the key pairs differ")
+            {
+                auto first = ServerConfig::load_or_create(first_path);
+                auto second = ServerConfig::load_or_create(second_path);
+                REQUIRE(first.enrollment_token != second.enrollment_token);
+                REQUIRE(first.server_secret_key != second.server_secret_key);
+            }
+        }
+    }
+}
+
+SCENARIO("A package may keep the database outside the config directory")
+{
+    GIVEN("a clean config directory and an absolute database path elsewhere")
+    {
+        auto dir = unique_temp_dir("server-config-installed-db");
+        auto path = dir / "TheWatcherServer.conf";
+        const auto database = dir / "data" / "thewatcher.db";
+
+        WHEN("the installer creates the config with that database path")
+        {
+            ServerConfig::create_installed_default(path, database.string());
+
+            THEN("the server is configured to use it, not a file beside the config")
+            {
+                auto cfg = ServerConfig::load_or_create(path);
+                REQUIRE(std::filesystem::path(cfg.db_path) == database.lexically_normal());
+            }
+        }
+    }
+
+    GIVEN("a clean config directory and no database path")
+    {
+        auto dir = unique_temp_dir("server-config-installed-default-db");
+        auto path = dir / "TheWatcherServer.conf";
+
+        WHEN("the installer creates the config")
+        {
+            ServerConfig::create_installed_default(path);
+
+            THEN("the database is beside the config, as for any first run")
+            {
+                auto cfg = ServerConfig::load_or_create(path);
+                REQUIRE(std::filesystem::path(cfg.db_path) == dir / "thewatcher.db");
+            }
+        }
+    }
+}
+
+SCENARIO("A package refuses a database path that would corrupt the config")
+{
+    GIVEN("a clean config directory")
+    {
+        auto dir = unique_temp_dir("server-config-installed-bad-db");
+        auto path = dir / "TheWatcherServer.conf";
+
+        WHEN("the database path is relative")
+        {
+            THEN("it is refused, because it would depend on the directory the installer ran from")
+            {
+                REQUIRE_THROWS_AS(ServerConfig::create_installed_default(path, "data/thewatcher.db"),
+                                  std::invalid_argument);
+                REQUIRE_FALSE(std::filesystem::exists(path));
+            }
+        }
+
+        WHEN("the database path starts or ends with whitespace that the loader would trim")
+        {
+            THEN("it is refused and nothing is written, so the service cannot open another path than the one given")
+            {
+                REQUIRE_THROWS_AS(ServerConfig::create_installed_default(path, (dir / "x.db").string() + " "),
+                                  std::invalid_argument);
+                REQUIRE_THROWS_AS(ServerConfig::create_installed_default(path, " " + (dir / "x.db").string()),
+                                  std::invalid_argument);
+                REQUIRE_FALSE(std::filesystem::exists(path));
+            }
+        }
+
+        WHEN("the database path contains a line break that would start a new KEY=VALUE line")
+        {
+            const auto database = (dir / "x.db").string() + "\nAPI_HOST=0.0.0.0";
+
+            THEN("it is refused and nothing is written")
+            {
+                REQUIRE_THROWS_AS(ServerConfig::create_installed_default(path, database), std::invalid_argument);
+                REQUIRE_FALSE(std::filesystem::exists(path));
+            }
+        }
+    }
+
+    GIVEN("a config the administrator already has")
+    {
+        auto dir = unique_temp_dir("server-config-installed-existing-db");
+        auto path = dir / "TheWatcherServer.conf";
+        {
+            std::ofstream f(path, std::ios::binary);
+            f << "DB_PATH=custom.db\n";
+        }
+
+        WHEN("the installer asks for a different database path")
+        {
+            const bool created = ServerConfig::create_installed_default(path, (dir / "other.db").string());
+
+            THEN("the existing config is kept")
+            {
+                REQUIRE_FALSE(created);
+                REQUIRE(read_bytes(path) == "DB_PATH=custom.db\n");
             }
         }
     }

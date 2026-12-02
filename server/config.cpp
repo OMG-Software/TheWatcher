@@ -287,6 +287,23 @@ namespace
         if (cfg.db_type == "sqlite")
             cfg.db_path = resolve_sqlite_db_path(config_path, cfg.db_path);
     }
+
+    // A default config for config_path with a freshly generated CURVE keypair.
+    // A config without a keypair would run the agent data port unencrypted, so
+    // every config this program creates goes through here.
+    ServerConfig new_config_with_keys(const fs::path& config_path)
+    {
+        ServerConfig cfg;
+        thewatcher::crypto::init();
+        const auto kp = thewatcher::crypto::generate_curve_keypair();
+        cfg.server_public_key = kp.public_key_z85;
+        cfg.server_secret_key = kp.secret_key_z85;
+        resolve_runtime_paths(cfg, config_path);
+        return cfg;
+    }
+
+    // 24 random bytes (192 bits) as 48 hex characters.
+    constexpr std::size_t installed_enrollment_token_bytes = 24;
 } // namespace
 
 fs::path ServerConfig::existing_path_or_legacy(const fs::path& preferred, const fs::path& legacy)
@@ -364,16 +381,62 @@ ServerConfig ServerConfig::load_or_create(const fs::path& path)
     }
 
     LOG_INFO("Server config does not exist; creating a new config with generated CURVE keys");
-    ServerConfig cfg;
-    thewatcher::crypto::init();
-    auto kp = thewatcher::crypto::generate_curve_keypair();
-    cfg.server_public_key = kp.public_key_z85;
-    cfg.server_secret_key = kp.secret_key_z85;
-    resolve_runtime_paths(cfg, path);
+    auto cfg = new_config_with_keys(path);
 
     // save() creates (and, on POSIX, owner-restricts) any missing parent directory.
     cfg.save(path);
     return cfg;
+}
+
+// Package and installer entry point (--init-config). Package scripts run it on
+// every install and upgrade, so an existing file is never read or written.
+// The existence check and the write are not one atomic step: package managers
+// serialise their scripts, and save() renames a complete file into place, so a
+// reader never sees a partial config.
+bool ServerConfig::create_installed_default(const fs::path& path, const std::string& database_path)
+{
+    LOG_FUNCTION_TRACE
+    // Checked first, so a bad invocation is reported even when a config exists.
+    // A line break would start a new KEY=VALUE line; a relative path would
+    // depend on the directory the installer happened to run from.
+    if (!database_path.empty())
+    {
+        if (database_path.find_first_of("\r\n") != std::string::npos)
+            throw std::invalid_argument("The database path must not contain a line break");
+        // The loader trims every value, so the service would open a different path than the
+        // one the installer was given. Refusing is narrower than changing how values are read.
+        if (std::isspace(static_cast<unsigned char>(database_path.front())) ||
+            std::isspace(static_cast<unsigned char>(database_path.back())))
+            throw std::invalid_argument("The database path must not start or end with whitespace");
+        if (!fs::path(database_path).is_absolute())
+            throw std::invalid_argument("The database path must be absolute: " + database_path);
+    }
+
+    std::error_code ec;
+    const auto existing = fs::status(path, ec);
+    // "Not found" is the answer we want; any other error means we cannot tell
+    // whether a config is there, and overwriting one would lose the CURVE keys.
+    if (ec && existing.type() != fs::file_type::not_found)
+        throw std::runtime_error("Cannot inspect " + path.string() + ": " + ec.message());
+    if (fs::exists(existing))
+    {
+        LOGF_INFO("Server config %s already exists; leaving it unchanged", path.string().c_str());
+        return false;
+    }
+
+    LOGF_INFO("Creating server config %s for a new installation", path.string().c_str());
+    auto cfg = new_config_with_keys(path);
+    // Safe defaults for a fresh install: the API is plain HTTP, so keep it off
+    // the network until an administrator puts a TLS reverse proxy in front, and
+    // require a token so arbitrary hosts cannot create pending enrollments.
+    cfg.api_host = "127.0.0.1";
+    cfg.enrollment_token = thewatcher::crypto::generate_hex_token(installed_enrollment_token_bytes);
+    // The config directory is for config and keys; a package puts the database
+    // in the data directory (backups, ownership and disk space differ).
+    if (!database_path.empty())
+        cfg.db_path = fs::path(database_path).lexically_normal().string();
+    cfg.save(path);
+    return true;
 }
 
 // Writes the config atomically: an owner-only temp file is renamed over the

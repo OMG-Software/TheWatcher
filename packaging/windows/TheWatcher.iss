@@ -5,10 +5,26 @@
 ; Each has its own AppId and name, so they install, upgrade and uninstall
 ; independently, and each manages only its own service. They share the {app}
 ; root and the configuration directory under {commonappdata}\TheWatcher.
+;
+; Installing sets the service up, so there are no manual steps afterwards:
+;   server  creates its config (CURVE key pair, API on loopback, enrollment
+;           token), registers the service with restart-on-failure, opens
+;           TCP 5555 and 5556 for the agents on the Domain and Private firewall
+;           profiles (first install only), and starts it.
+;   agent   asks for the server address and enrollment token on a wizard page, or
+;           takes /SERVER=<host> and the ENROLLMENT_TOKEN environment variable for
+;           a silent install (never a /TOKEN= switch: Setup's /LOG= writes its whole
+;           command line to the log), creates
+;           its config, registers the service and starts it. Without an address
+;           the service is registered with a manual start type and not started.
+; An upgrade keeps every existing config and firewall rule and restarts only the
+; services that were running. See docs/installation.md.
 #define AppName "TheWatcher"
+; The inbound rule the server installer adds and its uninstaller removes.
+#define FirewallRuleName "TheWatcher server (agents)"
 #define AppVersion GetEnv("THEWATCHER_VERSION")
 #if AppVersion == ""
-#define AppVersion "0.10.2"
+#define AppVersion "0.10.3"
 #endif
 #define Component GetEnv("THEWATCHER_COMPONENT")
 #if (Component != "server") && (Component != "agent")
@@ -60,8 +76,17 @@ Name: "{commonappdata}\TheWatcher"
 [UninstallRun]
 #if Component == "server"
 Filename: "{app}\server\TheWatcherServer.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#FirewallRuleName}"""; Flags: runhidden waituntilterminated; RunOnceId: "RemoveFirewallRule"
 #else
 Filename: "{app}\agent\TheWatcherAgent.exe"; Parameters: "--uninstall-service"; Flags: runhidden waituntilterminated
+#endif
+
+[UninstallDelete]
+; A replacement that never finished must not make a later install look like an upgrade.
+#if Component == "server"
+Type: files; Name: "{commonappdata}\TheWatcher\TheWatcherServer.replacing"
+#else
+Type: files; Name: "{commonappdata}\TheWatcher\TheWatcherAgent.replacing"
 #endif
 
 [Icons]
@@ -94,6 +119,21 @@ var
   // Set by PrepareToInstall for each service it stopped, so the service is
   // started again after the upgrade, or when the install is aborted.
   AgentWasRunning, ServerWasRunning: Boolean;
+  // Set by PrepareToInstall: the service was registered before this install, so
+  // this is an upgrade and not a first install.
+  AgentExisted, ServerExisted: Boolean;
+  // --init-config created the config during this install (it did not exist).
+  AgentConfigCreatedNow, ServerConfigCreatedNow: Boolean;
+  // The agent has no config and no server address was given: the service is
+  // registered with a manual start type and left stopped.
+  AgentNeedsConfig: Boolean;
+  // The server address and enrollment token the agent is set up with: the wizard
+  // page, or /SERVER= and the ENROLLMENT_TOKEN environment variable for a silent
+  // install.
+  AgentHost, AgentToken: String;
+  AgentPage: TInputQueryWizardPage;
+  // Text for the finished page that is not an error (shown, and logged).
+  PostInstallNote: String;
   // True once the files are installed (ssPostInstall). DeinitializeSetup uses
   // it to tell an aborted install from a finished one.
   PostInstallReached: Boolean;
@@ -104,6 +144,16 @@ var
   ResultCode: Integer;
 begin
   Result := Exec(ExpandConstant('{sys}\cmd.exe'), '/C sc query ' + Name + ' | find "STOPPED" >nul', '', SW_HIDE,
+                 ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
+end;
+
+// True when sc query reports the service as RUNNING. A query that fails, or reports any other state
+// (starting, stopping), is not a yes: it is for deciding that a start worked, and that needs a positive answer.
+function ServiceIsRunning(const Name: String): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := Exec(ExpandConstant('{sys}\cmd.exe'), '/C sc query ' + Name + ' | find "RUNNING" >nul', '', SW_HIDE,
                  ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
@@ -265,6 +315,24 @@ begin
                  ewWaitUntilTerminated, ResultCode) and (ResultCode = 0);
 end;
 
+// Exists only while a registration is being replaced: written before the old one is removed
+// and deleted once the new one is in place. If the replacement stops half way (the old service
+// is still marked for deletion, and the message says to close services.msc and run the installer
+// again), the service is gone by the next run, which without this file would take itself for a
+// first install: it would put back a firewall rule the administrator narrowed and start a
+// service they had stopped. In the config directory, which only administrators can write to.
+function ReplacingFile(const Name: String): String;
+begin
+  Result := ExpandConstant('{commonappdata}\TheWatcher\') + Name + '.replacing';
+end;
+
+// True when this machine had the service before this run: it is registered, or a replacement
+// of its registration was begun and not finished.
+function WasInstalled(const Name: String): Boolean;
+begin
+  Result := ServiceExists(Name) or FileExists(ReplacingFile(Name));
+end;
+
 // (Re)registers a service so its command line points at ConfPath. Service
 // registration lives here instead of [Run] because [Run] cannot check exit
 // codes. Any failure aborts the install with a message.
@@ -283,6 +351,10 @@ var
 begin
   if ServiceExists(Name) then
   begin
+    // Before the old registration goes, so a replacement that stops half way is still an upgrade next time.
+    // Checked: without the marker a replacement that stops half way would look like a first install.
+    if not SaveStringToFile(ReplacingFile(Name), 'replacing', False) then
+      RaiseException('Could not record that the ' + Name + ' service is being replaced (' + ReplacingFile(Name) + '), so the existing service was left as it is.');
     if not Exec(Exe, '--uninstall-service', '', SW_HIDE, ewWaitUntilTerminated, ResultCode)
        or (ResultCode <> 0) then
       RaiseException('Could not remove the existing ' + Name + ' service (exit code ' + IntToStr(ResultCode) + ').');
@@ -309,6 +381,221 @@ begin
   end;
   if not Registered then
     RaiseException('Could not register the ' + Name + ' service (exit code ' + IntToStr(ResultCode) + ').');
+  // The replacement is complete. A failure above leaves the marker for the run that finishes it.
+  DeleteFile(ReplacingFile(Name));
+end;
+
+// Appends a failure to the text shown at the end and returned as exit code 10.
+procedure AddProblem(const Text: String);
+begin
+  if RegistrationError <> '' then
+    RegistrationError := RegistrationError + #13#10;
+  RegistrationError := RegistrationError + Text;
+end;
+
+// Runs a program and raises an exception naming What when it cannot start or
+// exits non-zero. The command line is deliberately not in the message: it can
+// hold the enrollment token.
+procedure RunChecked(const Exe, Params, What: String);
+var
+  ResultCode: Integer;
+begin
+  if not Exec(Exe, Params, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    RaiseException('Could not ' + What + ': ' + Exe + ' did not start (' + SysErrorMessage(ResultCode) + ').');
+  if ResultCode <> 0 then
+    RaiseException('Could not ' + What + ' (exit code ' + IntToStr(ResultCode) + ').');
+end;
+
+// The config file the service of this installer reads.
+function ConfigPath(): String;
+begin
+  if InstallsServer then
+    Result := ExpandConstant('{commonappdata}\TheWatcher\TheWatcherServer.conf')
+  else
+    Result := ExpandConstant('{commonappdata}\TheWatcher\TheWatcherAgent.conf');
+end;
+
+// Windows restarts the service when it exits with a failure: the server and
+// agent exit non-zero on a startup or fatal runtime error. Registration creates
+// the service afresh, so this is applied on every install and upgrade.
+// failureflag makes a non-zero exit code count as a failure.
+procedure SetRestartOnFailure(const Name: String);
+begin
+  RunChecked(ExpandConstant('{sys}\sc.exe'),
+             'failure ' + Name + ' reset= 86400 actions= restart/5000/restart/5000/restart/30000',
+             'set the recovery actions of the ' + Name + ' service');
+  RunChecked(ExpandConstant('{sys}\sc.exe'), 'failureflag ' + Name + ' 1',
+             'set the failure flag of the ' + Name + ' service');
+end;
+
+// Opens the agent ports for the server program on the Domain and Private
+// profiles only: a Public network (an airport, a cafe) is never trusted with
+// the monitoring ports. The rule is tied to the executable so it opens nothing
+// for any other program. Any rule of that name is removed first, so repeating
+// this never leaves two. netsh is language independent.
+procedure OpenFirewall(const Exe: String);
+var
+  ResultCode: Integer;
+  Netsh: String;
+begin
+  Netsh := ExpandConstant('{sys}\netsh.exe');
+  Exec(Netsh, 'advfirewall firewall delete rule name="{#FirewallRuleName}"', '', SW_HIDE,
+       ewWaitUntilTerminated, ResultCode);
+  try
+    RunChecked(Netsh,
+               'advfirewall firewall add rule name="{#FirewallRuleName}" dir=in action=allow protocol=TCP ' +
+               'localport=5555,5556 profile=domain,private program="' + Exe + '"',
+               'open TCP 5555 and 5556 in the Windows firewall');
+  except
+    RaiseException(GetExceptionMessage() + ' Add an inbound rule for ' + Exe + ' on TCP 5555 and 5556 yourself.');
+  end;
+end;
+
+// Quotes one command-line argument so the program receives exactly Value:
+// wrapped in double quotes, a double quote written as \", and the backslashes in
+// front of a double quote (or of the closing quote) doubled. That is what
+// CommandLineToArgvW and the MSVC runtime read back. Without it a token that ends
+// in a backslash would swallow the closing quote and arrive changed.
+function QuoteArgument(const Value: String): String;
+var
+  I, Backslashes: Integer;
+  C: Char;
+begin
+  Result := '"';
+  Backslashes := 0;
+  for I := 1 to Length(Value) do
+  begin
+    C := Value[I];
+    if C = '\' then
+      Backslashes := Backslashes + 1
+    else
+    begin
+      if C = '"' then
+        Result := Result + StringOfChar('\', Backslashes * 2 + 1)
+      else
+        Result := Result + StringOfChar('\', Backslashes);
+      Result := Result + C;
+      Backslashes := 0;
+    end;
+  end;
+  Result := Result + StringOfChar('\', Backslashes * 2) + '"';
+end;
+
+// Why a server address cannot be used, or ''. A host name or address never holds
+// a space, a control character or a quotation mark, and the agent refuses them.
+function HostProblem(const Value: String): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 1 to Length(Value) do
+    if (Ord(Value[I]) <= 32) or (Value[I] = '"') then
+    begin
+      Result := 'The server address must not contain spaces, control characters or quotation marks.';
+      Exit;
+    end;
+end;
+
+// Why an enrollment token cannot be used, or ''. The server accepts any single
+// line, spaces and quotation marks included, and QuoteArgument passes them on, so
+// a line break (which would start a new KEY=VALUE line in the config) or another
+// control character is refused. So is any character outside ASCII: the agent reads
+// its command line through the process code page, which replaces a character it
+// cannot represent (with '?', for example), and the agent would then store a token
+// that is not the one the server holds.
+function TokenProblem(const Value: String): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 1 to Length(Value) do
+  begin
+    if (Ord(Value[I]) < 32) or (Ord(Value[I]) = 127) then
+    begin
+      Result := 'The enrollment token must not contain line breaks or other control characters.';
+      Exit;
+    end;
+    if Ord(Value[I]) > 127 then
+    begin
+      Result := 'The enrollment token may contain only ASCII characters: other characters can change on the way to the agent.';
+      Exit;
+    end;
+  end;
+end;
+
+function AgentSettingsProblem(): String;
+begin
+  Result := HostProblem(AgentHost);
+  if Result = '' then
+    Result := TokenProblem(AgentToken);
+end;
+
+// Server: create the config, register the service with its recovery actions.
+// The config comes first, so the service never starts on a missing one and
+// generates a config without a token or with the API on every interface.
+// --init-config never changes an existing config, so an upgrade keeps it.
+procedure SetUpServer();
+var
+  Exe, Conf: String;
+begin
+  Exe := ExpandConstant('{app}\server\TheWatcherServer.exe');
+  Conf := ConfigPath();
+  ServerConfigCreatedNow := not FileExists(Conf);
+  RunChecked(Exe, '--init-config --config ' + QuoteArgument(Conf), 'create the server config');
+  RegisterService('TheWatcherServer', Exe, Conf);
+  SetRestartOnFailure('TheWatcherServer');
+end;
+
+// Agent: create the config from the address and token, register the service
+// with its recovery actions. Without an address, and without a config from an
+// earlier install, there is nothing to connect to: the service is registered
+// with a manual start type. Left automatic, the next boot would start an agent
+// that creates a default config pointing at 127.0.0.1.
+procedure SetUpAgent();
+var
+  Exe, Conf, Args, Problem: String;
+begin
+  Exe := ExpandConstant('{app}\agent\TheWatcherAgent.exe');
+  Conf := ConfigPath();
+
+  AgentConfigCreatedNow := False;
+  if FileExists(Conf) then
+  begin
+    // An upgrade keeps the config: it holds the agent's identity and the server key it pinned.
+    // Say so when an address was given, or a silent /SERVER= that changed nothing looks like it worked.
+    if AgentHost <> '' then
+      PostInstallNote := 'The existing agent config was kept, so /SERVER= and the enrollment token were not applied.' + #13#10 +
+                         'To change the server, edit THEWATCHER_SERVER, SERVER_ADDRESS and ENROLLMENT_ADDRESS in ' + Conf + ' (the last two win over THEWATCHER_SERVER) and delete its SERVER_PUBLIC_KEY and SERVER_PUBLIC_KEY_FINGERPRINT lines (the agent pinned the old server''s key and would refuse the new one), or delete that file and run the installer again (the agent then enrolls as a new agent).';
+  end
+  else if AgentHost <> '' then
+  begin
+    // Only a config that is being created uses the address and the token, so an upgrade of an
+    // agent that already has one is not stopped by an environment variable it does not use.
+    Problem := AgentSettingsProblem();
+    if Problem <> '' then
+      RaiseException(Problem);
+    Args := '--init-config --config ' + QuoteArgument(Conf) + ' --server-host ' + QuoteArgument(AgentHost);
+    if AgentToken <> '' then
+      Args := Args + ' --enrollment-token ' + QuoteArgument(AgentToken);
+    RunChecked(Exe, Args, 'create the agent config');
+    AgentConfigCreatedNow := True;
+  end;
+
+  RegisterService('TheWatcherAgent', Exe, Conf);
+  SetRestartOnFailure('TheWatcherAgent');
+
+  AgentNeedsConfig := not FileExists(Conf);
+  if AgentNeedsConfig then
+  begin
+    RunChecked(ExpandConstant('{sys}\sc.exe'), 'config TheWatcherAgent start= demand',
+               'set the agent service to start manually');
+    PostInstallNote := 'The agent service is installed but not started, because no server address was given.' + #13#10 +
+                       'To finish, run the installer again with /SERVER=YOUR_SERVER (and the ENROLLMENT_TOKEN environment variable set to the server''s token, if it has one), or run as Administrator:' + #13#10 +
+                       '"' + Exe + '" --init-config --config "' + Conf + '" --server-host YOUR_SERVER' + #13#10 +
+                       '(if the server has an enrollment token, add --enrollment-token YOUR_TOKEN to that command)' + #13#10 +
+                       'sc.exe config TheWatcherAgent start= auto' + #13#10 +
+                       'sc.exe start TheWatcherAgent';
+  end;
 end;
 
 function DashboardExists(): Boolean;
@@ -456,6 +743,25 @@ begin
     MigrateServerConfig(Dir);
 end;
 
+// An unfinished step is remembered in a file in the config directory (only SYSTEM and the
+// administrators can write there), so the next installer run finishes it. Without it, a
+// failure after the service was registered looks like an upgrade next time, and an upgrade
+// leaves a stopped service stopped and does not open the firewall again, so a run could
+// report success while the work was never done. The file is removed when the step succeeds.
+// A step an administrator undid after a completed install has no file and stays undone.
+function PendingFile(const What: String): String;
+begin
+  Result := ExpandConstant('{commonappdata}\TheWatcher\') + What + '.pending';
+end;
+
+procedure SetPending(const What: String; Pending: Boolean);
+begin
+  if Pending then
+    SaveStringToFile(PendingFile(What), 'pending', False)
+  else
+    DeleteFile(PendingFile(What));
+end;
+
 // Steps that must not fail silently run here, before any file is touched:
 // Inno Setup catches exceptions raised from [Dirs] AfterInstall and from
 // CurStepChanged and carries on, but a non-empty result from PrepareToInstall
@@ -475,9 +781,20 @@ end;
 // the *WasRunning flag of the other stays False, so every restart below is a
 // no-op for it.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  ServerOwed, AgentOwed: Boolean;
 begin
   AgentWasRunning := False;
   ServerWasRunning := False;
+  // A service that is already registered, or whose replacement an earlier run began and did not
+  // finish, makes this an upgrade: it keeps what the administrator set up and only restarts what
+  // was running. A first install starts the service once it is set up.
+  ServerExisted := False;
+  AgentExisted := False;
+  if InstallsServer then
+    ServerExisted := WasInstalled('TheWatcherServer');
+  if InstallsAgent then
+    AgentExisted := WasInstalled('TheWatcherAgent');
   Result := '';
   if InstallsServer then
     Result := CheckLegacyServerConfig();
@@ -493,15 +810,57 @@ begin
       Result := 'Could not prepare the configuration directory: ' + GetExceptionMessage();
     end;
   end;
+  // A service that was running is owed a start from here on. Written now, before the old registration is
+  // removed, and not when the start fails: a setup that is cut off in between (a power cut, a killed
+  // process) leaves a registered or missing service that is not running, which the next run could not tell
+  // from one the administrator had stopped. Cleared when the service has been started again.
+  if Result = '' then
+  begin
+    if ServerWasRunning then
+    begin
+      if not SaveStringToFile(PendingFile('TheWatcherServer'), 'pending', False) then
+        Result := 'Could not record that TheWatcherServer has to be started again after the upgrade.';
+    end;
+  end;
+  if Result = '' then
+  begin
+    if AgentWasRunning then
+    begin
+      if not SaveStringToFile(PendingFile('TheWatcherAgent'), 'pending', False) then
+        Result := 'Could not record that TheWatcherAgent has to be started again after the upgrade.';
+    end;
+  end;
   // The server first, so the agent finds it when it reconnects. The flags are
   // cleared so DeinitializeSetup does not try again.
   if Result <> '' then
   begin
+    ServerOwed := ServerWasRunning;
+    AgentOwed := AgentWasRunning;
     Result := Result + RestartStoppedService('TheWatcherServer', ServerWasRunning) +
               RestartStoppedService('TheWatcherAgent', AgentWasRunning);
+    // A start recorded above is not owed once the service is running again. Each installer handles one
+    // component, so this is a safeguard for a step added after the records are written: it is cleared
+    // before the flags are reset, since DeinitializeSetup would not do it for us.
+    if ServerOwed and ServiceIsRunning('TheWatcherServer') then
+      SetPending('TheWatcherServer', False);
+    if AgentOwed and ServiceIsRunning('TheWatcherAgent') then
+      SetPending('TheWatcherAgent', False);
     ServerWasRunning := False;
     AgentWasRunning := False;
   end;
+end;
+
+// The commands that finish a service whose setup stopped after it was registered. The start
+// comes last and is said to need the config: a service started without one writes its own,
+// with the API on every interface and no enrollment token.
+function RecoveryCommands(const Name, Conf: String): String;
+begin
+  Result := 'sc.exe failure ' + Name + ' reset= 86400 actions= restart/5000/restart/5000/restart/30000' + #13#10 +
+            'sc.exe failureflag ' + Name + ' 1' + #13#10 +
+            'Then, once ' + Conf + ' exists, start the service:' + #13#10 +
+            'sc.exe start ' + Name + #13#10 +
+            'When it runs, remove the reminder that would start it again at the next install:' + #13#10 +
+            'del "' + PendingFile(Name) + '"';
 end;
 
 procedure AddStartError(const Name: String);
@@ -520,14 +879,33 @@ begin
   Msg := '';
   if RegistrationError <> '' then
   begin
-    Msg := 'The files were installed but service registration failed:' + #13#10 + RegistrationError + #13#10#13#10 +
+    Msg := 'The files were installed but setting up the service did not finish:' + #13#10 + RegistrationError + #13#10#13#10 +
            'Fix the problem, then run as Administrator:';
+    // --install-service registers a service and nothing else. When setup stopped before the
+    // config was made (a refused token, a failed --init-config), registering alone would leave
+    // a service with no config, so that step is advised first.
     if InstallsServer then
-      Msg := Msg + #13#10 +
-             ExpandConstant('"{app}\server\TheWatcherServer.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"');
+    begin
+      if not FileExists(ExpandConstant('{commonappdata}\TheWatcher\TheWatcherServer.conf')) then
+        Msg := Msg + #13#10 +
+               ExpandConstant('"{app}\server\TheWatcherServer.exe" --init-config --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"');
+      // --install-service refuses a service that exists, so it is only advised for one that does not.
+      if not ServiceExists('TheWatcherServer') then
+        Msg := Msg + #13#10 +
+               ExpandConstant('"{app}\server\TheWatcherServer.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherServer.conf"');
+      Msg := Msg + #13#10 + RecoveryCommands('TheWatcherServer', ExpandConstant('{commonappdata}\TheWatcher\TheWatcherServer.conf'));
+    end;
     if InstallsAgent then
-      Msg := Msg + #13#10 +
-             ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf"');
+    begin
+      if not FileExists(ExpandConstant('{commonappdata}\TheWatcher\TheWatcherAgent.conf')) then
+        Msg := Msg + #13#10 +
+               ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --init-config --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf" --server-host YOUR_SERVER') + #13#10 +
+               '(if the server has an enrollment token, add --enrollment-token YOUR_TOKEN to that command)';
+      if not ServiceExists('TheWatcherAgent') then
+        Msg := Msg + #13#10 +
+               ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf"');
+      Msg := Msg + #13#10 + RecoveryCommands('TheWatcherAgent', ExpandConstant('{commonappdata}\TheWatcher\TheWatcherAgent.conf'));
+    end;
   end;
   if StartError <> '' then
   begin
@@ -535,8 +913,10 @@ begin
       Msg := Msg + #13#10#13#10;
     // #13#10 stays at the end of the line: the preprocessor reads a line that
     // starts with "#" as a directive ("Unknown preprocessor directive").
-    Msg := Msg + 'These services were running before the upgrade but did not start again: ' + StartError + '.' + #13#10 +
-           'Check the service log and the Windows event log, then start them with: sc.exe start <name>';
+    Msg := Msg + 'These services could not be started: ' + StartError + '.' + #13#10 +
+           'Check the service log and the Windows event log, then start them with: sc.exe start <name>' + #13#10 +
+           'Once a service runs, remove its reminder, or the installer starts it again after you stop it:' + #13#10 +
+           ExpandConstant('del "{commonappdata}\TheWatcher\<name>.pending"');
   end;
   if Msg <> '' then
   begin
@@ -545,47 +925,93 @@ begin
   end;
 end;
 
-// Registration needs the installed executables, so it runs after the files are
-// copied (ssPostInstall) and cannot abort the install. The services that were
-// running before the upgrade are then started on their new registrations; a
-// fresh install starts nothing, as before. Failures are recorded, reported
-// and returned as the setup exit code.
+// Setting the service up needs the installed executables, so it runs after the
+// files are copied (ssPostInstall) and cannot abort the install. Per service:
+// create the config, register the service, and then start it when
+//   - it was running before the upgrade (it comes back on the new registration),
+//   - this is a first install, or
+//   - this install created its config (an agent set up later with /SERVER=).
+// A service the administrator stopped before an upgrade stays stopped. Failures
+// are recorded, reported and returned as the setup exit code.
 procedure RegisterAll();
 var
-  ServerRegistered, AgentRegistered: Boolean;
+  ServerRegistered, AgentRegistered, ServerWantsStart, AgentWantsStart: Boolean;
 begin
   ServerRegistered := False;
   AgentRegistered := False;
   if InstallsServer then
   begin
+    ServerWantsStart := ServerWasRunning or (not ServerExisted) or FileExists(PendingFile('TheWatcherServer'));
     try
-      RegisterService('TheWatcherServer', ExpandConstant('{app}\server\TheWatcherServer.exe'),
-                      ExpandConstant('{commonappdata}\TheWatcher\TheWatcherServer.conf'));
+      SetUpServer();
       ServerRegistered := True;
     except
-      RegistrationError := GetExceptionMessage();
+      AddProblem(GetExceptionMessage());
     end;
+    ServerWantsStart := ServerWantsStart or ServerConfigCreatedNow;
+    // A start that cannot happen yet is remembered, so the next run still starts the service
+    // although it is then registered and not running, which an upgrade leaves alone.
+    if ServerWantsStart and (not ServerRegistered) then
+      SetPending('TheWatcherServer', True);
+    // A first install whose setup stopped after the service was registered is an upgrade next
+    // time, which never opens the firewall: remember that the rule is still owed.
+    if (not ServerRegistered) and (not ServerExisted) then
+      SetPending('TheWatcherFirewall', True);
+    // First install only: an administrator who removed or narrowed the rule keeps their
+    // choice on an upgrade. A rule that failed to be made is retried until it exists. A
+    // failure here does not stop the service from starting; it is reported with the other
+    // problems.
+    if ServerRegistered then
+      if (not ServerExisted) or FileExists(PendingFile('TheWatcherFirewall')) then
+      begin
+        SetPending('TheWatcherFirewall', True);
+        try
+          OpenFirewall(ExpandConstant('{app}\server\TheWatcherServer.exe'));
+          SetPending('TheWatcherFirewall', False);
+        except
+          AddProblem(GetExceptionMessage());
+        end;
+      end;
   end;
   if InstallsAgent then
   begin
+    AgentWantsStart := AgentWasRunning or (not AgentExisted) or FileExists(PendingFile('TheWatcherAgent'));
     try
-      RegisterService('TheWatcherAgent', ExpandConstant('{app}\agent\TheWatcherAgent.exe'),
-                      ExpandConstant('{commonappdata}\TheWatcher\TheWatcherAgent.conf'));
+      SetUpAgent();
       AgentRegistered := True;
     except
-      if RegistrationError <> '' then
-        RegistrationError := RegistrationError + #13#10;
-      RegistrationError := RegistrationError + GetExceptionMessage();
+      AddProblem(GetExceptionMessage());
+    end;
+    AgentWantsStart := AgentWantsStart or AgentConfigCreatedNow;
+    if AgentWantsStart and (not AgentRegistered) then
+      SetPending('TheWatcherAgent', True);
+  end;
+
+  // The server first, so the agent finds it when it reconnects. A service that
+  // could not be set up is not started: the problems reported below cover it.
+  if ServerRegistered and ServerWantsStart then
+  begin
+    if StartServiceAgain('TheWatcherServer') then
+      SetPending('TheWatcherServer', False)
+    else
+    begin
+      SetPending('TheWatcherServer', True);
+      AddStartError('TheWatcherServer');
+    end;
+  end;
+  if AgentRegistered and (not AgentNeedsConfig) and AgentWantsStart then
+  begin
+    if StartServiceAgain('TheWatcherAgent') then
+      SetPending('TheWatcherAgent', False)
+    else
+    begin
+      SetPending('TheWatcherAgent', True);
+      AddStartError('TheWatcherAgent');
     end;
   end;
 
-  // The server first, so the agent finds it when it reconnects. A service whose
-  // registration failed is not started: the message above covers it.
-  if ServerWasRunning and ServerRegistered and not StartServiceAgain('TheWatcherServer') then
-    AddStartError('TheWatcherServer');
-  if AgentWasRunning and AgentRegistered and not StartServiceAgain('TheWatcherAgent') then
-    AddStartError('TheWatcherAgent');
-
+  if PostInstallNote <> '' then
+    Log(PostInstallNote);
   ReportPostInstallProblems();
 end;
 
@@ -600,8 +1026,64 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
-  if (CurPageID = wpFinished) and (PostInstallFailureText <> '') then
-    WizardForm.FinishedLabel.Caption := PostInstallFailureText;
+  if CurPageID = wpFinished then
+  begin
+    if PostInstallFailureText <> '' then
+      WizardForm.FinishedLabel.Caption := PostInstallFailureText
+    else if PostInstallNote <> '' then
+      WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + PostInstallNote;
+  end;
+end;
+
+// The agent is told where the server is: from /SERVER= and the ENROLLMENT_TOKEN
+// environment variable (a silent install, or prefilled here) or from this page.
+// Only the agent installer has the page. The token is deliberately not a switch:
+// Setup writes its whole command line to the log when /LOG= is used, and that
+// would put the token in a file. The environment is not logged.
+procedure InitializeWizard();
+begin
+  AgentHost := Trim(ExpandConstant('{param:SERVER|}'));
+  AgentToken := Trim(GetEnv('ENROLLMENT_TOKEN'));
+  if InstallsAgent then
+  begin
+    AgentPage := CreateInputQueryPage(wpSelectDir, 'Server connection', 'Where is the TheWatcher server?',
+      'Enter the host name or IP address of the TheWatcher server this agent reports to. ' +
+      'The agent uses TCP ports 5555 and 5556 on it. Leave the address empty to set the agent up later: ' +
+      'the service is then installed but not started.');
+    AgentPage.Add('Server host name or IP address:', False);
+    AgentPage.Add('Enrollment token (only if the server sets one):', False);
+    AgentPage.Values[0] := AgentHost;
+    AgentPage.Values[1] := AgentToken;
+  end;
+end;
+
+// An agent that already has a config (an upgrade) is not asked again: the config
+// is never overwritten, so the answers would be ignored.
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if InstallsAgent then
+    if PageID = AgentPage.ID then
+      Result := FileExists(ConfigPath());
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  Problem: String;
+begin
+  Result := True;
+  if InstallsAgent then
+    if CurPageID = AgentPage.ID then
+    begin
+      AgentHost := Trim(AgentPage.Values[0]);
+      AgentToken := Trim(AgentPage.Values[1]);
+      Problem := AgentSettingsProblem();
+      if Problem <> '' then
+      begin
+        MsgBox(Problem, mbError, MB_OK);
+        Result := False;
+      end;
+    end;
 end;
 
 // True when the old combined installer's entry is registered. Both the 64-bit
@@ -638,13 +1120,23 @@ end;
 procedure DeinitializeSetup();
 var
   Note: String;
+  ServerOwed, AgentOwed: Boolean;
 begin
   if PostInstallReached then
     Exit;
+  ServerOwed := ServerWasRunning;
+  AgentOwed := AgentWasRunning;
   Note := RestartStoppedService('TheWatcherServer', ServerWasRunning) +
           RestartStoppedService('TheWatcherAgent', AgentWasRunning);
   if Note <> '' then
     Log('The install was aborted after the services were stopped.' + Note);
+  // RestartStoppedService returns a message whether or not the start worked, so the services are asked.
+  // One that is positively running again on its old registration is owed nothing any more; one that is not,
+  // or whose state cannot be told, keeps its reminder, so the next run starts it.
+  if ServerOwed and ServiceIsRunning('TheWatcherServer') then
+    SetPending('TheWatcherServer', False);
+  if AgentOwed and ServiceIsRunning('TheWatcherAgent') then
+    SetPending('TheWatcherAgent', False);
 end;
 
 // Non-zero when the files were installed but a service could not be

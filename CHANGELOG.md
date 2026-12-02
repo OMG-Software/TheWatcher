@@ -5,6 +5,245 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.10.3] - 2026-12-01
+
+### Added
+
+- An architecture decision record (ADR) register in `docs/adr/`
+  ([index](docs/adr/index.md)): a template, the rules for when a record is
+  written, and records of the decisions made in this release (the service setup,
+  the secure first-install defaults, the agent restart policy, the unconfigured
+  agent, the installer compiler and when a FreeBSD package stops its service).
+  `scripts/check_adr.py`
+  (`meson test adr_register`) fails when a record lacks its status, date or
+  sections, when the numbering has a gap, or when the index and the records
+  disagree; `scripts/check_adr_test.py` (`meson test adr_checker`) tests the
+  checker itself. The index is parsed by splitting rows on `|`, not with one
+  regular expression over the whole row, whose backtracking grew quadratically
+  with the length of a row (SonarCloud `python:S8786`). A row that links a record
+  but does not have its four columns is reported, not skipped, so a stale extra
+  row beside the correct one cannot pass.
+- Installing a package or installer now sets the service up, with no manual
+  steps (docs/installation.md, docs/releases.md):
+  - **Linux packages** (deb, rpm, Arch, Alpine) create the service user
+    (`thewatcher`, `thewatcher-agent`), a private config directory, the config
+    and, for the server, the data directory; install a systemd unit (OpenRC
+    script on Alpine); enable the service and start it when an init system is
+    running; and open TCP 5555 and 5556 in a running `ufw` or `firewalld` (server
+    first install only). Upgrades restart a running service, never change the
+    config, never enable a service the administrator disabled and never add a
+    removed firewall rule back. An install that stops part way leaves a marker
+    (`/var/lib/thewatcher-setup/<server|agent>.incomplete`, a directory only root
+    can write, because the service user owns its config directory and could aim a
+    symlink there at a file root would truncate), so the package manager's retry
+    (an upgrade) finishes it. Removal stops and disables the service, takes back
+    the ufw or firewalld rules the server install added, and keeps the config, data
+    and user. An install retried after a run that left the service group behind
+    uses that group instead of failing at the same step.
+  - **FreeBSD packages** install an rc.d script and create the user and config;
+    `pkg` post-install sets `thewatcher_server_enable` / `thewatcher_agent_enable`
+    in `rc.conf` when they were never set. They do not start the service: `pkg`
+    ends every process a package script leaves running, so a service started
+    there was dead before the install finished. Start it with
+    `service thewatcher_server start` afterwards (for a configured agent,
+    `service thewatcher_agent start`), or `onestart` instead of `start` when
+    `rc.conf` has the service set to `NO` or empty (rc.subr refuses a plain
+    `start` for a service that is not enabled). The `rc.conf` value is the
+    administrator's choice: `NO` is kept, and so is an empty value.
+    When `rc.conf` cannot be written (an image build, a restricted jail) the
+    helper says so and how to enable the service by hand, instead of reporting it
+    enabled and then disabled. A package stops its service only when it is removed,
+    from `post-deinstall` (pkg runs the old `pre-deinstall` during an upgrade, and
+    `post-install` cannot start the service again), so an upgrade leaves a running
+    service running and says how to restart it. The rc.d scripts start `daemon`
+    with `-f`, so `service ... start` over ssh returns instead of waiting for the
+    service to exit (this made the FreeBSD release job run until its timeout), and
+    send what the service prints to stderr to syslog.
+  - **Windows installers** create the config, register the service with
+    restart-on-failure recovery actions and start it on a first install. The
+    server installer adds an inbound firewall rule for TCP 5555 and 5556 on the
+    Domain and Private profiles for the server program (first install only; the
+    uninstaller removes it). The agent installer has a wizard page for the server
+    address and enrollment token, and `/SERVER=` plus the `ENROLLMENT_TOKEN`
+    environment variable for silent installs (not a switch: Setup's `/LOG=`
+    writes its whole command line to the log). An upgrade keeps the existing agent
+    config, and says so when `/SERVER=` was given and not applied. When setup stops
+    before the service is registered, the advice shown creates the config first.
+    A replacement of the registration that stops half way (the old service is
+    still marked for deletion) leaves a `<service>.replacing` marker in
+    `C:\ProgramData\TheWatcher`, so the run that finishes it is still an upgrade: a
+    firewall rule you narrowed stays, and a service you had stopped stays stopped.
+  - The agent needs the server address: Linux and FreeBSD packages read
+    `THEWATCHER_SERVER` and `ENROLLMENT_TOKEN` from the environment or use an
+    existing config. Without an address the agent service is enabled but not
+    started (a manual start type on Windows), and the install says how to finish.
+    `/usr/lib/thewatcher/service-setup-agent agent install` (FreeBSD:
+    `/usr/local/libexec/thewatcher/service-setup-agent agent setup`) can be run
+    again at any time to finish it. Each package installs its own copy of the
+    helper, because the server and the agent are installed side by side and
+    `dpkg`, `pacman`, `apk` and `pkg` refuse a file two packages own.
+- `TheWatcherServer --init-config` and `TheWatcherAgent --init-config` create
+  the config file when it does not exist and exit. An existing config is never
+  changed, so the command is safe to run on every package upgrade. The server
+  config it creates has a generated CURVE key pair, `API_HOST=127.0.0.1` and a
+  random `ENROLLMENT_TOKEN`; `--db-path` keeps the database outside the config
+  directory. The agent requires `--server-host` and takes `--enrollment-token`.
+  Nothing is written when a value is refused. See docs/configuration.md.
+- `common/crypto.hpp` `generate_hex_token()` returns random bytes from libsodium
+  as lowercase hex, used for the enrollment token.
+- Tests: `scripts/check_init_config.py` (`cli_init_config`) runs the built
+  binaries; `scripts/release/service_setup_test.py` and
+  `scripts/release/freebsd_setup_test.py` run the setup helpers against a fake
+  root with stand-in commands; `release_tool_test.py` covers the package
+  scripts and the nfpm and pkg manifests. CI installs the packages in clean
+  distro containers (`smoke-service.sh`), in the FreeBSD VM (`freebsd-smoke.sh`)
+  and on the Windows runner, and runs the services.
+
+### Changed
+
+- The Windows installers are built with **Inno Setup 7** (7.1.1), up from 6. The
+  release workflow installs it with `scripts/release/install-inno-setup.ps1`, which
+  downloads the pinned version from the vendor's GitHub release and refuses to run
+  it unless its SHA-256 and Authenticode signature match, because the runner
+  image only ships 6.7.1 and an unpinned compiler could change between runs. The
+  installer script compiles unchanged with both versions
+  ([ADR-0006](docs/adr/0006-build-the-windows-installers-with-inno-setup-7.md)).
+- The Linux package metadata depends on the package that provides `useradd`
+  (`passwd`, `shadow-utils`, `shadow`) and, on Alpine, on `openrc`.
+- `release_tool.py nfpm-config` needs `--packaging-dir` and `--scripts-dir`, and
+  the new `package-scripts` command writes the maintainer scripts the package
+  runs; the FreeBSD manifest carries `post-install` and `post-deinstall` scripts.
+- `.gitattributes` keeps LF line endings for the packaged service files.
+
+### Fixed
+
+- The Python tooling and its tests (`release_tool.py`, `service_setup_test.py`,
+  `freebsd_setup_test.py`, `release_tool_test.py`, `check_adr_test.py`) no longer
+  pass `newline=` to `Path.write_text`, which needs Python 3.10: Rocky 9 has 3.9,
+  so four test files failed there. They write bytes instead, and a test rejects
+  `newline=` on `write_text` and `read_text` anywhere under `scripts/`.
+- FreeBSD: the setup no longer starts the service from the `pkg` script (see
+  above), the smoke test starts it as an administrator would, and the helper
+  reads the service-scoped `rc.conf` value (`sysrc -s`), keeps an empty
+  `*_enable` value, and tells an agent's operator to add `ENROLLMENT_TOKEN` when
+  the server has one.
+- Linux and FreeBSD: the config is checked and its mode set while root owns its
+  directory, and a config that is a symbolic link is left alone with a warning,
+  so a compromised service cannot aim a root `chmod` at another file.
+- Linux: firewall changes no longer reload firewalld (which dropped runtime-only
+  rules), use the default zone and remember it, are written in both the running
+  and the permanent configuration, and removal deletes only what the install
+  recorded, in the recorded zone. Debian maintainer scripts start and restart the
+  service through `deb-systemd-invoke`, which honours `policy-rc.d`, and
+  `prerm deconfigure` no longer stops the service, which `postinst
+  abort-deconfigure` could not undo.
+- Linux and FreeBSD: root takes the config directory before its mode is set (the
+  other way round, the service user could make it writable in the gap). Linux
+  firewalld: a permanent rule that is not loaded is opened in the running firewall
+  too, and a removal that fails while the port is still open is reported and keeps
+  the record, while one that fails because the port is gone is not an error.
+- Linux: a firewall rule that could not be added at install is remembered in a file
+  of its own (`<component>.firewall-pending`, one `<port> <scope>` line per failed port,
+  scope `both`, `permanent` or `running`) and retried by the next upgrade for exactly
+  that port and configuration (a permanent rule an administrator removed since is not
+  added back, and the port is not opened because only the running add had failed), which changes nothing else about the
+  service, so a service the administrator stopped or disabled stays that way and a
+  rule they removed for a port that did open is not added back. An upgrade that finds
+  no firewall running keeps the list. The install only says a port is open from anywhere when
+  this run opened it. `ufw` outbound and routed rules (`ALLOW OUT`, `ALLOW FWD`) no
+  longer count as the inbound rule. A firewalld query that fails is "unknown", not
+  "absent": nothing is added for that port, which stays on the pending list and is
+  added, recorded and later removable once the query works, and a retry after a
+  permanent add that worked and a running add that failed now owns the running rule
+  too.
+- Linux: a retry works only on the firewall that failed (`ufw` lines are `<port> ufw`),
+  so a ufw rule the administrator deleted is not added back because firewalld failed;
+  with firewalld down at removal, a running-only record is dropped (that rule is gone
+  with firewalld) and no permanent removal is advised for it, and only the permanent
+  rule stays recorded for the rest.
+- Linux firewall retry state: each pending entry (`<port> <scope> [<zone>]`) is
+  cleared only by its own firewall, so a `ufw` entry waits while only firewalld runs;
+  the zone an attempt started in is stored and used by the retry; a failed
+  default-zone lookup keeps the original scope; a running retry waits when the owned
+  permanent rule cannot be queried; and a permanent retry whose running rule is gone
+  waits too (a firewalld reload drops running rules as well as a removal does), with a
+  warning, instead of opening the port or cancelling the retry.
+  Once the running rule is confirmed absent the install stops owning it (the record is
+  trimmed) and the pending entry carries a `runtime-gone` flag instead, so a rule the
+  administrator adds later is never removed with the package.
+- Windows: a first install whose setup stopped after the service was registered
+  still owes the firewall rule; the recovery advice starts the service only once its
+  config exists and then removes the `.pending` reminder; the kept-config note names
+  `SERVER_ADDRESS` and `ENROLLMENT_ADDRESS` as well as `THEWATCHER_SERVER`; and the
+  agent address and token are only checked when a config is being created, so an
+  upgrade is not stopped by an environment variable it does not use.
+- FreeBSD: the rc scripts check the configured config path in `start_precmd` and pass it
+  as one quoted argument, so a path with a space works (rc.subr splits `required_files`
+  and the evaluated command line on spaces). The path is also escaped for the evaluation (a dollar sign,
+  backtick, quote or backslash in it stays literal). The package removal hook stops a service
+  only when the pid file's process is a `daemon(8)` whose retitled process name
+  (`daemon: /usr/local/bin/TheWatcher<Component>[<pid>] (daemon)`) names that component's
+  binary (another service's supervisor is left alone; the `-P` argument is not in what
+  `ps` shows for a supervisor), and says how to stop it when
+  it is still running after 30 seconds. The install notes give `onerestart` for a service
+  started with `onestart`. Linux firewall retries remember which firewall ran during the
+  run (one that starts or stops in between neither drops nor restores entries), and the
+  firewalld message names each port's zone. The Windows installer stops a replacement
+  before anything is removed if the replacement marker cannot be written, and a setup that
+  fails after recording a start restarts the services and clears those records.
+  A service that was running is recorded as owed a start (its `.pending` file) before the old
+  registration is removed, not only when its start fails, so a setup cut off in between does
+  not leave it mistaken for one the administrator stopped; a cancelled install clears it
+  once the service is positively reported RUNNING again (and keeps it if the restart failed
+  or the state cannot be told).
+- The nfpm and wrap downloads retry six times with curl's doubling wait (about a minute)
+  instead of five times 2 seconds apart, which a GitHub release download answering HTTP 500 for
+  longer than ten seconds failed the whole fedora-43 release job.
+- The smoke tests give the agent 20 seconds and the server 50, and the FreeBSD one
+  starts and checks the agent after the reinstall too.
+- Linux firewall removal rewrites the record so it names only what could not be
+  taken back (a port, and only the configuration that failed or whose state is
+  unknown), instead of keeping every entry after a partial failure.
+- Linux firewalld: the running and the permanent rule are recorded separately
+  (`firewalld`, `firewalld-permanent`, `firewalld-runtime`), so removal takes back
+  only what the install added, and a removal whose result cannot be told because
+  firewalld stopped answering is reported and keeps the record.
+- Linux firewalld: a port that was open only in the running firewall before the
+  install is not closed again on removal (only the permanent rule the install added
+  is recorded and removed). The Linux and Windows guides say that an agent
+  installed without a server address has no config and is not started.
+- Windows installers: a firewall rule or a start that failed after the service was
+  registered is remembered in a `*.pending` file in the config directory and
+  finished by the next run, the recovery message no longer advises registering a
+  service that exists, and an enrollment token with a character outside ASCII is
+  refused, because the agent's command line would change it.
+- `server --init-config` refuses a database path that starts or ends with
+  whitespace (the loader would trim it and open another file); the smoke test
+  compares the saved host and token literally and gives the server 40 seconds;
+  the helper path check uses `fullmatch`; tests read fixtures as bytes and check
+  that an install finished before checking its cleanup. The FreeBSD agent hint
+  uses `service <name> onestart` (rc.subr refuses a plain start while the service
+  is not enabled), the Windows kept-config note says to delete the pinned server
+  key lines when changing the server, and the OpenRC agent message says the
+  config is missing or not readable.
+- `scripts/release/freebsd-smoke.sh` prints the process list, service status,
+  directory modes, service logs and a five-second foreground run of the server
+  when a check fails, so a service that is "not running" on the FreeBSD runner
+  can be told apart from a server that crashes at start.
+
+### Known limits
+
+- The agent is restarted after a failure by systemd and by the Windows service
+  recovery actions. Alpine (OpenRC) and FreeBSD do not supervise it at all: a
+  supervisor that restarts it however it exits would also restart it after a
+  `DISCONNECT` command, which ends it on purpose (issue #85), so a crashed agent
+  stays down there.
+- On Debian and Ubuntu, installing a package again after `apt remove` counts as
+  an upgrade (dpkg remembers the removed version), so the service stays disabled:
+  run `systemctl enable --now thewatcher-server.service` (or
+  `thewatcher-agent.service` for the agent package). RPM, Arch and Alpine
+  packages and FreeBSD set the service up again by themselves, as a new install.
+
 ## [0.10.2] - 2026-12-01
 
 ### Added

@@ -59,3 +59,41 @@ SCENARIO("CURVE Z85 decoding rejects invalid key material")
         }
     }
 }
+
+SCENARIO("Random hex tokens are generated for enrollment")
+{
+    GIVEN("libsodium is initialised")
+    {
+        init();
+
+        WHEN("a token of 24 random bytes is generated")
+        {
+            const auto token = generate_hex_token(24);
+
+            THEN("it is 48 lowercase hexadecimal characters")
+            {
+                REQUIRE(token.size() == 48);
+                REQUIRE(token.find_first_not_of("0123456789abcdef") == std::string::npos);
+            }
+        }
+
+        WHEN("two tokens are generated")
+        {
+            const auto first = generate_hex_token(24);
+            const auto second = generate_hex_token(24);
+
+            THEN("they differ")
+            {
+                REQUIRE(first != second);
+            }
+        }
+
+        WHEN("a token of zero bytes is requested")
+        {
+            THEN("the request is rejected, because an empty token would disable the check")
+            {
+                REQUIRE_THROWS_AS(generate_hex_token(0), std::invalid_argument);
+            }
+        }
+    }
+}

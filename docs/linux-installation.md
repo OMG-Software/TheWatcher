@@ -14,6 +14,26 @@ The unit files below use systemd. On Alpine (OpenRC) or another supervisor, run
 the same command lines as the same users under that supervisor. FreeBSD is
 covered in [Installation](installation.md#linux-and-bsd).
 
+> **Packages set the service up (0.10.3 and later).** Installing a server package
+> creates the service user, the private config directory and the config, installs
+> the systemd unit (OpenRC on Alpine), enables and starts the service and opens
+> ports 5555 and 5556 in a running `ufw` or `firewalld`; see
+> [Installing a package](installation.md#installing-a-package). An agent package
+> does the same **when it is told the server's address** (`THEWATCHER_SERVER`, and
+> `ENROLLMENT_TOKEN` if the server sets one, in the environment of the install).
+> Without an address it creates the user and the unit and enables the service, but
+> writes no config and does not start it: do step 3.2 to write the config, then
+> start it. After a package install, skip the rest of the manual steps (2.1 to 2.4,
+> 3.1 and 3.3) and use this guide to check the result, edit the config, approve
+> agents and troubleshoot. The manual steps are for a build from source, or to finish
+> a reinstall after `apt remove` on Debian or Ubuntu, which needs
+> `systemctl enable --now thewatcher-server` (see "Removing a package" in
+> [Installation](installation.md#installing-a-package)). On a host
+> without a running init system (a container, a chroot, an image build) the package
+> has already done them, and they would fail there (the user exists, `systemctl`
+> has nothing to talk to): the service is enabled and starts at the next boot, or
+> start it by hand once an init system runs.
+
 ## What talks to what
 
 | Port | Where | Who connects | Purpose |
@@ -48,8 +68,10 @@ The packages install:
 | Agent binary | `/usr/bin/TheWatcherAgent` |
 | Dashboard bundle (server package) | `/usr/share/thewatcher/dashboard` |
 
-They install no service unit, no service user and no configuration, so the
-remaining steps create those. If you built from source instead, copy the
+From 0.10.3 the packages also create the service user, the private config
+directory and the config, install the systemd unit (OpenRC script on Alpine) and
+enable the service, as the note above says. The manual steps below (2.1 to 2.4
+and 3.1 to 3.3) are for a source build. If you built from source, copy the
 binaries to `/usr/local/bin` and replace `/usr/bin` with `/usr/local/bin` in the
 unit files below.
 
@@ -170,15 +192,31 @@ Allow the agent ports from your monitored network only, not from everywhere.
 Do not open `8080` when a reverse proxy on the same host reaches it over
 loopback.
 
+A package install already allows `5555/tcp` and `5556/tcp` from any source in a
+running ufw or firewalld (the default zone). Add the restricted rules, then remove
+those broad ones, or the restriction does nothing. Removing the package takes back
+only the rules it added, so a rule you changed is left alone.
+
 ```bash
 # ufw (Debian, Ubuntu)
-sudo ufw allow from 10.0.0.0/8 to any port 5555 proto tcp
-sudo ufw allow from 10.0.0.0/8 to any port 5556 proto tcp
+# Each broad rule is deleted only after its restricted replacement was added.
+for port in 5555 5556; do
+  sudo ufw allow from 10.0.0.0/8 to any port "$port" proto tcp &&
+    sudo ufw delete allow "$port/tcp" ||
+    echo "port $port: not changed, check the rule" >&2
+done
 
-# firewalld (Fedora, Rocky, openSUSE)
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.0/8" port port="5555" protocol="tcp" accept'
-sudo firewall-cmd --permanent --add-rich-rule='rule family="ipv4" source address="10.0.0.0/8" port port="5556" protocol="tcp" accept'
-sudo firewall-cmd --reload
+# firewalld (Fedora, Rocky, openSUSE): each rule goes into the running firewall and the
+# permanent configuration, so no reload is needed (a reload would also drop runtime-only
+# rules you added for other services). Removing a port that is not there only warns.
+for port in 5555 5556; do
+  for scope in "" "--permanent"; do
+    # The broad port is removed only if the restricted rule was added.
+    sudo firewall-cmd $scope --add-rich-rule="rule family=\"ipv4\" source address=\"10.0.0.0/8\" port port=\"$port\" protocol=\"tcp\" accept" &&
+      sudo firewall-cmd $scope --remove-port="$port/tcp" ||
+      echo "port $port ($scope): not changed, check the rules" >&2
+  done
+done
 ```
 
 On SELinux hosts (Fedora, Rocky) a denial shows up as an AVC message. Read it

@@ -1,0 +1,21 @@
+#!/sbin/openrc-run
+# TheWatcher server on OpenRC (Alpine). Installed as /etc/init.d/thewatcher-server.
+
+description="TheWatcher server"
+command="/usr/bin/TheWatcherServer"
+command_args="--config /etc/thewatcher/TheWatcherServer.conf"
+command_user="thewatcher:thewatcher"
+
+# supervise-daemon runs the server in the foreground itself and starts it again
+# when it dies. respawn_max=0 means no limit on restarts.
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=0
+
+# The server writes its own log file beside its config, so nothing is captured
+# from stdout.
+
+depend() {
+	need net
+	after firewall
+}

@@ -424,11 +424,18 @@ Agent command-line options override loaded config values for that process:
 --install-service
 --uninstall-service
 --genkey
+--init-config
+--server-host <host>
+--enrollment-token <token>
 --version
 --help
 ```
 
 `--version` prints the agent version and exits.
+
+`--init-config` creates the config and exits; see
+[Creating the first config](#creating-the-first-config). `--server-host` and
+`--enrollment-token` belong to it and are refused without it.
 
 `--server`, `--enrollment` and `--server-key` are not written to the config
 file: when the agent saves its config after enrollment, it keeps the file's
@@ -466,6 +473,8 @@ fails enrollment unless the agent runs with `--insecure` / `ALLOW_INSECURE=1`.
 --install-service
 --uninstall-service
 --genkey
+--init-config
+--db-path <absolute path>
 --version
 --help
 ```
@@ -473,6 +482,46 @@ fails enrollment unless the agent runs with `--insecure` / `ALLOW_INSECURE=1`.
 `--genkey` prints a new CURVE keypair and exits. `--version` prints the server
 version and whether PostgreSQL support was compiled in, then exits. `--log-level`
 sets the log file level for this process and wins over `LOG_LEVEL` in the config.
+`--init-config` creates the config and exits; see
+[Creating the first config](#creating-the-first-config). `--db-path` belongs to
+it and is refused without it.
+
+### Creating the first config
+
+`--init-config` is what the packages and the Windows installers run to create
+the first config. It does only that: it needs no database and opens no
+sockets, writes no log file, and prints the path it created.
+
+```bash
+TheWatcherServer --init-config --config /etc/thewatcher/TheWatcherServer.conf --db-path /var/lib/thewatcher/thewatcher.db
+TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.conf --server-host monitor.example.internal --enrollment-token 'paste-the-server-token-here'
+```
+
+- **An existing config is never read or changed.** The command prints that the
+  config exists and exits `0`, so it is safe to run on every upgrade. Delete the
+  file first to have a new one made (that also makes a new key pair).
+- **Server.** The new config has a generated CURVE key pair, `API_HOST=127.0.0.1`
+  (the HTTP API is plain HTTP, so it stays off the network until a TLS reverse
+  proxy is in front) and a random 48-character hexadecimal `ENROLLMENT_TOKEN`
+  (192 bits), so agents cannot create pending enrollments without it. The token
+  is not printed; read it from the config as its owner. `--db-path` puts the
+  SQLite database somewhere other than beside the config, which the packages use
+  so the config directory holds only config and keys. It must be an absolute
+  path on one line.
+- **Agent.** `--server-host` is required: a host name, an IPv4 address or a
+  bracketed IPv6 address (`[2001:db8::10]`), without spaces. A port or a `tcp://`
+  prefix is accepted and ignored, as for `THEWATCHER_SERVER`: the agent always
+  uses ports 5555 and 5556. The new config has the agent's id and CURVE key pair
+  as well. Without `--server-host` the command fails and writes nothing, because
+  an agent that defaults to `127.0.0.1` looks configured and monitors nothing.
+  `--enrollment-token` is optional, for a server that sets `ENROLLMENT_TOKEN`.
+- **Nothing is written on a bad value.** A line break in any value, a relative
+  `--db-path` or an unbracketed IPv6 address is refused with exit status `1`.
+- **Run it as the account the service runs as, or hand the directory over.** The
+  server accepts a config directory owned by root or by the user it runs as.
+  Run as root against a directory the service user already owns and it refuses,
+  as it does at startup; the packages create the config as root in a root-owned
+  directory and then hand the directory to the service user.
 
 ### Exit status
 
