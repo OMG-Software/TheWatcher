@@ -1178,7 +1178,9 @@ class GivenAPackageRemovedWhileItsServiceRuns(unittest.TestCase):
         self.assertIsNotNone(sh, "no sh on PATH")
         text = tool.render_freebsd_scripts(component)["post-deinstall"]
         if command is None:
-            command = f"/usr/sbin/daemon -f -S -m 2 -s err -T thewatcher_{component} -P /var/run/thewatcher_{component}.pid -u x /usr/local/bin/TheWatcher"
+            # What FreeBSD's ps shows for a daemon(8) supervisor: daemon retitles itself, so the -P argument
+            # is not in it (the first version of this hook looked for it, and left every service running).
+            command = f"daemon: /usr/local/bin/TheWatcher{component.capitalize()}[1234] (daemon)"
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "root"
             (root / "var" / "run").mkdir(parents=True)
@@ -1234,8 +1236,8 @@ class GivenAPackageRemovedWhileItsServiceRuns(unittest.TestCase):
 
     def test_when_the_pid_file_names_another_services_supervisor_then_it_is_left_alone(self):
         """comm is "daemon" for every daemon(8) supervisor, so a stale pid file whose number now belongs to
-        another service's supervisor passes that check. Its command line names its own -P file, not ours."""
-        other = "/usr/sbin/daemon -f -P /var/run/other_service.pid -u x /usr/local/bin/other"
+        another service's supervisor passes that check. Its title names the program it runs, not ours."""
+        other = "daemon: /usr/local/bin/other_service[99] (daemon)"
         status, lived = self.run_script("server", "live", command=other)
         self.assertEqual(status, 0)
         self.assertTrue(lived, "another service's supervisor was signalled")

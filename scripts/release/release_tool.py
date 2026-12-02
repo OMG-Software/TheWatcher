@@ -409,7 +409,7 @@ def render_freebsd_scripts(component):
         # pkg ends every process a script leaves running, so the service cannot be
         # started from here: the helper only enables it and says how to start it.
         "post-install": f"#!/bin/sh\nTHEWATCHER_NO_START=1 {call} setup\n",
-        "post-deinstall": _FREEBSD_STOP_SCRIPT.replace("@COMPONENT@", component),
+        "post-deinstall": _FREEBSD_STOP_SCRIPT.replace("@COMPONENT@", component).replace("@NAME@", component.capitalize()),
     }
 
 
@@ -423,11 +423,13 @@ pidfile="${THEWATCHER_ROOT:-}/var/run/thewatcher_@COMPONENT@.pid"
 pid=$(cat "${pidfile}")
 case "${pid}" in '' | *[!0-9]*) exit 0 ;; esac
 # A pid file left by a crash or a power cut can name an unrelated process that has the number now,
-# even another service's daemon(8). The supervisor of this service was started with this pid file
-# as its -P argument, which another service's supervisor was not.
+# even another service's daemon(8). daemon(8) retitles its own process (setproctitle) to
+# "daemon: <the program it runs>[<child pid>] (daemon)", so the supervisor of this service is the one
+# whose title names this service's binary, which another service's supervisor does not. Its original
+# argument list, with the -P file, is not what ps shows for it.
 [ "$(ps -o comm= -p "${pid}" 2>/dev/null)" = daemon ] || exit 0
 case "$(ps -ww -o command= -p "${pid}" 2>/dev/null)" in
-    *" -P /var/run/thewatcher_@COMPONENT@.pid "*) ;;
+    "daemon: /usr/local/bin/TheWatcher@NAME@["*) ;;
     *) exit 0 ;;
 esac
 kill -TERM "${pid}" 2>/dev/null || exit 0

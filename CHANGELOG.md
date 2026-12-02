@@ -180,8 +180,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - FreeBSD: the rc scripts check the configured config path in `start_precmd` and pass it
   as one quoted argument, so a path with a space works (rc.subr splits `required_files`
   and the evaluated command line on spaces). The package removal hook stops a service
-  only when the pid file's process is a `daemon(8)` started with that component's own
-  `-P` file (another service's supervisor is left alone), and says how to stop it when
+  only when the pid file's process is a `daemon(8)` whose retitled process name
+  (`daemon: /usr/local/bin/TheWatcher<Component>[<pid>] (daemon)`) names that component's
+  binary (another service's supervisor is left alone; the `-P` argument is not in what
+  `ps` shows for a supervisor), and says how to stop it when
   it is still running after 30 seconds. The install notes give `onerestart` for a service
   started with `onestart`. Linux firewall retries remember which firewall ran during the
   run (one that starts or stops in between neither drops nor restores entries), and the
