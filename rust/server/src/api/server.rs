@@ -257,7 +257,7 @@ fn early_response(status: StatusCode) -> Response {
     response
 }
 
-fn to_hyper(mut response: Response, close: bool) -> hyper::Response<Full<Bytes>> {
+fn to_hyper(response: Response, close: bool) -> hyper::Response<Full<Bytes>> {
     // httplib: "Don't leave connections open after errors".
     let close = close || response.status >= 400;
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
