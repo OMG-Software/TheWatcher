@@ -64,7 +64,9 @@ convenience library's objects into a static library. Without it,
 `libsodium-sys-stable` builds a `libsodium.a` with no CPU-specific code, and the
 Rust agent fails to link with undefined `*_avx2_implementation` or
 `*_armcrypto_implementation` symbols. The openSUSE container image has no
-`find`.
+`find`. Alpine needs no `findutils`: its busybox provides `find`
+(`/usr/bin/find`), with the `-type`, `-name` and `-o` options libtool uses.
+Debian, Ubuntu and Arch ship GNU `find` in their base images.
 
 ### BSD
 

@@ -220,6 +220,8 @@ install_packages_suse() {
 }
 
 install_packages_alpine() {
+    # No findutils: busybox provides the `find` that libtool needs (and that
+    # verify_environment requires), with the -type, -name and -o it uses.
     $SUDO apk add --no-cache \
         build-base clang lld \
         git pkgconf \
