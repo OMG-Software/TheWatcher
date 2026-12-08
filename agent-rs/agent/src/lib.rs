@@ -3,6 +3,8 @@
 
 pub mod app;
 pub mod cli;
+mod clock;
+pub mod collector_set;
 pub mod enrollment;
 pub mod runtime;
 #[cfg(windows)]

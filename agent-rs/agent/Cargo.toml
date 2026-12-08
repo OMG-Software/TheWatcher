@@ -22,6 +22,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1.0.105"
 log = "0.4.35"
+thiserror = "2.0.21"
 thewatcher = { path = "../thewatcher" }
 zmq = "0.10.0"
 
@@ -35,4 +36,6 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Syst
 
 [dev-dependencies]
 regex = "1.13.2"
+serde_json = "1.0.157"
 tempfile = "3.27.0"
+ureq = { version = "2.12.1", default-features = false }
