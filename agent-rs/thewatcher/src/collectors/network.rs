@@ -566,10 +566,10 @@ fn read_windows_adapters() -> anyhow::Result<Vec<WindowsAdapter>> {
             // SAFETY: see above; the length is positive and the pointer non-null.
             let raw =
                 unsafe { std::slice::from_raw_parts(socket.lpSockaddr.cast::<u8>(), socket.iSockaddrLength as usize) };
-            if let Some(ip) = ip_from_sockaddr_bytes(raw) {
-                if !ip.is_loopback() {
-                    ips.push(ip.to_string());
-                }
+            if let Some(ip) = ip_from_sockaddr_bytes(raw)
+                && !ip.is_loopback()
+            {
+                ips.push(ip.to_string());
             }
         }
 

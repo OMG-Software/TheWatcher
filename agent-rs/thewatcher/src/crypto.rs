@@ -77,8 +77,10 @@ pub fn public_key_for_secret(secret: &[u8; 32]) -> [u8; 32] {
 /// Encodes a 32-byte key as 40 Z85 characters.
 pub fn z85_encode(raw: &[u8; 32]) -> String {
     let mut out = String::with_capacity(Z85_KEY_LEN);
-    for chunk in raw.chunks_exact(4) {
-        let mut value = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    // 32 bytes are exactly eight 4-byte groups, so there is no remainder.
+    let (groups, _) = raw.as_chunks::<4>();
+    for group in groups {
+        let mut value = u32::from_be_bytes(*group);
         let mut encoded = [0u8; 5];
         // Most significant base-85 digit first.
         for slot in encoded.iter_mut().rev() {
@@ -97,7 +99,9 @@ pub fn z85_decode(z85: &str) -> Result<[u8; 32], CryptoError> {
         return Err(CryptoError::KeyLength);
     }
     let mut raw = [0u8; 32];
-    for (group, chunk) in text.chunks_exact(5).enumerate() {
+    // 40 characters are exactly eight 5-character groups.
+    let (chunks, _) = text.as_chunks::<5>();
+    for (group, chunk) in chunks.iter().enumerate() {
         let mut value: u64 = 0;
         for &encoded in chunk {
             let digit = Z85_ALPHABET
