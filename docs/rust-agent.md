@@ -209,15 +209,18 @@ differs is a bug.
   by name first, as Windows does when it opens a path, and then check the
   result. On Windows, the `\\?\` prefix is removed only from drive and UNC
   paths before comparing them with `LOG_ALLOWED_DIRS`.
-- **Where the opened file lives.** After opening a log file, both agents ask
-  the OS where the opened file really is (`/proc/self/fd` on Linux,
-  `GetFinalPathNameByHandleW` on Windows) and check that against
-  `LOG_ALLOWED_DIRS` again, which catches a directory in the path swapped for
-  a symlink after the first check. If Linux cannot say (no `/proc`), the Rust
-  agent does not read the file and logs a warning. The C++ agent then relies
-  on its check before the open. It asks `/proc/self/fd` on Linux and
-  `F_GETPATH` on macOS, and has no way to ask on FreeBSD, where it also runs,
-  so failing closed would stop all log monitoring there.
+- **Where the opened file lives.** After opening a log file, an agent asks the
+  OS where the opened file really is and, when the OS can say, checks that
+  against `LOG_ALLOWED_DIRS` again, which catches a directory in the path
+  swapped for a symlink after the first check. Both agents ask `/proc/self/fd`
+  on Linux and `GetFinalPathNameByHandleW` on Windows; the C++ agent also asks
+  `F_GETPATH` on macOS. When the OS cannot say:
+  - On Windows, neither agent reads the file.
+  - On Linux without `/proc`, the Rust agent does not read the file and logs a
+    warning. The C++ agent reads it after checking only the path it opened.
+  - On FreeBSD and other Unix systems, which only the C++ agent supports, it
+    has no way to ask, so it always relies on its check before the open;
+    failing closed there would stop all log monitoring.
 
 ### Runtime
 

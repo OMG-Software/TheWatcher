@@ -92,6 +92,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     its start time) reports 0 on its first update, like any new process. The
     C++ agent compares the two processes.
 
+### Fixed
+
+- The dashboard test for a bookmarked view that no longer exists (#165) waits
+  for the `#view-N` hash to be cleared. The hash is cleared in an effect that
+  can run after the agents appear, so the test failed now and then in CI.
+
 ## [0.10.3] - 2026-12-01
 
 ### Added
