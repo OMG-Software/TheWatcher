@@ -237,7 +237,15 @@ fn given_disk_network_and_process_indicators_when_the_agent_enters_maintenance_t
 fn given_an_agent_entering_maintenance_then_no_indicator_named_after_a_whole_category_is_created() {
     // GIVEN an agent with disk, network and process indicators on record
     let mut h = Harness::new("agent-real-ind");
+    configure_agent(h.store.as_ref(), "agent-real-ind", |config| {
+        config.processes.push(ProcessWatchConfig {
+            name: "init".to_string(),
+            expected_count: 1,
+            ..ProcessWatchConfig::default()
+        });
+    });
     h.evaluate("agent-real-ind", 10.0, 1000);
+    assert!(h.status("agent-real-ind", "disk:/").is_some());
 
     // WHEN the agent enters maintenance
     h.enter("agent-real-ind", "patching", 0, 2000);

@@ -524,6 +524,13 @@ macro_rules! store_interface {
                 $(#[$doc])*
                 fn $name(&self $(, $arg: $ty)*) -> $ret;
             )*
+
+            /// Whether every call takes the store's one lock, so calls run one
+            /// at a time ([`Synchronized`]). Test seam: it lets a test prove
+            /// that [`make_store`] wraps every backend.
+            fn is_synchronized(&self) -> bool {
+                false
+            }
         }
 
         impl<B: Backend> Store for Synchronized<B> {
@@ -533,6 +540,10 @@ macro_rules! store_interface {
                     inner.$name($($arg),*)
                 }
             )*
+
+            fn is_synchronized(&self) -> bool {
+                true
+            }
         }
     };
 }

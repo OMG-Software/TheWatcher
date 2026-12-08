@@ -1,8 +1,8 @@
 //! REST API input validation on the agent, command, metrics and maintenance
-//! routes (#67, #69, #54, #146, #147; port of the scenarios of
-//! `server_tests/api_validation_test.cpp` that hit those routes. The parts of
-//! those scenarios that hit alerts, silences, runbooks, views, settings, users
-//! and login belong to the other route groups' tests).
+//! routes (#67, #69, #54, #146, #147) and on the user, group and login routes
+//! (port of the scenarios of `server_tests/api_validation_test.cpp` that hit
+//! those routes. The parts of those scenarios that hit alerts, silences,
+//! runbooks, views and settings belong to the other route groups' tests).
 
 mod support;
 
@@ -13,6 +13,7 @@ use support::api::{ApiFixture, now_ms};
 use support::api_agents::{
     collector_body, delete, get, online_agent, post, post_raw, queued, sign_in_default_admin, stored_agent,
 };
+use support::store_backend::store_scenarios;
 use tempfile::TempDir;
 use thewatcher::collector_config::CollectorConfig;
 use thewatcher::metrics::SystemMetrics;
@@ -694,4 +695,140 @@ fn given_a_file_database_whose_silences_table_is_gone_when_an_agent_is_deleted_t
     assert_eq!(res.status, 500);
     assert_eq!(res.json(), json!({ "error": "internal error" }));
     assert!(fx.zap.has_key(&key));
+}
+
+#[test]
+fn given_a_file_database_whose_sessions_table_is_gone_when_a_correct_login_is_posted_then_it_is_a_generic_500_and_malformed_json_is_still_400()
+ {
+    // GIVEN an API on a file database whose sessions table is gone
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("fault3.db").to_string_lossy().into_owned();
+    let store = make_store("sqlite", &path).unwrap();
+    let fx = ApiFixture::with_store(store, |_| {});
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE sessions;")
+        .unwrap();
+
+    // WHEN a correct login is posted, and a malformed one
+    let login = post(
+        &fx,
+        "/api/login",
+        &json!({ "username": "thewatcher", "password": "look_at_me" }),
+    );
+    let malformed = post_raw(&fx, "/api/login", "application/json", "{not json");
+
+    // THEN the login is a generic 500 and the malformed body is still 400
+    assert_eq!(login.status, 500);
+    assert_eq!(login.json(), json!({ "error": "internal error" }));
+    assert_eq!(malformed.status, 400);
+}
+
+// ── Users, groups and bulk bodies ────────────────────────────────────────────
+
+fn put(fx: &ApiFixture, path: &str, body: &Value) -> support::api::HttpReply {
+    fx.client
+        .put_json(path, &[], &body.to_string())
+        .expect("the server answers")
+}
+
+#[test]
+fn given_an_existing_user_and_group_when_they_are_created_again_then_each_is_a_409_with_a_json_error() {
+    // GIVEN an existing user and group
+    let mut fx = ApiFixture::new();
+    sign_in_default_admin(&mut fx);
+    let user_body = json!({ "username": "dup", "password": "pw" });
+    let group_body = json!({ "name": "ops" });
+    assert_eq!(post(&fx, "/api/users", &user_body).status, 200);
+    assert_eq!(post(&fx, "/api/groups", &group_body).status, 200);
+
+    // WHEN they are created again
+    let user = post(&fx, "/api/users", &user_body);
+    let group = post(&fx, "/api/groups", &group_body);
+
+    // THEN each conflicts with a JSON error
+    assert_eq!(user.status, 409);
+    assert!(is_error_body(&user));
+    assert_eq!(group.status, 409);
+    assert!(is_error_body(&group));
+}
+
+#[test]
+fn given_an_admin_when_a_user_path_id_is_malformed_then_every_user_route_answers_400_with_a_json_error_never_a_500() {
+    // GIVEN an admin session
+    let mut fx = ApiFixture::new();
+    sign_in_default_admin(&mut fx);
+
+    // WHEN every user route that takes a numeric path id gets "abc"
+    let results = [
+        put(&fx, "/api/users/abc/disable", &json!({})),
+        put(&fx, "/api/users/abc/enable", &json!({})),
+        delete(&fx, "/api/users/abc"),
+        put(&fx, "/api/users/abc/password", &json!({ "password": "x" })),
+    ];
+
+    // THEN each answers 400 with a JSON error
+    for res in &results {
+        assert_eq!(res.status, 400);
+        assert!(is_error_body(res));
+    }
+}
+
+#[test]
+fn given_an_admin_and_no_other_users_when_a_body_or_path_names_an_unknown_user_or_group_then_each_is_a_404_with_a_json_error()
+ {
+    // GIVEN an admin session and no user 12345 or group 777
+    let mut fx = ApiFixture::new();
+    sign_in_default_admin(&mut fx);
+
+    // WHEN enabling and setting a password for an unknown user, and creating a user in an unknown group
+    let results = [
+        put(&fx, "/api/users/12345/enable", &json!({})),
+        put(&fx, "/api/users/12345/password", &json!({ "password": "pw" })),
+        post(
+            &fx,
+            "/api/users",
+            &json!({ "username": "bob", "password": "pw", "group_ids": [777] }),
+        ),
+    ];
+
+    // THEN each answers 404 with a JSON error
+    for res in &results {
+        assert_eq!(res.status, 404);
+        assert!(is_error_body(res));
+    }
+}
+
+store_scenarios! {
+    given_a_store_when_a_group_is_created_twice_then_the_second_create_reports_it_already_exists_and_create_group_returns_the_first_id(store) {
+        // GIVEN a store
+        // WHEN a group is created, and created again
+        let first = store.create_group_if_absent("Ops").unwrap();
+        let second = store.create_group_if_absent("Ops").unwrap();
+
+        // THEN the first create returns the id and the second reports it already exists
+        let first = first.expect("the first create inserts");
+        assert!(second.is_none());
+        assert_eq!(store.create_group("Ops").unwrap(), first);
+    }
+}
+
+#[test]
+fn given_a_pending_agent_when_approve_gets_a_body_that_is_not_a_json_object_then_each_is_400_and_the_agent_stays_pending()
+ {
+    // GIVEN an admin and a pending agent
+    let mut fx = ApiFixture::new();
+    fx.store.upsert_agent(&stored_agent("p1", "p1-key", false)).unwrap();
+    sign_in_default_admin(&mut fx);
+
+    // WHEN approve gets a body that is not a JSON object
+    for body in ["[]", "null", "\"x\"", "7"] {
+        let res = post_raw(&fx, "/api/agents/p1/approve", "application/json", body);
+
+        // THEN it is 400
+        assert_eq!(res.status, 400, "body: {body}");
+    }
+
+    // AND the agent stays pending
+    assert!(!fx.store.get_agent("p1").unwrap().unwrap().approved);
 }

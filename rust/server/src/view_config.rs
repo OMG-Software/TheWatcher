@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn given_an_id_written_with_a_json_escape_when_the_decoded_agent_is_removed_then_it_is_found_and_removed() {
         // GIVEN a list that holds an id written with a JSON escape
-        let config = r#"{"agent_ids":["node-a","node-b"]}"#;
+        let config = r#"{"agent_ids":["node\u002da","node-b"]}"#;
 
         // WHEN node-a is removed
         let updated = remove_agent_from_view_config(config, "node-a")
@@ -128,7 +128,7 @@ mod tests {
     #[test]
     fn given_a_list_mixing_strings_and_numbers_with_the_agent_escaped_when_removed_then_the_delete_is_aborted() {
         // GIVEN a list that mixes strings and numbers and contains the agent, escaped
-        let config = r#"{"agent_ids":["node-a",42]}"#;
+        let config = r#"{"agent_ids":["node\u002da",42]}"#;
 
         // WHEN the agent is removed
         // THEN the delete is aborted
@@ -155,7 +155,7 @@ mod tests {
             refused,
             "a view config cannot be decoded and may reference agent node-a"
         );
-        assert!(remove_agent_from_view_config(r#"{"agent_ids":["node-a""#, "node-a").is_err());
+        assert!(remove_agent_from_view_config(r#"{"agent_ids":["node\u002da""#, "node-a").is_err());
     }
 
     #[test]

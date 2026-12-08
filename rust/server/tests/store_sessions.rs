@@ -1,13 +1,15 @@
 //! Session tokens at rest (#145): the sessions table holds SHA-256 hashes, and
 //! the one-time upgrade clears sessions stored as raw tokens (port of the
 //! "Session tokens at rest (#145)" section of `server_tests/store_test.cpp`).
-//! SQLite only: the scenarios read the database file directly; the PostgreSQL
+//! SQLite only, except the revoke and purge scenarios at the end (port of
+//! `server_tests/auth_sessions_test.cpp`), which run on every backend; the
+//! other scenarios read the database file directly, and their PostgreSQL
 //! equivalents live in the PostgreSQL store tests.
 
 mod support;
 
 use rusqlite::Connection;
-use support::store_backend::{db_path, sqlite_store};
+use support::store_backend::{db_path, sqlite_store, store_scenarios};
 use thewatcher_server::session_token::hash_session_token;
 use thewatcher_server::store::{SessionRecord, Store};
 
@@ -250,4 +252,74 @@ fn given_a_brand_new_database_when_a_session_is_made_and_it_is_opened_again_then
     let second = sqlite_store(&path);
     // THEN the session is still there
     assert!(second.get_session("kept-token", 5000).unwrap().is_some());
+}
+
+// ── Revoking and purging with two users ──────────────────────────────────────
+
+const NOW: i64 = 1_000_000;
+const HOUR_MS: i64 = 3_600_000;
+
+fn session_of(token: &str, user_id: i64, expires_at: i64) -> SessionRecord {
+    SessionRecord {
+        token: token.to_string(),
+        user_id,
+        created_at: 1000,
+        expires_at,
+        ..SessionRecord::default()
+    }
+}
+
+/// Two users and five sessions: alice-1, alice-2 and bob-1 live, alice-old and
+/// bob-old expired. Returns (alice, bob).
+fn two_users_with_sessions(store: &dyn Store) -> (i64, i64) {
+    let alice = store.create_user("alice", "hash", "global_viewer").unwrap();
+    let bob = store.create_user("bob", "hash", "global_viewer").unwrap();
+    for session in [
+        session_of("alice-1", alice, NOW + HOUR_MS),
+        session_of("alice-2", alice, NOW + HOUR_MS),
+        session_of("bob-1", bob, NOW + HOUR_MS),
+        session_of("alice-old", alice, NOW - 1),
+        session_of("bob-old", bob, NOW - HOUR_MS),
+    ] {
+        store.create_session(&session).unwrap();
+    }
+    (alice, bob)
+}
+
+store_scenarios! {
+    given_two_users_with_sessions_when_all_of_one_users_sessions_are_revoked_then_only_that_users_sessions_are_gone(store) {
+        // GIVEN a store with two users and several sessions
+        let (alice, _bob) = two_users_with_sessions(store);
+        // WHEN all of one user's sessions are revoked
+        let removed = store.delete_sessions_for_user(alice, "").unwrap();
+        // THEN only that user's sessions are gone, expired rows included
+        assert_eq!(removed, 3);
+        assert!(store.get_session("alice-1", NOW).unwrap().is_none());
+        assert!(store.get_session("alice-2", NOW).unwrap().is_none());
+        assert!(store.get_session("bob-1", NOW).unwrap().is_some());
+    }
+
+    given_two_users_with_sessions_when_a_users_sessions_are_revoked_except_one_token_then_the_kept_session_stays_valid_and_the_others_are_removed(store) {
+        // GIVEN a store with two users and several sessions
+        let (alice, _bob) = two_users_with_sessions(store);
+        // WHEN a user's sessions are revoked except one token
+        let removed = store.delete_sessions_for_user(alice, "alice-1").unwrap();
+        // THEN the kept session stays valid and the others are removed
+        assert_eq!(removed, 2);
+        assert!(store.get_session("alice-1", NOW).unwrap().is_some());
+        assert!(store.get_session("alice-2", NOW).unwrap().is_none());
+    }
+
+    given_two_users_with_sessions_when_expired_sessions_are_purged_then_only_the_expired_rows_are_removed_and_live_sessions_survive(store) {
+        // GIVEN a store with two users and several sessions
+        let (_alice, _bob) = two_users_with_sessions(store);
+        // WHEN expired sessions are purged
+        let removed = store.delete_expired_sessions(NOW).unwrap();
+        // THEN exactly the two expired rows are removed and the live sessions survive
+        assert_eq!(removed, 2);
+        assert!(store.get_session("alice-1", NOW).unwrap().is_some());
+        assert!(store.get_session("bob-1", NOW).unwrap().is_some());
+        // AND a second purge removes nothing
+        assert_eq!(store.delete_expired_sessions(NOW).unwrap(), 0);
+    }
 }

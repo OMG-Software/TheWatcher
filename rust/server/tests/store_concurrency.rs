@@ -571,3 +571,30 @@ fn given_make_store_when_asked_for_sqlite_then_it_is_a_working_shared_store() {
     // THEN the agent is stored
     assert!(store.get_agent("a1").unwrap().is_some());
 }
+
+// port of "make_store wraps every backend in SynchronizedStore": the wrapper is
+// what makes the calls run one at a time on the one connection.
+#[test]
+fn given_a_store_opened_through_make_store_when_it_is_sqlite_then_it_is_synchronized_so_its_calls_run_one_at_a_time() {
+    // GIVEN a store opened through make_store
+    let store = make_store("sqlite", ":memory:").unwrap();
+
+    // WHEN it is asked whether it serializes calls
+    // THEN it is a Synchronized store
+    assert!(store.is_synchronized());
+}
+
+#[cfg(feature = "postgres")]
+#[test]
+fn given_a_store_opened_through_make_store_when_it_is_postgres_then_it_is_synchronized_so_its_calls_run_one_at_a_time()
+{
+    // GIVEN a store opened through make_store on a private PostgreSQL schema
+    let Some(schema) = support::postgres::TestSchema::create() else {
+        return;
+    };
+    let store = make_store("postgres", &schema.dsn()).unwrap();
+
+    // WHEN it is asked whether it serializes calls
+    // THEN it is a Synchronized store
+    assert!(store.is_synchronized());
+}

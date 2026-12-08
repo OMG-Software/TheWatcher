@@ -74,8 +74,9 @@ fn given_a_global_admin_when_they_change_the_password_of_an_unknown_id_then_it_i
     // WHEN a global admin targets an id that does not exist
     let res = w.fx.request("PUT", "/api/users/99999/password", "admin", Some(&body));
 
-    // THEN they get 404
+    // THEN they get 404 with a JSON error
     assert_eq!(res.status, 404);
+    assert!(res.body["error"].as_str().is_some_and(|text| !text.is_empty()));
 }
 
 #[test]
@@ -96,5 +97,6 @@ fn given_a_global_admin_when_they_send_a_non_numeric_id_or_a_bad_body_then_both_
 
     // THEN both stay 400
     assert_eq!(bad_id.status, 400);
+    assert!(bad_id.body["error"].as_str().is_some_and(|text| !text.is_empty()));
     assert_eq!(bad_body.status, 400);
 }
