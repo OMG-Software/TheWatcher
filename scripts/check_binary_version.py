@@ -1,23 +1,31 @@
 #!/usr/bin/env python3
-"""Check that built binaries report the Meson project version.
+"""Check that built binaries report the project version.
 
 Usage: check_binary_version.py <expected-version> <target> [<target> ...]
 
-<target> is a fixed name (server or agent); the script maps it to a path
-relative to the current directory, which Meson sets to the build root through
-`workdir`. No command-line value is ever used as a program path. Each binary is
+<target> is a fixed name; the script maps it to a path relative to the current
+directory. No command-line value is ever used as a program path. Each binary is
 run as `<binary> --version` and must exit 0 and print the expected version as a
-whole word on its first line. Used as a `meson test`.
+whole word on its first line.
+
+  agent                the Meson-built C++ agent, relative to the Meson build
+                       root (a `meson test` sets that through `workdir`)
+  rust-server-debug    rust/target/debug/TheWatcherServer
+  rust-server-release  rust/target/release/TheWatcherServer
+                       (the two Rust ones are relative to the rust/ directory,
+                       so run the script with rust/ as the working directory)
 """
 import pathlib
 import re
 import subprocess
 import sys
 
-# Build-root-relative locations of the binaries Meson builds.
+# Working-directory-relative locations of the binaries. The server is the Rust
+# one (rust/); the agent is still the one Meson builds.
 TARGETS = {
-    "server": pathlib.Path("server") / "TheWatcherServer",
     "agent": pathlib.Path("agent") / "TheWatcherAgent",
+    "rust-server-debug": pathlib.Path("target") / "debug" / "TheWatcherServer",
+    "rust-server-release": pathlib.Path("target") / "release" / "TheWatcherServer",
 }
 SUFFIX = ".exe" if sys.platform == "win32" else ""
 

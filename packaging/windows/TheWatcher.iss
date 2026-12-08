@@ -56,12 +56,12 @@ WizardStyle=modern
 ; they are installed beside the executable (app-local deployment). Absent in a
 ; local build, hence skipifsourcedoesntexist.
 #if Component == "server"
-Source: "..\..\builddir-release\server\TheWatcherServer.exe"; DestDir: "{app}\server"; Flags: ignoreversion
+; The server is the Rust build (rust/), which the release workflow stages here.
+Source: "..\..\release-stage\server\TheWatcherServer.exe"; DestDir: "{app}\server"; Flags: ignoreversion
 Source: "..\..\dashboard\dist\*"; DestDir: "{app}\dashboard"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\server"; Flags: ignoreversion skipifsourcedoesntexist
 #else
-; The agent is the Rust build (rust/), which the release workflow stages
-; here; the server above is the Meson build.
+; The agent is the Rust build too (rust/), staged beside the server's.
 Source: "..\..\release-stage\agent\TheWatcherAgent.exe"; DestDir: "{app}\agent"; Flags: ignoreversion
 Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\agent"; Flags: ignoreversion skipifsourcedoesntexist
 #endif
@@ -238,7 +238,7 @@ begin
 end;
 
 // The value of Key, or '' when it is absent or empty. This mirrors the server
-// parser (server/config.cpp): lines are trimmed, blank and '#' lines and
+// parser (rust/server/src/config.rs): lines are trimmed, blank and '#' lines and
 // lines without '=' are skipped, keys and values are trimmed, and a key that
 // appears twice keeps its last value. A JSON file that merely mentions a key
 // therefore does not match.

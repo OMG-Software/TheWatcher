@@ -4,9 +4,11 @@
 meson.build is the single source of truth. Checked against it:
   dashboard/package.json, dashboard/package-lock.json (both occurrences),
   packaging/windows/TheWatcher.iss (default AppVersion), the newest released
-  section of CHANGELOG.md, and the Rust agent: [workspace.package] version in
-  rust/Cargo.toml and the `thewatcher` and `thewatcher-agent` entries of
-  rust/Cargo.lock.
+  section of CHANGELOG.md, and the Rust workspace (agent and server):
+  [workspace.package] version in rust/Cargo.toml and the `thewatcher`,
+  `thewatcher-host`, `thewatcher-agent` and `thewatcher-server` entries of
+  rust/Cargo.lock. The workspace crates inherit that one version, so a lock
+  file that was not regenerated after a version bump is caught here.
 
 Usage: check_version_consistency.py
 
@@ -80,7 +82,7 @@ def main(root=None):
 
     found["rust/Cargo.toml"] = workspace_package_version(read_or_empty(root, "rust/Cargo.toml"))
     lock_text = read_or_empty(root, "rust/Cargo.lock")
-    for package in ("thewatcher", "thewatcher-agent"):
+    for package in ("thewatcher", "thewatcher-host", "thewatcher-agent", "thewatcher-server"):
         found[f"rust/Cargo.lock ({package})"] = locked_version(lock_text, package)
 
     bad = {name: value for name, value in found.items() if value != expected}

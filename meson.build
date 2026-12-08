@@ -228,10 +228,11 @@ if python_exe.found()
   test(
     'cli_version',
     python_exe,
-    args: [files('scripts/check_binary_version.py'), meson.project_version(), 'server', 'agent'],
+    # The C++ agent; the Rust server is checked by the Rust CI jobs.
+    args: [files('scripts/check_binary_version.py'), meson.project_version(), 'agent'],
     # The script resolves fixed names relative to the build root.
     workdir: meson.project_build_root(),
-    depends: [server_exe, agent_exe],
+    depends: [agent_exe],
   )
   # The checker itself, run against scratch trees: each file it reads (including
   # the Rust workspace's Cargo.toml and Cargo.lock) is rejected when it differs.
@@ -259,8 +260,9 @@ if python_exe.found()
   test(
     'cli_init_config',
     python_exe,
+    # With no target the script checks the C++ agent.
     args: [files('scripts/check_init_config.py')],
     workdir: meson.project_build_root(),
-    depends: [server_exe, agent_exe],
+    depends: [agent_exe],
   )
 endif

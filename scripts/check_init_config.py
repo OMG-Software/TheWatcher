@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Behavioural test of `--init-config` on the built server and agent.
+"""Behavioural test of `--init-config` on the built agent and server.
 
 Package scripts and the Windows installers call `--init-config` to create the
 first config, and call it again on every upgrade. This runs the real binaries
@@ -9,11 +9,19 @@ in a temporary directory and checks, in GIVEN / WHEN / THEN form:
   * an existing config is left byte for byte unchanged;
   * bad input is refused and nothing is written.
 
-Usage: check_init_config.py          (run from the build root, as a `meson test`)
+Usage: check_init_config.py [<target> ...]
 
-Binaries are resolved from a fixed table relative to the current directory,
-which Meson sets to the build root through `workdir`. Nothing from the command
-line is used as a program path.
+A target is a fixed name; with none, the Meson-built C++ agent is checked:
+
+  agent                relative to the Meson build root (a `meson test` sets
+                       that through `workdir`)
+  rust-server-debug    rust/target/debug/TheWatcherServer
+  rust-server-release  rust/target/release/TheWatcherServer
+                       (the two Rust ones are relative to the rust/ directory,
+                       so run the script with rust/ as the working directory)
+
+Binaries are resolved from a fixed table relative to the current directory.
+Nothing from the command line is used as a program path.
 """
 import os
 import pathlib
@@ -23,14 +31,18 @@ import sys
 import tempfile
 
 TARGETS = {
-    "server": pathlib.Path("server") / "TheWatcherServer",
     "agent": pathlib.Path("agent") / "TheWatcherAgent",
+    "rust-server-debug": pathlib.Path("target") / "debug" / "TheWatcherServer",
+    "rust-server-release": pathlib.Path("target") / "release" / "TheWatcherServer",
 }
+# The server scenarios run against whichever Rust server target is named.
+SERVER_TARGETS = ("rust-server-debug", "rust-server-release")
 SUFFIX = ".exe" if sys.platform == "win32" else ""
 SERVER_CONF = "TheWatcherServer.conf"
 AGENT_CONF = "TheWatcherAgent.conf"
 
 failures = []
+server_target = None
 
 
 def check(condition, message):
@@ -41,6 +53,8 @@ def check(condition, message):
 
 
 def run(name, *args):
+    # The server scenarios say "server"; it is the Rust target that was named.
+    name = server_target if name == "server" else name
     binary = pathlib.Path.cwd() / (str(TARGETS[name]) + SUFFIX)
     # List form, no shell; the program path comes from the constant table.
     return subprocess.run([str(binary), *args], capture_output=True, text=True, timeout=60, check=False)
@@ -150,18 +164,31 @@ def scratch_base():
     (ensure_private_directory), and a user's %TEMP% often grants that to other
     accounts. C:\\ProgramData passes on Windows; on POSIX the system temp
     directory is a root-owned sticky directory and the child is created 0700,
-    as in common_tests/private_directory_test.cpp.
+    as in the C++ common_tests/private_directory_test.cpp.
     """
     if sys.platform == "win32":
         return os.environ.get("PROGRAMDATA")
     return None
 
 
-def main():
+def main(argv):
+    global server_target
+    names = argv[1:] or ["agent"]
+    unknown = [name for name in names if name not in TARGETS]
+    if unknown:
+        print(f"unknown target(s) {unknown}; choose from {sorted(TARGETS)}", file=sys.stderr)
+        return 2
+    servers = [name for name in names if name in SERVER_TARGETS]
+    if len(servers) > 1:
+        print("name at most one Rust server target", file=sys.stderr)
+        return 2
+    server_target = servers[0] if servers else None
     with tempfile.TemporaryDirectory(prefix="thewatcher-init-", dir=scratch_base()) as tmp:
         root = pathlib.Path(tmp)
-        server_scenarios(root)
-        agent_scenarios(root)
+        if server_target:
+            server_scenarios(root)
+        if "agent" in names:
+            agent_scenarios(root)
     if failures:
         print(f"\n{len(failures)} expectation(s) failed", file=sys.stderr)
         return 1
@@ -170,4 +197,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv))

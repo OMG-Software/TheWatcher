@@ -1,14 +1,17 @@
 #!/bin/sh
-# Set the installed TheWatcher component up as an rc.d service on FreeBSD.
+# Set the installed TheWatcher agent up as an rc.d service on FreeBSD.
 #
-# Installed by each package as /usr/local/libexec/thewatcher/service-setup-<component>
-# (a copy per package: the two are installed side by side, and pkg refuses a file
-# that two packages own) and called by the pkg scripts of the server and agent
-# packages (see scripts/release/release_tool.py):
+# FreeBSD ships the agent only: the server supports Linux and Windows only
+# (docs/adr/0010), so there is no FreeBSD server package and `server` is
+# refused. The component argument stays so the helper keeps the same command line
+# as the Linux one.
 #
-#   service-setup-<component> server|agent setup   post-install: user,
-#                                      directories, config, rc.conf, start
-#   service-setup-<component> server|agent stop    stop the service, by hand
+# Installed by the agent package as /usr/local/libexec/thewatcher/service-setup-agent
+# and called by its pkg scripts (see scripts/release/release_tool.py):
+#
+#   service-setup-agent agent setup   post-install: user, directories, config,
+#                                     rc.conf, start
+#   service-setup-agent agent stop    stop the service, by hand
 #
 # The package's own post-deinstall script stops the service when the package is
 # removed: the files, this helper among them, are gone by then, so it signals the
@@ -61,7 +64,7 @@
 set -eu
 
 usage() {
-    echo "usage: $0 server|agent setup|stop" >&2
+    echo "usage: $0 agent setup|stop" >&2
     exit 2
 }
 
@@ -70,23 +73,17 @@ component=$1
 action=$2
 
 case "${component}" in
-    server)
-        service=thewatcher_server
-        user=thewatcher
-        binary_name=TheWatcherServer
-        config_dir=/usr/local/etc/thewatcher
-        config_name=TheWatcherServer.conf
-        data_dir=/var/db/thewatcher
-        comment="TheWatcher server"
-        ;;
     agent)
         service=thewatcher_agent
         user=thewatcher-agent
         binary_name=TheWatcherAgent
         config_dir=/usr/local/etc/thewatcher-agent
         config_name=TheWatcherAgent.conf
-        data_dir=
         comment="TheWatcher agent"
+        ;;
+    server)
+        echo "$0: there is no FreeBSD server package; the server supports Linux and Windows only" >&2
+        exit 2
         ;;
     *) usage ;;
 esac
@@ -145,17 +142,10 @@ ensure_user() {
         die "could not create the user ${user}"
 }
 
-# Creates the config with the binary's own --init-config, which writes the CURVE
-# key pair and the secure defaults and never overwrites an existing file. The
-# server always gets one. The agent needs the server's address, so without
+# Creates the config with the binary's own --init-config, which never overwrites
+# an existing file. The agent needs the server's address, so without
 # THEWATCHER_SERVER (and without a config already in place) it gets none.
 create_config() {
-    if [ "${component}" = server ]; then
-        # The real path, not the THEWATCHER_ROOT-prefixed one: it is written into the config.
-        "${binary}" --init-config --config "${conf}" --db-path "${data_dir}/thewatcher.db" ||
-            die "could not create ${config_dir}/${config_name}"
-        return 0
-    fi
     if [ -z "${THEWATCHER_SERVER:-}" ]; then
         return 0
     fi
@@ -168,15 +158,11 @@ create_config() {
     fi
 }
 
-# The server accepts a config directory owned by root or by the user it runs as,
+# The agent accepts a config directory owned by root or by the user it runs as,
 # so while --init-config runs as root the directory is root's; it is handed over
 # afterwards.
 prepare_files() {
     mkdir -p "${conf_dir}"
-    if [ -n "${data_dir}" ]; then
-        mkdir -p "${root}${data_dir}"
-        chmod 0750 "${root}${data_dir}"
-    fi
     # The service user owns this directory from an earlier run, so it could swap the
     # config for a symbolic link between the check and the chmod below, and root would
     # then change the mode of whatever the link names. Taking the directory back first
@@ -195,9 +181,6 @@ prepare_files() {
         fi
     fi
     chown -R "${user}:${user}" "${conf_dir}"
-    if [ -n "${data_dir}" ]; then
-        chown -R "${user}:${user}" "${root}${data_dir}"
-    fi
 }
 
 # $1 is how far the service got: "enabled, but not started" unless something else is said.
@@ -253,7 +236,7 @@ do_stop() {
     if service_running; then
         service "${service}" onestop >/dev/null 2>&1 || warn "could not stop ${service}"
     fi
-    # rc.conf, the config and the user stay: they hold the CURVE keys and the database.
+    # rc.conf, the config and the user stay: the config holds the agent's CURVE keys.
 }
 
 case "${action}" in

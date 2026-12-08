@@ -1100,23 +1100,23 @@ class GivenAStagedFreeBSDTree(unittest.TestCase):
             make_tree(
                 tmp,
                 {
-                    "usr/local/bin/TheWatcherServer": b"binary",
-                    "usr/local/share/thewatcher/dashboard/index.html": b"<html>",
+                    "usr/local/bin/TheWatcherAgent": b"binary",
+                    "usr/local/share/doc/thewatcher-agent/LICENSE": b"licence",
                 },
             )
             manifest = json.loads(
                 tool.render_freebsd_manifest(
-                    component="server", version="0.10.1", release="7", stage_dir=tmp, abi="FreeBSD:14:amd64"
+                    component="agent", version="0.10.1", release="7", stage_dir=tmp, abi="FreeBSD:14:amd64"
                 )
             )
         self.assertEqual(
             manifest["files"],
             {
-                "/usr/local/bin/TheWatcherServer": hashlib.sha256(b"binary").hexdigest(),
-                "/usr/local/share/thewatcher/dashboard/index.html": hashlib.sha256(b"<html>").hexdigest(),
+                "/usr/local/bin/TheWatcherAgent": hashlib.sha256(b"binary").hexdigest(),
+                "/usr/local/share/doc/thewatcher-agent/LICENSE": hashlib.sha256(b"licence").hexdigest(),
             },
         )
-        self.assertEqual(manifest["flatsize"], len(b"binary") + len(b"<html>"))
+        self.assertEqual(manifest["flatsize"], len(b"binary") + len(b"licence"))
 
     def test_when_rendered_then_identity_follows_freebsd_conventions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1151,23 +1151,52 @@ class GivenAStagedFreeBSDTree(unittest.TestCase):
         runs the new post-install; the old post-deinstall does not run. post-install cannot start the
         service again (pkg kills what a script leaves running), so a stop in pre-deinstall would leave
         every upgraded service down until an administrator notices. Only a removal may stop it."""
-        for component in ("server", "agent"):
-            self.assertNotIn("pre-deinstall", self.manifest(component)["scripts"])
+        self.assertNotIn("pre-deinstall", self.manifest("agent")["scripts"])
 
     def test_when_the_package_is_removed_then_the_service_is_stopped_through_the_pid_file_not_through_removed_files(self):
-        for component in ("server", "agent"):
-            text = self.manifest(component)["scripts"]["post-deinstall"]
-            # The rc script and the helper are package files, gone before post-deinstall runs.
-            self.assertNotIn("service-setup", text)
-            self.assertNotIn("service thewatcher", text)
-            self.assertIn(f"/var/run/thewatcher_{component}.pid", text)
+        text = self.manifest("agent")["scripts"]["post-deinstall"]
+        # The rc script and the helper are package files, gone before post-deinstall runs.
+        self.assertNotIn("service-setup", text)
+        self.assertNotIn("service thewatcher", text)
+        self.assertIn("/var/run/thewatcher_agent.pid", text)
 
-    def test_when_rendered_for_the_server_then_the_scripts_call_the_helper_for_the_server(self):
-        scripts = self.manifest("server")["scripts"]
-        self.assertIn("service-setup-server server setup", scripts["post-install"])
+    def test_when_a_freebsd_server_package_is_asked_for_then_it_is_refused_with_the_reason(self):
+        # GIVEN a staged tree
+        with tempfile.TemporaryDirectory() as tmp:
+            make_tree(tmp, {"usr/local/bin/TheWatcherServer": b"x"})
+            # WHEN a manifest for the server is rendered
+            with self.assertRaises(ValueError) as raised:
+                tool.render_freebsd_manifest("server", "0.10.1", "7", tmp, "FreeBSD:14:amd64")
+        # THEN it says why there is none
+        self.assertIn("no FreeBSD server package", str(raised.exception))
+        self.assertIn("Linux and Windows", str(raised.exception))
+
+    def test_when_the_freebsd_scripts_or_helper_of_the_server_are_asked_for_then_they_are_refused(self):
+        with self.assertRaisesRegex(ValueError, "no FreeBSD server package"):
+            tool.render_freebsd_scripts("server")
+        with self.assertRaisesRegex(ValueError, "no FreeBSD server package"):
+            tool.freebsd_service_helper_path("server")
+
+    def test_when_the_freebsd_manifest_command_is_run_for_the_server_then_it_fails_clearly(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            make_tree(tmp, {"usr/local/bin/TheWatcherServer": b"x"})
+            code, out, err = run_cli(
+                "freebsd-manifest", "--component", "server", "--version", "0.10.1", "--release", "7",
+                "--stage-dir", tmp, "--abi", "FreeBSD:14:amd64",
+            )
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("no FreeBSD server package", err)
+
+    def test_when_the_freebsd_component_is_unknown_then_it_is_still_refused_as_unknown(self):
+        with self.assertRaisesRegex(ValueError, "unknown component"):
+            tool.freebsd_service_helper_path("dashboard")
+
+    def test_when_the_freebsd_components_are_listed_then_only_the_agent_is_in_them(self):
+        self.assertEqual(tool.FREEBSD_COMPONENTS, ("agent",))
 
     def test_when_a_script_is_rendered_then_it_is_a_posix_shell_script_with_unix_line_endings(self):
-        for text in tool.render_freebsd_scripts("server").values():
+        for text in tool.render_freebsd_scripts("agent").values():
             self.assertTrue(text.startswith("#!/bin/sh\n"))
             self.assertNotIn("\r", text)
 
@@ -1235,16 +1264,14 @@ class GivenAPackageRemovedWhileItsServiceRuns(unittest.TestCase):
         return int(fields["status"]), fields["lived"] == "yes"
 
     def test_when_the_service_runs_then_its_supervisor_is_stopped(self):
-        for component in ("server", "agent"):
-            with self.subTest(component=component):
-                status, lived = self.run_script(component, "live")
-                self.assertEqual(status, 0)
-                self.assertFalse(lived, "the process named in the pid file was left running")
+        status, lived = self.run_script("agent", "live")
+        self.assertEqual(status, 0)
+        self.assertFalse(lived, "the process named in the pid file was left running")
 
     def test_when_the_pid_file_names_something_else_then_it_is_left_alone(self):
         """A pid file the service did not remove (a crash, a power cut) can name a process that
         has the same number now; it is only signalled when it is a daemon."""
-        status, lived = self.run_script("server", "live", comm="sleep")
+        status, lived = self.run_script("agent", "live", comm="sleep")
         self.assertEqual(status, 0)
         self.assertTrue(lived, "a process that is not a daemon was killed")
 
@@ -1252,14 +1279,14 @@ class GivenAPackageRemovedWhileItsServiceRuns(unittest.TestCase):
         """comm is "daemon" for every daemon(8) supervisor, so a stale pid file whose number now belongs to
         another service's supervisor passes that check. Its title names the program it runs, not ours."""
         other = "daemon: /usr/local/bin/other_service[99] (daemon)"
-        status, lived = self.run_script("server", "live", command=other)
+        status, lived = self.run_script("agent", "live", command=other)
         self.assertEqual(status, 0)
         self.assertTrue(lived, "another service's supervisor was signalled")
 
     def test_when_the_service_does_not_stop_then_removal_goes_on_but_says_so(self):
         """If the service ignores SIGTERM the package is still removed (its files and rc script go), so the
         administrator is told how to stop it instead of finding it running with its binary deleted."""
-        status, lived = self.run_script("server", "stubborn", wait=2)
+        status, lived = self.run_script("agent", "stubborn", wait=2)
         self.assertEqual(status, 0)
         self.assertTrue(lived)
         self.assertIn("did not stop within 2 seconds", self.stderr)
@@ -1286,7 +1313,7 @@ class GivenTheFreeBSDSmokeScript(unittest.TestCase):
         """pkg runs the old pre-deinstall during an upgrade; a package that stopped the service there left
         every upgraded service down. `pkg add -f` takes the same upgrade path for a package that is installed."""
         self.assertRegex(self.text, r"pkg add -f ")
-        self.assertIn("still running after the packages were installed over themselves", self.text)
+        self.assertIn("still running after the package was installed over itself", self.text)
 
     def test_when_the_test_is_over_then_the_services_are_stopped_so_the_vm_session_can_end(self):
         """A service that is left running can hold the session's output open, and the job then waits for it
@@ -1308,11 +1335,17 @@ class GivenTheFreeBSDPackagingScript(unittest.TestCase):
         # another installed package already owns, and both are installed on one host.
         self.assertIn("usr/local/libexec/thewatcher/service-setup-${component}", self.text)
 
-    def test_when_the_two_packages_are_staged_then_their_pkg_scripts_call_different_helpers(self):
-        server = tool.render_freebsd_scripts("server")["post-install"]
+    def test_when_the_agent_package_is_staged_then_its_pkg_script_calls_the_agent_helper(self):
         agent = tool.render_freebsd_scripts("agent")["post-install"]
-        self.assertIn("/usr/local/libexec/thewatcher/service-setup-server ", server)
         self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent ", agent)
+
+    def test_when_freebsd_is_packaged_then_nothing_in_the_script_builds_or_ships_the_server(self):
+        # GIVEN the packaging script
+        # WHEN it is read
+        # THEN it neither stages a server binary nor the dashboard, and mentions no server package
+        self.assertNotIn("TheWatcherServer", self.text)
+        self.assertNotIn("dashboard", self.text)
+        self.assertNotIn("thewatcher_server", self.text)
 
     def test_when_it_stages_a_package_then_the_rc_script_goes_in_the_rc_d_directory(self):
         self.assertIn("packaging/freebsd/thewatcher_${component}", self.text)
@@ -1480,11 +1513,11 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
             self.assertIn("--ignore-scripts", line)
 
 
-class GivenTheRustAgentInTheRelease(unittest.TestCase):
-    """The Linux packages and the Windows installer ship the Rust agent
-    (rust/); FreeBSD keeps the C++ agent. None of the builds can run here, so
-    these pin how the workflow, the Linux build script and the installer script
-    are wired together."""
+class GivenTheRustServerAndAgentInTheRelease(unittest.TestCase):
+    """The Linux packages and the Windows installers ship the Rust server and
+    agent (rust/); FreeBSD keeps the C++ agent and has no server. None of the
+    builds can run here, so these pin how the workflow, the Linux build script
+    and the installer script are wired together."""
 
     WORKFLOW = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     LINUX_BUILD = (REPO_ROOT / "scripts" / "release" / "linux-build.sh").read_text(encoding="utf-8")
@@ -1522,26 +1555,38 @@ class GivenTheRustAgentInTheRelease(unittest.TestCase):
         self.assertRegex(self.LINUX_BUILD, r"RUSTUP_HOME=/\S+")
         self.assertRegex(self.LINUX_BUILD, r"CARGO_HOME=/\S+")
 
-    def test_when_the_linux_build_runs_then_the_rust_agent_is_built_and_tested_after_the_meson_tests(self):
+    def test_when_the_linux_build_runs_then_the_rust_workspace_is_built_and_tested_after_the_meson_tests(self):
         meson_tests = self.LINUX_BUILD.index('meson test -C "${BUILD_DIR}"')
         build = self.LINUX_BUILD.index("cargo build --release --locked")
         test = self.LINUX_BUILD.index("cargo test --release --locked")
         self.assertLess(meson_tests, build)
         self.assertLess(build, test)
+        # The whole workspace: no -p, so the server and the agent are both built.
+        self.assertNotRegex(self.LINUX_BUILD, r"cargo (build|test) [^\n]*\s-p\s")
 
-    def test_when_the_agent_package_is_staged_then_it_holds_the_rust_binary_not_the_meson_one(self):
+    def test_when_the_linux_build_runs_then_the_server_is_built_with_postgresql_support(self):
+        # Linux releases include PostgreSQL (libpq, linked dynamically); the feature is off by default.
+        self.assertIn("cargo build --release --locked --features thewatcher-server/postgres", self.LINUX_BUILD)
+        self.assertIn("cargo test --release --locked --features thewatcher-server/postgres", self.LINUX_BUILD)
+
+    def test_when_the_packages_are_staged_then_they_hold_the_rust_binaries_not_the_meson_ones(self):
+        self.assertIn('server_bin="rust/target/release/TheWatcherServer"', self.LINUX_BUILD)
         self.assertIn('agent_bin="rust/target/release/TheWatcherAgent"', self.LINUX_BUILD)
+        self.assertIn('install -m 0755 "${server_bin}" "${STAGE_DIR}/TheWatcherServer"', self.LINUX_BUILD)
         self.assertIn('install -m 0755 "${agent_bin}" "${STAGE_DIR}/TheWatcherAgent"', self.LINUX_BUILD)
+        self.assertNotIn("${BUILD_DIR}/server", self.LINUX_BUILD)
         self.assertNotIn("${BUILD_DIR}/agent/TheWatcherAgent", self.LINUX_BUILD)
-        # The server still comes from Meson.
-        self.assertIn("${BUILD_DIR}/server/TheWatcherServer", self.LINUX_BUILD)
 
-    def test_when_the_rust_agent_is_staged_then_it_must_not_need_libzmq_or_libsodium_at_run_time(self):
+    def test_when_the_rust_server_is_staged_then_it_must_link_libpq(self):
+        self.assertRegex(self.LINUX_BUILD, r"grep -aq 'libpq\\\.so' \"\$\{server_bin\}\"")
+
+    def test_when_the_rust_binaries_are_staged_then_they_must_not_need_libzmq_or_libsodium_at_run_time(self):
         # Both are linked statically; a shared one would be a missing dependency
-        # of the package. Same check as the server's libpq one, inverted.
-        self.assertRegex(self.LINUX_BUILD, r"readelf -d .*agent_bin.*\| grep -E 'NEEDED\.\*\(libzmq\|libsodium\)'")
+        # of the package. Same check as the server's libpq one, inverted, for each binary.
+        self.assertRegex(self.LINUX_BUILD, r'for binary in "\$\{server_bin\}" "\$\{agent_bin\}"')
+        self.assertRegex(self.LINUX_BUILD, r"readelf -d .*binary.*\| grep -E 'NEEDED\.\*\(libzmq\|libsodium\)'")
 
-    def test_when_the_build_runs_on_musl_then_the_agent_links_dynamically_like_the_cpp_agent(self):
+    def test_when_the_build_runs_on_musl_then_the_binaries_link_dynamically_like_the_cpp_agent(self):
         # Alpine's musl target is static by default, which needs a static
         # libstdc++ for libzmq. -crt-static off keeps the dependency on the
         # distro's libstdc++ package that the catalogue already lists.
@@ -1560,7 +1605,7 @@ class GivenTheRustAgentInTheRelease(unittest.TestCase):
 
     # -- Windows ---------------------------------------------------------------
 
-    def test_when_the_windows_job_builds_then_the_rust_agent_follows_the_meson_build_in_the_same_environment(self):
+    def test_when_the_windows_job_builds_then_the_rust_workspace_follows_the_meson_build_in_the_same_environment(self):
         windows = self.job_text("windows")
         meson = windows.index("meson-build.cmd")
         build = windows.index("cargo build --release --locked")
@@ -1569,29 +1614,37 @@ class GivenTheRustAgentInTheRelease(unittest.TestCase):
         self.assertLess(meson, build)
         self.assertLess(build, test)
         self.assertLess(test, package)
+        # The whole workspace, and without the PostgreSQL feature: the Windows server is SQLite-only.
+        self.assertNotRegex(windows, r"cargo (build|test) [^\n]*\s-p\s")
+        self.assertNotIn("thewatcher-server/postgres", windows)
 
     def test_when_the_windows_job_builds_rust_then_it_uses_the_pinned_msvc_toolchain(self):
         windows = self.job_text("windows")
         self.assertIn("$env:RUST_VERSION-x86_64-pc-windows-msvc", windows)
         self.assertIn("--profile minimal", windows)
 
-    def test_when_the_windows_job_stages_the_agent_then_the_installer_finds_the_rust_executable(self):
+    def test_when_the_windows_job_stages_the_executables_then_the_installers_find_the_rust_ones(self):
         windows = self.job_text("windows")
         self.assertIn("rust/target/release/TheWatcherAgent.exe", windows)
-        self.assertIn("release-stage/agent", windows)
+        self.assertIn("rust/target/release/TheWatcherServer.exe", windows)
+        self.assertIn("release-stage/agent/", windows)
+        self.assertIn("release-stage/server/", windows)
 
     def test_when_the_agent_installer_is_compiled_then_it_installs_the_staged_rust_executable(self):
         agent = GivenTheWindowsInstallerScript.packaging_sections("agent")
         self.assertIn(r'Source: "..\..\release-stage\agent\TheWatcherAgent.exe"', agent)
         self.assertNotIn(r"builddir-release\agent", agent)
-        # The server's executable is still the Meson build.
+
+    def test_when_the_server_installer_is_compiled_then_it_installs_the_staged_rust_executable(self):
         server = GivenTheWindowsInstallerScript.packaging_sections("server")
-        self.assertIn(r"builddir-release\server\TheWatcherServer.exe", server)
+        self.assertIn(r'Source: "..\..\release-stage\server\TheWatcherServer.exe"', server)
+        self.assertNotIn("builddir-release", server)
 
     def test_when_the_installer_scripts_are_compiled_early_then_the_stand_in_is_where_the_script_looks(self):
         installers = self.job_text("installers")
         self.assertIn("release-stage/agent/TheWatcherAgent.exe", installers)
-        self.assertNotIn("builddir-release/agent/TheWatcherAgent.exe", installers)
+        self.assertIn("release-stage/server/TheWatcherServer.exe", installers)
+        self.assertNotIn("builddir-release", installers)
 
     # -- FreeBSD ---------------------------------------------------------------
 
@@ -1600,8 +1653,21 @@ class GivenTheRustAgentInTheRelease(unittest.TestCase):
         package = (REPO_ROOT / "scripts" / "release" / "freebsd-package.sh").read_text(encoding="utf-8")
         for text in (freebsd, package):
             self.assertNotRegex(text, r"(?i)cargo|rustup|rust|RUST_VERSION")
-        # Both packages are staged from the Meson build tree.
+        # The agent package is staged from the Meson build tree.
         self.assertIn('"builddir-release/${component}/${binary}"', package)
+
+    def test_when_freebsd_is_released_then_the_server_is_neither_built_staged_nor_packaged(self):
+        # GIVEN the FreeBSD job and its scripts
+        freebsd = self.job_text("freebsd")
+        scripts = [(REPO_ROOT / "scripts" / "release" / name).read_text(encoding="utf-8") for name in ("freebsd-package.sh", "freebsd-smoke.sh")]
+        # WHEN they are read
+        # THEN none of them names the server binary or its service, and the job needs no dashboard bundle
+        for text in [freebsd] + scripts:
+            self.assertNotIn("TheWatcherServer", text)
+            self.assertNotIn("thewatcher_server", text)
+            self.assertNotIn("thewatcher-server", text)
+        self.assertNotIn("dashboard", freebsd.replace("no dashboard bundle", ""))
+        self.assertNotRegex(freebsd, r"needs:\s*\[[^\]]*dashboard")
 
 
 class GivenTheRustupInstaller(unittest.TestCase):
@@ -2116,9 +2182,10 @@ class GivenThePublishScript(unittest.TestCase):
 
 
 class GivenTheReleaseScripts(unittest.TestCase):
-    def test_when_freebsd_is_packaged_then_server_and_agent_are_separate_packages(self):
+    def test_when_freebsd_is_packaged_then_only_the_agent_package_is_made(self):
         script = (REPO_ROOT / "scripts" / "release" / "freebsd-package.sh").read_text(encoding="utf-8")
-        self.assertIn("for component in server agent", script)
+        self.assertIn("for component in agent", script)
+        self.assertNotIn("server agent", script)
         self.assertIn("pkg create", script)
 
     def test_when_a_script_downloads_then_curl_enforces_https(self):

@@ -1,13 +1,15 @@
 name: Release
 
 # Rolling "latest" release. Every push to main builds, tests and packages the
-# server and agent for Windows, FreeBSD and the Linux distros listed in
-# packaging/linux/distros.json, then moves the `latest` tag to that commit and
-# replaces the assets of the `latest` pre-release. Pull requests that touch the
-# release machinery run the same build but never publish. See docs/releases.md.
+# server and agent for Windows and the Linux distros listed in
+# packaging/linux/distros.json and the agent for FreeBSD, then moves the `latest`
+# tag to that commit and replaces the assets of the `latest` pre-release. Pull
+# requests that touch the release machinery run the same build but never
+# publish. See docs/releases.md.
 #
-# The Linux packages and the Windows installer carry the Rust agent (rust/);
-# the FreeBSD packages carry the C++ agent. The server is always the Meson build.
+# The Linux packages and the Windows installers carry the Rust server and agent
+# (rust/). The server supports Linux and Windows only, so FreeBSD has no server
+# package; the FreeBSD package carries the C++ agent, built with Meson.
 on:
   push:
     branches:
@@ -18,7 +20,7 @@ on:
       - packaging/**
       - scripts/release/**
       - scripts/setup-build-env-linux.sh
-      # The Rust agent is what the Linux and Windows packages ship.
+      # The Rust server and agent are what the Linux and Windows packages ship.
       - rust/**
   workflow_dispatch:
 
@@ -28,9 +30,9 @@ permissions:
   contents: read
 
 env:
-  # The one Rust toolchain every release build of the agent uses (the Linux
-  # containers and Windows alike). Bump it here only; it must be at least the
-  # rust-version in rust/Cargo.toml.
+  # The one Rust toolchain every release build of the server and agent uses
+  # (the Linux containers and Windows alike). Bump it here only; it must be at
+  # least the rust-version in rust/Cargo.toml.
   RUST_VERSION: "1.100.1"
 
 # Publishes are serialised so `latest` always ends on the newest commit, and a
@@ -71,7 +73,7 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
   # ── Dashboard ──────────────────────────────────────────────────────────────
-  # Built once and shipped inside every server package.
+  # Built once and shipped inside every Linux and Windows server package.
   dashboard:
     name: Dashboard bundle
     needs: prepare
@@ -222,7 +224,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
 
           # What the build and the packaging step produce in the real job.
-          foreach ($path in 'builddir-release/server/TheWatcherServer.exe',
+          foreach ($path in 'release-stage/server/TheWatcherServer.exe',
                             'release-stage/agent/TheWatcherAgent.exe',
                             'release-stage/crt/vcruntime140.dll',
                             'dashboard/dist/index.html') {
@@ -288,13 +290,15 @@ jobs:
         run: .\meson-build.cmd
         shell: cmd
 
-      # The agent installer ships the Rust agent. The Meson build above still
-      # builds and tests the C++ agent, but it is not packaged. Built in the
-      # same MSVC environment (msvc-dev-cmd exported it to this job) with the
-      # default dynamic CRT, so the app-local runtime DLLs staged below cover
-      # it as they do the C++ binaries. libzmq is compiled from source; the
-      # build downloads libsodium's signed prebuilt static library.
-      - name: Build and test the Rust agent
+      # The installers ship the Rust server and agent. The Meson build above
+      # still builds and tests the C++ agent, but it is not packaged. The whole
+      # workspace is built and tested in the same MSVC environment
+      # (msvc-dev-cmd exported it to this job) with the default dynamic CRT, so
+      # the app-local runtime DLLs staged below cover both executables as they
+      # did the C++ ones. libzmq is compiled from source; the build downloads
+      # libsodium's signed prebuilt static library. No PostgreSQL feature: the
+      # Windows server is SQLite-only, as the C++ one was.
+      - name: Build and test the Rust server and agent
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -313,8 +317,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'cargo test failed' }
           Pop-Location
 
-          # TheWatcher.iss installs the agent from release-stage\agent.
-          New-Item -ItemType Directory -Force release-stage/agent | Out-Null
+          # TheWatcher.iss installs the server from release-stage\server and the
+          # agent from release-stage\agent.
+          foreach ($component in 'server', 'agent') {
+            New-Item -ItemType Directory -Force "release-stage/$component" | Out-Null
+          }
+          Copy-Item rust/target/release/TheWatcherServer.exe release-stage/server/
           Copy-Item rust/target/release/TheWatcherAgent.exe release-stage/agent/
 
       # Two Inno Setup installers, one per component, built from the same
@@ -481,19 +489,16 @@ jobs:
           if-no-files-found: error
 
   # ── FreeBSD ────────────────────────────────────────────────────────────────
+  # The agent only: the server supports Linux and Windows only (docs/adr/0010),
+  # so there is no FreeBSD server package and no dashboard bundle is needed.
   freebsd:
     name: FreeBSD 14 amd64
-    needs: [prepare, dashboard]
+    needs: prepare
     # The FreeBSD VM runs on top of an Ubuntu host via vmactions.
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: dashboard-dist
-          path: dashboard/dist
 
       - name: Cache Meson subproject downloads
         uses: actions/cache@v4
@@ -514,8 +519,8 @@ jobs:
           release: '14.2'
           usesh: true
           envs: 'THEWATCHER_VERSION THEWATCHER_RELEASE'
-          # rsync the checked-out workspace (including subprojects/packagecache
-          # and the dashboard bundle) into the VM, and the packages back out.
+          # rsync the checked-out workspace (including subprojects/packagecache)
+          # into the VM, and the package back out.
           sync: rsync
           copyback: true
           prepare: |
@@ -524,7 +529,7 @@ jobs:
             set -e
             sh ./meson-build-bsd.sh
             sh scripts/release/freebsd-package.sh
-            # Installs the packages and checks that the services come up.
+            # Installs the package and checks that the service comes up.
             sh scripts/release/freebsd-smoke.sh
 
       - uses: actions/upload-artifact@v4
