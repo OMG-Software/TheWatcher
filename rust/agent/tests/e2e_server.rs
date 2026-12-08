@@ -1,6 +1,7 @@
-//! End to end: the Rust agent binary against the real C++ server binary.
+//! End to end: the Rust agent binary against the real server binary
+//! (rust/server), each in its own process.
 //!
-//! Ignored by default because it needs the server. CI and developers run it with
+//! Ignored by default because it needs the server built. CI and developers run it with
 //!
 //! ```text
 //! THEWATCHER_SERVER_BIN=/path/to/TheWatcherServer cargo test -p thewatcher-agent --test e2e_server -- --ignored
@@ -192,7 +193,7 @@ fn wait_for<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<
     }
 }
 
-/// A running C++ server in a temp directory, with its REST API client.
+/// A running server process in a temp directory, with its REST API client.
 struct Server {
     // Dropped in order: the server dies before its directory goes.
     _process: ChildGuard,
@@ -207,7 +208,7 @@ struct Server {
 impl Server {
     fn start() -> Self {
         let binary = std::env::var(SERVER_BIN_VAR).unwrap_or_else(|_| {
-            panic!("{SERVER_BIN_VAR} must name the C++ TheWatcherServer binary; this test cannot run without it")
+            panic!("{SERVER_BIN_VAR} must name the TheWatcherServer binary; this test cannot run without it")
         });
         assert!(Path::new(&binary).is_file(), "{SERVER_BIN_VAR}={binary} is not a file");
 
@@ -343,9 +344,9 @@ impl Server {
 }
 
 #[test]
-#[ignore = "needs the C++ server: set THEWATCHER_SERVER_BIN and run with --ignored"]
+#[ignore = "needs the server binary: set THEWATCHER_SERVER_BIN and run with --ignored"]
 fn given_a_running_server_when_the_agent_is_approved_then_its_metrics_arrive_and_the_key_pin_is_saved() {
-    // GIVEN a running C++ server with CURVE keys and an enrollment token, and an agent config pointing at it
+    // GIVEN a running server with CURVE keys and an enrollment token, and an agent config pointing at it
     let server = Server::start();
     let agent_id = "e2e-agent-metrics";
     let config_path = server.write_agent_config(agent_id);
@@ -373,7 +374,7 @@ fn given_a_running_server_when_the_agent_is_approved_then_its_metrics_arrive_and
 }
 
 #[test]
-#[ignore = "needs the C++ server: set THEWATCHER_SERVER_BIN and run with --ignored"]
+#[ignore = "needs the server binary: set THEWATCHER_SERVER_BIN and run with --ignored"]
 fn given_a_connected_agent_when_the_server_sends_disconnect_then_the_agent_process_exits_cleanly() {
     // GIVEN an approved agent that is delivering metrics
     let server = Server::start();
