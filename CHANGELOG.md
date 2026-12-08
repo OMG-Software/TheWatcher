@@ -14,6 +14,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   class called `pop_front` on an empty queue; now the frame is dropped and
   counted, as the Rust agent's outbox does. The agent's limits (64 urgent,
   32 bulk) never hit this.
+- The dashboard test for a bookmarked view that no longer exists (#165) waits
+  for the `#view-N` hash to be cleared. The hash is cleared in an effect that
+  can run after the agents appear, so the test failed now and then in CI.
 
 ### Removed
 
