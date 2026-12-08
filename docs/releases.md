@@ -254,6 +254,9 @@ update `RUSTUP_VERSION` and the four `SHA256_*` values in
 (`*-unknown-linux-gnu`) and for musl (`*-unknown-linux-musl`, Alpine). Each
 value is in
 `https://static.rust-lang.org/rustup/archive/<version>/<target>/rustup-init.sha256`.
+The script picks musl when musl's loader (`/lib/ld-musl-<arch>.so.1`) exists.
+`release_tool_test.py` checks that choice against the host it runs on, so the
+musl side is only tested in the Alpine jobs and is skipped everywhere else.
 
 To change the Rust toolchain the release builds the agent with, edit
 `RUST_VERSION` in the workflow's top-level `env:` in

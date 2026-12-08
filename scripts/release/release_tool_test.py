@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -1613,6 +1614,17 @@ class GivenTheRustupInstaller(unittest.TestCase):
     # Every target a release container can be: x86_64 and aarch64, glibc and (Alpine) musl.
     TARGETS = ("X86_64_GNU", "AARCH64_GNU", "X86_64_MUSL", "AARCH64_MUSL")
 
+    # The script picks musl or glibc by whether musl's loader is on disk, a file test that no
+    # stub can answer, so only this host's own C library can be checked. The release runs
+    # these tests on Alpine (musl) and on glibc distros, which covers both. HOST_ARCH is None
+    # on a machine with no pinned rustup-init.
+    HOST_ARCH = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(
+        platform.machine().lower()
+    )
+    HOST_IS_MUSL = (
+        sys.platform.startswith("linux") and HOST_ARCH is not None and Path(f"/lib/ld-musl-{HOST_ARCH}.so.1").exists()
+    )
+
     @classmethod
     def setUpClass(cls):
         cls.text = cls.SCRIPT.read_text(encoding="utf-8")
@@ -1690,12 +1702,33 @@ class GivenTheRustupInstaller(unittest.TestCase):
         # WHEN the installer runs on an x86_64 host
         result, impostor_ran, downloads = self.run_installer("x86_64")
 
-        # THEN it stops with an error and the downloaded file never ran
+        # THEN it stops with an error after the download, and the downloaded file never ran
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("sha256", result.stderr)
+        self.assertIn("/rustup-init", downloads)
         self.assertFalse(impostor_ran)
-        # ...after fetching the glibc x86_64 build (this host is not musl)
-        self.assertIn("/x86_64-unknown-linux-gnu/rustup-init", downloads)
+
+    @needs_posix_shell
+    def test_when_the_host_is_not_musl_then_the_glibc_build_is_fetched(self):
+        if self.HOST_ARCH is None or self.HOST_IS_MUSL:
+            self.skipTest("needs an x86_64 or aarch64 host without musl")
+        # GIVEN a host whose C library is not musl
+        # WHEN the installer runs
+        result, _, downloads = self.run_installer(self.HOST_ARCH)
+
+        # THEN it fetches the glibc rustup-init for the host's architecture
+        self.assertIn(f"/{self.HOST_ARCH}-unknown-linux-gnu/rustup-init", downloads, result.stderr)
+
+    @needs_posix_shell
+    def test_when_the_host_is_musl_then_the_musl_build_is_fetched(self):
+        if not self.HOST_IS_MUSL:
+            self.skipTest("needs a musl host (Alpine)")
+        # GIVEN a host whose C library is musl
+        # WHEN the installer runs
+        result, _, downloads = self.run_installer(self.HOST_ARCH)
+
+        # THEN it fetches the musl rustup-init for the host's architecture
+        self.assertIn(f"/{self.HOST_ARCH}-unknown-linux-musl/rustup-init", downloads, result.stderr)
 
     @needs_posix_shell
     def test_when_the_machine_is_not_a_release_architecture_then_nothing_is_downloaded(self):
