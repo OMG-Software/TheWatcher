@@ -67,8 +67,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - A process whose `/proc/<pid>/stat` cannot be parsed is skipped, not
     reported with zeros. A process table that cannot be read is logged as an
     error.
-  - A log path whose missing part contains `..` is refused rather than
-    normalised.
+  - On Linux, a log path with a `..` after a directory that does not exist
+    is refused rather than normalised. On Windows both agents resolve `..`
+    by name, as Windows does when opening a path.
   - An error from one collector is logged and the rest of the snapshot is
     still sent; the C++ agent drops the whole pass. A worker thread that
     panics, or an IO thread that can no longer poll its sockets, makes the

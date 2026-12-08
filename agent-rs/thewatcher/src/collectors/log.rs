@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use regex::bytes::{Regex, RegexBuilder};
 
@@ -65,7 +65,11 @@ fn simplify(path: PathBuf) -> PathBuf {
 
 /// Like C++ `std::filesystem::weakly_canonical`: symlinks and `..` in the
 /// part of the path that exists are resolved, the rest is appended unchanged.
-/// A `..` in the part that does not exist is an error (fail closed).
+/// A `..` in the part that does not exist is an error (fail closed): it
+/// cannot be resolved on disk, and appended unresolved it would leave an
+/// allowlisted prefix on a path that climbs out. On Windows,
+/// `std::path::absolute` has already resolved every `..` by name, as Windows
+/// itself does when opening a path, so none is left to find there.
 fn weakly_canonical(path: &Path) -> io::Result<PathBuf> {
     let mut existing = std::path::absolute(path)?;
     let mut missing: Vec<OsString> = Vec::new();
@@ -77,6 +81,12 @@ fn weakly_canonical(path: &Path) -> io::Result<PathBuf> {
                 return Ok(out);
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if existing.components().next_back() == Some(Component::ParentDir) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("'..' follows a directory that does not exist in {}", path.display()),
+                    ));
+                }
                 let (Some(name), Some(parent)) = (existing.file_name(), existing.parent()) else {
                     return Err(error);
                 };
@@ -712,5 +722,79 @@ mod tests {
         assert_eq!(stripped(r"C:\logs"), r"C:\logs");
         assert_eq!(stripped(r"\\?\Volume{1234}\logs"), r"\\?\Volume{1234}\logs");
         assert_eq!(stripped(r"\\?\CD:\x"), r"\\?\CD:\x");
+    }
+}
+
+#[cfg(test)]
+mod weakly_canonical_tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn has_parent_dir(path: &Path) -> bool {
+        path.components().any(|component| component == Component::ParentDir)
+    }
+
+    #[test]
+    fn given_a_missing_suffix_without_dot_dot_when_made_weakly_canonical_then_it_follows_the_resolved_part() {
+        // GIVEN a path whose last two components do not exist
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("missing").join("app.log");
+
+        // WHEN it is made weakly canonical
+        let resolved = weakly_canonical(&path).expect("a missing suffix resolves");
+
+        // THEN the suffix follows the resolved directory unchanged
+        let base = weakly_canonical(dir.path()).expect("the directory resolves");
+        assert_eq!(resolved, base.join("missing").join("app.log"));
+        assert!(!has_parent_dir(&resolved), "{}", resolved.display());
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn given_dot_dot_after_a_directory_that_does_not_exist_when_made_weakly_canonical_then_it_is_refused() {
+        // GIVEN "<dir>/missing/../../outside.log", whose ".." follow a directory
+        // that does not exist, so they cannot be resolved on disk
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("missing").join("..").join("..").join("outside.log");
+
+        // WHEN it is made weakly canonical
+        let error = weakly_canonical(&path).expect_err("an unresolvable '..' must not resolve");
+
+        // THEN it is refused as invalid, never returned with the ".." left in
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn given_a_path_ending_in_dot_dot_after_a_missing_directory_when_made_weakly_canonical_then_it_is_refused() {
+        // GIVEN "<dir>/missing/.."
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("missing").join("..");
+
+        // WHEN it is made weakly canonical
+        let error = weakly_canonical(&path).expect_err("an unresolvable '..' must not resolve");
+
+        // THEN it is refused as invalid
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{error}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn given_dot_dot_after_a_directory_that_does_not_exist_on_windows_when_made_weakly_canonical_then_it_is_resolved_by_name()
+     {
+        // GIVEN "<dir>\missing\..\..\outside.log". Windows resolves ".." by name
+        // before the file system sees a path, so opening it opens
+        // "<parent of dir>\outside.log" whether or not "missing" exists
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("missing").join("..").join("..").join("outside.log");
+
+        // WHEN it is made weakly canonical
+        let resolved = weakly_canonical(&path).expect("resolves by name");
+
+        // THEN the result is that same file, with no ".." left in it
+        let parent = weakly_canonical(dir.path().parent().expect("a parent")).expect("the parent resolves");
+        assert_eq!(resolved, parent.join("outside.log"));
+        assert!(!has_parent_dir(&resolved), "{}", resolved.display());
     }
 }

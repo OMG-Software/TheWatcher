@@ -159,6 +159,12 @@ The release workflow builds the packaged agent with the toolchain pinned by
   `%ProgramData%`, elsewhere under the temp directory. `THEWATCHER_E2E_DIR`
   picks another base directory. Each run removes its own directory.
 
+  The server binds three loopback ports that the test picks while they are
+  free. The test has to release them for the server to bind, and another
+  process can take one in between. The server then exits while starting, and
+  the test starts it again on new ports, up to three times. Each attempt's
+  output is in `server-<attempt>.out` in the test directory.
+
 ## Differences from the C++ agent
 
 The Rust agent reports the same values as the C++ agent wherever the C++
@@ -196,10 +202,13 @@ differs is a bug.
   whole line, up to the 64 KiB line limit both agents apply, so a match beyond
   4 KiB raises a log match there and not in the C++ agent. `$` matches only at
   the real end of the line in both.
-- **Path checks.** A configured path whose missing part contains `..` is
-  refused (fail closed); the C++ agent normalises it. On Windows, the `\\?\`
-  prefix is removed only from drive and UNC paths before comparing them with
-  `LOG_ALLOWED_DIRS`.
+- **Path checks.** On Linux, a configured path with a `..` after a directory
+  that does not exist is refused (fail closed): the `..` cannot be resolved on
+  disk, and left in place it would keep an allowed prefix on a path that climbs
+  out. The C++ agent normalises it. On Windows both agents resolve every `..`
+  by name first, as Windows does when it opens a path, and then check the
+  result. On Windows, the `\\?\` prefix is removed only from drive and UNC
+  paths before comparing them with `LOG_ALLOWED_DIRS`.
 
 ### Runtime
 
