@@ -21,7 +21,9 @@ exclude = ["vendor"]
 # (scripts/check_version_consistency.py enforces it).
 version = "0.11.0"
 edition = "2024"
-rust-version = "1.85"
+# The oldest Rust that builds the locked dependency tree (zip 9.9, a build
+# dependency of libsodium-sys-stable, needs 1.89). CI checks it (rust-agent-msrv).
+rust-version = "1.89"
 license = "GPL-3.0-only"
 publish = false
 
