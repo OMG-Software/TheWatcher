@@ -82,3 +82,90 @@ fn redact_keyword_value(dsn: &str) -> String {
     // between ASCII delimiters, but a lossy conversion keeps this total.
     String::from_utf8_lossy(&out).into_owned()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_a_keyword_value_dsn_with_a_plain_password_when_redacted_then_only_the_password_is_replaced() {
+        // GIVEN a keyword/value DSN with a plain password
+        let dsn = "host=db port=5432 dbname=tw user=tw password=secret sslmode=require";
+
+        // WHEN it is redacted
+        let out = redact_dsn(dsn);
+
+        // THEN the password value is replaced and the other settings are kept
+        assert_eq!(out, "host=db port=5432 dbname=tw user=tw password=*** sslmode=require");
+        assert!(!out.contains("secret"));
+    }
+
+    #[test]
+    fn given_a_quoted_password_with_a_space_and_an_escaped_quote_when_redacted_then_the_whole_value_is_hidden() {
+        // GIVEN a keyword/value DSN with a quoted password containing a space and an escaped quote
+        let dsn = "host=db password='a b\\'c' dbname=tw";
+
+        // WHEN it is redacted
+        // THEN the whole quoted value is hidden, not just its first word
+        assert_eq!(redact_dsn(dsn), "host=db password=*** dbname=tw");
+    }
+
+    #[test]
+    fn given_the_password_last_or_spaces_around_the_equals_sign_when_redacted_then_it_is_still_hidden() {
+        // GIVEN a DSN that puts the password last and spaces around the equals sign
+        // WHEN it is redacted
+        // THEN the password is still hidden
+        assert_eq!(redact_dsn("host=db password = 'x y'"), "host=db password=***");
+        assert_eq!(redact_dsn("password=tail"), "password=***");
+    }
+
+    #[test]
+    fn given_a_uri_dsn_with_a_password_in_the_user_info_when_redacted_then_only_the_password_is_replaced() {
+        // GIVEN URI-style DSNs with a password in the user info
+        // WHEN redacted
+        // THEN only the password is replaced
+        assert_eq!(
+            redact_dsn("postgresql://tw:pw@db:5432/tw?sslmode=require"),
+            "postgresql://tw:***@db:5432/tw?sslmode=require"
+        );
+        assert_eq!(redact_dsn("postgres://tw:p%40ss@db/tw"), "postgres://tw:***@db/tw");
+    }
+
+    #[test]
+    fn given_a_uri_dsn_with_the_password_in_the_query_string_when_redacted_then_the_parameter_value_is_replaced() {
+        // GIVEN a URI-style DSN with the password in the query string
+        // WHEN redacted
+        // THEN the query parameter value is replaced
+        assert_eq!(
+            redact_dsn("postgresql://db/tw?user=tw&password=pw&sslmode=require"),
+            "postgresql://db/tw?user=tw&password=***&sslmode=require"
+        );
+    }
+
+    #[test]
+    fn given_a_dsn_without_a_password_when_redacted_then_it_is_returned_unchanged() {
+        // GIVEN DSNs without a password
+        // WHEN redacted
+        // THEN they are returned unchanged
+        assert_eq!(redact_dsn("host=db dbname=tw"), "host=db dbname=tw");
+        assert_eq!(redact_dsn("postgresql://db/tw"), "postgresql://db/tw");
+        assert_eq!(redact_dsn(""), "");
+    }
+
+    #[test]
+    fn given_a_keyword_that_only_ends_in_password_when_redacted_then_it_is_left_alone() {
+        // GIVEN a keyword that merely ends in "password" and a query ending in a bare '?'
+        // WHEN redacted
+        // THEN neither is treated as a password
+        assert_eq!(redact_dsn("host=db sslpassword=keep"), "host=db sslpassword=keep");
+        assert_eq!(redact_dsn("postgresql://db/tw?"), "postgresql://db/tw?");
+    }
+
+    #[test]
+    fn given_an_unterminated_quoted_password_when_redacted_then_the_rest_of_the_string_is_hidden() {
+        // GIVEN a quoted password with no closing quote
+        // WHEN redacted
+        // THEN everything after the opening quote is hidden
+        assert_eq!(redact_dsn("host=db password='abc def"), "host=db password=***");
+    }
+}

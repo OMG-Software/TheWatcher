@@ -147,3 +147,232 @@ pub fn require_valid(error: Option<String>) -> Result<(), ValidationError> {
         None => Ok(()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_well_formed_ids_when_parsed_then_they_parse() {
+        // GIVEN well formed ids
+        // WHEN parsed
+        // THEN they parse
+        assert_eq!(parse_id("1"), Some(1));
+        assert_eq!(parse_id("42"), Some(42));
+        assert_eq!(parse_id("9223372036854775807"), Some(i64::MAX));
+    }
+
+    #[test]
+    fn given_malformed_ids_when_parsed_then_none_of_them_parses() {
+        // GIVEN malformed ids
+        // WHEN parsed
+        // THEN none of them parses
+        for bad in [
+            "",
+            "abc",
+            "12abc",
+            "-1",
+            "+1",
+            "0",
+            " 1",
+            "1 ",
+            "0x10",
+            "1.5",
+            "99999999999999999999",
+            "9223372036854775808",
+        ] {
+            assert_eq!(parse_id(bad), None, "input: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_1_to_1000_range_when_numbers_are_parsed_then_in_range_ones_parse() {
+        // GIVEN a 1-1000 range
+        // WHEN in-range numbers are parsed
+        // THEN they parse
+        assert_eq!(parse_int("1", 1, 1000), Some(1));
+        assert_eq!(parse_int("1000", 1, 1000), Some(1000));
+    }
+
+    #[test]
+    fn given_a_1_to_1000_range_when_other_text_is_parsed_then_everything_else_is_rejected() {
+        // GIVEN a 1-1000 range
+        // WHEN out-of-range, malformed and overflowing text is parsed
+        // THEN everything else is rejected
+        for bad in ["0", "1001", "abc", "", "5x", "99999999999", "+5", "-", " 5"] {
+            assert_eq!(parse_int(bad, 1, 1000), None, "input: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn given_a_range_with_negative_bounds_when_a_signed_number_is_parsed_then_the_minus_sign_is_accepted() {
+        // GIVEN a range that includes negative numbers
+        // WHEN signed numbers are parsed
+        // THEN a leading '-' is allowed (as std::from_chars does) and a '+' is not
+        assert_eq!(parse_int("-5", -10, 10), Some(-5));
+        assert_eq!(parse_int("-11", -10, 10), None);
+        assert_eq!(parse_int("+5", -10, 10), None);
+    }
+
+    #[test]
+    fn given_plain_decimal_digits_that_fit_int64_when_parsed_as_non_negative_then_they_parse() {
+        // GIVEN well formed non-negative values
+        // WHEN parsed
+        // THEN only plain non-negative decimals parse
+        assert_eq!(parse_non_negative_int64("0"), Some(0));
+        assert_eq!(parse_non_negative_int64("1790000000000"), Some(1_790_000_000_000));
+        assert_eq!(parse_non_negative_int64("9223372036854775807"), Some(i64::MAX));
+    }
+
+    #[test]
+    fn given_malformed_values_when_parsed_as_non_negative_then_none_of_them_parses() {
+        // GIVEN malformed values
+        // WHEN parsed
+        // THEN none of them parses
+        for bad in [
+            "",
+            "-1",
+            "+1",
+            " 1",
+            "1 ",
+            "1x",
+            "0x1",
+            "1.5",
+            "9223372036854775808",
+            "99999999999999999999",
+        ] {
+            assert_eq!(parse_non_negative_int64(bad), None, "input: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn given_huge_positive_query_limits_when_parsed_then_they_saturate_at_the_route_maximum() {
+        // GIVEN limits above the route maximum, including ones too large for any integer type
+        // WHEN parsed
+        // THEN they clamp instead of failing
+        assert_eq!(
+            parse_positive_saturating("2147483648", limits::MAX_PAGE_SIZE),
+            Some(1000)
+        );
+        assert_eq!(
+            parse_positive_saturating("99999999999999999999999", limits::MAX_PAGE_SIZE),
+            Some(1000)
+        );
+        assert_eq!(parse_positive_saturating("1001", 1000), Some(1000));
+        assert_eq!(parse_positive_saturating("1000", 1000), Some(1000));
+        assert_eq!(parse_positive_saturating("17", 1000), Some(17));
+    }
+
+    #[test]
+    fn given_zero_negative_and_malformed_query_limits_when_parsed_then_they_are_rejected() {
+        // GIVEN zero, leading zeros, a sign, text, an empty value and text after a huge number
+        // WHEN parsed
+        // THEN they are rejected (the caller answers 400)
+        for bad in ["0", "00", "-1", "+1", "abc", "", "12a", "99999999999999999999999x"] {
+            assert_eq!(parse_positive_saturating(bad, 1000), None, "input: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn given_text_limits_when_checked_then_required_and_oversized_values_get_the_cpp_messages() {
+        // GIVEN a required field and a field with a byte limit
+        // WHEN checked
+        // THEN the messages are the C++ ones
+        assert_eq!(check_text("name", "", 64, true), Some("name is required".to_string()));
+        assert_eq!(check_text("name", "", 64, false), None);
+        assert_eq!(check_text("name", &"n".repeat(64), 64, true), None);
+        assert_eq!(
+            check_text("name", &"n".repeat(65), 64, false),
+            Some("name must be 64 bytes or fewer".to_string())
+        );
+        // The limit counts bytes, not characters.
+        assert_eq!(
+            check_text("reason", &"\u{e9}".repeat(513), limits::REASON_BYTES, false),
+            Some("reason must be 1024 bytes or fewer".to_string())
+        );
+    }
+
+    #[test]
+    fn given_a_range_when_a_value_is_checked_then_outside_values_get_the_cpp_message() {
+        // GIVEN a range
+        // WHEN values are checked
+        // THEN outside values name the field and the bounds
+        assert_eq!(check_range("limit", 5, 1, 10), None);
+        assert_eq!(check_range("limit", 1, 1, 10), None);
+        assert_eq!(check_range("limit", 10, 1, 10), None);
+        assert_eq!(
+            check_range("limit", 11, 1, 10),
+            Some("limit must be between 1 and 10".to_string())
+        );
+        assert_eq!(
+            check_range("limit", 0, 1, 10),
+            Some("limit must be between 1 and 10".to_string())
+        );
+    }
+
+    #[test]
+    fn given_a_count_limit_when_a_count_is_checked_then_only_more_entries_than_allowed_fail() {
+        // GIVEN a limit on the entries of a list
+        // WHEN counts are checked
+        // THEN only a count above the limit fails
+        assert_eq!(check_count("ids", 256, 256), None);
+        assert_eq!(
+            check_count("ids", 257, 256),
+            Some("ids must have 256 entries or fewer".to_string())
+        );
+    }
+
+    #[test]
+    fn given_check_results_when_made_into_errors_then_a_message_becomes_a_validation_error() {
+        // GIVEN a message and no message
+        // WHEN turned into results
+        // THEN a message is the error text and none is ok
+        assert_eq!(require_valid(None), Ok(()));
+        assert_eq!(
+            require_valid(Some("bad".to_string())),
+            Err(ValidationError("bad".to_string()))
+        );
+        assert_eq!(ValidationError("bad".to_string()).to_string(), "bad");
+    }
+
+    #[test]
+    fn given_the_limits_when_read_then_they_match_the_cpp_constants() {
+        // GIVEN the shared limits
+        // WHEN read
+        // THEN they are the values of api_validation.hpp
+        assert_eq!(limits::AGENT_ID_BYTES, 128);
+        assert_eq!(limits::NAME_BYTES, 64);
+        assert_eq!(limits::USERNAME_BYTES, 64);
+        assert_eq!(limits::PASSWORD_BYTES, 256);
+        assert_eq!(limits::REASON_BYTES, 1024);
+        assert_eq!(limits::NOTE_BYTES, 4096);
+        assert_eq!(limits::URL_BYTES, 2048);
+        assert_eq!(limits::MARKDOWN_BYTES, 65536);
+        assert_eq!(limits::MAX_IDS_PER_REQUEST, 1000);
+        assert_eq!(limits::MAX_GROUP_IDS, 256);
+        assert_eq!(limits::MAX_COLLECTOR_ENTRIES, 64);
+        assert_eq!(limits::MAX_READINGS, 1000);
+        assert_eq!(limits::MAX_EXPECTED_PROCESSES, 10000);
+        assert_eq!(limits::MAX_TIMESTAMP_MS, 4_102_444_800_000);
+        assert_eq!(limits::DEFAULT_PAGE_SIZE, 1000);
+        assert_eq!(limits::MAX_PAGE_SIZE, 1000);
+        assert_eq!(limits::DEFAULT_HISTORY_LIMIT, 100);
+        assert_eq!(limits::MAX_METRICS_LIMIT, 1000);
+        assert_eq!(limits::MAX_HISTORY_LIMIT, 200);
+        assert_eq!(limits::MAX_LOG_MATCH_LIMIT, 1000);
+        assert_eq!(limits::MAX_UPTIME_DAYS, 90);
+    }
+
+    #[test]
+    fn given_the_agent_ranges_when_the_api_limits_are_read_then_both_sides_use_the_same_constants() {
+        // GIVEN the ranges the agent enforces (issue #88)
+        // WHEN the API limits are read
+        // THEN they are those ranges
+        assert_eq!(limits::MIN_INTERVAL_SECONDS, COLLECTION_INTERVAL_RANGE.min);
+        assert_eq!(limits::MAX_INTERVAL_SECONDS, COLLECTION_INTERVAL_RANGE.max);
+        assert_eq!(limits::MIN_HEARTBEAT_SECONDS, HEARTBEAT_INTERVAL_RANGE.min);
+        assert_eq!(limits::MAX_HEARTBEAT_SECONDS, HEARTBEAT_INTERVAL_RANGE.max);
+        assert_eq!(limits::MIN_PROCESS_LIMIT, PROCESS_LIMIT_RANGE.min);
+        assert_eq!(limits::MAX_PROCESS_LIMIT, PROCESS_LIMIT_RANGE.max);
+    }
+}

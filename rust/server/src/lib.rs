@@ -8,6 +8,8 @@
 //! the C++ behaviour is reproduced.
 
 pub mod agent_id;
+pub mod cli;
+pub mod config;
 pub mod dsn_redaction;
 pub mod indicators;
 pub mod json;

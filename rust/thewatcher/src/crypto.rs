@@ -10,8 +10,8 @@ use blake2::Digest;
 use blake2::digest::consts::U32;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-/// The Z85 alphabet (ZeroMQ RFC 32).
-const Z85_ALPHABET: &[u8; 85] =
+/// The Z85 alphabet (ZeroMQ RFC 32), in digit order.
+pub const Z85_ALPHABET: &[u8; 85] =
     b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
 
 /// Length of a Z85-encoded 32-byte CURVE key.
