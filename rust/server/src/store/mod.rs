@@ -1,0 +1,840 @@
+//! The server's storage boundary (port of `server/store.hpp` and
+//! `server/store_synchronized.hpp`).
+//!
+//! Two backends implement [`Backend`]: [`sqlite::SqliteStore`] (the default)
+//! and [`postgres::PostgresStore`] (`DB_TYPE=postgres`). A backend owns one
+//! database connection and takes `&mut self`, so it cannot be shared between
+//! threads by mistake. [`make_store`] wraps it in [`Synchronized`], which
+//! implements [`Store`] (`&self`) by holding one mutex for the whole of every
+//! call: a transaction lives inside one call, so no other call can run inside
+//! it. Both traits are generated from the one method list below, so a method
+//! added to one is in the other and in the forwarder: a new method cannot
+//! forget the lock.
+//!
+//! Contract (docs/architecture.md, "Store threading and transactions"):
+//! - A method that writes more than one row or statement is atomic: it runs
+//!   in the backend's transaction guard, which rolls back unless committed.
+//! - Read paths return an error on a database error; "no rows" is only ever a
+//!   successful, empty result.
+//! - Never rewrite a whole agent row from a snapshot: use the narrow setters.
+//!   `upsert_agent` is for enrollment (and test fixtures) only.
+
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+
+use thewatcher::collector_config::CollectorConfig;
+
+use crate::dsn_redaction::redact_dsn;
+
+#[cfg(feature = "postgres")]
+pub mod postgres;
+pub mod sqlite;
+
+/// Rows returned by `get_metrics_in_window` when the caller gives no other
+/// limit: 24 h of 30 s samples. The newest rows win, on every backend.
+pub const METRICS_WINDOW_LIMIT: i32 = 2880;
+
+/// Rows deleted per statement by `prune_metrics_before`.
+pub const PRUNE_BATCH_ROWS: i32 = 5000;
+
+/// Returned by `disable_user`, `delete_user` and `update_user_access` when the
+/// change would leave the system without an enabled global admin. Distinct
+/// from 0 (unknown or built-in user).
+pub const LAST_GLOBAL_ADMIN: i32 = -1;
+
+/// Returned when a scoped change targets a user the actor may not touch.
+pub const OUT_OF_SCOPE: i32 = -2;
+
+/// A storage failure.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum StoreError {
+    /// A write violated a UNIQUE or PRIMARY KEY constraint (for example a
+    /// second user with the same name), so the API can answer 409 instead of
+    /// treating it as a server fault.
+    #[error("{0}")]
+    UniqueViolation(String),
+    /// Any other database or runtime failure.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl StoreError {
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self::Failed(message.into())
+    }
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentRecord {
+    pub agent_id: String,
+    pub hostname: String,
+    pub platform: String,
+    pub curve_public_key_z85: String,
+    /// Address the server last saw this agent connect from (the TCP peer, so
+    /// the NAT or proxy address when one sits in between). Empty until known.
+    pub ip_address: String,
+    pub approved: bool,
+    pub rejected: bool,
+    pub connected: bool,
+    pub maintenance: bool,
+    pub maintenance_reason: String,
+    pub maintenance_until: i64,
+    pub collection_interval: i32,
+    pub heartbeat_interval: i32,
+    pub process_limit: i32,
+    pub first_seen: i64,
+    pub last_seen: i64,
+    pub cpu_warning_pct_of_avg: f64,
+    pub cpu_degraded_pct_of_avg: f64,
+    pub cpu_critical_pct_of_avg: f64,
+    pub memory_warning_pct_of_avg: f64,
+    pub memory_degraded_pct_of_avg: f64,
+    pub memory_critical_pct_of_avg: f64,
+    pub disk_warning_pct_of_avg: f64,
+    pub disk_degraded_pct_of_avg: f64,
+    pub disk_critical_pct_of_avg: f64,
+    pub network_warning_pct_of_avg: f64,
+    pub network_degraded_pct_of_avg: f64,
+    pub network_critical_pct_of_avg: f64,
+    pub collector_config: CollectorConfig,
+    pub description: String,
+    pub runbook_markdown: String,
+}
+
+impl Default for AgentRecord {
+    fn default() -> Self {
+        Self {
+            agent_id: String::new(),
+            hostname: String::new(),
+            platform: String::new(),
+            curve_public_key_z85: String::new(),
+            ip_address: String::new(),
+            approved: false,
+            rejected: false,
+            connected: false,
+            maintenance: false,
+            maintenance_reason: String::new(),
+            maintenance_until: 0,
+            collection_interval: 30,
+            heartbeat_interval: 5,
+            process_limit: 25,
+            first_seen: 0,
+            last_seen: 0,
+            cpu_warning_pct_of_avg: 125.0,
+            cpu_degraded_pct_of_avg: 150.0,
+            cpu_critical_pct_of_avg: 200.0,
+            memory_warning_pct_of_avg: 125.0,
+            memory_degraded_pct_of_avg: 150.0,
+            memory_critical_pct_of_avg: 200.0,
+            disk_warning_pct_of_avg: 125.0,
+            disk_degraded_pct_of_avg: 150.0,
+            disk_critical_pct_of_avg: 200.0,
+            network_warning_pct_of_avg: 125.0,
+            network_degraded_pct_of_avg: 150.0,
+            network_critical_pct_of_avg: 200.0,
+            collector_config: CollectorConfig::default(),
+            description: String::new(),
+            runbook_markdown: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MetricsRow {
+    pub agent_id: String,
+    pub timestamp_ms: i64,
+    /// CBOR-encoded `SystemMetrics` payload (the wire format).
+    pub metrics_cbor: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GroupRecord {
+    pub group_id: i64,
+    pub name: String,
+    pub built_in: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UserRecord {
+    pub user_id: i64,
+    pub username: String,
+    pub password_hash: String,
+    pub role: String,
+    pub built_in: bool,
+    pub disabled: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SessionRecord {
+    /// The raw token. Stores keep only its SHA-256 (`session_token`); a
+    /// session read back carries the token it was looked up with.
+    pub token: String,
+    pub user_id: i64,
+    pub username: String,
+    pub role: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+}
+
+/// Milliseconds since the Unix epoch, read afresh on every call, for a store
+/// operation that must judge expiry at the moment it acts rather than when the
+/// request arrived.
+pub type WallClock<'a> = &'a (dyn Fn() -> i64 + Sync);
+
+/// Outcome of `update_user_password_if_current_and_revoke_sessions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordChangeStatus {
+    /// Hash replaced, sessions revoked.
+    Changed,
+    /// No such user.
+    UserNotFound,
+    /// The stored hash is no longer the expected one; nothing changed.
+    PasswordChanged,
+    /// The user was disabled or the caller's session is gone; nothing changed.
+    SessionEnded,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PasswordChangeResult {
+    pub status: PasswordChangeStatus,
+    /// Sessions revoked, meaningful for `Changed`.
+    pub revoked: i32,
+}
+
+/// The current status of one indicator of one agent.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct IndicatorStatusRow {
+    pub agent_id: String,
+    pub indicator: String,
+    pub new_status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StatusHistoryRow {
+    pub id: i64,
+    pub agent_id: String,
+    pub indicator: String,
+    pub old_status: String,
+    pub new_status: String,
+    pub message: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AlertRecord {
+    pub alert_id: i64,
+    pub agent_id: String,
+    pub indicator: String,
+    pub old_status: String,
+    pub new_status: String,
+    pub message: String,
+    pub created_at: i64,
+    pub acknowledged_by: String,
+    pub acknowledged_at: i64,
+    pub deleted_at: i64,
+    pub note: String,
+    pub escalated_at: i64,
+    /// Resolved from the runbooks table when the alert is created.
+    pub runbook_url: String,
+    pub runbook_markdown: String,
+}
+
+/// Keyset cursor into the newest-first alert list (ORDER BY created_at DESC,
+/// alert_id DESC): the position of the last alert a client has already seen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AlertCursor {
+    pub created_at: i64,
+    pub alert_id: i64,
+}
+
+/// Filter for `query_alerts`. Filtering, group visibility and paging are done
+/// in the database, so a request costs one query however many alerts exist.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AlertQuery {
+    /// Also return archived (soft-deleted) alerts.
+    pub include_deleted: bool,
+    /// Only alerts that nobody has acknowledged.
+    pub unacknowledged_only: bool,
+    /// > 0: only alerts of agents in this user's groups.
+    pub visible_to_user_id: i64,
+    /// Non-empty: only these ids (unknown ids simply do not match).
+    pub alert_ids: Vec<i64>,
+    /// <= 0: no limit.
+    pub limit: i32,
+    pub offset: i64,
+    /// Only alerts strictly after this point in the list order, i.e.
+    /// (created_at, alert_id) < (before.created_at, before.alert_id). Unlike
+    /// offset it stays correct when alerts are added, acknowledged or archived
+    /// between two requests.
+    pub before: Option<AlertCursor>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MaintenanceWindowRecord {
+    pub window_id: i64,
+    /// '*' for all agents.
+    pub agent_id: String,
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub reason: String,
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SilenceRecord {
+    pub silence_id: i64,
+    /// '*' for all agents.
+    pub agent_id: String,
+    /// '*' for all indicators.
+    pub indicator: String,
+    pub reason: String,
+    pub until_ms: i64,
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PendingStatusRecord {
+    pub agent_id: String,
+    pub indicator: String,
+    pub target_status: String,
+    pub count: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LogMatchRecord {
+    pub match_id: i64,
+    pub agent_id: String,
+    pub indicator_name: String,
+    pub path: String,
+    pub matched_line: String,
+    pub severity: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RunbookRecord {
+    pub runbook_id: i64,
+    pub agent_id: String,
+    /// Exact name like "cpu", or "*" to match any indicator.
+    pub indicator: String,
+    /// "yellow", "amber", "red".
+    pub status: String,
+    pub url: String,
+    pub markdown: String,
+    pub notes: String,
+    pub created_by: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ViewRecord {
+    pub view_id: i64,
+    pub name: String,
+    pub owner_user_id: i64,
+    /// Populated on read.
+    pub owner_username: String,
+    pub is_public: bool,
+    pub group_id: i64,
+    /// Stored as JSON in config_json.
+    pub agent_ids: Vec<String>,
+    pub created_at: i64,
+}
+
+/// Who is acting, as far as the store must enforce it. A global admin passes
+/// the default (unrestricted). A group admin passes `restricted = true` with
+/// their own group ids, and the store re-reads the target's role and groups
+/// inside the write transaction, so the check cannot go stale between a read
+/// and the write:
+///  - account actions (role change, disable, enable, delete) need a
+///    group-scoped target whose groups are all in `group_ids`;
+///  - a membership change needs a group-scoped target sharing a group with
+///    `group_ids`, may only assign groups from `group_ids`, and keeps the
+///    target's memberships outside `group_ids`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UserScope {
+    pub restricted: bool,
+    pub group_ids: Vec<i64>,
+}
+
+/// What a scoped change needs from the target (see [`UserScope`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeKind {
+    /// Role change, disable, enable, delete.
+    Account,
+    /// Group membership edit.
+    Membership,
+}
+
+/// The legacy role names (admin, operator, viewer) are the global roles.
+pub fn normalized_role_name(role: &str) -> String {
+    match role {
+        "admin" => "global_admin".to_string(),
+        "operator" => "global_operator".to_string(),
+        "viewer" => "global_viewer".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn is_global_role_name(role: &str) -> bool {
+    matches!(
+        normalized_role_name(role).as_str(),
+        "global_admin" | "global_operator" | "global_viewer"
+    )
+}
+
+/// May a restricted scope act on a target with this role and these groups? An
+/// unrestricted scope always may. Both stores call this with the target's
+/// state read inside the write transaction.
+pub fn within_scope(scope: &UserScope, target_role: &str, target_groups: &[i64], kind: ScopeKind) -> bool {
+    if !scope.restricted {
+        return true;
+    }
+    if is_global_role_name(target_role) {
+        return false;
+    }
+    let in_scope = |id: &i64| scope.group_ids.contains(id);
+    match kind {
+        ScopeKind::Membership => target_groups.iter().any(in_scope),
+        ScopeKind::Account => !target_groups.is_empty() && target_groups.iter().all(in_scope),
+    }
+}
+
+/// The target's new memberships for a scoped edit: the groups it holds outside
+/// the scope stay, and `requested` replaces the ones inside it. `requested`
+/// must already be a subset of the scope.
+pub fn merge_scoped_memberships(scope: &UserScope, current: &[i64], requested: &[i64]) -> Vec<i64> {
+    let mut merged = requested.to_vec();
+    merged.extend(current.iter().copied().filter(|id| !scope.group_ids.contains(id)));
+    merged.sort_unstable();
+    merged.dedup();
+    merged
+}
+
+/// True when every id is in the scope.
+pub fn all_in_scope(scope: &UserScope, ids: &[i64]) -> bool {
+    ids.iter().all(|id| scope.group_ids.contains(id))
+}
+
+/// What `update_user_access` should do once the target's current state is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccessPlan {
+    /// 1 = go ahead, [`OUT_OF_SCOPE`] = refuse.
+    pub verdict: i32,
+    /// Set only when the role really changes.
+    pub role: Option<String>,
+    /// The final memberships to store.
+    pub groups: Option<Vec<i64>>,
+}
+
+/// Both stores call this inside the write transaction with the target's role
+/// and groups read there, so the scope rules live in one place.
+pub fn plan_access_update(
+    scope: &UserScope,
+    role: Option<&str>,
+    group_ids: Option<&[i64]>,
+    target_role: &str,
+    target_groups: &[i64],
+) -> AccessPlan {
+    let mut plan = AccessPlan {
+        verdict: 1,
+        // Re-sending the current role is not a role change.
+        role: role
+            .filter(|role| normalized_role_name(role) != normalized_role_name(target_role))
+            .map(str::to_string),
+        groups: group_ids.map(<[i64]>::to_vec),
+    };
+    if !scope.restricted {
+        return plan;
+    }
+
+    // A role change reaches every group of the user and may only pick a group
+    // role; a membership change only needs the target to share a group.
+    let allowed = match &plan.role {
+        Some(new_role) => {
+            !is_global_role_name(new_role) && within_scope(scope, target_role, target_groups, ScopeKind::Account)
+        }
+        None => within_scope(scope, target_role, target_groups, ScopeKind::Membership),
+    };
+    if !allowed || group_ids.is_some_and(|ids| !all_in_scope(scope, ids)) {
+        plan.verdict = OUT_OF_SCOPE;
+    } else if let Some(ids) = group_ids {
+        plan.groups = Some(merge_scoped_memberships(scope, target_groups, ids));
+    }
+    plan
+}
+
+/// Keeping an admin role cannot remove the last admin, so only a demotion
+/// needs the last-admin guard.
+pub fn keeps_admin_role(role: &str) -> bool {
+    role == "global_admin" || role == "admin"
+}
+
+/// Everything the configure-modal save changes on one agent. Applied by
+/// `save_agent_configuration` in a single transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AgentConfigUpdate {
+    pub collection_interval: i32,
+    pub heartbeat_interval: i32,
+    pub process_limit: i32,
+    pub collector_config: CollectorConfig,
+    /// `None` keeps the stored runbook.
+    pub runbook_markdown: Option<String>,
+    /// `None` keeps the group memberships.
+    pub group_ids: Option<Vec<i64>>,
+}
+
+impl Default for AgentConfigUpdate {
+    fn default() -> Self {
+        Self {
+            collection_interval: 30,
+            heartbeat_interval: 5,
+            process_limit: 25,
+            collector_config: CollectorConfig::default(),
+            runbook_markdown: None,
+            group_ids: None,
+        }
+    }
+}
+
+/// Declares the storage interface once and generates from it:
+/// - [`Backend`]: what a database backend implements (`&mut self`);
+/// - [`Store`]: what the rest of the server calls (`&self`, thread safe);
+/// - the [`Synchronized`] forwarder, which takes the lock around each call.
+macro_rules! store_interface {
+    ($(
+        $(#[$doc:meta])*
+        fn $name:ident(&self $(, $arg:ident: $ty:ty)* $(,)?) -> $ret:ty;
+    )*) => {
+        /// A database backend. One connection, used by one thread at a time:
+        /// share it through [`Synchronized`] (see [`make_store`]).
+        pub trait Backend: Send {
+            $(
+                $(#[$doc])*
+                fn $name(&mut self $(, $arg: $ty)*) -> $ret;
+            )*
+        }
+
+        /// The storage interface the server uses, safe to share between
+        /// threads (HTTP workers, the server thread, the status engine).
+        pub trait Store: Send + Sync {
+            $(
+                $(#[$doc])*
+                fn $name(&self $(, $arg: $ty)*) -> $ret;
+            )*
+        }
+
+        impl<B: Backend> Store for Synchronized<B> {
+            $(
+                fn $name(&self $(, $arg: $ty)*) -> $ret {
+                    let mut inner = self.lock_for_call(stringify!($name));
+                    inner.$name($($arg),*)
+                }
+            )*
+        }
+    };
+}
+
+store_interface! {
+    fn upsert_agent(&self, rec: &AgentRecord) -> StoreResult<()>;
+    fn get_agent(&self, agent_id: &str) -> StoreResult<Option<AgentRecord>>;
+    fn list_agents(&self) -> StoreResult<Vec<AgentRecord>>;
+    fn list_approved_agents(&self) -> StoreResult<Vec<AgentRecord>>;
+    fn list_pending_agents(&self) -> StoreResult<Vec<AgentRecord>>;
+    fn approve_agent(&self, agent_id: &str) -> StoreResult<()>;
+    /// Rejects a pending agent. Returns false, changing nothing, when the agent
+    /// is unknown or not pending (already approved or rejected).
+    fn reject_agent(&self, agent_id: &str) -> StoreResult<bool>;
+    /// Approves a pending agent and sets its groups in one transaction. Returns
+    /// false, changing nothing, when the agent is unknown or no longer pending
+    /// (already approved or rejected). Fails, changing nothing, when a group
+    /// does not exist.
+    fn approve_pending_agent(&self, agent_id: &str, group_ids: &[i64]) -> StoreResult<bool>;
+    /// Removes the agent and, in one transaction, everything keyed to its id
+    /// without a foreign key: its silences, maintenance windows and
+    /// agent-scoped runbooks, and its id in views. A re-enrolled agent with the
+    /// same id then starts clean.
+    fn delete_agent(&self, agent_id: &str) -> StoreResult<()>;
+    fn mark_agents_offline_before(&self, cutoff_ms: i64) -> StoreResult<()>;
+    /// Marks one agent disconnected. Used by the per-agent offline check (#46).
+    fn mark_agent_offline(&self, agent_id: &str) -> StoreResult<()>;
+    fn set_agent_maintenance(&self, agent_id: &str, maintenance: bool, reason: &str, until_ms: i64) -> StoreResult<()>;
+    fn set_agent_thresholds(&self, rec: &AgentRecord) -> StoreResult<()>;
+    fn set_agent_collector_config(&self, agent_id: &str, config: &CollectorConfig) -> StoreResult<()>;
+    /// Narrow update of last_seen, connected and (when not empty) the peer
+    /// address the frame came from; an empty `ip_address` leaves the stored
+    /// address alone. Cannot revert a concurrent change to any other column.
+    fn touch_agent(&self, agent_id: &str, last_seen_ms: i64, connected: bool, ip_address: &str) -> StoreResult<()>;
+    fn set_agent_collection_interval(&self, agent_id: &str, seconds: i32) -> StoreResult<()>;
+    fn set_agent_heartbeat_interval(&self, agent_id: &str, seconds: i32) -> StoreResult<()>;
+    fn set_agent_process_limit(&self, agent_id: &str, limit: i32) -> StoreResult<()>;
+    /// Applies the whole configure-modal save atomically (intervals, process
+    /// limit, collector config, optional runbook, optional group memberships).
+    /// Returns false, having changed nothing, when the agent does not exist.
+    /// Fails, having changed nothing, when any part fails (for example an
+    /// unknown group id).
+    fn save_agent_configuration(&self, agent_id: &str, update: &AgentConfigUpdate) -> StoreResult<bool>;
+
+    fn list_groups(&self) -> StoreResult<Vec<GroupRecord>>;
+    fn create_group(&self, name: &str) -> StoreResult<i64>;
+    /// Inserts the group and returns its id, or returns `None` when a group with
+    /// this name already exists. One atomic statement, so two concurrent
+    /// creators of the same name cannot both be told they inserted it.
+    /// `create_group` stays idempotent for bootstrap.
+    fn create_group_if_absent(&self, name: &str) -> StoreResult<Option<i64>>;
+    fn get_agent_groups(&self, agent_id: &str) -> StoreResult<Vec<i64>>;
+    fn set_agent_groups(&self, agent_id: &str, group_ids: &[i64]) -> StoreResult<()>;
+    fn get_user_by_username(&self, username: &str) -> StoreResult<Option<UserRecord>>;
+    fn list_users(&self) -> StoreResult<Vec<UserRecord>>;
+    fn create_user(&self, username: &str, password_hash: &str, role: &str) -> StoreResult<i64>;
+    fn set_user_groups(&self, user_id: i64, group_ids: &[i64]) -> StoreResult<()>;
+    fn get_user_groups(&self, user_id: i64) -> StoreResult<Vec<i64>>;
+    /// `disable_user`/`enable_user`/`delete_user`/`update_user_access` return
+    /// the number of affected rows: 0 means the id was unknown or the built_in
+    /// guard refused the change (the API maps that to 404), [`OUT_OF_SCOPE`]
+    /// means a restricted scope may not touch the target (403), and
+    /// [`LAST_GLOBAL_ADMIN`] means the change would leave no enabled global
+    /// admin. The last-admin check runs inside the same statement or
+    /// transaction as the write, so two concurrent requests cannot both pass it.
+    fn disable_user(&self, user_id: i64, scope: &UserScope) -> StoreResult<i32>;
+    fn enable_user(&self, user_id: i64, scope: &UserScope) -> StoreResult<i32>;
+    fn delete_user(&self, user_id: i64, scope: &UserScope) -> StoreResult<i32>;
+    /// Sets a user's role and/or group membership in one transaction; `None`
+    /// leaves that part unchanged. The built-in user is refused (0).
+    fn update_user_access(
+        &self,
+        user_id: i64,
+        role: Option<&str>,
+        group_ids: Option<&[i64]>,
+        scope: &UserScope,
+    ) -> StoreResult<i32>;
+    fn update_user_password(&self, user_id: i64, password_hash: &str) -> StoreResult<()>;
+    fn create_session(&self, session: &SessionRecord) -> StoreResult<()>;
+    /// Returns the session for `token`, or `None` when the token is unknown,
+    /// expired at `now_ms`, or belongs to a disabled user.
+    fn get_session(&self, token: &str, now_ms: i64) -> StoreResult<Option<SessionRecord>>;
+    fn delete_session(&self, token: &str) -> StoreResult<()>;
+    /// Revokes every session of `user_id` except the one whose token is
+    /// `keep_token` (empty keeps none). Returns the number of rows removed.
+    fn delete_sessions_for_user(&self, user_id: i64, keep_token: &str) -> StoreResult<i32>;
+    /// Removes sessions that expired at or before `now_ms`. Returns the number
+    /// removed. A row another transaction holds (PostgreSQL) is skipped rather
+    /// than waited for and is left for a later purge.
+    fn delete_expired_sessions(&self, now_ms: i64) -> StoreResult<i32>;
+    /// Creates the session only while the user still exists, is enabled and
+    /// still has `password_hash` (the hash the login verified). Returns false
+    /// otherwise, so a login that raced a password reset or disable cannot
+    /// mint a session after the old ones were revoked. Atomic.
+    fn create_session_if_credentials_current(&self, session: &SessionRecord, password_hash: &str) -> StoreResult<bool>;
+    /// Replaces the password hash and revokes the user's sessions except
+    /// `keep_token` (empty keeps none) as one atomic operation. Returns the
+    /// number of sessions revoked, or `None` when the user does not exist.
+    fn update_user_password_and_revoke_sessions(
+        &self,
+        user_id: i64,
+        password_hash: &str,
+        keep_token: &str,
+    ) -> StoreResult<Option<i32>>;
+    /// Self-service password change: replaces the hash and revokes every other
+    /// session of the user in one transaction, keeping `caller_token` (the raw
+    /// token of the session that asked). Applies only while the stored hash
+    /// still equals `expected_hash`, the user is enabled and `caller_token` is
+    /// still one of the user's unexpired sessions. Both stores read `clock`
+    /// once their transaction has begun and again just before the commit.
+    /// Otherwise nothing changes and the status says why, checked in this
+    /// order: UserNotFound, PasswordChanged, SessionEnded. Atomic.
+    fn update_user_password_if_current_and_revoke_sessions(
+        &self,
+        user_id: i64,
+        expected_hash: &str,
+        new_hash: &str,
+        caller_token: &str,
+        clock: WallClock<'_>,
+    ) -> StoreResult<PasswordChangeResult>;
+    /// Enables the user and, only when that is a real disabled-to-enabled
+    /// change, revokes every leftover session of the user, in one transaction.
+    /// Returns the number of sessions revoked (0 for an already enabled user),
+    /// or `None` when the user does not exist. With a restricted `scope`, a
+    /// target outside it is reported as `Some(OUT_OF_SCOPE)`.
+    fn enable_user_and_revoke_sessions(&self, user_id: i64, scope: &UserScope) -> StoreResult<Option<i32>>;
+    /// Disables the user and revokes all of their sessions as one atomic
+    /// operation. Returns the number of users affected (0: unknown id or
+    /// built-in; nothing is revoked then), or a negative refusal as
+    /// `disable_user` does.
+    fn disable_user_and_revoke_sessions(&self, user_id: i64, scope: &UserScope) -> StoreResult<i32>;
+
+    fn insert_metrics(&self, row: &MetricsRow) -> StoreResult<()>;
+    /// The newest `limit` rows of the agent, newest first. A limit <= 0
+    /// returns nothing.
+    fn get_metrics(&self, agent_id: &str, limit: i32) -> StoreResult<Vec<MetricsRow>>;
+    /// The newest `limit` rows in [since_ms, until_ms], oldest first. A limit
+    /// <= 0 returns nothing (every backend; there is no "unlimited").
+    fn get_metrics_in_window(&self, agent_id: &str, since_ms: i64, until_ms: i64, limit: i32) -> StoreResult<Vec<MetricsRow>>;
+    /// One row per agent; the later insert wins a timestamp tie; sorted by agent id.
+    fn latest_metrics(&self) -> StoreResult<Vec<MetricsRow>>;
+
+    fn insert_status_history(&self, row: &StatusHistoryRow) -> StoreResult<()>;
+    fn latest_status_for_indicator(&self, agent_id: &str, indicator: &str) -> StoreResult<Option<StatusHistoryRow>>;
+    fn list_status_history(&self, agent_id: &str, limit: i32) -> StoreResult<Vec<StatusHistoryRow>>;
+    /// The newest status row of every indicator the agent has (one row each).
+    fn latest_status_per_indicator(&self, agent_id: &str) -> StoreResult<Vec<StatusHistoryRow>>;
+    /// The newest status of every indicator of every agent, in one query,
+    /// ordered by agent then indicator.
+    fn latest_indicator_status_all(&self) -> StoreResult<Vec<IndicatorStatusRow>>;
+    fn get_pending_status(&self, agent_id: &str, indicator: &str) -> StoreResult<Option<PendingStatusRecord>>;
+    fn set_pending_status(&self, agent_id: &str, indicator: &str, target_status: &str, count: i32) -> StoreResult<()>;
+    fn clear_pending_status(&self, agent_id: &str, indicator: &str) -> StoreResult<()>;
+    fn insert_alert(&self, alert: &AlertRecord) -> StoreResult<i64>;
+    /// Inserts `alert` only when the agent has no live (not deleted) Heartbeat
+    /// alert, atomically (across server nodes on PostgreSQL). Returns the new
+    /// alert id, or 0 when a live Heartbeat alert already existed.
+    fn insert_heartbeat_alert_if_absent(&self, alert: &AlertRecord) -> StoreResult<i64>;
+    fn list_alerts(&self, include_deleted: bool) -> StoreResult<Vec<AlertRecord>>;
+    fn list_unacknowledged_alerts(&self) -> StoreResult<Vec<AlertRecord>>;
+    /// Newest first. `runbook_markdown` is filled from the alert's agent.
+    fn query_alerts(&self, query: &AlertQuery) -> StoreResult<Vec<AlertRecord>>;
+    /// Returns the alert with this id, archived or not.
+    fn get_alert(&self, alert_id: i64) -> StoreResult<Option<AlertRecord>>;
+    fn acknowledge_alert(&self, alert_id: i64, username: &str, acknowledged_at: i64, note: &str) -> StoreResult<()>;
+    fn bulk_acknowledge_alerts(&self, alert_ids: &[i64], username: &str, acknowledged_at: i64, note: &str) -> StoreResult<()>;
+    fn soft_delete_alert(&self, alert_id: i64, deleted_at: i64) -> StoreResult<()>;
+    fn bulk_soft_delete_alerts(&self, alert_ids: &[i64], deleted_at: i64) -> StoreResult<()>;
+    fn clear_active_alerts_for_agent(&self, agent_id: &str, cleared_at: i64) -> StoreResult<()>;
+    fn set_agent_description(&self, agent_id: &str, description: &str) -> StoreResult<()>;
+    fn set_agent_runbook(&self, agent_id: &str, markdown: &str) -> StoreResult<()>;
+    fn get_offline_unalerted_agent_ids(&self) -> StoreResult<Vec<String>>;
+    /// True when an alert for agent_id/indicator with this new_status is still
+    /// open: neither acknowledged nor deleted. Used to de-duplicate alerts.
+    fn has_open_alert(&self, agent_id: &str, indicator: &str, new_status: &str) -> StoreResult<bool>;
+    fn archive_heartbeat_alerts_for_agent(&self, agent_id: &str, deleted_at: i64) -> StoreResult<()>;
+    fn escalate_old_alerts(&self, cutoff_ms: i64, now_ms: i64) -> StoreResult<()>;
+    fn count_metrics_in_window(&self, agent_id: &str, since_ms: i64, until_ms: i64) -> StoreResult<i64>;
+    fn create_maintenance_window(&self, rec: &MaintenanceWindowRecord) -> StoreResult<i64>;
+    fn list_maintenance_windows(&self) -> StoreResult<Vec<MaintenanceWindowRecord>>;
+    fn delete_maintenance_window(&self, window_id: i64) -> StoreResult<()>;
+    fn active_maintenance_windows(&self, now_ms: i64) -> StoreResult<Vec<MaintenanceWindowRecord>>;
+    /// The stored value, or `fallback` when the key is absent.
+    fn get_setting(&self, key: &str, fallback: &str) -> StoreResult<String>;
+    fn set_setting(&self, key: &str, value: &str) -> StoreResult<()>;
+    fn create_silence(&self, rec: &SilenceRecord) -> StoreResult<i64>;
+    fn list_silences(&self) -> StoreResult<Vec<SilenceRecord>>;
+    fn delete_silence(&self, silence_id: i64) -> StoreResult<()>;
+    fn is_silenced(&self, agent_id: &str, indicator: &str, now_ms: i64) -> StoreResult<bool>;
+    fn prune_metrics_before(&self, cutoff_ms: i64) -> StoreResult<()>;
+    /// Retention (#76). Each prune deletes rows older than `cutoff_ms`.
+    /// status_history keeps the newest row of every (agent, indicator) pair so
+    /// the current state survives pruning. Alerts are only removed once they
+    /// were acknowledged or soft-deleted: an open alert is never pruned.
+    /// Silences are judged by their expiry and maintenance windows by their end.
+    fn prune_status_history_before(&self, cutoff_ms: i64) -> StoreResult<()>;
+    fn prune_alerts_before(&self, cutoff_ms: i64) -> StoreResult<()>;
+    fn prune_log_matches_before(&self, cutoff_ms: i64) -> StoreResult<()>;
+    fn prune_silences_before(&self, cutoff_ms: i64) -> StoreResult<()>;
+    fn prune_maintenance_windows_before(&self, cutoff_ms: i64) -> StoreResult<()>;
+    fn insert_log_match(&self, rec: &LogMatchRecord) -> StoreResult<()>;
+    fn list_log_matches(&self, agent_id: &str, limit: i32) -> StoreResult<Vec<LogMatchRecord>>;
+    fn create_view(&self, rec: &ViewRecord) -> StoreResult<i64>;
+    fn get_view(&self, view_id: i64) -> StoreResult<Option<ViewRecord>>;
+    /// All views when `user_id <= 0`; otherwise own, public and group views.
+    fn list_views(&self, user_id: i64) -> StoreResult<Vec<ViewRecord>>;
+    fn update_view(&self, rec: &ViewRecord) -> StoreResult<()>;
+    fn delete_view(&self, view_id: i64) -> StoreResult<()>;
+
+    /// Runbook links, attached to alerts by indicator and status on creation.
+    fn create_runbook(&self, rec: &RunbookRecord) -> StoreResult<i64>;
+    fn list_runbooks(&self) -> StoreResult<Vec<RunbookRecord>>;
+    fn delete_runbook(&self, runbook_id: i64) -> StoreResult<()>;
+    /// The best runbook for an alert on `agent_id`: only that agent's runbooks
+    /// or generic ones (empty agent_id) match (SEC-11). Precedence (#53): the
+    /// agent's own runbook beats a generic one; within each, the exact
+    /// indicator ("disk:/") beats its kind ("disk"), which beats '*'; then the
+    /// newest wins.
+    fn get_runbook(&self, agent_id: &str, indicator: &str, status: &str) -> StoreResult<Option<RunbookRecord>>;
+    /// Every runbook that matches, best first (the order of `get_runbook`,
+    /// which returns the first). The kind ("disk") only counts for the
+    /// built-in kinds (`indicators::is_known_kind`).
+    fn get_runbook_candidates(&self, agent_id: &str, indicator: &str, status: &str) -> StoreResult<Vec<RunbookRecord>>;
+}
+
+/// What a call is doing with the store's lock, as reported to the observer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockEvent {
+    /// Another call holds the lock; this one is about to block.
+    Waiting,
+    /// This call now holds the lock and is about to run.
+    Acquired,
+}
+
+/// Told, with the method's name, when a call has to wait for the store's lock
+/// and when it takes it.
+pub type LockObserver = Box<dyn Fn(&'static str, LockEvent) + Send + Sync>;
+
+/// Makes a [`Backend`] safe to share between threads by holding one mutex for
+/// the whole of every call. The lock is only ever held by a guard, so it is
+/// released however the call ends.
+pub struct Synchronized<B> {
+    inner: Mutex<B>,
+    observer: Option<LockObserver>,
+}
+
+impl<B: Backend> Synchronized<B> {
+    pub fn new(inner: B) -> Self {
+        Self {
+            inner: Mutex::new(inner),
+            observer: None,
+        }
+    }
+
+    /// Test seam, set before the store is shared between threads: runs on the
+    /// calling thread with the method's name each time a call has to wait for
+    /// the lock and each time it takes it, so a test can prove that two calls
+    /// really overlapped. An `Acquired` event runs with the lock held, so the
+    /// observer must not call into this store. Production installs none.
+    pub fn with_lock_observer(inner: B, observer: LockObserver) -> Self {
+        Self {
+            inner: Mutex::new(inner),
+            observer: Some(observer),
+        }
+    }
+
+    fn lock_for_call(&self, method: &'static str) -> MutexGuard<'_, B> {
+        let Some(observer) = &self.observer else {
+            return self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        };
+        let guard = match self.inner.try_lock() {
+            Ok(guard) => guard,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                observer(method, LockEvent::Waiting);
+                self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+            }
+        };
+        observer(method, LockEvent::Acquired);
+        guard
+    }
+}
+
+/// Opens the store named by `db_type` ("sqlite" or "postgres") on
+/// `db_path_or_dsn`, runs its schema migration and default-admin bootstrap,
+/// and wraps it in [`Synchronized`].
+pub fn make_store(db_type: &str, db_path_or_dsn: &str) -> anyhow::Result<Arc<dyn Store>> {
+    // The PostgreSQL target is a DSN that may carry a password: never log it raw.
+    let logged_target = if db_type == "postgres" {
+        redact_dsn(db_path_or_dsn)
+    } else {
+        db_path_or_dsn.to_string()
+    };
+    log::debug!("Creating store db_type={db_type} target={logged_target}");
+    match db_type {
+        // PORTING: the SQLite store port replaces this arm with
+        // `Ok(Arc::new(Synchronized::new(sqlite::SqliteStore::open(db_path_or_dsn)?)))`.
+        "sqlite" => anyhow::bail!("the SQLite store is not ported yet"),
+        // PORTING: the PostgreSQL store port replaces this arm with
+        // `Ok(Arc::new(Synchronized::new(postgres::PostgresStore::connect(db_path_or_dsn)?)))`.
+        #[cfg(feature = "postgres")]
+        "postgres" => anyhow::bail!("the PostgreSQL store is not ported yet"),
+        other => anyhow::bail!("Unsupported db_type: {other}"),
+    }
+}

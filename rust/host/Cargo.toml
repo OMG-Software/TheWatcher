@@ -1,0 +1,31 @@
+[package]
+name = "thewatcher-host"
+description = "What hosts a TheWatcher process: stop signals, the Windows service and ZeroMQ socket settings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "thewatcher_host"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+log = "0.4.35"
+thewatcher = { path = "../thewatcher" }
+zmq = "0.10.0"
+
+[target.'cfg(unix)'.dependencies]
+signal-hook = "0.4.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = "0.2.191"

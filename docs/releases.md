@@ -36,7 +36,7 @@ server packages also carry the dashboard bundle.
 | Windows (`x86_64`) | `thewatcher-{server,agent}-windows-x86_64.exe` (one installer each) |
 
 **Which agent is in which package.** The Linux agent packages and the Windows
-agent installer carry the **Rust agent** (`agent-rs/`). The FreeBSD agent
+agent installer carry the **Rust agent** (`rust/`). The FreeBSD agent
 package carries the **C++ agent** (`agent/`), and so does every build from
 source. Both are named `TheWatcherAgent` and have the same command line, config
 and service, so the install scripts and installers do not tell them apart. The
@@ -158,9 +158,9 @@ and on pull requests that touch the release machinery. Only `main` publishes.
    installs the Rust toolchain named by `RUST_VERSION` with
    `scripts/release/install-rustup.sh` (a pinned rustup whose `rustup-init` must
    match a sha256 in the script before it runs; minimal profile, outside the
-   workspace), builds and tests `agent-rs/` with
+   workspace), builds and tests `rust/` with
    `cargo build --release --locked` and `cargo test --release --locked`, and
-   stages `agent-rs/target/release/TheWatcherAgent` as the agent; the server is
+   stages `rust/target/release/TheWatcherAgent` as the agent; the server is
    still the Meson binary. libzmq and libsodium are compiled into the Rust
    binary (the script fails if it lists either as a shared library), so the
    agent packages' `depends` stay glibc, `libstdc++` and `libgcc`, as before. On
@@ -265,7 +265,7 @@ To change the Rust toolchain the release builds the agent with, edit
 `RUST_VERSION` in the workflow's top-level `env:` in
 `.github/workflows/release.yml`. It is the only place: the Linux containers
 receive it from there and the Windows job uses it for its rustup install. Keep
-it at or above the `rust-version` in `agent-rs/Cargo.toml`. CI tests the current
+it at or above the `rust-version` in `rust/Cargo.toml`. CI tests the current
 stable toolchain and the `rust-version` itself (see
 [Build environment](build-environment.md#rust-agent)).
 

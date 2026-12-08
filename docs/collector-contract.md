@@ -18,7 +18,7 @@ mutates the provided snapshot in place.
 
 The Rust agent ([Rust agent](rust-agent.md)) has the same contract in the
 `thewatcher::collectors::Collector` trait
-(`agent-rs/thewatcher/src/collectors/mod.rs`), with one module per collector
+(`rust/thewatcher/src/collectors/mod.rs`), with one module per collector
 in the same directory:
 
 ```rust
@@ -197,10 +197,10 @@ name and CPU, and `memory_rss_bytes` and `memory_vms_bytes` are 0.
 5. Register the collector in `Agent::Agent()` in `agent/agent.cpp`.
 6. Add or update `agent_tests/collector_contract_test.cpp`.
 7. Do steps 1, 3, 5 and 6 for the Rust agent as well: the struct and its
-   `Wire` codec in `agent-rs/thewatcher/src/metrics.rs`, the collector in
-   `agent-rs/thewatcher/src/collectors/`, its registration in
-   `agent-rs/agent/src/collector_set.rs`, and tests in
-   `agent-rs/thewatcher/tests/`.
+   `Wire` codec in `rust/thewatcher/src/metrics.rs`, the collector in
+   `rust/thewatcher/src/collectors/`, its registration in
+   `rust/agent/src/collector_set.rs`, and tests in
+   `rust/thewatcher/tests/`.
 8. Update `integration_tests/server_agent_integration_test.cpp` if the metric
    must be proven through the server API.
 9. Update `dashboard/src/models.ts`, `dashboard/src/status.ts`, and
@@ -215,7 +215,7 @@ Run collector and integration tests:
 
 ```powershell
 meson test -C builddir-release collector_contract server_agent_integration --print-errorlogs
-cd agent-rs
+cd rust
 cargo test --workspace --locked
 ```
 

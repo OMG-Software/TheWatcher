@@ -1,0 +1,63 @@
+[package]
+name = "thewatcher-server"
+description = "TheWatcher monitoring server (Linux and Windows)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "thewatcher_server"
+path = "src/lib.rs"
+
+# Same name as the C++ server, so packages, services and docs need no change.
+[[bin]]
+name = "TheWatcherServer"
+path = "src/main.rs"
+
+[features]
+default = []
+# PostgreSQL storage (DB_TYPE=postgres) through libpq, linked dynamically as
+# the C++ server did, so POSTGRES_DSN keeps every libpq feature (sslmode,
+# sslrootcert, PGPASSFILE, service files, ...). Needs libpq's development
+# files at build time (libpq-dev, libpq-devel) and libpq at run time. Linux
+# release builds enable it; without it `DB_TYPE=postgres` stops at startup
+# with "Unsupported db_type: postgres".
+postgres = ["dep:pq-sys"]
+# As `postgres`, with libpq compiled from source and without TLS, for machines
+# with no libpq installed (development on Windows). Not for releases.
+postgres-bundled = ["postgres", "pq-sys/bundled_without_openssl"]
+
+[dependencies]
+anyhow = "1.0.105"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["server", "http1"] }
+hyper-util = { version = "0.1.21", features = ["tokio"] }
+# The libsodium zmq-sys already builds for CURVE: password hashing, SHA-256
+# and random tokens exactly as the C++ server (see src/sodium.rs).
+libsodium-sys-stable = "1.24.6"
+log = "0.4.35"
+pq-sys = { version = "0.7.10", optional = true }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+thewatcher = { path = "../thewatcher" }
+thewatcher-host = { path = "../host" }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "sync", "macros"] }
+zmq = "0.10.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+# In-process end-to-end tests run the Rust agent against this server.
+thewatcher-agent = { path = "../agent" }

@@ -1482,7 +1482,7 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
 
 class GivenTheRustAgentInTheRelease(unittest.TestCase):
     """The Linux packages and the Windows installer ship the Rust agent
-    (agent-rs/); FreeBSD keeps the C++ agent. None of the builds can run here, so
+    (rust/); FreeBSD keeps the C++ agent. None of the builds can run here, so
     these pin how the workflow, the Linux build script and the installer script
     are wired together."""
 
@@ -1530,7 +1530,7 @@ class GivenTheRustAgentInTheRelease(unittest.TestCase):
         self.assertLess(build, test)
 
     def test_when_the_agent_package_is_staged_then_it_holds_the_rust_binary_not_the_meson_one(self):
-        self.assertIn('agent_bin="agent-rs/target/release/TheWatcherAgent"', self.LINUX_BUILD)
+        self.assertIn('agent_bin="rust/target/release/TheWatcherAgent"', self.LINUX_BUILD)
         self.assertIn('install -m 0755 "${agent_bin}" "${STAGE_DIR}/TheWatcherAgent"', self.LINUX_BUILD)
         self.assertNotIn("${BUILD_DIR}/agent/TheWatcherAgent", self.LINUX_BUILD)
         # The server still comes from Meson.
@@ -1556,7 +1556,7 @@ class GivenTheRustAgentInTheRelease(unittest.TestCase):
                     self.assertNotRegex(dependency, r"zmq|zeromq|sodium")
 
     def test_when_the_release_machinery_changes_then_a_change_to_the_rust_agent_runs_the_release_build(self):
-        self.assertRegex(self.WORKFLOW, r"(?m)^      - agent-rs/\*\*$")
+        self.assertRegex(self.WORKFLOW, r"(?m)^      - rust/\*\*$")
 
     # -- Windows ---------------------------------------------------------------
 
@@ -1577,7 +1577,7 @@ class GivenTheRustAgentInTheRelease(unittest.TestCase):
 
     def test_when_the_windows_job_stages_the_agent_then_the_installer_finds_the_rust_executable(self):
         windows = self.job_text("windows")
-        self.assertIn("agent-rs/target/release/TheWatcherAgent.exe", windows)
+        self.assertIn("rust/target/release/TheWatcherAgent.exe", windows)
         self.assertIn("release-stage/agent", windows)
 
     def test_when_the_agent_installer_is_compiled_then_it_installs_the_staged_rust_executable(self):
@@ -1599,7 +1599,7 @@ class GivenTheRustAgentInTheRelease(unittest.TestCase):
         freebsd = self.job_text("freebsd")
         package = (REPO_ROOT / "scripts" / "release" / "freebsd-package.sh").read_text(encoding="utf-8")
         for text in (freebsd, package):
-            self.assertNotRegex(text, r"(?i)cargo|rustup|agent-rs|RUST_VERSION")
+            self.assertNotRegex(text, r"(?i)cargo|rustup|rust|RUST_VERSION")
         # Both packages are staged from the Meson build tree.
         self.assertIn('"builddir-release/${component}/${binary}"', package)
 

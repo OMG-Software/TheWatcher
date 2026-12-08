@@ -77,8 +77,8 @@ class Tree:
         )
         self.write("packaging/windows/TheWatcher.iss", f'#define AppVersion "{VERSION}"\n')
         self.write("CHANGELOG.md", f"# Changelog\n\n## [Unreleased]\n\n## [{VERSION}] - 2026-01-01\n")
-        self.write("agent-rs/Cargo.toml", CARGO_TOML.format(version=VERSION))
-        self.write("agent-rs/Cargo.lock", CARGO_LOCK.format(library=VERSION, agent=VERSION))
+        self.write("rust/Cargo.toml", CARGO_TOML.format(version=VERSION))
+        self.write("rust/Cargo.lock", CARGO_LOCK.format(library=VERSION, agent=VERSION))
 
     def write(self, rel, text):
         path = self.root / rel
@@ -110,47 +110,47 @@ class GivenAVersionedTree(unittest.TestCase):
         self.assertIn(f"all versions match meson.build ({VERSION})", out)
 
     def test_when_the_rust_workspace_version_differs_then_the_check_fails_and_names_it(self):
-        self.tree.write("agent-rs/Cargo.toml", CARGO_TOML.format(version="1.2.4"))
+        self.tree.write("rust/Cargo.toml", CARGO_TOML.format(version="1.2.4"))
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.toml", out)
+        self.assertIn("FAIL rust/Cargo.toml", out)
 
     def test_when_the_rust_library_lock_entry_differs_then_the_check_fails_and_names_it(self):
-        self.tree.write("agent-rs/Cargo.lock", CARGO_LOCK.format(library="1.2.4", agent=VERSION))
+        self.tree.write("rust/Cargo.lock", CARGO_LOCK.format(library="1.2.4", agent=VERSION))
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.lock (thewatcher)", out)
-        self.assertIn("ok   agent-rs/Cargo.lock (thewatcher-agent)", out)
+        self.assertIn("FAIL rust/Cargo.lock (thewatcher)", out)
+        self.assertIn("ok   rust/Cargo.lock (thewatcher-agent)", out)
 
     def test_when_the_rust_agent_lock_entry_differs_then_the_check_fails_and_names_it(self):
-        self.tree.write("agent-rs/Cargo.lock", CARGO_LOCK.format(library=VERSION, agent="1.2.4"))
+        self.tree.write("rust/Cargo.lock", CARGO_LOCK.format(library=VERSION, agent="1.2.4"))
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.lock (thewatcher-agent)", out)
-        self.assertIn("ok   agent-rs/Cargo.lock (thewatcher)", out)
+        self.assertIn("FAIL rust/Cargo.lock (thewatcher-agent)", out)
+        self.assertIn("ok   rust/Cargo.lock (thewatcher)", out)
 
     def test_when_the_lock_file_lacks_a_workspace_package_then_the_check_fails(self):
-        text = self.tree.read("agent-rs/Cargo.lock").replace('name = "thewatcher-agent"', 'name = "renamed"')
-        self.tree.write("agent-rs/Cargo.lock", text)
+        text = self.tree.read("rust/Cargo.lock").replace('name = "thewatcher-agent"', 'name = "renamed"')
+        self.tree.write("rust/Cargo.lock", text)
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.lock (thewatcher-agent): None", out)
+        self.assertIn("FAIL rust/Cargo.lock (thewatcher-agent): None", out)
 
     def test_when_another_table_follows_the_workspace_package_then_its_version_is_not_read(self):
         # A `version` key in a later table must not stand in for the missing one.
-        text = self.tree.read("agent-rs/Cargo.toml").replace(f'version = "{VERSION}"\n', "")
-        self.tree.write("agent-rs/Cargo.toml", text + '\n[other]\nversion = "1.2.3"\n')
+        text = self.tree.read("rust/Cargo.toml").replace(f'version = "{VERSION}"\n', "")
+        self.tree.write("rust/Cargo.toml", text + '\n[other]\nversion = "1.2.3"\n')
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.toml: None", out)
+        self.assertIn("FAIL rust/Cargo.toml: None", out)
 
     def test_when_the_rust_workspace_is_absent_then_the_check_fails_instead_of_crashing(self):
-        (self.tree.root / "agent-rs" / "Cargo.toml").unlink()
-        (self.tree.root / "agent-rs" / "Cargo.lock").unlink()
+        (self.tree.root / "rust" / "Cargo.toml").unlink()
+        (self.tree.root / "rust" / "Cargo.lock").unlink()
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.toml: None", out)
-        self.assertIn("FAIL agent-rs/Cargo.lock (thewatcher): None", out)
+        self.assertIn("FAIL rust/Cargo.toml: None", out)
+        self.assertIn("FAIL rust/Cargo.lock (thewatcher): None", out)
 
     def test_when_the_changelog_is_behind_then_the_check_fails_and_names_it(self):
         self.tree.write("CHANGELOG.md", "## [Unreleased]\n\n## [1.2.2] - 2026-01-01\n")

@@ -5,8 +5,8 @@ meson.build is the single source of truth. Checked against it:
   dashboard/package.json, dashboard/package-lock.json (both occurrences),
   packaging/windows/TheWatcher.iss (default AppVersion), the newest released
   section of CHANGELOG.md, and the Rust agent: [workspace.package] version in
-  agent-rs/Cargo.toml and the `thewatcher` and `thewatcher-agent` entries of
-  agent-rs/Cargo.lock.
+  rust/Cargo.toml and the `thewatcher` and `thewatcher-agent` entries of
+  rust/Cargo.lock.
 
 Usage: check_version_consistency.py
 
@@ -78,10 +78,10 @@ def main(root=None):
     changelog = re.search(r"^## \[(\d+\.\d+\.\d+)\]", read(root, "CHANGELOG.md"), re.M)
     found["CHANGELOG.md (newest section)"] = changelog.group(1) if changelog else None
 
-    found["agent-rs/Cargo.toml"] = workspace_package_version(read_or_empty(root, "agent-rs/Cargo.toml"))
-    lock_text = read_or_empty(root, "agent-rs/Cargo.lock")
+    found["rust/Cargo.toml"] = workspace_package_version(read_or_empty(root, "rust/Cargo.toml"))
+    lock_text = read_or_empty(root, "rust/Cargo.lock")
     for package in ("thewatcher", "thewatcher-agent"):
-        found[f"agent-rs/Cargo.lock ({package})"] = locked_version(lock_text, package)
+        found[f"rust/Cargo.lock ({package})"] = locked_version(lock_text, package)
 
     bad = {name: value for name, value in found.items() if value != expected}
     for name, value in found.items():

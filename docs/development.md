@@ -9,7 +9,7 @@ work required to extend TheWatcher end to end.
 agent/              C++ agent runtime, config, enrollment, collectors.
 agent/collectors/   CPU, memory, disk, process, network and log collectors.
 agent_tests/        Agent config and collector contract tests.
-agent-rs/           Rust agent: a Cargo workspace with the thewatcher library,
+rust/           Rust agent: a Cargo workspace with the thewatcher library,
                     the TheWatcherAgent binary, their tests, and the patched
                     zmq-sys (docs/rust-agent.md).
 common/             Shared protocol, commands, metrics, crypto, logging, service helpers.
@@ -53,10 +53,10 @@ server option adds it through libpq's own parser, so both forms work. Point
 it at a disposable database: the tests create users, sessions and alerts.
 
 Meson builds the C++ agent and never the Rust one. The Rust agent is built and
-tested with Cargo from `agent-rs/` ([Rust agent](rust-agent.md#building)):
+tested with Cargo from `rust/` ([Rust agent](rust-agent.md#building)):
 
 ```powershell
-cd agent-rs
+cd rust
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
@@ -109,7 +109,7 @@ npm.cmd test      # Vitest + jsdom + React Testing Library UI tests; see docs/da
   comments and string literals, then matches the calls by name. It skips
   third-party and build directories: `subprojects/`, `node_modules/`, hidden
   directories, Meson build directories and directories tagged with a
-  `CACHEDIR.TAG` (Cargo's `agent-rs/target/`, which holds libzmq's sources).
+  `CACHEDIR.TAG` (Cargo's `rust/target/`, which holds libzmq's sources).
   The Rust agent holds its locks through guards, which the language enforces.
 - Release builds on Ubuntu turn on glibc's `_FORTIFY_SOURCE`, which marks
   functions such as `system()` and `write()` `warn_unused_result`; with
@@ -274,9 +274,9 @@ usage, services, packages, or custom application health.
    still compile on Windows, Linux, and BSD.
 
    Implement it in the Rust agent as well: add the metric struct and its
-   `Wire` codec to `agent-rs/thewatcher/src/metrics.rs`, with the same field
+   `Wire` codec to `rust/thewatcher/src/metrics.rs`, with the same field
    order and the same decoding of older layouts as the C++ codec, and add
-   `agent-rs/thewatcher/src/collectors/<name>.rs` implementing
+   `rust/thewatcher/src/collectors/<name>.rs` implementing
    `thewatcher::collectors::Collector`:
 
    ```rust
@@ -295,7 +295,7 @@ usage, services, packages, or custom application health.
 5. Add the collector to the agent runtime.
 
    Register it in `Agent::Agent()` in `agent/agent.cpp`, and in the Rust
-   agent's `CollectorSet` (`agent-rs/agent/src/collector_set.rs`). If it needs runtime
+   agent's `CollectorSet` (`rust/agent/src/collector_set.rs`). If it needs runtime
    settings, add those settings to `common/collector_config.hpp`,
    `common/commands.hpp`, `server/store.hpp`, `server/store_sqlite.cpp`,
    `server/api.cpp`, `dashboard/src/models.ts`, and the Agents Configure
@@ -316,7 +316,7 @@ usage, services, packages, or custom application health.
 
    Add focused collector tests in `agent_tests/` or extend
    `collector_contract_test.cpp`, and the same GIVEN/WHEN/THEN scenarios under
-   `agent-rs/thewatcher/tests/`. Add dashboard tests when health classification
+   `rust/thewatcher/tests/`. Add dashboard tests when health classification
    changes. Extend integration tests when the new metric must be proven through
    the server API.
 
@@ -330,7 +330,7 @@ usage, services, packages, or custom application health.
    ```powershell
    clang-format -i <changed-cpp-files>
    meson test -C builddir-release collector_contract server_agent_integration --print-errorlogs
-   cd agent-rs
+   cd rust
    cargo fmt --all
    cargo clippy --workspace --all-targets --locked -- -D warnings
    cargo test --workspace --locked
@@ -345,8 +345,8 @@ usage, services, packages, or custom application health.
 2. Add an API route in `server/api.cpp` that validates input and queues a
    `CommandMessage`.
 3. Handle the command in `Agent::handle_command()` in `agent/agent.cpp`, and
-   add it to `CommandType` in `agent-rs/thewatcher/src/commands.rs` and to the
-   Rust runtime's command handling in `agent-rs/agent/src/runtime.rs`.
+   add it to `CommandType` in `rust/thewatcher/src/commands.rs` and to the
+   Rust runtime's command handling in `rust/agent/src/runtime.rs`.
 4. If the command changes persistent state, update `server/store.hpp`,
    `server/store_sqlite.cpp`, the dashboard model, and API tests.
 5. Add BDD tests and update docs.

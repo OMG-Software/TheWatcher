@@ -48,7 +48,7 @@ Status: in progress.
   has one server package and one agent package (see [Rolling Release](releases.md)).
 - An architecture decision record register (`docs/adr/`) holds the decisions
   that would otherwise be easy to undo by accident; see [the index](adr/index.md).
-- A Rust implementation of the agent (`agent-rs/`) has full parity with the
+- A Rust implementation of the agent (`rust/`) has full parity with the
   C++ agent (enrollment and key pinning, the CURVE data plane, commands and
   config updates, the outbox, all six collectors, `--init-config`, the Windows
   service) and is what the Linux packages and the Windows installer ship. The

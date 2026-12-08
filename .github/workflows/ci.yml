@@ -59,7 +59,7 @@ jobs:
 
   # -- Version consistency ----------------------------------------------------
   # meson.build is the source of truth; the dashboard, installer script,
-  # changelog and the Rust workspace (agent-rs/Cargo.toml and Cargo.lock) must
+  # changelog and the Rust workspace (rust/Cargo.toml and Cargo.lock) must
   # carry the same version (#127).
   version-consistency:
     name: Version consistency
@@ -74,7 +74,7 @@ jobs:
         run: python3 scripts/check_version_consistency.py
 
   # -- Rust agent -------------------------------------------------------------
-  # agent-rs/ is the agent the Linux packages and the Windows installer ship
+  # rust/ is the agent the Linux packages and the Windows installer ship
   # (docs/releases.md). Formatting, lints (warnings are errors) and tests run
   # with the current stable toolchain on both platforms. The end-to-end test
   # against the C++ server is not part of this job.
@@ -89,7 +89,7 @@ jobs:
       run:
         # bash on both runners (Git Bash on Windows) so one script serves both.
         shell: bash
-        working-directory: agent-rs
+        working-directory: rust
     steps:
       - uses: actions/checkout@v4
 
@@ -118,11 +118,11 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            agent-rs/target
+            rust/target
           # Exact match on the lock file: a changed dependency starts a clean
           # build instead of growing a stale cache. A new stable compiler makes
           # cargo rebuild what it cannot reuse, so the key needs no version.
-          key: cargo-ci-${{ matrix.os }}-${{ hashFiles('agent-rs/Cargo.lock') }}
+          key: cargo-ci-${{ matrix.os }}-${{ hashFiles('rust/Cargo.lock') }}
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -134,13 +134,13 @@ jobs:
         run: cargo test --workspace --locked
 
   # The oldest compiler the workspace promises to build with: the rust-version
-  # in agent-rs/Cargo.toml, read from there so there is one place to change it.
+  # in rust/Cargo.toml, read from there so there is one place to change it.
   rust-agent-msrv:
     name: Rust agent (minimum supported Rust version)
     runs-on: ubuntu-24.04
     defaults:
       run:
-        working-directory: agent-rs
+        working-directory: rust
     steps:
       - uses: actions/checkout@v4
 
@@ -154,7 +154,7 @@ jobs:
         run: |
           msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
           if [ -z "$msrv" ]; then
-            echo "rust-version not found in agent-rs/Cargo.toml" >&2
+            echo "rust-version not found in rust/Cargo.toml" >&2
             exit 1
           fi
           echo "version=$msrv" >> "$GITHUB_OUTPUT"
@@ -167,7 +167,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-ci-msrv-${{ hashFiles('agent-rs/Cargo.lock') }}
+          key: cargo-ci-msrv-${{ hashFiles('rust/Cargo.lock') }}
 
       - name: Check the workspace builds with it
         env:
@@ -176,7 +176,7 @@ jobs:
 
   # The Rust agent against the C++ server it ships with: the server is the
   # Meson build the `linux` job archives, the agent is built here, and
-  # agent-rs/agent/tests/e2e_server.rs enrolls the agent, approves it through
+  # rust/agent/tests/e2e_server.rs enrolls the agent, approves it through
   # the REST API and waits for its metrics. The test is #[ignore]d in a plain
   # `cargo test` because it needs the server binary.
   rust-agent-e2e:
@@ -187,7 +187,7 @@ jobs:
     needs: linux
     defaults:
       run:
-        working-directory: agent-rs
+        working-directory: rust
     steps:
       - uses: actions/checkout@v4
 
@@ -217,8 +217,8 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            agent-rs/target
-          key: cargo-ci-e2e-${{ hashFiles('agent-rs/Cargo.lock') }}
+            rust/target
+          key: cargo-ci-e2e-${{ hashFiles('rust/Cargo.lock') }}
 
       - name: Run the end-to-end test
         env:

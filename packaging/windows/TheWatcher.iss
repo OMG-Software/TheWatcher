@@ -60,7 +60,7 @@ Source: "..\..\builddir-release\server\TheWatcherServer.exe"; DestDir: "{app}\se
 Source: "..\..\dashboard\dist\*"; DestDir: "{app}\dashboard"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\server"; Flags: ignoreversion skipifsourcedoesntexist
 #else
-; The agent is the Rust build (agent-rs/), which the release workflow stages
+; The agent is the Rust build (rust/), which the release workflow stages
 ; here; the server above is the Meson build.
 Source: "..\..\release-stage\agent\TheWatcherAgent.exe"; DestDir: "{app}\agent"; Flags: ignoreversion
 Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\agent"; Flags: ignoreversion skipifsourcedoesntexist

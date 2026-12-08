@@ -13,7 +13,7 @@
 #
 # Output: release-stage/TheWatcherServer and release-stage/TheWatcherAgent,
 # stripped and ready for nfpm. The server is the Meson build. The agent is the
-# Rust one (agent-rs/); the Meson-built C++ agent is still built and tested
+# Rust one (rust/); the Meson-built C++ agent is still built and tested
 # here, but it is not packaged on Linux. The build fails if the server does not
 # link libpq: Linux releases are meant to include PostgreSQL support, and the
 # setup script only warns when libpq's headers are missing.
@@ -69,12 +69,12 @@ log "Testing"
 meson test -C "${BUILD_DIR}" --print-errorlogs
 
 server_bin="${BUILD_DIR}/server/TheWatcherServer"
-agent_bin="agent-rs/target/release/TheWatcherAgent"
+agent_bin="rust/target/release/TheWatcherAgent"
 
 # The Rust agent. The toolchain lives outside the workspace, so the ownership
 # fix-up above never touches it. The setup script has already installed what the
 # build needs besides Rust: a C/C++ compiler and make (libzmq and libsodium are
-# compiled from source by agent-rs/vendor/zmq-sys and libsodium-sys-stable) and
+# compiled from source by rust/vendor/zmq-sys and libsodium-sys-stable) and
 # curl. install-rustup.sh only runs a rustup-init whose sha256 it has pinned.
 export RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
 log "Installing Rust ${RUST_VERSION}"
@@ -93,12 +93,12 @@ case "$(rustc -vV)" in
         ;;
 esac
 
-# --locked: build exactly what agent-rs/Cargo.lock records.
+# --locked: build exactly what rust/Cargo.lock records.
 log "Building the Rust agent"
-(cd agent-rs && cargo build --release --locked)
+(cd rust && cargo build --release --locked)
 
 log "Testing the Rust agent"
-(cd agent-rs && cargo test --release --locked)
+(cd rust && cargo test --release --locked)
 
 # libpq is linked dynamically, so its soname is in the binary's dependency list.
 if ! grep -aq 'libpq\.so' "${server_bin}"; then

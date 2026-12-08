@@ -6,7 +6,7 @@ name: Release
 # replaces the assets of the `latest` pre-release. Pull requests that touch the
 # release machinery run the same build but never publish. See docs/releases.md.
 #
-# The Linux packages and the Windows installer carry the Rust agent (agent-rs/);
+# The Linux packages and the Windows installer carry the Rust agent (rust/);
 # the FreeBSD packages carry the C++ agent. The server is always the Meson build.
 on:
   push:
@@ -19,7 +19,7 @@ on:
       - scripts/release/**
       - scripts/setup-build-env-linux.sh
       # The Rust agent is what the Linux and Windows packages ship.
-      - agent-rs/**
+      - rust/**
   workflow_dispatch:
 
 # Least privilege: every job only reads the repository. The publish job alone
@@ -30,7 +30,7 @@ permissions:
 env:
   # The one Rust toolchain every release build of the agent uses (the Linux
   # containers and Windows alike). Bump it here only; it must be at least the
-  # rust-version in agent-rs/Cargo.toml.
+  # rust-version in rust/Cargo.toml.
   RUST_VERSION: "1.100.1"
 
 # Publishes are serialised so `latest` always ends on the newest commit, and a
@@ -277,7 +277,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-release-windows-${{ hashFiles('agent-rs/Cargo.lock') }}
+          key: cargo-release-windows-${{ hashFiles('rust/Cargo.lock') }}
 
       - uses: actions/download-artifact@v4
         with:
@@ -305,8 +305,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "rustup could not install $toolchain" }
           $env:RUSTUP_TOOLCHAIN = $toolchain
 
-          Push-Location agent-rs
-          # --locked: build exactly what agent-rs/Cargo.lock records.
+          Push-Location rust
+          # --locked: build exactly what rust/Cargo.lock records.
           cargo build --release --locked
           if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
           cargo test --release --locked
@@ -315,7 +315,7 @@ jobs:
 
           # TheWatcher.iss installs the agent from release-stage\agent.
           New-Item -ItemType Directory -Force release-stage/agent | Out-Null
-          Copy-Item agent-rs/target/release/TheWatcherAgent.exe release-stage/agent/
+          Copy-Item rust/target/release/TheWatcherAgent.exe release-stage/agent/
 
       # Two Inno Setup installers, one per component, built from the same
       # script: the server (with the dashboard) and the agent are separate

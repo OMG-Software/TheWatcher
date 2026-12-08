@@ -164,11 +164,11 @@ Unix systems use the C++ one. This section describes both.
 Files:
 
 ```text
-agent/main.cpp                  agent-rs/agent/src/{main,app,cli}.rs
-agent/config.cpp                agent-rs/thewatcher/src/config.rs
-agent/enrollment.cpp            agent-rs/agent/src/enrollment.rs
-agent/agent.cpp                 agent-rs/agent/src/runtime.rs
-agent/collectors/*              agent-rs/thewatcher/src/collectors/*
+agent/main.cpp                  rust/agent/src/{main,app,cli}.rs
+agent/config.cpp                rust/thewatcher/src/config.rs
+agent/enrollment.cpp            rust/agent/src/enrollment.rs
+agent/agent.cpp                 rust/agent/src/runtime.rs
+agent/collectors/*              rust/thewatcher/src/collectors/*
 ```
 
 Responsibilities:

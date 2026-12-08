@@ -204,8 +204,8 @@ class GivenASourceTree(unittest.TestCase):
     def test_when_bare_calls_are_only_in_a_cargo_target_directory_then_the_check_passes(self):
         # Cargo unpacks libzmq's C++ sources under target/; it tags the
         # directory with CACHEDIR.TAG.
-        self.write("agent-rs/target/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
-        self.write("agent-rs/target/debug/build/zmq-sys-1/out/source/src/mutex.hpp", "m.unlock();\n")
+        self.write("rust/target/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+        self.write("rust/target/debug/build/zmq-sys-1/out/source/src/mutex.hpp", "m.unlock();\n")
         self.write("server/ok.cpp", "int x;\n")
         code, output = self.run_main()
         self.assertEqual(code, 0, output)

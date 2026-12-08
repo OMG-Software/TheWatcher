@@ -6,7 +6,7 @@ TheWatcher is a platform agnostic server/endpoint monitoring platform trying to 
 
 It's been created in C++20 with deployable user-space
 agents, a ZeroMQ/LibSodium data plane, a server that stores its data in SQLite or PostgreSQL, and a React dashboard.
-The agent also has a Rust implementation (`agent-rs/`), which the Linux packages
+The agent also has a Rust implementation (`rust/`), which the Linux packages
 and the Windows installer ship. The C++ agent stays for FreeBSD and other Unix
 systems ([Rust agent](docs/rust-agent.md)).
 
@@ -116,7 +116,7 @@ meson test    -C builddir-release server_agent_integration
 The Rust agent is built with Cargo:
 
 ```powershell
-cd agent-rs
+cd rust
 cargo build --release --locked
 cargo test --workspace --locked
 ```
