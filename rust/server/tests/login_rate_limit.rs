@@ -5,14 +5,15 @@
 //! window start was never refreshed, so the lock could never re-arm:
 //! unlimited password guessing after the first window. These tests pin the
 //! fixed-window reset and the per-source-IP throttle. Window expiry is driven
-//! by the injected login clock, so no test sleeps.
+//! by the injected login clock, so no test sleeps, and no window expires
+//! unless a test moves the clock: every fixture has an injected clock.
 
 mod support;
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
 use support::api::{ApiFixture, HttpClient};
@@ -34,8 +35,11 @@ fn fixture(window_ms: i64, trusted_proxies: &[&str], configure: impl FnOnce(&Api
     )
 }
 
+/// As [`fixture`], with the login clock stopped (see [`frozen_clock`]).
 fn plain(window_ms: i64, trusted_proxies: &[&str]) -> ApiFixture {
-    fixture(window_ms, trusted_proxies, |_| {})
+    fixture(window_ms, trusted_proxies, |api| {
+        api.set_login_test_hooks(Some(frozen_clock()), None)
+    })
 }
 
 fn attempt_login(client: &HttpClient, username: &str, password: &str, headers: &[(&str, &str)]) -> u16 {
@@ -67,6 +71,19 @@ fn manual_clock(start: i64) -> (Arc<AtomicI64>, Clock) {
     let ms = Arc::new(AtomicI64::new(start));
     let reader = Arc::clone(&ms);
     (ms, Arc::new(move || reader.load(Ordering::SeqCst)))
+}
+
+/// A login clock stopped at the current time, for tests that must not see a
+/// window expire. Each failed login pays for an Argon2 verification, so on a
+/// busy machine ten of them can outlast a short window in real time, and the
+/// throttle a test expects is gone by the next attempt. It stops at the real
+/// time, not at an arbitrary one, because the login clock also stamps new
+/// sessions, which are then checked against the real clock.
+fn frozen_clock() -> Clock {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("a clock after 1970");
+    manual_clock(i64::try_from(now.as_millis()).expect("milliseconds fit in i64")).1
 }
 
 /// A gate that holds threads until opened (or a bounded wait runs out). Opens
@@ -481,7 +498,9 @@ fn given_sixteen_concurrent_bad_logins_held_before_verification_when_they_race_t
         hook_admitted.fetch_add(1, Ordering::SeqCst);
         hook_gate.wait(Duration::from_secs(10));
     });
-    let fx = fixture(60_000, &[], |api| api.set_login_test_hooks(None, Some(hook)));
+    let fx = fixture(60_000, &[], |api| {
+        api.set_login_test_hooks(Some(frozen_clock()), Some(hook))
+    });
     let unauthorized = Arc::new(AtomicI32::new(0));
     let throttled = Arc::new(AtomicI32::new(0));
 
