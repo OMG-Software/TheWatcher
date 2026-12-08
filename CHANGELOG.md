@@ -9,9 +9,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- A Rust implementation of the agent in `agent-rs/` (docs/rust-agent.md), a
+  drop-in replacement for the C++ agent on Linux and Windows: the same
+  `TheWatcherAgent` binary name, `TheWatcherAgent.conf` keys, command-line
+  options, exit codes, Windows service and wire protocol. It covers enrollment
+  with SEC-08 server-key pinning, the CURVE data plane with the SEC-02 socket
+  limits and keepalives, heartbeats, config requests and updates, every
+  operator command, the bounded outbox, all six collectors (CPU, memory, disk,
+  process, network, log), `--init-config` and the Windows service. It is a
+  Cargo workspace: the `thewatcher` library (no networking) and the
+  `thewatcher-agent` binary crate. Its tests port the C++ agent's scenarios
+  (GIVEN/WHEN/THEN), and an end-to-end test runs it against the Meson-built
+  server. The C++ agent is kept, and is still built and tested everywhere, so
+  FreeBSD and other Unix systems keep an agent ([ADR-0008](docs/adr/0008-linux-and-windows-packages-ship-the-rust-agent.md)).
+- `agent-rs/vendor/zmq-sys`: the `zmq-sys` crate patched to build libzmq 4.3.5
+  with libsodium, so the Rust agent's libzmq has CURVE. Both are compiled in
+  statically ([ADR-0009](docs/adr/0009-the-rust-agent-builds-libzmq-with-libsodium.md)).
 - CI jobs for the Rust agent (`agent-rs/`): `cargo fmt --check`, `cargo clippy
   -D warnings` and `cargo test` on Ubuntu 24.04 and Windows with the stable
   toolchain, and a `cargo check` with the workspace's declared `rust-version`.
+- CI job `rust-agent-e2e`: the Rust agent's end-to-end test
+  (`agent-rs/agent/tests/e2e_server.rs`) against the server binary the `linux`
+  job builds with Meson.
 - `scripts/check_version_consistency.py` also checks the Rust workspace version
   (`agent-rs/Cargo.toml` and the `thewatcher` and `thewatcher-agent` entries of
   `agent-rs/Cargo.lock`). Its own tests, `scripts/check_version_consistency_test.py`,
@@ -26,6 +45,21 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `meson-build.cmd`. On Alpine it links dynamically against the distro's
   `libstdc++`. FreeBSD packages and source builds keep the C++ agent, which is
   still built and tested everywhere.
+- Behaviour that differs in the Rust agent (docs/rust-agent.md):
+  - Log monitor patterns are matched with the linear-time Rust `regex` crate,
+    so a pattern cannot backtrack exponentially. The whole line, up to 64 KiB,
+    is searched, where the C++ agent searches its first 4 KiB. Some ECMAScript
+    syntax is read differently (look-ahead is refused, `[` inside a class
+    opens a nested class, `\<` and `\>` are word boundaries). A pattern the
+    agent cannot compile is skipped with a warning, as before.
+  - `Ctrl+C` and `SIGTERM` stop the agent on Linux. The C++ agent blocks both
+    in every thread but one, and its console `Ctrl+C` did nothing on Linux.
+    Every ZeroMQ call is retried on `EINTR` instead.
+  - A process whose `/proc/<pid>/stat` cannot be parsed is skipped, not
+    reported with zeros. A process table that cannot be read is logged as an
+    error.
+  - A log path whose missing part contains `..` is refused rather than
+    normalised.
 
 ## [0.10.3] - 2026-12-01
 

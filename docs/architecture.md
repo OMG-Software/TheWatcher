@@ -156,14 +156,19 @@ clocks, baselines) of agents that were deleted.
 
 ## Agent
 
+There are two implementations of the agent, with the same protocol, config,
+command line and service ([Rust agent](rust-agent.md)). The Linux packages and
+the Windows installer ship the Rust one. FreeBSD and source builds on other
+Unix systems use the C++ one. This section describes both.
+
 Files:
 
 ```text
-agent/main.cpp
-agent/config.cpp
-agent/enrollment.cpp
-agent/agent.cpp
-agent/collectors/*
+agent/main.cpp                  agent-rs/agent/src/{main,app,cli}.rs
+agent/config.cpp                agent-rs/thewatcher/src/config.rs
+agent/enrollment.cpp            agent-rs/agent/src/enrollment.rs
+agent/agent.cpp                 agent-rs/agent/src/runtime.rs
+agent/collectors/*              agent-rs/thewatcher/src/collectors/*
 ```
 
 Responsibilities:

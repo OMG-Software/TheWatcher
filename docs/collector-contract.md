@@ -16,6 +16,21 @@ void update(SystemMetrics& metrics);
 `name()` returns a stable diagnostic identifier. `update(SystemMetrics&)`
 mutates the provided snapshot in place.
 
+The Rust agent ([Rust agent](rust-agent.md)) has the same contract in the
+`thewatcher::collectors::Collector` trait
+(`agent-rs/thewatcher/src/collectors/mod.rs`), with one module per collector
+in the same directory:
+
+```rust
+fn name(&self) -> &'static str;
+fn update(&mut self, metrics: &mut SystemMetrics) -> anyhow::Result<()>;
+```
+
+An `Err` is logged and the other collectors still run, as an exception from a
+C++ collector is. Both agents fill the same fields with the same values; the
+deliberate differences are listed in
+[Rust agent](rust-agent.md#differences-from-the-c-agent).
+
 ## Current Collectors
 
 | Collector | Files | Metrics fields |
@@ -180,11 +195,16 @@ name and CPU, and `memory_rss_bytes` and `memory_vms_bytes` are 0.
 4. Add the files to `agent/collectors/meson.build`.
 5. Register the collector in `Agent::Agent()` in `agent/agent.cpp`.
 6. Add or update `agent_tests/collector_contract_test.cpp`.
-7. Update `integration_tests/server_agent_integration_test.cpp` if the metric
+7. Do steps 1, 3, 5 and 6 for the Rust agent as well: the struct and its
+   `Wire` codec in `agent-rs/thewatcher/src/metrics.rs`, the collector in
+   `agent-rs/thewatcher/src/collectors/`, its registration in
+   `agent-rs/agent/src/collector_set.rs`, and tests in
+   `agent-rs/thewatcher/tests/`.
+8. Update `integration_tests/server_agent_integration_test.cpp` if the metric
    must be proven through the server API.
-8. Update `dashboard/src/models.ts`, `dashboard/src/status.ts`, and
+9. Update `dashboard/src/models.ts`, `dashboard/src/status.ts`, and
    the matching file under `dashboard/src/pages/` or `dashboard/src/components/` if the metric is displayed.
-9. Update docs and changelog.
+10. Update docs and changelog.
 
 More end-to-end extension guidance is in [Development](development.md).
 
@@ -194,6 +214,8 @@ Run collector and integration tests:
 
 ```powershell
 meson test -C builddir-release collector_contract server_agent_integration --print-errorlogs
+cd agent-rs
+cargo test --workspace --locked
 ```
 
 If dashboard status mapping changes:

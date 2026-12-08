@@ -41,11 +41,14 @@ Stop foreground mode with `Ctrl+C`.
 
 ## Signals And Exit Status
 
-On Linux and the BSDs, `SIGINT` and `SIGTERM` are blocked in every thread and
-picked up by one watcher thread (`common/signal_guard.hpp`), so a signal can
-never interrupt a ZeroMQ call on a worker thread. Interrupted ZeroMQ calls
-caused by anything else (for example `SIGSTOP`/`SIGCONT`) are retried
-(`common/zmq_retry.hpp`). Both binaries exit `0` after a signal and `1` on a
+On Linux and the BSDs, the server and the C++ agent block `SIGINT` and
+`SIGTERM` in every thread and pick them up in one watcher thread
+(`common/signal_guard.hpp`), so a signal can never interrupt a ZeroMQ call on a
+worker thread. Interrupted ZeroMQ calls caused by anything else (for example
+`SIGSTOP`/`SIGCONT`) are retried (`common/zmq_retry.hpp`). The Rust agent
+(Linux packages and the Windows installer) leaves thread signal masks alone and
+retries every interrupted ZeroMQ call instead, so `Ctrl+C` and `SIGTERM` always
+reach it ([Rust agent](rust-agent.md#signals)). Both binaries exit `0` after a signal and `1` on a
 startup or fatal runtime failure. A Windows service stop that arrives while the
 server or agent is still starting is remembered and applied as soon as it is
 ready (`common/stop_relay.hpp`).

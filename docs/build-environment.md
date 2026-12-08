@@ -208,7 +208,10 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 CI (`.github/workflows/ci.yml`) runs the last three on Ubuntu 24.04 and Windows
 with the current stable toolchain (`rust-agent`), and
 `cargo +<rust-version> check --workspace --locked` on Ubuntu with the declared
-minimum (`rust-agent-msrv`). `.github/workflows/release.yml` builds and tests
+minimum (`rust-agent-msrv`). `rust-agent-e2e` runs the end-to-end test
+(`agent/tests/e2e_server.rs`) on Ubuntu 22.04: the Rust agent against the
+server binary that the `Linux` job builds with Meson and archives
+([Rust agent](rust-agent.md#testing)). `.github/workflows/release.yml` builds and tests
 the agent in release mode for the packages.
 
 ## Sanitizer and debug builds
@@ -248,7 +251,8 @@ down.
 ## CI Build Artifacts
 
 CI runs these jobs: `clang-format`, `version-consistency`, `Rust agent`,
-`Linux`, `Linux (ASan + UBSan, debug)`, `Windows`, and `FreeBSD`. The platform and sanitizer
+`Rust agent (minimum supported Rust version)`, `Rust agent against the C++
+server`, `Linux`, `Linux (ASan + UBSan, debug)`, `Windows`, and `FreeBSD`. The platform and sanitizer
 jobs run `meson compile` (which builds every target, including
 `TheWatcherServer` and `TheWatcherAgent`) and then the `thewatcher` test suite.
 

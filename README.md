@@ -6,6 +6,9 @@ TheWatcher is a platform agnostic server/endpoint monitoring platform trying to 
 
 It's been created in C++20 with deployable user-space
 agents, a ZeroMQ/LibSodium data plane, a server that stores its data in SQLite or PostgreSQL, and a React dashboard.
+The agent also has a Rust implementation (`agent-rs/`), which the Linux packages
+and the Windows installer ship. The C++ agent stays for FreeBSD and other Unix
+systems ([Rust agent](docs/rust-agent.md)).
 
 Agents initiate all network connections. They enroll with the server, submit
 metrics periodically, send heartbeats, and request current runtime config after
@@ -88,6 +91,9 @@ the agent writes back to `TheWatcherAgent.conf`.
   coding workflow, and how to extend the product end to end.
 - [Progress Tracker](docs/01-progress-tracker.md): alpha, beta, and v1
   production release Done/TODO tracking.
+- [Rust Agent](docs/rust-agent.md): the Rust implementation of the agent,
+  where it ships, how it maps to the C++ agent, how to build and test it, and
+  where the two agents differ.
 - [Collector Contract](docs/collector-contract.md): how collectors populate
   `SystemMetrics` and what to change when adding a collector.
 - [Build Environment](docs/build-environment.md): Windows, Linux, and BSD
@@ -105,6 +111,14 @@ the agent writes back to `TheWatcherAgent.conf`.
 meson compile -C builddir-release TheWatcherServer TheWatcherAgent
 meson test    -C builddir-release server_config store
 meson test    -C builddir-release server_agent_integration
+```
+
+The Rust agent is built with Cargo:
+
+```powershell
+cd agent-rs
+cargo build --release --locked
+cargo test --workspace --locked
 ```
 
 The dashboard is built with npm:
