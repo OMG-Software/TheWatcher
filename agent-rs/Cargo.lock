@@ -533,6 +533,7 @@ dependencies = [
  "anyhow",
  "libc",
  "log",
+ "regex",
  "signal-hook",
  "tempfile",
  "thewatcher",
