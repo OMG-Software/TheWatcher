@@ -5,6 +5,70 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-08
+
+### Changed
+
+- The server is rewritten in Rust (`rust/server`, docs/rust-server.md), a
+  direct replacement for the C++ server on Linux and Windows: the same
+  `TheWatcherServer` binary name, `TheWatcherServer.conf` keys, command-line
+  options, exit codes, Windows service, REST API (paths, JSON, status codes,
+  messages, roles and group scopes), wire protocol, CURVE/ZAP rules and database
+  schema, so a SQLite or PostgreSQL database written by the C++ server opens
+  unchanged and existing password hashes and sessions stay valid. The Linux
+  packages and the Windows installers ship it
+  ([ADR-0010](docs/adr/0010-the-server-is-written-in-rust-for-linux-and-windows.md)).
+  PostgreSQL support is the Cargo feature `postgres`, which links the system
+  libpq so a `POSTGRES_DSN` means what it meant before
+  ([ADR-0011](docs/adr/0011-the-rust-server-reaches-postgresql-through-libpq.md));
+  Linux builds enable it and Windows builds do not, as before. Passwords,
+  hashes and tokens use libsodium as before
+  ([ADR-0012](docs/adr/0012-the-rust-server-uses-libsodium-for-passwords-hashes-and-tokens.md)).
+  The REST API runs on hyper with cpp-httplib's timeouts and limits
+  ([ADR-0013](docs/adr/0013-the-rust-servers-rest-api-runs-on-hyper-with-cpp-httplibs-limits.md)).
+  The C++ server's tests are ported scenario by scenario (GIVEN/WHEN/THEN),
+  including the role-by-route authorization matrix (#71); end-to-end tests run
+  the Rust agent and the C++ agent against it.
+- Where the Rust server behaves differently from the C++ one:
+  - Enrollment checks the hostname and platform lengths after invalid UTF-8 has
+    been replaced (#56), so a name with invalid bytes that fits only before
+    replacement is refused instead of being stored over the limit.
+  - A store read that fails is reported as an error where the C++ took it for
+    "no rows", and a value with an interior NUL is refused instead of being
+    cut short.
+  - The scheduled report orders agents that tie in a top-5 list by agent id.
+  - A malformed stored `agents.operator_disconnected` value is read as empty.
+  - A request with more than 200 headers, or a header block larger than
+    cpp-httplib ever accepted, is answered 431 where the C++ server answered 400.
+  - A log file that cannot be opened is reported on the console at startup;
+    the C++ server carried on silently.
+- The Rust workspace moves from `agent-rs/` to `rust/`: the `thewatcher`
+  library, the new `thewatcher-host` crate (signals, Windows service, service
+  definitions, ZeroMQ settings shared by agent and server), `thewatcher-agent`
+  and `thewatcher-server`.
+- CI: the Rust jobs are `rust-linux` (with a PostgreSQL 16 service; the
+  PostgreSQL tests fail there instead of skipping), `rust-windows` and
+  `rust-msrv`; both platform jobs run the Rust agent against the Rust server
+  and check the server's `--version` and `--init-config`. `cpp-agent-e2e` runs
+  the Meson-built C++ agent against the Rust server. The Meson jobs build and
+  test only the C++ agent.
+- The PostgreSQL tests have no default local database: they run when
+  `THEWATCHER_POSTGRES_TEST_DSN` is set and skip otherwise (docs/development.md).
+
+### Removed
+
+- The server on FreeBSD. The Rust server supports Linux and Windows only, so
+  the FreeBSD release packages only the C++ agent;
+  `packaging/freebsd/thewatcher_server` and the server parts of the FreeBSD
+  package scripts are gone.
+- The C++ server: `server/`, `server_tests/`, `integration_tests/`, the
+  server-only test helpers, its Meson targets and the `postgres` Meson option,
+  the `sqlite3` and `cpp-httplib` subprojects, and `common/text_safety.hpp`
+  (now `rust/thewatcher/src/text_safety.rs`). The C++ agent stays, built and
+  tested with Meson on Linux, Windows and FreeBSD.
+- `scripts/setup-build-env-bsd.sh --skip-postgres` and the PostgreSQL client it
+  installed: the BSDs build only the C++ agent.
+
 ## [0.11.1] - 2026-12-08
 
 ### Fixed

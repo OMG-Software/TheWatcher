@@ -23,7 +23,7 @@ exclude = ["vendor"]
 [workspace.package]
 # Must equal the project version in ../meson.build
 # (scripts/check_version_consistency.py enforces it).
-version = "0.11.1"
+version = "0.12.0"
 edition = "2024"
 # The oldest Rust that builds the locked dependency tree (zip 9.9, a build
 # dependency of libsodium-sys-stable, and rusqlite 0.43 need 1.89). CI checks
