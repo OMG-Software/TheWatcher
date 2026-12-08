@@ -598,6 +598,7 @@ class GivenTheRcdScripts(unittest.TestCase):
                 line = next(line for line in text.splitlines() if line.startswith("command_args="))
                 self.assertIn(f'--config \\"${{thewatcher_{component}_config_escaped}}\\"', line)
 
+    @needs_posix_shell
     def test_when_a_config_path_has_shell_characters_then_the_evaluated_command_line_keeps_it_literal(self):
         """rc.subr evaluates command_args, so a path with a dollar sign, a quote, a backtick or a backslash
         would be expanded inside the double quotes unless it is escaped first. This runs the escaping line
