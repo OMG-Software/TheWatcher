@@ -5,6 +5,28 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-08
+
+### Added
+
+- CI jobs for the Rust agent (`agent-rs/`): `cargo fmt --check`, `cargo clippy
+  -D warnings` and `cargo test` on Ubuntu 24.04 and Windows with the stable
+  toolchain, and a `cargo check` with the workspace's declared `rust-version`.
+- `scripts/check_version_consistency.py` also checks the Rust workspace version
+  (`agent-rs/Cargo.toml` and the `thewatcher` and `thewatcher-agent` entries of
+  `agent-rs/Cargo.lock`). Its own tests, `scripts/check_version_consistency_test.py`,
+  are the `version_consistency_checker` Meson test and run in CI.
+
+### Changed
+
+- The Linux agent packages and the Windows agent installer now ship the Rust
+  agent. The release builds it with one pinned toolchain (`RUST_VERSION` in
+  `.github/workflows/release.yml`): inside each distro container after the
+  Meson build and tests, and on Windows in the MSVC environment after
+  `meson-build.cmd`. On Alpine it links dynamically against the distro's
+  `libstdc++`. FreeBSD packages and source builds keep the C++ agent, which is
+  still built and tested everywhere.
+
 ## [0.10.3] - 2026-12-01
 
 ### Added

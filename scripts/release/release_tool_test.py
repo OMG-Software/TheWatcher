@@ -1479,6 +1479,129 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
             self.assertIn("--ignore-scripts", line)
 
 
+class GivenTheRustAgentInTheRelease(unittest.TestCase):
+    """The Linux packages and the Windows installer ship the Rust agent
+    (agent-rs/); FreeBSD keeps the C++ agent. None of the builds can run here, so
+    these pin how the workflow, the Linux build script and the installer script
+    are wired together."""
+
+    WORKFLOW = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    LINUX_BUILD = (REPO_ROOT / "scripts" / "release" / "linux-build.sh").read_text(encoding="utf-8")
+    INSTALLER = (REPO_ROOT / "packaging" / "windows" / "TheWatcher.iss").read_text(encoding="utf-8")
+
+    job_text = GivenTheReleaseWorkflow.job_text
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = cls.WORKFLOW
+
+    # -- one pinned toolchain --------------------------------------------------
+
+    def test_when_the_rust_version_is_chosen_then_it_is_set_once_for_the_whole_workflow(self):
+        self.assertEqual(len(re.findall(r"RUST_VERSION:", self.WORKFLOW)), 1)
+        self.assertRegex(self.WORKFLOW, r'(?m)^env:\n(  #.*\n)*  RUST_VERSION: "\d+\.\d+\.\d+"\n')
+
+    def test_when_a_linux_build_runs_then_the_container_gets_the_pinned_rust_version(self):
+        self.assertIn("--env RUST_VERSION", self.job_text("linux"))
+
+    # -- Linux -----------------------------------------------------------------
+
+    def test_when_the_linux_build_needs_a_toolchain_then_it_refuses_to_run_without_a_version(self):
+        self.assertIn('${RUST_VERSION:?', self.LINUX_BUILD)
+
+    def test_when_the_linux_build_installs_rust_then_it_uses_rustup_over_https_with_the_minimal_profile(self):
+        self.assertIn("https://sh.rustup.rs", self.LINUX_BUILD)
+        self.assertIn("--profile minimal", self.LINUX_BUILD)
+        self.assertIn('--default-toolchain "${RUST_VERSION}"', self.LINUX_BUILD)
+
+    def test_when_the_linux_build_installs_rust_then_the_toolchain_stays_outside_the_workspace(self):
+        # The workspace is handed back to the runner user (and cached or
+        # uploaded); a root-owned toolchain in it would only get in the way.
+        self.assertRegex(self.LINUX_BUILD, r"RUSTUP_HOME=/\S+")
+        self.assertRegex(self.LINUX_BUILD, r"CARGO_HOME=/\S+")
+
+    def test_when_the_linux_build_runs_then_the_rust_agent_is_built_and_tested_after_the_meson_tests(self):
+        meson_tests = self.LINUX_BUILD.index('meson test -C "${BUILD_DIR}"')
+        build = self.LINUX_BUILD.index("cargo build --release --locked")
+        test = self.LINUX_BUILD.index("cargo test --release --locked")
+        self.assertLess(meson_tests, build)
+        self.assertLess(build, test)
+
+    def test_when_the_agent_package_is_staged_then_it_holds_the_rust_binary_not_the_meson_one(self):
+        self.assertIn('agent_bin="agent-rs/target/release/TheWatcherAgent"', self.LINUX_BUILD)
+        self.assertIn('install -m 0755 "${agent_bin}" "${STAGE_DIR}/TheWatcherAgent"', self.LINUX_BUILD)
+        self.assertNotIn("${BUILD_DIR}/agent/TheWatcherAgent", self.LINUX_BUILD)
+        # The server still comes from Meson.
+        self.assertIn("${BUILD_DIR}/server/TheWatcherServer", self.LINUX_BUILD)
+
+    def test_when_the_rust_agent_is_staged_then_it_must_not_need_libzmq_or_libsodium_at_run_time(self):
+        # Both are linked statically; a shared one would be a missing dependency
+        # of the package. Same check as the server's libpq one, inverted.
+        self.assertRegex(self.LINUX_BUILD, r"readelf -d .*agent_bin.*\| grep -E 'NEEDED\.\*\(libzmq\|libsodium\)'")
+
+    def test_when_the_build_runs_on_musl_then_the_agent_links_dynamically_like_the_cpp_agent(self):
+        # Alpine's musl target is static by default, which needs a static
+        # libstdc++ for libzmq. -crt-static off keeps the dependency on the
+        # distro's libstdc++ package that the catalogue already lists.
+        self.assertIn("-musl", self.LINUX_BUILD)
+        self.assertIn("-C target-feature=-crt-static", self.LINUX_BUILD)
+
+    def test_when_a_distro_package_depends_on_libraries_then_the_agent_does_not_name_libzmq_or_libsodium(self):
+        catalogue = json.loads(REAL_CATALOGUE.read_text(encoding="utf-8"))
+        for distro in catalogue["distros"]:
+            for dependency in distro["depends"]:
+                with self.subTest(distro=distro["id"], dependency=dependency):
+                    self.assertNotRegex(dependency, r"zmq|zeromq|sodium")
+
+    def test_when_the_release_machinery_changes_then_a_change_to_the_rust_agent_runs_the_release_build(self):
+        self.assertRegex(self.WORKFLOW, r"(?m)^      - agent-rs/\*\*$")
+
+    # -- Windows ---------------------------------------------------------------
+
+    def test_when_the_windows_job_builds_then_the_rust_agent_follows_the_meson_build_in_the_same_environment(self):
+        windows = self.job_text("windows")
+        meson = windows.index("meson-build.cmd")
+        build = windows.index("cargo build --release --locked")
+        test = windows.index("cargo test --release --locked")
+        package = windows.index("- name: Package")
+        self.assertLess(meson, build)
+        self.assertLess(build, test)
+        self.assertLess(test, package)
+
+    def test_when_the_windows_job_builds_rust_then_it_uses_the_pinned_msvc_toolchain(self):
+        windows = self.job_text("windows")
+        self.assertIn("$env:RUST_VERSION-x86_64-pc-windows-msvc", windows)
+        self.assertIn("--profile minimal", windows)
+
+    def test_when_the_windows_job_stages_the_agent_then_the_installer_finds_the_rust_executable(self):
+        windows = self.job_text("windows")
+        self.assertIn("agent-rs/target/release/TheWatcherAgent.exe", windows)
+        self.assertIn("release-stage/agent", windows)
+
+    def test_when_the_agent_installer_is_compiled_then_it_installs_the_staged_rust_executable(self):
+        agent = GivenTheWindowsInstallerScript.packaging_sections("agent")
+        self.assertIn(r'Source: "..\..\release-stage\agent\TheWatcherAgent.exe"', agent)
+        self.assertNotIn(r"builddir-release\agent", agent)
+        # The server's executable is still the Meson build.
+        server = GivenTheWindowsInstallerScript.packaging_sections("server")
+        self.assertIn(r"builddir-release\server\TheWatcherServer.exe", server)
+
+    def test_when_the_installer_scripts_are_compiled_early_then_the_stand_in_is_where_the_script_looks(self):
+        installers = self.job_text("installers")
+        self.assertIn("release-stage/agent/TheWatcherAgent.exe", installers)
+        self.assertNotIn("builddir-release/agent/TheWatcherAgent.exe", installers)
+
+    # -- FreeBSD ---------------------------------------------------------------
+
+    def test_when_freebsd_is_released_then_it_keeps_the_cpp_agent(self):
+        freebsd = self.job_text("freebsd")
+        package = (REPO_ROOT / "scripts" / "release" / "freebsd-package.sh").read_text(encoding="utf-8")
+        for text in (freebsd, package):
+            self.assertNotRegex(text, r"(?i)cargo|rustup|agent-rs|RUST_VERSION")
+        # Both packages are staged from the Meson build tree.
+        self.assertIn('"builddir-release/${component}/${binary}"', package)
+
+
 class GivenTheLinuxSetupScript(unittest.TestCase):
     """The release builds install their toolchain with scripts/setup-build-env-linux.sh,
     so a distro it cannot set up cannot be released. The distro itself is only
