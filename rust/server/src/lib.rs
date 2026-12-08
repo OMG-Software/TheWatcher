@@ -9,8 +9,8 @@
 
 pub mod agent_id;
 pub mod alert_pipeline;
-pub mod app;
 pub mod api;
+pub mod app;
 pub mod cli;
 pub mod command_ack;
 pub mod config;

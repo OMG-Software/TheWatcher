@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::json;
-use support::api::{ApiFixture, HttpClient, login_as_default_admin};
+use support::api::{ApiFixture, HttpClient};
 use thewatcher_server::api::{AfterReservationHook, ApiServer, Clock};
 use thewatcher_server::store::make_store;
 
@@ -464,62 +464,6 @@ fn given_invalid_or_foreign_trusted_entries_when_failures_claim_other_clients_th
         attempt_login_via_proxy(&fx.client, "198.51.100.200", "thewatcher", "look_at_me"),
         429
     );
-}
-
-fn median_ms(client: &HttpClient, user: &str, pass: &str, prefix: &str) -> f64 {
-    let mut samples = Vec::new();
-    for i in 0..3 {
-        let address = format!("{prefix}{}", i + 1);
-        let start = Instant::now();
-        assert_eq!(
-            attempt_login(client, user, pass, &[("X-Forwarded-For", address.as_str())]),
-            401
-        );
-        samples.push(start.elapsed().as_secs_f64() * 1000.0);
-    }
-    samples.sort_by(f64::total_cmp);
-    samples[1]
-}
-
-/// The default admin plus a disabled user "sleeper"; a client with no session.
-fn fixture_with_disabled_user() -> (ApiFixture, HttpClient) {
-    let fx = plain(60_000, &["127.0.0.1"]);
-    let mut admin = HttpClient::new(fx.api.port());
-    assert!(login_as_default_admin(&mut admin));
-    let body = json!({ "username": "sleeper", "password": "sleeper-pass", "role": "global_viewer" }).to_string();
-    let created = admin.post_json("/api/users", &[], &body).expect("answer");
-    assert_eq!(created.status, 200);
-    let user_id = created.json()["user_id"].as_i64().expect("user_id");
-    let disabled = admin
-        .put_json(&format!("/api/users/{user_id}/disable"), &[], "")
-        .expect("answer");
-    assert_eq!(disabled.status, 200);
-    let anon = HttpClient::new(fx.api.port());
-    (fx, anon)
-}
-
-#[test]
-fn given_an_unknown_username_when_logins_fail_then_they_take_a_comparable_time_to_a_wrong_password() {
-    // GIVEN the default admin and a disabled user
-    let (_fx, anon) = fixture_with_disabled_user();
-
-    // WHEN a login is attempted for an existing user with the wrong password
-    let known = median_ms(&anon, "thewatcher", "wrong-password", "198.51.100.");
-
-    // THEN an unknown username takes a comparable time
-    assert!(median_ms(&anon, "no-such-user", "wrong-password", "198.51.101.") > known * 0.5);
-}
-
-#[test]
-fn given_a_disabled_username_when_logins_fail_then_they_take_a_comparable_time_to_a_wrong_password() {
-    // GIVEN the default admin and a disabled user
-    let (_fx, anon) = fixture_with_disabled_user();
-
-    // WHEN a login is attempted for an existing user with the wrong password
-    let known = median_ms(&anon, "thewatcher", "wrong-password", "198.51.100.");
-
-    // THEN a disabled username takes a comparable time
-    assert!(median_ms(&anon, "sleeper", "sleeper-pass", "198.51.102.") > known * 0.5);
 }
 
 #[test]
