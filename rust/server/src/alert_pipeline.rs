@@ -1,0 +1,235 @@
+//! The one path every alert takes (port of `server/alert_pipeline.{hpp,cpp}`).
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use thewatcher::text_safety::{sanitize_log_text, truncate_utf8};
+
+use crate::indicators;
+use crate::json as nlohmann;
+use crate::notification_worker::{Notification, NotificationKind, NotificationWorker};
+use crate::runbook::resolve_runbook_url;
+use crate::store::{AlertRecord, Store, StoreResult};
+use crate::webhook::parse_webhook_url;
+
+fn is_alert_severity(status: &str) -> bool {
+    matches!(status, "yellow" | "amber" | "red")
+}
+
+/// An alert any part of the server wants to raise: a metric transition, an
+/// offline agent or a log match.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct AlertRequest {
+    pub agent_id: String,
+    pub indicator: String,
+    pub old_status: String,
+    /// Must be "yellow", "amber" or "red".
+    pub new_status: String,
+    pub message: String,
+    pub created_at: i64,
+    /// Skip the alert when an open (unacknowledged, undeleted) alert with the
+    /// same agent, indicator and severity exists. Used by sources that can
+    /// repeat without a state change, such as log matches.
+    pub deduplicate: bool,
+    /// Insert through `Store::insert_heartbeat_alert_if_absent`, so an agent has
+    /// at most one live Heartbeat alert even when several server nodes race (#79).
+    /// `has_open_alert` followed by an insert is not atomic; this is.
+    pub single_open_heartbeat: bool,
+}
+
+/// A log match on `indicator` with `severity` ("yellow", "amber" or "red") as a
+/// request for the pipeline; the message quotes at most the first 200
+/// characters of the matched line. Log matches can repeat without a state
+/// change, so the request de-duplicates.
+pub fn log_match_request(
+    agent_id: &str,
+    indicator: &str,
+    severity: &str,
+    path: &str,
+    matched_line: &str,
+    now_ms: i64,
+) -> AlertRequest {
+    AlertRequest {
+        agent_id: agent_id.to_string(),
+        indicator: indicator.to_string(),
+        old_status: "green".to_string(),
+        new_status: severity.to_string(),
+        message: format!("Log match in {path}: {}", truncate_utf8(matched_line, 200)),
+        created_at: now_ms,
+        deduplicate: true,
+        single_open_heartbeat: false,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlertOutcome {
+    Raised,
+    InvalidSeverity,
+    SuppressedMaintenance,
+    SuppressedSilence,
+    Deduplicated,
+}
+
+/// True when a silence rule covers an alert on `indicator`: a rule for the
+/// exact name, for its kind ("disk" covers "disk:/") or for '*'. See
+/// `indicators`. The pipeline applies it once per alert; nothing else checks
+/// silences.
+pub fn is_alert_silenced(store: &dyn Store, agent_id: &str, indicator: &str, now_ms: i64) -> StoreResult<bool> {
+    for name in indicators::silence_candidates(indicator) {
+        if store.is_silenced(agent_id, &name, now_ms)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The JSON body POSTed to the webhook for a new alert. It carries the runbook
+/// link attached to the alert and the agent's own markdown runbook (#53).
+pub fn build_webhook_payload(store: &dyn Store, alert: &AlertRecord, alert_id: i64) -> StoreResult<Value> {
+    let agent = store.get_agent(&alert.agent_id)?;
+    Ok(json!({
+        "alert_id": alert_id,
+        "agent_id": alert.agent_id,
+        "indicator": alert.indicator,
+        "old_status": alert.old_status,
+        "new_status": alert.new_status,
+        "message": alert.message,
+        "created_at": alert.created_at,
+        "runbook_url": alert.runbook_url,
+        "runbook_markdown": agent.map(|agent| agent.runbook_markdown).unwrap_or_default(),
+    }))
+}
+
+/// The single path every alert takes (#52). In order it: validates the
+/// severity, skips agents in maintenance, applies silences, optionally
+/// de-duplicates, attaches the runbook, stores the alert and queues the
+/// webhook. New alert sources call [`raise`](Self::raise); new per-alert
+/// behaviour (for example more notification channels) is added here once.
+pub struct AlertPipeline {
+    store: Arc<dyn Store>,
+    /// Optional collaborator that delivers the webhook.
+    worker: Option<Arc<NotificationWorker>>,
+}
+
+impl AlertPipeline {
+    /// Alerts are stored but no webhook is sent.
+    pub fn new(store: Arc<dyn Store>) -> Self {
+        Self { store, worker: None }
+    }
+
+    /// Alerts are stored and the configured webhook is queued on `worker`.
+    pub fn with_worker(store: Arc<dyn Store>, worker: Arc<NotificationWorker>) -> Self {
+        Self {
+            store,
+            worker: Some(worker),
+        }
+    }
+
+    pub fn raise(&self, request: &AlertRequest) -> StoreResult<AlertOutcome> {
+        let store = self.store.as_ref();
+        if !is_alert_severity(&request.new_status) {
+            log::warn!(
+                "Alert dropped: invalid severity agent_id={} indicator={} severity={}",
+                sanitize_log_text(&request.agent_id),
+                sanitize_log_text(&request.indicator),
+                sanitize_log_text(&request.new_status)
+            );
+            return Ok(AlertOutcome::InvalidSeverity);
+        }
+
+        let agent = store.get_agent(&request.agent_id)?;
+        if agent.is_some_and(|agent| agent.maintenance) {
+            log::debug!(
+                "Alert suppressed by maintenance agent_id={} indicator={}",
+                sanitize_log_text(&request.agent_id),
+                sanitize_log_text(&request.indicator)
+            );
+            return Ok(AlertOutcome::SuppressedMaintenance);
+        }
+
+        if is_alert_silenced(store, &request.agent_id, &request.indicator, request.created_at)? {
+            log::debug!(
+                "Alert suppressed by silence rule agent_id={} indicator={}",
+                sanitize_log_text(&request.agent_id),
+                sanitize_log_text(&request.indicator)
+            );
+            return Ok(AlertOutcome::SuppressedSilence);
+        }
+
+        if request.deduplicate && store.has_open_alert(&request.agent_id, &request.indicator, &request.new_status)? {
+            log::debug!(
+                "Alert deduplicated agent_id={} indicator={} severity={}",
+                sanitize_log_text(&request.agent_id),
+                sanitize_log_text(&request.indicator),
+                sanitize_log_text(&request.new_status)
+            );
+            return Ok(AlertOutcome::Deduplicated);
+        }
+
+        let mut alert = AlertRecord {
+            agent_id: request.agent_id.clone(),
+            indicator: request.indicator.clone(),
+            old_status: request.old_status.clone(),
+            new_status: request.new_status.clone(),
+            message: request.message.clone(),
+            created_at: request.created_at,
+            ..AlertRecord::default()
+        };
+        // The one runbook resolver: agent before generic, exact indicator before kind before '*', and a
+        // stored URL that fails validation is skipped (runbook.rs).
+        alert.runbook_url = resolve_runbook_url(store, &alert.agent_id, &alert.indicator, &alert.new_status)?;
+
+        let alert_id = if request.single_open_heartbeat {
+            store.insert_heartbeat_alert_if_absent(&alert)?
+        } else {
+            store.insert_alert(&alert)?
+        };
+        if alert_id == 0 {
+            // Another node won the race; it already stored and announced the alert.
+            log::debug!("Heartbeat alert already open agent_id={}", alert.agent_id);
+            return Ok(AlertOutcome::Deduplicated);
+        }
+        log::warn!(
+            "Generated alert id={} agent_id={} indicator={} old={} new={}",
+            alert_id,
+            sanitize_log_text(&alert.agent_id),
+            sanitize_log_text(&alert.indicator),
+            sanitize_log_text(&alert.old_status),
+            sanitize_log_text(&alert.new_status)
+        );
+        self.notify(&alert, alert_id)?;
+        Ok(AlertOutcome::Raised)
+    }
+
+    /// Queues the alert webhook. The URL is read and validated here and the
+    /// payload is built here, so the worker thread never touches the store.
+    fn notify(&self, alert: &AlertRecord, alert_id: i64) -> StoreResult<()> {
+        let Some(worker) = &self.worker else {
+            return Ok(());
+        };
+        let webhook_url = self.store.get_setting("notifications.webhook_url", "")?;
+        if webhook_url.is_empty() {
+            return Ok(());
+        }
+
+        let Some(target) = parse_webhook_url(&webhook_url) else {
+            log::warn!("Skipping unsupported webhook URL: {webhook_url}");
+            return Ok(());
+        };
+
+        let payload = build_webhook_payload(self.store.as_ref(), alert, alert_id)?;
+
+        worker.submit(Notification {
+            kind: NotificationKind::AlertWebhook,
+            url: webhook_url,
+            target,
+            // Strings are always valid UTF-8 here (agent text is decoded
+            // lossily, #56), so serialising cannot fail.
+            body: nlohmann::dump(&payload),
+            tag: alert_id,
+            timeout_seconds: 2,
+            max_attempts: 3,
+        });
+        Ok(())
+    }
+}

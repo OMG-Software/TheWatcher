@@ -1,0 +1,193 @@
+//! The offline rule and the "agent has gone offline" alert (port of
+//! `server/offline_alerts.{hpp,cpp}`).
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use serde_json::Value;
+use thewatcher::text_safety::sanitize_log_text;
+
+use crate::alert_pipeline::{AlertOutcome, AlertPipeline, AlertRequest};
+use crate::indicators;
+use crate::json as nlohmann;
+use crate::stdlib_parse::stoi;
+use crate::store::{Store, StoreResult};
+
+/// Number of heartbeat intervals an agent may stay silent before it counts as
+/// offline, however small the configured `offline_after_seconds` is (#46).
+pub const OFFLINE_HEARTBEAT_MULTIPLE: i32 = 3;
+
+const SETTING_KEY: &str = "agents.operator_disconnected";
+
+/// The silence allowed before an agent is marked offline:
+/// `max(offline_after_seconds, OFFLINE_HEARTBEAT_MULTIPLE * heartbeat_interval)`.
+pub fn effective_offline_timeout_seconds(offline_after_seconds: i32, heartbeat_interval_seconds: i32) -> i32 {
+    offline_after_seconds.max(OFFLINE_HEARTBEAT_MULTIPLE.saturating_mul(heartbeat_interval_seconds.max(0)))
+}
+
+/// Raises the "agent has gone offline" alert through the [`AlertPipeline`] and
+/// remembers agents an operator disconnected on purpose (#156).
+///
+/// An operator DISCONNECT is a deliberate state, not a failure: such an agent
+/// raises no Heartbeat alert, so nothing escalates. The mark is kept in the
+/// store (setting `agents.operator_disconnected`) so it survives a restart, and
+/// is cleared when the agent next sends a frame, i.e. connects again.
+///
+/// It also owns the offline rule (#46): an agent is offline once silent for
+/// longer than max(base, 3 x its heartbeat interval), where base is the saved
+/// "offline_after_seconds" setting, else `default_offline_after_seconds` (the
+/// config value). A non-positive base disables offline detection.
+pub struct OfflineAlerts {
+    store: Arc<dyn Store>,
+    pipeline: Arc<AlertPipeline>,
+    default_offline_after_seconds: i32,
+    operator_disconnected: BTreeSet<String>,
+}
+
+impl OfflineAlerts {
+    pub fn new(store: Arc<dyn Store>, pipeline: Arc<AlertPipeline>, default_offline_after_seconds: i32) -> Self {
+        // A malformed setting is treated as empty: the worst case is an alert for
+        // an agent that was disconnected on purpose before the restart.
+        let operator_disconnected = match Self::load(store.as_ref()) {
+            Ok(ids) => ids,
+            Err(message) => {
+                log::warn!("Ignoring malformed {SETTING_KEY} setting: {message}");
+                BTreeSet::new()
+            }
+        };
+        Self {
+            store,
+            pipeline,
+            default_offline_after_seconds,
+            operator_disconnected,
+        }
+    }
+
+    /// The stored ids; the message is the one the C++ logged for a store or
+    /// JSON error.
+    fn load(store: &dyn Store) -> Result<BTreeSet<String>, String> {
+        let text = store
+            .get_setting(SETTING_KEY, "[]")
+            .map_err(|error| error.to_string())?;
+        let stored = nlohmann::parse(text.as_bytes()).map_err(|error| error.to_string())?;
+        // nlohmann iterates an array's elements, an object's values and, for any
+        // other value, the value itself (null: nothing).
+        let items: Vec<&Value> = match &stored {
+            Value::Array(items) => items.iter().collect(),
+            Value::Object(map) => map.values().collect(),
+            Value::Null => Vec::new(),
+            other => vec![other],
+        };
+        items
+            .into_iter()
+            .map(|item| nlohmann::get::<String>(item).map_err(|error| error.to_string()))
+            .collect()
+    }
+
+    /// Records that an operator disconnected `agent_id` on purpose.
+    pub fn mark_operator_disconnect(&mut self, agent_id: &str) -> StoreResult<()> {
+        if self.operator_disconnected.insert(agent_id.to_string()) {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    /// The agent sent a frame: it is connected again, so the mark is cleared.
+    pub fn agent_seen(&mut self, agent_id: &str) -> StoreResult<()> {
+        if self.operator_disconnected.remove(agent_id) {
+            self.persist()?;
+        }
+        Ok(())
+    }
+
+    pub fn is_operator_disconnected(&self, agent_id: &str) -> bool {
+        self.operator_disconnected.contains(agent_id)
+    }
+
+    /// The effective offline timeout for an agent with this heartbeat interval,
+    /// or 0 when offline detection is disabled. The saved setting wins over the
+    /// configured default in both directions.
+    pub fn timeout_seconds_for(&self, heartbeat_interval_seconds: i32) -> StoreResult<i32> {
+        let mut base_seconds = self.default_offline_after_seconds;
+        let setting = self.store.get_setting("offline_after_seconds", "")?;
+        if !setting.is_empty() {
+            match stoi(&setting) {
+                Some(parsed) => base_seconds = parsed,
+                None => log::warn!("Ignoring invalid offline_after_seconds setting '{setting}'"),
+            }
+        }
+        // The saved setting overrides the config in both directions; detection is
+        // off only when the resulting base is not positive.
+        if base_seconds <= 0 {
+            return Ok(0);
+        }
+        Ok(effective_offline_timeout_seconds(
+            base_seconds,
+            heartbeat_interval_seconds,
+        ))
+    }
+
+    pub fn detection_enabled(&self) -> StoreResult<bool> {
+        Ok(self.timeout_seconds_for(0)? > 0)
+    }
+
+    /// Marks approved, connected agents silent for longer than their timeout as
+    /// offline (agents in maintenance are skipped) and returns their ids.
+    /// Does nothing when detection is disabled.
+    pub fn mark_silent_agents_offline(&self, now_ms: i64) -> StoreResult<Vec<String>> {
+        let mut gone = Vec::new();
+        if !self.detection_enabled()? {
+            return Ok(gone);
+        }
+
+        for agent in self.store.list_approved_agents()? {
+            if !agent.connected || agent.maintenance || agent.last_seen <= 0 {
+                continue;
+            }
+            let timeout_s = self.timeout_seconds_for(agent.heartbeat_interval)?;
+            if agent.last_seen < now_ms - i64::from(timeout_s) * 1000 {
+                self.store.mark_agent_offline(&agent.agent_id)?;
+                gone.push(agent.agent_id);
+            }
+        }
+        Ok(gone)
+    }
+
+    /// Marks silent agents offline, then raises a Heartbeat alert for each
+    /// approved, disconnected agent that has none open, except
+    /// operator-disconnected ones. Returns the number raised. Does nothing when
+    /// offline detection is disabled.
+    pub fn raise_for_offline_agents(&self, now_ms: i64) -> StoreResult<i32> {
+        if !self.detection_enabled()? {
+            return Ok(0);
+        }
+        self.mark_silent_agents_offline(now_ms)?;
+
+        let mut raised = 0;
+        for agent_id in self.store.get_offline_unalerted_agent_ids()? {
+            if self.is_operator_disconnected(&agent_id) {
+                continue;
+            }
+            let outcome = self.pipeline.raise(&AlertRequest {
+                agent_id: agent_id.clone(),
+                indicator: indicators::HEARTBEAT.to_string(),
+                old_status: "green".to_string(),
+                new_status: "red".to_string(),
+                message: "Agent has gone offline (no heartbeat received)".to_string(),
+                created_at: now_ms,
+                deduplicate: false,
+                single_open_heartbeat: true,
+            })?;
+            if outcome == AlertOutcome::Raised {
+                raised += 1;
+                log::info!("Created dead-agent alert for agent_id={}", sanitize_log_text(&agent_id));
+            }
+        }
+        Ok(raised)
+    }
+
+    fn persist(&self) -> StoreResult<()> {
+        let ids: Vec<&String> = self.operator_disconnected.iter().collect();
+        self.store.set_setting(SETTING_KEY, &serde_json::json!(ids).to_string())
+    }
+}

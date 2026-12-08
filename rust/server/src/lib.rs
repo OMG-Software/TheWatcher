@@ -8,15 +8,25 @@
 //! the C++ behaviour is reproduced.
 
 pub mod agent_id;
+pub mod alert_pipeline;
 pub mod cli;
+pub mod command_ack;
 pub mod config;
 pub mod dsn_redaction;
 pub mod indicators;
 pub mod json;
+pub mod notification_worker;
+pub mod offline_alerts;
 pub mod peer_address;
+pub mod report_generator;
+pub mod retention;
+pub mod runbook;
 pub mod session_token;
 pub mod setting_parse;
 pub mod sodium;
+pub mod status_engine;
+pub mod stdlib_parse;
 pub mod store;
 pub mod validation;
 pub mod view_config;
+pub mod webhook;
