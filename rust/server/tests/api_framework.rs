@@ -355,6 +355,23 @@ fn given_a_request_with_99_extra_headers_when_sent_then_it_is_served() {
 }
 
 #[test]
+fn given_a_header_block_of_nearly_800_kib_within_the_per_line_and_count_limits_when_sent_then_it_is_served() {
+    // GIVEN a running server
+    let fx = ApiFixture::new();
+
+    // WHEN 98 extra header lines (100 with Host and Connection) are each just
+    // under cpp-httplib's 8192 bytes: it limited lines and their count, not the
+    // header block as a whole
+    let value = "v".repeat(8100);
+    let names: Vec<String> = (0..98).map(|i| format!("X-H{i}")).collect();
+    let headers: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), value.as_str())).collect();
+    let reply = fx.client.get("/api/session", &headers).unwrap();
+
+    // THEN it is routed (401: no session)
+    assert_eq!(reply.status, 401);
+}
+
+#[test]
 fn given_any_response_when_sent_then_there_is_no_server_header() {
     // GIVEN a running server
     let fx = ApiFixture::new();

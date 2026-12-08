@@ -41,11 +41,17 @@ const KEEP_ALIVE_MAX_REQUESTS: usize = 100;
 const MAX_TARGET_BYTES: usize = 8192;
 /// The largest request body accepted.
 const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
-/// Largest request head hyper buffers (cpp-httplib: 8192 per header line).
-const MAX_HEAD_BYTES: usize = 64 * 1024;
 /// cpp-httplib's header limits: bytes per header line (with its CRLF) and header count.
 const HEADER_MAX_LENGTH: usize = 8192;
 const HEADER_MAX_COUNT: usize = 100;
+/// Largest request head hyper buffers. cpp-httplib limited the request target,
+/// each header line and the number of headers, not the head as a whole, so the
+/// buffer holds the largest head it accepted (plus the request line's method
+/// and version). A head within it reaches `handle`, which applies httplib's
+/// limits; a larger one, or one with more than twice the header count, is
+/// refused by hyper itself with a 431 where httplib answered 400
+/// (docs/adr/0013).
+const MAX_HEAD_BYTES: usize = MAX_TARGET_BYTES + 1024 + HEADER_MAX_COUNT * HEADER_MAX_LENGTH;
 
 /// Cap of concurrently running handlers: cpp-httplib's pool starts with
 /// `max(8, hardware_concurrency - 1)` workers and grows to four times that
