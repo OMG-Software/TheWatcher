@@ -252,7 +252,12 @@ fn run_agent(config: AgentConfig, stop: &StopSource, service: bool) -> anyhow::R
     }
     log::debug!("Stopping agent");
     agent.stop();
-    Ok(())
+    // A worker that failed stopped the agent; exit non-zero so the service
+    // manager restarts it (ADR-0004).
+    match agent.failure() {
+        Some(reason) => Err(anyhow::anyhow!("The agent stopped after a failure: {reason}")),
+        None => Ok(()),
+    }
 }
 
 #[cfg(windows)]

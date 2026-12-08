@@ -56,8 +56,7 @@ impl Io {
                 Err(error) => {
                     // A failing poll (ETERM, a closed socket) will not mend.
                     // Leaving the agent half alive would be worse than ending it.
-                    log::error!("IO thread cannot poll its sockets: {error}");
-                    self.shared.request_stop();
+                    self.shared.fail(format!("IO thread cannot poll its sockets: {error}"));
                     return;
                 }
             };

@@ -1,6 +1,7 @@
 //! State shared by the IO, collection and heartbeat threads.
 
 use std::sync::atomic::{AtomicBool, AtomicI32};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use thewatcher::collector_config::CollectorConfig;
@@ -57,6 +58,8 @@ pub(super) struct Shared {
     pub(super) collection: Mailbox<CollectorRequest>,
     /// Only woken, never given work.
     pub(super) heartbeat: Mailbox<()>,
+    /// Why a worker ended the agent, if one did. Only the first reason is kept.
+    failure: Mutex<Option<String>>,
     info: StaticInfo,
 }
 
@@ -81,6 +84,7 @@ impl Shared {
             outbox: Outbox::default(),
             collection: Mailbox::new(),
             heartbeat: Mailbox::new(),
+            failure: Mutex::new(None),
             info: StaticInfo {
                 os_name: sysinfo::os_name(),
                 os_version: sysinfo::os_version(),
@@ -100,6 +104,24 @@ impl Shared {
         self.stop.request_stop();
         self.collection.wake();
         self.heartbeat.wake();
+    }
+
+    /// Records that a worker cannot go on and stops the agent. The process
+    /// then exits with a failure status, so a supervisor restarts it
+    /// (ADR-0004); a plain stop would exit 0 and leave the agent down.
+    pub(super) fn fail(&self, reason: String) {
+        log::error!("{reason}; stopping the agent");
+        {
+            // A panic while holding this guard cannot leave the Option torn.
+            let mut failure = self.failure.lock().unwrap_or_else(PoisonError::into_inner);
+            failure.get_or_insert(reason);
+        }
+        self.request_stop();
+    }
+
+    /// The first failure recorded by `fail`, if any.
+    pub(super) fn failure(&self) -> Option<String> {
+        self.failure.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
     /// Encodes a frame from this agent and queues it.

@@ -20,6 +20,7 @@ mod io;
 mod mailbox;
 mod shared;
 
+use std::any::Any;
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -197,6 +198,13 @@ impl Agent {
         self.shared.connected.load(Ordering::SeqCst)
     }
 
+    /// Why the agent stopped itself, when a worker thread failed (a panic, or
+    /// sockets the IO thread can no longer poll); `None` after a normal stop.
+    /// The process owner exits with a failure status when this is set.
+    pub fn failure(&self) -> Option<String> {
+        self.shared.failure()
+    }
+
     /// Creates the DEALER (and its monitor) and starts connecting.
     fn connect_dealer(&self) -> anyhow::Result<(zmq::Socket, Option<zmq::Socket>)> {
         let dealer = self.ctx.socket(zmq::DEALER)?;
@@ -253,23 +261,34 @@ impl Agent {
         Ok(monitor)
     }
 
-    /// Starts one worker. A worker that panics takes the agent down rather
-    /// than leaving it half alive.
+    /// Starts one worker. A worker that panics fails the agent rather than
+    /// leaving it half alive.
     fn spawn(&mut self, name: &str, work: impl FnOnce() + Send + 'static) -> anyhow::Result<()> {
         let shared = Arc::clone(&self.shared);
         let thread_name = name.to_string();
         let handle = thread::Builder::new()
             .name(name.to_string())
             .spawn(move || {
-                if panic::catch_unwind(AssertUnwindSafe(work)).is_err() {
-                    log::error!("The {thread_name} thread panicked; stopping the agent");
-                    shared.request_stop();
+                if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(work)) {
+                    shared.fail(format!(
+                        "The {thread_name} thread panicked: {}",
+                        panic_message(payload.as_ref())
+                    ));
                 }
             })
             .with_context(|| format!("Cannot start the {name} thread"))?;
         self.threads.push(handle);
         Ok(())
     }
+}
+
+/// The text a panic was raised with, when it was raised with text.
+fn panic_message(payload: &(dyn Any + Send)) -> &str {
+    payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message")
 }
 
 impl Drop for Agent {
@@ -283,5 +302,53 @@ impl Drop for Agent {
                 log::error!("A worker thread could not be joined");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unstarted_agent() -> Agent {
+        Agent::new(AgentConfig::default(), AgentTimings::default(), StopSource::new()).expect("default config is valid")
+    }
+
+    #[test]
+    fn given_a_new_agent_when_nothing_failed_then_it_reports_no_failure() {
+        // GIVEN an agent that was stopped normally
+        let agent = unstarted_agent();
+        agent.stop();
+        // THEN a stop is not a failure
+        assert!(agent.stop_requested());
+        assert_eq!(agent.failure(), None);
+    }
+
+    #[test]
+    fn given_an_agent_when_a_worker_fails_then_the_agent_stops_and_reports_the_first_failure() {
+        // GIVEN an agent
+        let agent = unstarted_agent();
+        // WHEN two workers fail one after the other
+        agent.shared.fail("first".to_string());
+        agent.shared.fail("second".to_string());
+        // THEN the agent stops and keeps the first reason
+        assert!(agent.stop_requested());
+        assert_eq!(agent.failure().as_deref(), Some("first"));
+    }
+
+    #[test]
+    fn given_an_agent_when_a_worker_thread_panics_then_the_agent_stops_and_reports_the_panic() {
+        // GIVEN an agent with a worker that panics
+        let mut agent = unstarted_agent();
+        agent
+            .spawn("thewatcher-test", || panic!("collector exploded"))
+            .expect("the thread starts");
+        // WHEN the worker has finished
+        let handle = agent.threads.pop().expect("one worker");
+        handle.join().expect("the wrapper catches the panic");
+        // THEN the agent is stopping and the failure names the thread and the panic
+        assert!(agent.stop_requested());
+        let failure = agent.failure().expect("a panic is a failure");
+        assert!(failure.contains("thewatcher-test"), "{failure}");
+        assert!(failure.contains("collector exploded"), "{failure}");
     }
 }
