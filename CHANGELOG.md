@@ -48,6 +48,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `meson-build.cmd`. On Alpine it links dynamically against the distro's
   `libstdc++`. FreeBSD packages and source builds keep the C++ agent, which is
   still built and tested everywhere.
+- `scripts/setup-build-env-linux.sh` installs `findutils` on openSUSE and the
+  RHEL family, and fails when `find` is missing. The openSUSE image has no
+  `find`, so libtool built a `libsodium.a` without its CPU-specific code, and
+  the Rust agent failed to link there.
 - Behaviour that differs in the Rust agent (docs/rust-agent.md):
   - Log monitor patterns are matched with the linear-time Rust `regex` crate,
     so a pattern cannot backtrack exponentially. The whole line, up to 64 KiB,

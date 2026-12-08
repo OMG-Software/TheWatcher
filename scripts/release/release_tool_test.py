@@ -1625,6 +1625,22 @@ class GivenTheLinuxSetupScript(unittest.TestCase):
         self.assertIn('"fedora"', body)
         self.assertLess(body.index("crb"), body.index("powertools"))
 
+    def test_when_installing_on_opensuse_then_findutils_is_requested(self):
+        # libtool gathers a convenience library's objects with `find` when it
+        # builds a static library. The openSUSE image has no `find`, so the Rust
+        # agent's libsodium.a lost its CPU-specific code and the link failed.
+        self.assertRegex(self.function_body("install_packages_suse"), r"\bfindutils\b")
+
+    def test_when_installing_on_a_rhel_family_distro_then_findutils_is_requested(self):
+        # Minimal RHEL-family images can lack it too.
+        self.assertRegex(self.function_body("install_packages_rhel"), r"\bfindutils\b")
+
+    def test_when_the_environment_is_verified_then_find_is_a_required_tool(self):
+        # Without `find` libtool fails silently, so the setup must stop instead.
+        body = self.function_body("verify_environment")
+        tools = re.search(r"for tool in ([^;]*);", body).group(1).split()
+        self.assertIn("find", tools)
+
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash (FreeBSD does not ship it)")
 @unittest.skipIf(

@@ -58,6 +58,14 @@ back to a managed virtual environment and finally to
 `pip --break-system-packages`. `pip install --user` is not used directly
 because current distributions mark the system Python as externally managed.
 
+On openSUSE and the RHEL family it also installs `findutils`, and the final
+check stops the setup when `find` is missing. libtool uses `find` to put a
+convenience library's objects into a static library. Without it,
+`libsodium-sys-stable` builds a `libsodium.a` with no CPU-specific code, and the
+Rust agent fails to link with undefined `*_avx2_implementation` or
+`*_armcrypto_implementation` symbols. The openSUSE container image has no
+`find`.
+
 ### BSD
 
 The BSD setup script supports FreeBSD, DragonFly (pkg), OpenBSD (pkg_add), and
