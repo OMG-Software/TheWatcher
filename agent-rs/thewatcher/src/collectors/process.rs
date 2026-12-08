@@ -213,12 +213,12 @@ impl Collector for ProcessCollector {
         let mut alive = HashSet::with_capacity(procs.len());
         for proc in &mut procs {
             alive.insert(proc.pid);
-            if let Some(&(ticks, sampled_at)) = self.previous.get(&proc.pid) {
-                if proc.cpu_ticks >= ticks {
-                    let elapsed = now.duration_since(sampled_at).as_secs_f64();
-                    proc.cpu_percent =
-                        cpu_percent_of_one_core(proc.cpu_ticks - ticks, elapsed, platform::ticks_per_second());
-                }
+            if let Some(&(ticks, sampled_at)) = self.previous.get(&proc.pid)
+                && proc.cpu_ticks >= ticks
+            {
+                let elapsed = now.duration_since(sampled_at).as_secs_f64();
+                proc.cpu_percent =
+                    cpu_percent_of_one_core(proc.cpu_ticks - ticks, elapsed, platform::ticks_per_second());
             }
             self.previous.insert(proc.pid, (proc.cpu_ticks, now));
         }
@@ -468,11 +468,9 @@ mod platform {
         };
         if let Some((process, memory_readable)) = open_process(entry.th32ProcessID) {
             record.cpu_ticks = cpu_ticks(&process).unwrap_or(0);
-            if memory_readable {
-                if let Some((rss, vms)) = memory(&process) {
-                    record.rss_bytes = rss;
-                    record.vms_bytes = vms;
-                }
+            if memory_readable && let Some((rss, vms)) = memory(&process) {
+                record.rss_bytes = rss;
+                record.vms_bytes = vms;
             }
         }
         record
