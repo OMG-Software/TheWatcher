@@ -165,6 +165,19 @@ class GivenAVersionedTree(unittest.TestCase):
         self.assertIn("could not find the project version", err)
 
 
+class GivenACargoManifest(unittest.TestCase):
+    def test_when_the_workspace_package_is_the_last_table_then_its_version_is_read(self):
+        text = '[workspace]\nmembers = ["a"]\n\n[workspace.package]\nedition = "2024"\nversion = "1.2.3"\n'
+        self.assertEqual(checker.workspace_package_version(text), "1.2.3")
+
+    def test_when_only_a_later_table_has_a_version_then_none_is_read(self):
+        text = '[workspace.package]\nedition = "2024"\n\n[profile.release]\nversion = "9.9.9"\n'
+        self.assertIsNone(checker.workspace_package_version(text))
+
+    def test_when_the_workspace_package_table_is_missing_then_none_is_read(self):
+        self.assertIsNone(checker.workspace_package_version('[package]\nversion = "1.2.3"\n'))
+
+
 class GivenTheRealRepository(unittest.TestCase):
     def test_when_the_checker_runs_on_this_repository_then_every_version_agrees(self):
         out, err = io.StringIO(), io.StringIO()

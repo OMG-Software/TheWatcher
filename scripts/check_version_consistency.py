@@ -35,12 +35,16 @@ def read_or_empty(root, rel):
 def workspace_package_version(cargo_toml):
     """`version` from the [workspace.package] table of a Cargo.toml, or None.
 
-    A regex rather than tomllib, which Python 3.10 and older lack. The table
-    runs to the next `[` header, so a `version` key in a later table is not read."""
-    table = re.search(r"^\[workspace\.package\]\s*$(.*?)(?=^\[|\Z)", cargo_toml, re.M | re.S)
-    if not table:
+    Regexes rather than tomllib, which Python 3.10 and older lack. The table
+    runs to the next `[` header or the end of the file, so a `version` key in a
+    later table is not read."""
+    header = re.search(r"^\[workspace\.package\][ \t]*$", cargo_toml, re.M)
+    if not header:
         return None
-    version = re.search(r'^version\s*=\s*"([^"]+)"', table.group(1), re.M)
+    rest = cargo_toml[header.end() :]
+    next_header = re.search(r"^\[", rest, re.M)
+    table = rest[: next_header.start()] if next_header else rest
+    version = re.search(r'^version\s*=\s*"([^"]+)"', table, re.M)
     return version.group(1) if version else None
 
 
