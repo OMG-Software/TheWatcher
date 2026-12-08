@@ -233,6 +233,13 @@ if python_exe.found()
     workdir: meson.project_build_root(),
     depends: [server_exe, agent_exe],
   )
+  # The checker itself, run against scratch trees: each file it reads (including
+  # the Rust workspace's Cargo.toml and Cargo.lock) is rejected when it differs.
+  test(
+    'version_consistency_checker',
+    python_exe,
+    args: [files('scripts/check_version_consistency_test.py')],
+  )
   # The ADR register (docs/adr) is true: numbering, status, date, sections, and an
   # index that matches the records.
   test(

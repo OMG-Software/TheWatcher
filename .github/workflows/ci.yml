@@ -58,16 +58,121 @@ jobs:
         run: python3 scripts/check_raii_locks.py .
 
   # -- Version consistency ----------------------------------------------------
-  # meson.build is the source of truth; the dashboard, installer script and
-  # changelog must carry the same version (#127).
+  # meson.build is the source of truth; the dashboard, installer script,
+  # changelog and the Rust workspace (agent-rs/Cargo.toml and Cargo.lock) must
+  # carry the same version (#127).
   version-consistency:
     name: Version consistency
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
+      - name: Test the checker
+        run: python3 scripts/check_version_consistency_test.py
+
       - name: Check versions against meson.build
         run: python3 scripts/check_version_consistency.py
+
+  # -- Rust agent -------------------------------------------------------------
+  # agent-rs/ is the agent the Linux packages and the Windows installer ship
+  # (docs/releases.md). Formatting, lints (warnings are errors) and tests run
+  # with the current stable toolchain on both platforms. The end-to-end test
+  # against the C++ server is not part of this job.
+  rust-agent:
+    name: Rust agent (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    defaults:
+      run:
+        # bash on both runners (Git Bash on Windows) so one script serves both.
+        shell: bash
+        working-directory: agent-rs
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        if: runner.os == 'Linux'
+        # libzmq (zeromq-src) and libsodium (libsodium-sys-stable, which runs
+        # ./configure && make) are compiled from source during the build: they
+        # need a C and C++ compiler and make. Windows builds with the MSVC that
+        # the runner image ships.
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential g++ make
+
+      - name: Install the stable Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component rustfmt --component clippy --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo downloads and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            agent-rs/target
+          # Exact match on the lock file: a changed dependency starts a clean
+          # build instead of growing a stale cache. A new stable compiler makes
+          # cargo rebuild what it cannot reuse, so the key needs no version.
+          key: cargo-ci-${{ matrix.os }}-${{ hashFiles('agent-rs/Cargo.lock') }}
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Test
+        run: cargo test --workspace --locked
+
+  # The oldest compiler the workspace promises to build with: the rust-version
+  # in agent-rs/Cargo.toml, read from there so there is one place to change it.
+  rust-agent-msrv:
+    name: Rust agent (minimum supported Rust version)
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: agent-rs
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends build-essential g++ make
+
+      - name: Install the minimum supported Rust version
+        id: msrv
+        run: |
+          msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          if [ -z "$msrv" ]; then
+            echo "rust-version not found in agent-rs/Cargo.toml" >&2
+            exit 1
+          fi
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+
+      - name: Cache Cargo downloads
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-ci-msrv-${{ hashFiles('agent-rs/Cargo.lock') }}
+
+      - name: Check the workspace builds with it
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: cargo "+$MSRV" check --workspace --locked
 
   # -- Linux sanitizers -------------------------------------------------------
   # Debug build (assertions on) with AddressSanitizer + UBSan over the whole
