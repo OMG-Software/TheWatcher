@@ -195,13 +195,23 @@ fn given_a_child_process_when_listed_then_it_is_reported_with_non_zero_memory() 
     // GIVEN a separate child process, whose handle has no special rights unlike this process
     let child = IdleChild::start();
 
-    // WHEN the collector lists all processes
-    let processes = collect(&mut ProcessCollector::new(ALL));
+    // WHEN the collector lists all processes, until the child has started up:
+    // just after exec it may not have touched a page yet, and Linux batches its
+    // RSS counters, so /proc can report 0 RSS for a moment (seen in CI on Arch)
+    let mut collector = ProcessCollector::new(ALL);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let found = loop {
+        let processes = collect(&mut collector);
+        let found = find(&processes, child.pid()).expect("the child is listed").clone();
+        if (found.memory_rss_bytes > 0 && found.memory_vms_bytes > 0) || Instant::now() >= deadline {
+            break found;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
 
     // THEN the child is reported with non-zero RSS and VMS
-    let found = find(&processes, child.pid()).expect("the child is listed");
-    assert!(found.memory_rss_bytes > 0);
-    assert!(found.memory_vms_bytes > 0);
+    assert!(found.memory_rss_bytes > 0, "RSS stayed 0: {found:?}");
+    assert!(found.memory_vms_bytes > 0, "VMS stayed 0: {found:?}");
 }
 
 #[cfg(windows)]

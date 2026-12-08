@@ -116,9 +116,9 @@ fn given_a_pinned_server_key_when_the_approval_carries_another_then_enrollment_f
 
 #[test]
 fn given_no_server_at_first_when_it_comes_online_after_a_receive_timeout_then_enrollment_recovers() {
-    // GIVEN an enrollment endpoint where nothing listens yet
-    let endpoint = free_endpoint();
-    let mut config = agent_config("enroll-test-recovery", &endpoint);
+    // GIVEN an enrollment endpoint where nothing answers yet
+    let reserved = ReservedEndpoint::new();
+    let mut config = agent_config("enroll-test-recovery", reserved.endpoint());
     let stop = StopSource::new();
     let token = stop.token();
     let enrolled = Arc::new(AtomicBool::new(false));
@@ -135,7 +135,7 @@ fn given_no_server_at_first_when_it_comes_online_after_a_receive_timeout_then_en
     let rep = server_ctx.socket(zmq::REP).expect("rep");
     rep.set_linger(0).expect("linger");
     rep.set_rcvtimeo(3000).expect("receive timeout");
-    rep.bind(&endpoint).expect("bind");
+    rep.bind(&reserved.release()).expect("bind");
     if rep.recv_bytes(0).is_ok() {
         let keys = generate_curve_keypair().expect("server keys");
         rep.send(
@@ -364,4 +364,25 @@ fn given_a_stop_requested_before_enrolling_when_enroll_is_called_then_it_sends_n
     // THEN it reports the stop without having asked the server anything
     assert!(matches!(outcome, Ok(EnrollOutcome::Stopped)));
     assert!(server.requests().is_empty());
+}
+
+#[test]
+fn given_a_reserved_endpoint_when_a_server_binds_it_then_the_port_is_taken_until_it_is_released() {
+    // GIVEN a reserved endpoint and a server socket
+    let reserved = ReservedEndpoint::new();
+    let ctx = zmq::Context::new();
+    let rep = ctx.socket(zmq::REP).expect("rep");
+    rep.set_linger(0).expect("linger");
+
+    // WHEN the server binds it while it is reserved, and again once it is released
+    let while_reserved = rep.bind(reserved.endpoint());
+    let endpoint = reserved.release();
+    let after_release = rep.bind(&endpoint);
+
+    // THEN only the bind after the release succeeds
+    assert!(while_reserved.is_err(), "the reserved port could be bound");
+    assert!(
+        after_release.is_ok(),
+        "the released port could not be bound: {after_release:?}"
+    );
 }

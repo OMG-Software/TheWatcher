@@ -3,6 +3,8 @@
 //!
 //! CPU percent needs two samples of a process's CPU time, so every process
 //! reports 0 on the first update (and on the first update after it appears).
+//! A process is told apart from a later one that reuses its pid by its start
+//! time, so the new one also starts at 0.
 //! It is percent of ONE core on every OS: 100 is one core fully busy and 200
 //! is two, so it may exceed 100 on multi-core hosts.
 
@@ -24,6 +26,10 @@ pub struct ProcRecord {
     pub status: String,
     /// User + system time in the platform's tick unit.
     pub cpu_ticks: u64,
+    /// When the process started, in a platform unit: clock ticks after boot
+    /// on Linux, a FILETIME on Windows; 0 when it cannot be read. With the pid
+    /// it tells this process apart from a later one that reuses the pid.
+    pub start_time: u64,
     pub cpu_percent: f64,
     pub rss_bytes: u64,
     pub vms_bytes: u64,
@@ -66,6 +72,29 @@ pub fn cpu_percent_of_one_core(delta_ticks: u64, elapsed_seconds: f64, ticks_per
         return 0.0;
     }
     100.0 * delta_ticks as f64 / (elapsed_seconds * ticks_per_second)
+}
+
+/// A process's CPU time at one update, kept per pid for the next update.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CpuSample {
+    /// `ProcRecord::start_time`: which process held the pid.
+    pub start_time: u64,
+    pub cpu_ticks: u64,
+    pub taken_at: Instant,
+}
+
+/// Percent of one core used between `previous`, the last sample of the same
+/// pid, and `current`. 0 when there is no previous sample, when it belongs to
+/// an earlier process that held the pid (a different start time), or when the
+/// CPU time went backwards.
+pub fn cpu_percent_since(previous: Option<&CpuSample>, current: &CpuSample, ticks_per_second: f64) -> f64 {
+    match previous {
+        Some(previous) if previous.start_time == current.start_time && current.cpu_ticks >= previous.cpu_ticks => {
+            let elapsed = current.taken_at.duration_since(previous.taken_at).as_secs_f64();
+            cpu_percent_of_one_core(current.cpu_ticks - previous.cpu_ticks, elapsed, ticks_per_second)
+        }
+        _ => 0.0,
+    }
 }
 
 /// Windows: after `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION |
@@ -122,6 +151,8 @@ pub struct ProcStat {
     /// utime + stime, in clock ticks.
     pub cpu_ticks: u64,
     pub num_threads: i32,
+    /// starttime: when the process started, in clock ticks after boot.
+    pub start_ticks: u64,
     pub vsize_bytes: u64,
     pub rss_pages: u64,
 }
@@ -136,7 +167,7 @@ pub fn parse_proc_stat(line: &str) -> Option<ProcStat> {
     }
     let fields: Vec<&str> = line[close + 1..].split_whitespace().collect();
     // After comm: state(0) ppid pgrp session tty tpgid flags minflt cminflt majflt cmajflt
-    // utime(11) stime(12) cutime cstime priority nice num_threads(17) itrealvalue starttime
+    // utime(11) stime(12) cutime cstime priority nice num_threads(17) itrealvalue starttime(19)
     // vsize(20) rss(21)
     if fields.len() < 22 {
         return None;
@@ -147,6 +178,7 @@ pub fn parse_proc_stat(line: &str) -> Option<ProcStat> {
         state: fields[0].chars().next()?,
         cpu_ticks: number(11)?.saturating_add(number(12)?),
         num_threads: i32::try_from(fields[17].parse::<i64>().ok()?).unwrap_or(i32::MAX),
+        start_ticks: number(19)?,
         vsize_bytes: number(20)?,
         // The kernel reports rss as signed; a transient negative value counts as 0.
         rss_pages: u64::try_from(fields[21].parse::<i64>().ok()?).unwrap_or(0),
@@ -166,8 +198,8 @@ pub fn parse_status_uid(status: &str) -> Option<u32> {
 pub struct ProcessCollector {
     limit: i32,
     watches: Vec<ProcessWatchConfig>,
-    /// CPU ticks and sample time per pid, for the next CPU percent.
-    previous: HashMap<u32, (u64, Instant)>,
+    /// The last CPU sample per pid, for the next CPU percent.
+    previous: HashMap<u32, CpuSample>,
 }
 
 impl ProcessCollector {
@@ -209,18 +241,18 @@ impl Collector for ProcessCollector {
         };
         let discovered = procs.len();
 
-        // CPU percent uses the previous sample of the same pid.
+        // CPU percent uses the previous sample of the same pid, if the same
+        // process still holds it.
         let mut alive = HashSet::with_capacity(procs.len());
         for proc in &mut procs {
             alive.insert(proc.pid);
-            if let Some(&(ticks, sampled_at)) = self.previous.get(&proc.pid)
-                && proc.cpu_ticks >= ticks
-            {
-                let elapsed = now.duration_since(sampled_at).as_secs_f64();
-                proc.cpu_percent =
-                    cpu_percent_of_one_core(proc.cpu_ticks - ticks, elapsed, platform::ticks_per_second());
-            }
-            self.previous.insert(proc.pid, (proc.cpu_ticks, now));
+            let sample = CpuSample {
+                start_time: proc.start_time,
+                cpu_ticks: proc.cpu_ticks,
+                taken_at: now,
+            };
+            proc.cpu_percent = cpu_percent_since(self.previous.get(&proc.pid), &sample, platform::ticks_per_second());
+            self.previous.insert(proc.pid, sample);
         }
         // Prune processes that have exited.
         self.previous.retain(|pid, _| alive.contains(pid));
@@ -326,6 +358,7 @@ mod platform {
             name: stat.name,
             status: stat.state.to_string(),
             cpu_ticks: stat.cpu_ticks,
+            start_time: stat.start_ticks,
             rss_bytes: stat.rss_pages.saturating_mul(page_size),
             vms_bytes: stat.vsize_bytes,
             num_threads: stat.num_threads,
@@ -416,8 +449,8 @@ mod platform {
         (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime)
     }
 
-    /// User + kernel time in 100-ns units.
-    fn cpu_ticks(process: &OwnedHandle) -> Option<u64> {
+    /// (creation time, user + kernel time), both in 100-ns units.
+    fn times(process: &OwnedHandle) -> Option<(u64, u64)> {
         let zero = FILETIME {
             dwLowDateTime: 0,
             dwHighDateTime: 0,
@@ -433,7 +466,12 @@ mod platform {
                 &mut user,
             )
         };
-        (ok != 0).then(|| filetime_to_u64(kernel) + filetime_to_u64(user))
+        (ok != 0).then(|| {
+            (
+                filetime_to_u64(created),
+                filetime_to_u64(kernel) + filetime_to_u64(user),
+            )
+        })
     }
 
     /// (working set, private usage) in bytes.
@@ -467,7 +505,10 @@ mod platform {
             ..ProcRecord::default()
         };
         if let Some((process, memory_readable)) = open_process(entry.th32ProcessID) {
-            record.cpu_ticks = cpu_ticks(&process).unwrap_or(0);
+            if let Some((created, cpu_ticks)) = times(&process) {
+                record.start_time = created;
+                record.cpu_ticks = cpu_ticks;
+            }
             if memory_readable && let Some((rss, vms)) = memory(&process) {
                 record.rss_bytes = rss;
                 record.vms_bytes = vms;

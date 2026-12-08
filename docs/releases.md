@@ -155,8 +155,10 @@ and on pull requests that touch the release machinery. Only `main` publishes.
 3. **linux** (one job per distro and architecture) builds and runs the full
    `meson test` inside that distro's container with
    `scripts/release/linux-build.sh`. After the Meson build and tests, that script
-   installs the Rust toolchain named by `RUST_VERSION` with rustup (minimal
-   profile, outside the workspace), builds and tests `agent-rs/` with
+   installs the Rust toolchain named by `RUST_VERSION` with
+   `scripts/release/install-rustup.sh` (a pinned rustup whose `rustup-init` must
+   match a sha256 in the script before it runs; minimal profile, outside the
+   workspace), builds and tests `agent-rs/` with
    `cargo build --release --locked` and `cargo test --release --locked`, and
    stages `agent-rs/target/release/TheWatcherAgent` as the agent; the server is
    still the Meson binary. libzmq and libsodium are compiled into the Rust
@@ -245,6 +247,13 @@ too old for the Meson that script installs.
 To change the nfpm version, update `NFPM_VERSION` and both tarball checksums in
 `scripts/release/install-nfpm.sh` together; the values are in the release's
 `checksums.txt`.
+
+To change the rustup version the Linux builds install the toolchain with,
+update `RUSTUP_VERSION` and the four `SHA256_*` values in
+`scripts/release/install-rustup.sh` together: x86_64 and aarch64, each for glibc
+(`*-unknown-linux-gnu`) and for musl (`*-unknown-linux-musl`, Alpine). Each
+value is in
+`https://static.rust-lang.org/rustup/archive/<version>/<target>/rustup-init.sha256`.
 
 To change the Rust toolchain the release builds the agent with, edit
 `RUST_VERSION` in the workflow's top-level `env:` in

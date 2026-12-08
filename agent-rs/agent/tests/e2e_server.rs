@@ -31,12 +31,13 @@ const ADMIN_PASSWORD: &str = "look_at_me";
 const ENROLLMENT_WAIT: Duration = Duration::from_secs(60);
 const STEP: Duration = Duration::from_millis(250);
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .expect("a free port")
-        .local_addr()
-        .expect("local address")
-        .port()
+/// A free loopback port, held by the returned listener until it is dropped:
+/// the ports the server needs are then distinct, and no one else can take
+/// them before the server starts.
+fn reserve_port() -> (TcpListener, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+    let port = listener.local_addr().expect("local address").port();
+    (listener, port)
 }
 
 /// Where scratch directories go. The server insists that every directory above
@@ -208,7 +209,8 @@ impl Server {
         let dir = ScratchDir::new();
         let keys = generate_curve_keypair().expect("server keys");
         let token = generate_hex_token(16).expect("enrollment token");
-        let (data_port, enrollment_port, api_port) = (free_port(), free_port(), free_port());
+        let reservations = [reserve_port(), reserve_port(), reserve_port()];
+        let [data_port, enrollment_port, api_port] = reservations.each_ref().map(|(_, port)| *port);
         // `--init-config` creates the missing directories private, which the
         // server insists on; then the config it wrote is replaced with ours.
         let config_path = dir.path().join("server").join("TheWatcherServer.conf");
@@ -247,6 +249,8 @@ impl Server {
 
         let mut command = Command::new(&binary);
         command.arg("--config").arg(&config_path).current_dir(dir.path());
+        // Free the ports for the server just before it binds them.
+        drop(reservations);
         let mut process = ChildGuard::spawn("server", command, dir.path().join("server.out"));
 
         let base = format!("http://127.0.0.1:{api_port}");

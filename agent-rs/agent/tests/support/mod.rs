@@ -14,11 +14,36 @@ use thewatcher::config::AgentConfig;
 use thewatcher::crypto::{self, CurveKeyPair, generate_curve_keypair};
 use thewatcher::proto::{EnrollRequest, EnrollResponse, Frame, FrameType, decode_frame, encode_frame, pack, unpack};
 
-/// An endpoint nothing listens on: a loopback port the OS just handed out.
-pub fn free_endpoint() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
-    let port = listener.local_addr().expect("local address").port();
-    format!("tcp://127.0.0.1:{port}")
+/// A loopback endpoint where no ZeroMQ peer answers. A TCP listener holds the
+/// port for as long as this lives, so no other test or process can bind it in
+/// the meantime; the listener never accepts, so a ZeroMQ connection that
+/// reaches it never gets a greeting and its handshake never completes.
+pub struct ReservedEndpoint {
+    listener: TcpListener,
+    endpoint: String,
+}
+
+impl ReservedEndpoint {
+    pub fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = listener.local_addr().expect("local address").port();
+        Self {
+            listener,
+            endpoint: format!("tcp://127.0.0.1:{port}"),
+        }
+    }
+
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    /// Frees the port for a test that binds it itself, and returns its
+    /// endpoint. Call it right before that bind: the port can only be taken
+    /// by someone else in between.
+    pub fn release(self) -> String {
+        drop(self.listener);
+        self.endpoint
+    }
 }
 
 /// Polls `condition` every `step` until it holds or `timeout` passes.

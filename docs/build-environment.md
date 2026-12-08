@@ -58,6 +58,16 @@ back to a managed virtual environment and finally to
 `pip --break-system-packages`. `pip install --user` is not used directly
 because current distributions mark the system Python as externally managed.
 
+On openSUSE and the RHEL family it also installs `findutils`, and the final
+check stops the setup when `find` is missing. libtool uses `find` to put a
+convenience library's objects into a static library. Without it,
+`libsodium-sys-stable` builds a `libsodium.a` with no CPU-specific code, and the
+Rust agent fails to link with undefined `*_avx2_implementation` or
+`*_armcrypto_implementation` symbols. The openSUSE container image has no
+`find`. Alpine needs no `findutils`: its busybox provides `find`
+(`/usr/bin/find`), with the `-type`, `-name` and `-o` options libtool uses.
+Debian, Ubuntu and Arch ship GNU `find` in their base images.
+
 ### BSD
 
 The BSD setup script supports FreeBSD, DragonFly (pkg), OpenBSD (pkg_add), and
@@ -162,8 +172,12 @@ carry the same number. `scripts/check_version_consistency.py` verifies this; it
 runs as the `version_consistency` Meson test and in a CI job, and its own tests
 (`scripts/check_version_consistency_test.py`, the
 `version_consistency_checker` Meson test) run in the same job. Bump all of them
-together; `cargo update --workspace` (or any `cargo build`) rewrites the two
-lock entries after `Cargo.toml` changes.
+together. After changing the version in `agent-rs/Cargo.toml`, run
+`cargo update --workspace` in `agent-rs/` to rewrite the two lock entries (it
+changes nothing else in the lock file). Every `cargo build`, `test`, `check`
+and `clippy` in CI, in the release and in this document passes `--locked`,
+which refuses a lock file that no longer matches `Cargo.toml` instead of
+rewriting it.
 
 ## Rust agent
 

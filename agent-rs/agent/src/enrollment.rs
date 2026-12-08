@@ -273,8 +273,11 @@ fn exchange(
 fn recv_unless_stopped(socket: &zmq::Socket, stop: &StopToken, timeout: Duration) -> zmq::Result<Option<Vec<u8>>> {
     let deadline = Instant::now() + timeout;
     while !stop.stop_requested() {
+        // The last slice ends at the deadline. A deadline already reached
+        // still gets one look that does not wait, for a reply already there.
+        let slice = STOP_CHECK_SLICE.min(deadline.saturating_duration_since(Instant::now()));
         let mut items = [socket.as_poll_item(zmq::POLLIN)];
-        retry_on_eintr(|| zmq::poll(&mut items, STOP_CHECK_SLICE.as_millis() as i64))?;
+        retry_on_eintr(|| zmq::poll(&mut items, poll_timeout_ms(slice)))?;
         if items[0].is_readable() {
             match retry_on_eintr(|| socket.recv_bytes(zmq::DONTWAIT)) {
                 Ok(bytes) => return Ok(Some(bytes)),
@@ -287,4 +290,100 @@ fn recv_unless_stopped(socket: &zmq::Socket, stop: &StopToken, timeout: Duration
         }
     }
     Ok(None)
+}
+
+/// `slice` in whole milliseconds for `zmq::poll`, rounded up: rounding down
+/// would turn the last fraction of a millisecond into polls that do not wait,
+/// spinning until the deadline.
+fn poll_timeout_ms(slice: Duration) -> i64 {
+    i64::try_from(slice.as_micros().div_ceil(1000)).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use thewatcher::stop::StopSource;
+
+    use super::*;
+
+    /// A PULL socket bound to `name`, for messages from a PUSH socket that
+    /// connects to it.
+    fn pull_socket(ctx: &zmq::Context, name: &str) -> zmq::Socket {
+        let socket = ctx.socket(zmq::PULL).expect("pull");
+        socket.bind(&format!("inproc://{name}")).expect("bind");
+        socket
+    }
+
+    #[test]
+    fn given_a_deadline_already_reached_when_nothing_arrives_then_it_returns_without_waiting_a_slice() {
+        // GIVEN a socket nothing sends to and a zero timeout
+        let ctx = zmq::Context::new();
+        let socket = pull_socket(&ctx, "quiet-zero");
+        let stop = StopSource::new();
+
+        // WHEN it receives ten times
+        let began = Instant::now();
+        for _ in 0..10 {
+            let received = recv_unless_stopped(&socket, &stop.token(), Duration::ZERO).expect("poll");
+            assert_eq!(received, None);
+        }
+
+        // THEN together they take less than a few slices, not a whole slice each
+        assert!(began.elapsed() < STOP_CHECK_SLICE * 4, "took {:?}", began.elapsed());
+    }
+
+    #[test]
+    fn given_a_timeout_shorter_than_a_slice_when_nothing_arrives_then_it_waits_that_long_and_no_longer() {
+        // GIVEN a socket nothing sends to and a 10 ms timeout
+        let ctx = zmq::Context::new();
+        let socket = pull_socket(&ctx, "quiet-short");
+        let stop = StopSource::new();
+        let timeout = Duration::from_millis(10);
+
+        // WHEN it receives five times
+        let began = Instant::now();
+        for _ in 0..5 {
+            let received = recv_unless_stopped(&socket, &stop.token(), timeout).expect("poll");
+            assert_eq!(received, None);
+        }
+
+        // THEN each waited its timeout, and together they take less than three
+        // slices (one whole slice each would be five)
+        let elapsed = began.elapsed();
+        assert!(elapsed >= timeout * 5, "took {elapsed:?}");
+        assert!(elapsed < STOP_CHECK_SLICE * 3, "took {elapsed:?}");
+    }
+
+    #[test]
+    fn given_a_message_waiting_when_the_deadline_has_already_passed_then_it_is_still_received() {
+        // GIVEN a message that is already waiting
+        let ctx = zmq::Context::new();
+        let socket = pull_socket(&ctx, "waiting");
+        let push = ctx.socket(zmq::PUSH).expect("push");
+        push.connect("inproc://waiting").expect("connect");
+        push.send("reply", 0).expect("send");
+        let stop = StopSource::new();
+
+        // WHEN it receives with a zero timeout
+        let received = recv_unless_stopped(&socket, &stop.token(), Duration::ZERO).expect("poll");
+
+        // THEN the waiting message is returned
+        assert_eq!(received.as_deref(), Some(b"reply".as_slice()));
+    }
+
+    #[test]
+    fn given_a_stop_already_requested_when_receiving_then_nothing_is_waited_for() {
+        // GIVEN a stop that has already been requested
+        let ctx = zmq::Context::new();
+        let socket = pull_socket(&ctx, "stopped");
+        let stop = StopSource::new();
+        stop.request_stop();
+
+        // WHEN it receives with a long timeout
+        let began = Instant::now();
+        let received = recv_unless_stopped(&socket, &stop.token(), Duration::from_secs(5)).expect("poll");
+
+        // THEN it returns at once with nothing
+        assert_eq!(received, None);
+        assert!(began.elapsed() < STOP_CHECK_SLICE, "took {:?}", began.elapsed());
+    }
 }

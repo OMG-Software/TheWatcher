@@ -117,6 +117,34 @@ fn given_a_relative_path_with_dot_dot_when_it_leaves_the_allowlist_then_it_is_re
 }
 
 #[test]
+fn given_dot_dot_after_a_directory_that_does_not_exist_when_it_leaves_the_allowlist_then_it_is_refused() {
+    // GIVEN a configured path that climbs out of the allowed directory with
+    // ".." placed after a directory that does not exist, so they cannot be
+    // resolved on disk and the path still starts with the allowed directory
+    let scratch = Scratch::new();
+    let mut collector = LogCollector::new();
+    let inside = scratch.dir("dangle-in");
+    let outside = scratch.dir("dangle-out").join("secret.log");
+    write_file(&outside, "");
+    collector.set_allowed_dirs(vec![inside.clone()]);
+    let climbing = inside
+        .join("missing")
+        .join("..")
+        .join("..")
+        .join("dangle-out")
+        .join("secret.log");
+    collector.set_configs(vec![red(&climbing)]);
+    collector.tick();
+    collector.take_matches();
+    write_file(&outside, "ERROR secret\n");
+
+    // WHEN it ticks
+    // THEN the path is refused: Windows resolves the ".." by name, which
+    // lands outside, and on Linux the unresolvable ".." is an error
+    assert!(tick_and_take(&mut collector).is_empty());
+}
+
+#[test]
 fn given_an_allowlist_entry_spelled_with_dot_dot_when_ticked_then_it_is_canonicalized_and_the_file_is_read() {
     // GIVEN an allowlist entry "dir/child/.."
     let scratch = Scratch::new();
