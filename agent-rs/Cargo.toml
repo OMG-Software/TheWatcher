@@ -13,6 +13,8 @@
 [workspace]
 resolver = "3"
 members = ["thewatcher", "agent"]
+# vendor/ holds patched copies of third-party crates, not workspace code.
+exclude = ["vendor"]
 
 [workspace.package]
 # Must equal the project version in ../meson.build
@@ -32,6 +34,10 @@ unused_must_use = "deny"
 undocumented_unsafe_blocks = "deny"
 # A lock guard is RAII; dropping it by hand or leaking it defeats that.
 mem_forget = "deny"
+
+# libzmq with CURVE: see vendor/zmq-sys/Cargo.toml.
+[patch.crates-io]
+zmq-sys = { path = "vendor/zmq-sys" }
 
 [profile.release]
 lto = "thin"

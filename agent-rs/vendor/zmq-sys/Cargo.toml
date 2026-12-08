@@ -1,0 +1,28 @@
+# A copy of zmq-sys 0.12.0 (https://github.com/erickt/rust-zmq, MIT OR
+# Apache-2.0) with one change: the build script links libzmq against libsodium,
+# so ZeroMQ CURVE is available. Upstream builds libzmq without libsodium, which
+# leaves CURVE out, and the agent cannot talk to the server without it.
+#
+# The workspace's [patch.crates-io] puts this crate in place of the published
+# zmq-sys; src/ is the upstream source unchanged. See README.md.
+[package]
+name = "zmq-sys"
+version = "0.12.0"
+authors = ["a.rottmann@gmx.at", "erick.tryzelaar@gmail.com"]
+build = "build/main.rs"
+links = "zmq"
+description = "Low-level bindings to the zeromq library, built with libsodium (CURVE)"
+license = "MIT OR Apache-2.0"
+# Upstream is edition 2015 (its module paths rely on it).
+edition = "2015"
+publish = false
+
+[dependencies]
+libc = "0.2.15"
+# A normal (not build) dependency, so its build script runs first and passes
+# its include and lib directories to ours as DEP_SODIUM_INCLUDE / DEP_SODIUM_LIB.
+libsodium-sys-stable = "1.24"
+
+[build-dependencies]
+# libzmq 4.3.5, the version the C++ server and agent build (subprojects/libzmq.wrap).
+zeromq-src = "=0.3.6"
