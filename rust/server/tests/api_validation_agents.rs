@@ -1,0 +1,697 @@
+//! REST API input validation on the agent, command, metrics and maintenance
+//! routes (#67, #69, #54, #146, #147; port of the scenarios of
+//! `server_tests/api_validation_test.cpp` that hit those routes. The parts of
+//! those scenarios that hit alerts, silences, runbooks, views, settings, users
+//! and login belong to the other route groups' tests).
+
+mod support;
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use support::api::{ApiFixture, now_ms};
+use support::api_agents::{
+    collector_body, delete, get, online_agent, post, post_raw, queued, sign_in_default_admin, stored_agent,
+};
+use tempfile::TempDir;
+use thewatcher::collector_config::CollectorConfig;
+use thewatcher::metrics::SystemMetrics;
+use thewatcher_server::json::ToJson;
+use thewatcher_server::store::{MetricsRow, make_store};
+
+/// An admin session on a fresh server with the online agent "a1".
+fn admin_with_agent(agent_id: &str) -> ApiFixture {
+    let mut fx = ApiFixture::new();
+    fx.store.upsert_agent(&online_agent(agent_id)).unwrap();
+    sign_in_default_admin(&mut fx);
+    fx
+}
+
+/// True when the reply is JSON of the shape `{"error": "<non-empty text>"}`.
+fn is_error_body(reply: &support::api::HttpReply) -> bool {
+    let body = reply.json();
+    reply.header("Content-Type").contains("application/json")
+        && body.as_object().is_some_and(|map| {
+            map.len() == 1
+                && map
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| !text.is_empty())
+        })
+}
+
+// ── Ids and query values ─────────────────────────────────────────────────────
+
+#[test]
+fn given_an_admin_when_a_maintenance_window_id_is_not_numeric_then_it_is_a_400_with_a_json_error_never_a_500() {
+    // GIVEN an admin session
+    let mut fx = ApiFixture::new();
+    sign_in_default_admin(&mut fx);
+
+    // WHEN a route with a numeric path id gets "abc"
+    let res = delete(&fx, "/api/maintenance-windows/abc");
+
+    // THEN it answers 400 with a JSON error
+    assert_eq!(res.status, 400);
+    assert!(is_error_body(&res));
+}
+
+#[test]
+fn given_an_admin_and_an_agent_when_a_query_value_is_malformed_then_it_is_a_400_not_an_exception() {
+    // GIVEN an admin session and an agent
+    let fx = admin_with_agent("a1");
+
+    // WHEN limit or days is malformed or zero
+    // THEN each is a 400 with a JSON error
+    for url in [
+        "/api/metrics/a1?limit=abc",
+        "/api/metrics/a1?limit=0",
+        "/api/agents/a1/history?limit=x",
+        "/api/agents/a1/log-matches?limit=abc",
+        "/api/uptime/a1?days=abc",
+        "/api/uptime/a1?days=0",
+    ] {
+        let res = get(&fx, url);
+        assert_eq!(res.status, 400, "{url}");
+        assert!(is_error_body(&res), "{url}");
+    }
+}
+
+// ── Unknown ids ──────────────────────────────────────────────────────────────
+
+#[test]
+fn given_an_admin_and_no_agents_when_agent_routes_get_an_unknown_agent_id_then_each_is_a_404_with_a_json_error() {
+    // GIVEN an admin session and no agents
+    let mut fx = ApiFixture::new();
+    sign_in_default_admin(&mut fx);
+
+    // WHEN agent routes are used with an unknown agent id
+    let mut results = Vec::new();
+    for action in ["pause", "resume", "restart_collectors", "disconnect", "get_status"] {
+        results.push(post(&fx, &format!("/api/agents/ghost/{action}"), &json!({})));
+    }
+    results.push(post(&fx, "/api/agents/ghost/command", &json!({ "command_type": 4 })));
+    results.push(post(
+        &fx,
+        "/api/agents/ghost/set_interval",
+        &json!({ "interval_seconds": 30 }),
+    ));
+    results.push(post(
+        &fx,
+        "/api/agents/ghost/set_process_limit",
+        &json!({ "limit": 10 }),
+    ));
+    results.push(post(&fx, "/api/agents/ghost/maintenance", &json!({})));
+    results.push(post(
+        &fx,
+        "/api/agents/ghost/description",
+        &json!({ "description": "x" }),
+    ));
+    results.push(post(&fx, "/api/agents/ghost/runbook", &json!({ "markdown": "x" })));
+    results.push(post(&fx, "/api/agents/ghost/groups", &json!({ "group_ids": [] })));
+    results.push(post(&fx, "/api/agents/ghost/approve", &json!({})));
+    results.push(post(&fx, "/api/agents/ghost/reject", &json!({})));
+    results.push(delete(&fx, "/api/agents/ghost"));
+    results.push(get(&fx, "/api/agents/ghost/history"));
+    results.push(get(&fx, "/api/agents/ghost/log-matches"));
+    results.push(get(&fx, "/api/metrics/ghost"));
+    results.push(get(&fx, "/api/uptime/ghost"));
+
+    // THEN each answers 404 with a JSON error
+    for (index, res) in results.iter().enumerate() {
+        assert_eq!(res.status, 404, "route #{index}");
+        assert!(is_error_body(res), "route #{index}");
+    }
+}
+
+#[test]
+fn given_an_admin_when_an_unknown_maintenance_window_is_deleted_then_it_is_a_404_with_a_json_error() {
+    // GIVEN an admin session and no windows
+    let mut fx = ApiFixture::new();
+    sign_in_default_admin(&mut fx);
+
+    // WHEN a window id that does not exist is deleted
+    let res = delete(&fx, "/api/maintenance-windows/12345");
+
+    // THEN it answers 404 with a JSON error
+    assert_eq!(res.status, 404);
+    assert!(is_error_body(&res));
+}
+
+#[test]
+fn given_an_admin_when_a_maintenance_window_body_references_an_unknown_agent_then_it_is_a_404_with_a_json_error() {
+    // GIVEN an admin session and no agents
+    let mut fx = ApiFixture::new();
+    sign_in_default_admin(&mut fx);
+
+    // WHEN a window body names an agent that does not exist
+    let until = now_ms() + 3_600_000;
+    let res = post(
+        &fx,
+        "/api/maintenance-windows",
+        &json!({ "agent_id": "ghost", "start_ms": now_ms(), "end_ms": until }),
+    );
+
+    // THEN it answers 404 with a JSON error
+    assert_eq!(res.status, 404);
+    assert!(is_error_body(&res));
+}
+
+// ── The same limits on every endpoint ────────────────────────────────────────
+
+#[test]
+fn given_an_admin_and_an_agent_when_a_reason_is_too_long_on_maintenance_or_a_window_then_both_are_400() {
+    // GIVEN an admin session and an agent
+    let fx = admin_with_agent("a1");
+    let until = now_ms() + 3_600_000;
+    let too_long = "r".repeat(1025);
+
+    // WHEN an oversized reason is sent to maintenance and to a window
+    // THEN both are rejected
+    assert_eq!(
+        post(&fx, "/api/agents/a1/maintenance", &json!({ "reason": too_long })).status,
+        400
+    );
+    assert_eq!(
+        post(
+            &fx,
+            "/api/maintenance-windows",
+            &json!({ "agent_id": "a1", "start_ms": now_ms(), "end_ms": until, "reason": too_long })
+        )
+        .status,
+        400
+    );
+}
+
+#[test]
+fn given_an_admin_and_an_agent_when_a_maintenance_reason_is_at_the_limit_then_it_is_accepted() {
+    // GIVEN an admin session and an agent
+    let fx = admin_with_agent("a1");
+
+    // WHEN a reason of exactly 1024 bytes is sent
+    let res = post(
+        &fx,
+        "/api/agents/a1/maintenance",
+        &json!({ "reason": "r".repeat(1024) }),
+    );
+
+    // THEN it is accepted
+    assert_eq!(res.status, 200);
+}
+
+#[test]
+fn given_an_admin_and_an_agent_when_maintenance_or_window_timestamps_are_not_sane_then_each_is_a_400() {
+    // GIVEN an admin session and an agent
+    let fx = admin_with_agent("a1");
+    let until = now_ms() + 3_600_000;
+
+    // WHEN timestamps are negative or beyond the year 2100
+    // THEN each is a 400
+    assert_eq!(
+        post(&fx, "/api/agents/a1/maintenance", &json!({ "until_ms": -5 })).status,
+        400
+    );
+    assert_eq!(
+        post(
+            &fx,
+            "/api/maintenance-windows",
+            &json!({ "agent_id": "a1", "start_ms": -1, "end_ms": until })
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        post(
+            &fx,
+            "/api/maintenance-windows",
+            &json!({ "agent_id": "a1", "start_ms": 1, "end_ms": 9_000_000_000_000_000_i64 })
+        )
+        .status,
+        400
+    );
+}
+
+#[test]
+fn given_an_admin_and_an_agent_when_collection_intervals_and_process_limits_exceed_their_upper_bounds_then_each_is_a_400()
+ {
+    // GIVEN an admin session and an agent
+    let fx = admin_with_agent("a1");
+
+    // WHEN the interval or process limit is above its maximum, or at it
+    // THEN the excess is a 400 and the maximum is accepted
+    assert_eq!(
+        post(&fx, "/api/agents/a1/set_interval", &json!({ "interval_seconds": 3601 })).status,
+        400
+    );
+    assert_eq!(
+        post(&fx, "/api/agents/a1/set_interval", &json!({ "interval_seconds": 3600 })).status,
+        200
+    );
+    assert_eq!(
+        post(&fx, "/api/agents/a1/set_process_limit", &json!({ "limit": 1001 })).status,
+        400
+    );
+}
+
+#[test]
+fn given_an_admin_and_an_agent_when_a_collector_runbook_is_over_65536_bytes_then_it_is_rejected_not_truncated() {
+    // GIVEN an admin session and an agent
+    let fx = admin_with_agent("a1");
+
+    // WHEN a collector save carries a runbook of 65537 bytes
+    let rec = fx.store.get_agent("a1").unwrap().unwrap();
+    let body = json!({
+        "collection_interval": 30,
+        "process_limit": 25,
+        "collector_config": rec.collector_config.to_json(),
+        "runbook_markdown": "m".repeat(65537),
+    });
+    let res = post(&fx, "/api/agents/a1/collector_config", &body);
+
+    // THEN it is a 400
+    assert_eq!(res.status, 400);
+}
+
+// ── Metrics ──────────────────────────────────────────────────────────────────
+
+/// Two agents, one of which has a corrupt latest metrics row.
+fn corrupt_metrics_world() -> ApiFixture {
+    let mut fx = ApiFixture::new();
+    fx.store.upsert_agent(&online_agent("good")).unwrap();
+    fx.store.upsert_agent(&online_agent("bad")).unwrap();
+    let metrics = SystemMetrics {
+        hostname: "good-host".to_string(),
+        ..SystemMetrics::default()
+    };
+    fx.store
+        .insert_metrics(&MetricsRow {
+            agent_id: "good".to_string(),
+            timestamp_ms: now_ms(),
+            metrics_cbor: thewatcher::proto::pack(&metrics),
+        })
+        .unwrap();
+    fx.store
+        .insert_metrics(&MetricsRow {
+            agent_id: "bad".to_string(),
+            timestamp_ms: now_ms(),
+            metrics_cbor: vec![0xff, 0x00, 0x13, 0x37],
+        })
+        .unwrap();
+    sign_in_default_admin(&mut fx);
+    fx
+}
+
+#[test]
+fn given_a_corrupt_latest_metrics_row_when_all_latest_metrics_are_requested_then_the_response_carries_the_readable_agent_only()
+ {
+    // GIVEN two agents, one of which has a corrupt latest metrics row
+    let fx = corrupt_metrics_world();
+
+    // WHEN all latest metrics are requested
+    let res = get(&fx, "/api/metrics");
+
+    // THEN the response is 200 and carries the readable agent only
+    assert_eq!(res.status, 200);
+    let body = res.json();
+    assert_eq!(body.as_array().unwrap().len(), 1);
+    assert_eq!(body[0]["agent_id"], "good");
+}
+
+#[test]
+fn given_a_corrupt_latest_metrics_row_when_the_corrupt_agents_history_is_requested_then_it_is_200_with_the_row_skipped()
+{
+    // GIVEN two agents, one of which has a corrupt latest metrics row
+    let fx = corrupt_metrics_world();
+
+    // WHEN the history of the corrupt agent is requested
+    let res = get(&fx, "/api/metrics/bad");
+
+    // THEN the response is 200 with the unreadable row skipped
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json(), json!([]));
+}
+
+// ── Deleting an agent leaves nothing behind ──────────────────────────────────
+
+#[test]
+fn given_an_agent_with_a_silence_a_window_and_a_runbook_when_it_is_deleted_and_enrols_again_then_it_inherits_nothing() {
+    // GIVEN an agent with a silence, a maintenance window and an agent runbook
+    let fx = admin_with_agent("again");
+    let until = now_ms() + 3_600_000;
+    assert_eq!(
+        post(&fx, "/api/silences", &json!({ "agent_id": "again", "until_ms": until })).status,
+        200
+    );
+    assert_eq!(
+        post(
+            &fx,
+            "/api/maintenance-windows",
+            &json!({ "agent_id": "again", "start_ms": now_ms(), "end_ms": until })
+        )
+        .status,
+        200
+    );
+    assert_eq!(
+        post(
+            &fx,
+            "/api/runbooks",
+            &json!({ "agent_id": "again", "indicator": "cpu", "status": "red", "url": "https://wiki.example.com/rb" })
+        )
+        .status,
+        201
+    );
+
+    // WHEN the agent is deleted and later enrols again with the same id
+    assert_eq!(delete(&fx, "/api/agents/again").status, 200);
+    fx.store.upsert_agent(&online_agent("again")).unwrap();
+
+    // THEN it is not silenced, in maintenance or given the old runbook
+    assert!(!fx.store.is_silenced("again", "cpu", now_ms()).unwrap());
+    assert!(fx.store.active_maintenance_windows(now_ms()).unwrap().is_empty());
+    assert!(fx.store.get_runbook("again", "cpu", "red").unwrap().is_none());
+}
+
+// ── Commands ─────────────────────────────────────────────────────────────────
+
+/// An admin session and an approved agent that is offline.
+fn offline_world() -> ApiFixture {
+    let mut fx = ApiFixture::new();
+    let mut offline = online_agent("off1");
+    offline.connected = false;
+    fx.store.upsert_agent(&offline).unwrap();
+    // Reachability is decided by the connectivity check; the agent is not reachable.
+    fx.agents_reachable.store(false, std::sync::atomic::Ordering::SeqCst);
+    sign_in_default_admin(&mut fx);
+    fx
+}
+
+#[test]
+fn given_an_offline_agent_when_a_command_interval_or_process_limit_body_is_malformed_or_invalid_then_each_route_answers_400_not_409()
+ {
+    // GIVEN an approved agent that is offline
+    let fx = offline_world();
+
+    // WHEN a command, interval or process limit request has a malformed or invalid body
+    // THEN each route answers 400, not 409
+    for route in ["command", "set_interval", "set_process_limit"] {
+        let path = format!("/api/agents/off1/{route}");
+        // Not JSON at all.
+        assert_eq!(
+            post_raw(&fx, &path, "application/json", "{not json").status,
+            400,
+            "{route} text"
+        );
+        // Valid JSON, required key missing.
+        assert_eq!(post(&fx, &path, &json!({})).status, 400, "{route} empty");
+    }
+    // Out of range or unknown values.
+    assert_eq!(
+        post(&fx, "/api/agents/off1/command", &json!({ "command_type": 250 })).status,
+        400
+    );
+    assert_eq!(
+        post(
+            &fx,
+            "/api/agents/off1/set_interval",
+            &json!({ "interval_seconds": 3601 })
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        post(&fx, "/api/agents/off1/set_process_limit", &json!({ "limit": 1001 })).status,
+        400
+    );
+}
+
+#[test]
+fn given_an_offline_agent_when_the_bodies_are_valid_then_each_route_still_answers_409_and_nothing_is_queued() {
+    // GIVEN an approved agent that is offline
+    let fx = offline_world();
+
+    // WHEN the bodies are valid (command_type 6 is GET_STATUS)
+    let command = post(&fx, "/api/agents/off1/command", &json!({ "command_type": 6 }));
+    let interval = post(&fx, "/api/agents/off1/set_interval", &json!({ "interval_seconds": 30 }));
+    let limit = post(&fx, "/api/agents/off1/set_process_limit", &json!({ "limit": 50 }));
+
+    // THEN each route still answers 409 and nothing is queued
+    assert_eq!(command.status, 409);
+    assert_eq!(interval.status, 409);
+    assert_eq!(limit.status, 409);
+    assert!(queued(&fx).is_empty());
+}
+
+#[test]
+fn given_an_online_agent_when_command_type_is_wrapped_negative_or_not_an_integer_then_each_is_400_and_nothing_is_queued()
+ {
+    // GIVEN an online agent
+    let fx = admin_with_agent("on1");
+    let status_of = |value: Value| post(&fx, "/api/agents/on1/command", &json!({ "command_type": value })).status;
+
+    // WHEN command_type is 256 plus a valid type, negative, or not an integer
+    // THEN each is 400 and nothing is queued
+    assert_eq!(status_of(json!(262)), 400); // 256 + 6 would wrap to GET_STATUS
+    assert_eq!(status_of(json!(-255)), 400); // would wrap to 1
+    assert_eq!(status_of(json!(6.5)), 400);
+    assert_eq!(status_of(json!("6")), 400);
+    assert_eq!(status_of(json!(true)), 400);
+    assert_eq!(status_of(Value::Null), 400);
+    assert!(queued(&fx).is_empty());
+}
+
+#[test]
+fn given_an_online_agent_when_command_type_is_a_valid_type_then_it_is_queued() {
+    // GIVEN an online agent
+    let fx = admin_with_agent("on1");
+
+    // WHEN command_type is a valid type
+    let res = post(&fx, "/api/agents/on1/command", &json!({ "command_type": 6 }));
+
+    // THEN it is queued
+    assert_eq!(res.status, 200);
+    let commands = queued(&fx);
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0].agent_id, "on1");
+    assert_eq!(commands[0].cmd.command_type, 6); // GET_STATUS
+    assert_eq!(res.json()["command_id"], commands[0].cmd.command_id.as_str());
+}
+
+/// An online and an offline agent, an admin session.
+fn args_world() -> ApiFixture {
+    let mut fx = ApiFixture::new();
+    fx.store.upsert_agent(&online_agent("on1")).unwrap();
+    let mut offline = online_agent("off1");
+    offline.connected = false;
+    fx.store.upsert_agent(&offline).unwrap();
+    // Reachable only when stored as connected, like a server with persisted flags.
+    let store = Arc::clone(&fx.store);
+    fx.api
+        .set_connectivity_check(move |id| store.get_agent(id).ok().flatten().is_some_and(|agent| agent.connected));
+    sign_in_default_admin(&mut fx);
+    fx
+}
+
+fn post_args(fx: &ApiFixture, agent: &str, args: Value) -> u16 {
+    post(
+        fx,
+        &format!("/api/agents/{agent}/command"),
+        &json!({ "command_type": 6, "args": args }),
+    )
+    .status
+}
+
+#[test]
+fn given_an_online_and_an_offline_agent_when_args_are_fractional_out_of_range_non_numeric_or_oversized_then_each_is_400_for_both()
+ {
+    // GIVEN an online and an offline agent
+    let fx = args_world();
+
+    // WHEN an element is fractional, out of range, non numeric or the payload oversized
+    // THEN it is 400 for both agents
+    for agent in ["on1", "off1"] {
+        assert_eq!(post_args(&fx, agent, json!([1.5])), 400);
+        assert_eq!(post_args(&fx, agent, json!([256])), 400);
+        assert_eq!(post_args(&fx, agent, json!([-1])), 400);
+        assert_eq!(post_args(&fx, agent, json!(["1"])), 400);
+        assert_eq!(post_args(&fx, agent, json!([true])), 400);
+        assert_eq!(post_args(&fx, agent, json!("abc")), 400);
+        assert_eq!(post_args(&fx, agent, json!(vec![1; 4097])), 400);
+    }
+}
+
+#[test]
+fn given_an_online_and_an_offline_agent_when_args_are_omitted_empty_or_maximum_size_then_they_are_valid() {
+    // GIVEN an online and an offline agent
+    let fx = args_world();
+
+    // WHEN args are omitted, empty or of maximum size
+    // THEN they are valid (and the offline agent still answers 409)
+    assert_eq!(post_args(&fx, "on1", json!([])), 200);
+    assert_eq!(post_args(&fx, "on1", json!(vec![255; 4096])), 200);
+    assert_eq!(
+        post(&fx, "/api/agents/on1/command", &json!({ "command_type": 6 })).status,
+        200
+    );
+    assert_eq!(post_args(&fx, "off1", json!([])), 409);
+}
+
+// ── Integers ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn given_an_admin_and_an_agent_when_interval_process_limit_or_collector_fields_are_not_integers_then_each_is_400() {
+    // GIVEN an admin session and an online agent
+    let fx = admin_with_agent("a1");
+    let config = CollectorConfig::default().to_json();
+
+    // WHEN interval, process limit and collector config fields are fractional
+    // THEN each is 400
+    assert_eq!(
+        post(&fx, "/api/agents/a1/set_interval", &json!({ "interval_seconds": 30.5 })).status,
+        400
+    );
+    assert_eq!(
+        post(&fx, "/api/agents/a1/set_process_limit", &json!({ "limit": 50.5 })).status,
+        400
+    );
+    assert_eq!(
+        post(
+            &fx,
+            "/api/agents/a1/collector_config",
+            &json!({ "collection_interval": 30.5, "process_limit": 50, "collector_config": config })
+        )
+        .status,
+        400
+    );
+    assert_eq!(
+        post(
+            &fx,
+            "/api/agents/a1/collector_config",
+            &json!({
+                "collection_interval": 30,
+                "heartbeat_interval": 10.5,
+                "process_limit": 50,
+                "collector_config": config,
+            })
+        )
+        .status,
+        400
+    );
+}
+
+#[test]
+fn given_an_admin_and_an_agent_when_until_ms_is_fractional_then_it_never_becomes_the_until_resumed_sentinel() {
+    // GIVEN an admin session and an online agent
+    let fx = admin_with_agent("a1");
+
+    // WHEN a fractional until_ms is sent to maintenance
+    let fractional = post(&fx, "/api/agents/a1/maintenance", &json!({ "until_ms": 0.5 }));
+
+    // THEN it is 400 and the agent is not in maintenance; a real 0 is accepted
+    assert_eq!(fractional.status, 400);
+    assert!(!fx.store.get_agent("a1").unwrap().unwrap().maintenance);
+    assert_eq!(
+        post(&fx, "/api/agents/a1/maintenance", &json!({ "until_ms": 0 })).status,
+        200
+    );
+}
+
+#[test]
+fn given_an_admin_and_an_agent_when_a_window_start_is_fractional_then_it_is_400() {
+    // GIVEN an admin session and an online agent
+    let fx = admin_with_agent("a1");
+    let until = now_ms() + 3_600_000;
+
+    // WHEN a maintenance window time is not an integer
+    let res = post(
+        &fx,
+        "/api/maintenance-windows",
+        &json!({ "agent_id": "a1", "start_ms": now_ms() as f64 + 0.5, "end_ms": until }),
+    );
+
+    // THEN it is 400
+    assert_eq!(res.status, 400);
+}
+
+// ── Collector group_ids ──────────────────────────────────────────────────────
+
+#[test]
+fn given_a_group_operator_and_an_admin_when_the_collector_save_names_an_unknown_group_then_both_get_404_and_the_groups_are_unchanged()
+ {
+    // GIVEN a group operator with access to an agent, and a global admin
+    let fx = ApiFixture::new();
+    let group_a = fx.add_group("A");
+    fx.add_user("admin", "global_admin", &[]);
+    fx.store.upsert_agent(&online_agent("agent-a")).unwrap();
+    fx.store.set_agent_groups("agent-a", &[group_a]).unwrap();
+    fx.add_user("op", "group_operator", &[group_a]);
+    let body = collector_body(30, json!({ "group_ids": [98765] }));
+
+    // WHEN both save the collector config with an unknown group id
+    let operator = fx.request("POST", "/api/agents/agent-a/collector_config", "op", Some(&body));
+    let admin = fx.request("POST", "/api/agents/agent-a/collector_config", "admin", Some(&body));
+
+    // THEN an unknown group id is a 404 for the operator and the admin alike
+    assert_eq!(operator.status, 404);
+    assert_eq!(admin.status, 404);
+    assert_eq!(fx.store.get_agent_groups("agent-a").unwrap(), vec![group_a]);
+}
+
+// ── Content types ────────────────────────────────────────────────────────────
+
+#[test]
+fn given_an_online_agent_when_a_body_is_posted_as_text_plain_then_commands_and_maintenance_are_415() {
+    // GIVEN an admin session and an online agent
+    let fx = admin_with_agent("a1");
+
+    // WHEN bodies are posted as text/plain
+    let as_text = |path: &str, body: Value| post_raw(&fx, path, "text/plain", &body.to_string()).status;
+
+    // THEN set_interval, set_process_limit, command and maintenance are 415
+    assert_eq!(
+        as_text("/api/agents/a1/set_interval", json!({ "interval_seconds": 30 })),
+        415
+    );
+    assert_eq!(as_text("/api/agents/a1/set_process_limit", json!({ "limit": 50 })), 415);
+    assert_eq!(as_text("/api/agents/a1/command", json!({ "command_type": 6 })), 415);
+    assert_eq!(as_text("/api/agents/a1/maintenance", json!({ "reason": "x" })), 415);
+}
+
+#[test]
+fn given_an_online_agent_when_maintenance_is_posted_with_an_empty_body_then_it_is_accepted() {
+    // GIVEN an admin session and an online agent
+    let fx = admin_with_agent("a1");
+
+    // WHEN a route that takes no body gets an empty one
+    let res = post_raw(&fx, "/api/agents/a1/maintenance", "application/json", "");
+
+    // THEN it is accepted
+    assert_eq!(res.status, 200);
+}
+
+// ── Storage faults ───────────────────────────────────────────────────────────
+
+#[test]
+fn given_a_file_database_whose_silences_table_is_gone_when_an_agent_is_deleted_then_it_is_a_500_and_its_zap_key_is_kept()
+ {
+    // GIVEN an API on a file database with an enrolled agent whose key is registered
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("fault2.db").to_string_lossy().into_owned();
+    let store = make_store("sqlite", &path).unwrap();
+    let key = "a".repeat(40);
+    store.upsert_agent(&stored_agent("keyed", &key, true)).unwrap();
+    let mut fx = ApiFixture::with_store(store, |_| {});
+    fx.zap.add_key(&key, "keyed");
+    sign_in_default_admin(&mut fx);
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("DROP TABLE silences;")
+        .unwrap();
+
+    // WHEN deleting the agent fails in the store
+    let res = delete(&fx, "/api/agents/keyed");
+
+    // THEN the answer is 500 and the key is still registered
+    assert_eq!(res.status, 500);
+    assert_eq!(res.json(), json!({ "error": "internal error" }));
+    assert!(fx.zap.has_key(&key));
+}

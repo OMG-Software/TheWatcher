@@ -3,6 +3,8 @@
 #![allow(dead_code)]
 
 pub mod api;
+pub mod api_agents;
+pub mod api_config;
 pub mod engine;
 pub mod http_listener;
 #[cfg(feature = "postgres")]

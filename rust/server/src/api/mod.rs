@@ -41,7 +41,12 @@
 //! 5. Audit with `api.audit("event", "outcome", &user, &api.client_ip(req),
 //!    "target")`. A handler that audits its own 403 calls `res.mark_audited()`.
 
+mod agent_commands;
 pub mod agent_config;
+mod agent_configure;
+mod agent_history;
+mod agents;
+mod alerts;
 mod audit;
 mod auth;
 mod commands;
@@ -49,6 +54,8 @@ mod error;
 mod groups;
 pub mod helpers;
 mod login;
+mod maintenance;
+mod metrics;
 mod origin;
 mod proxy;
 mod purge;
@@ -56,9 +63,13 @@ pub mod render;
 mod request;
 mod response;
 mod router;
+mod runbooks;
 mod server;
+mod settings;
+mod silences;
 mod throttle;
 mod users;
+mod views;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
@@ -311,6 +322,17 @@ fn build_routes() -> Routes {
     login::register(&mut routes);
     groups::register(&mut routes);
     users::register(&mut routes);
+    agents::register(&mut routes);
+    agent_configure::register(&mut routes);
+    agent_commands::register(&mut routes);
+    agent_history::register(&mut routes);
+    metrics::register(&mut routes);
+    maintenance::register(&mut routes);
+    alerts::register(&mut routes);
+    settings::register(&mut routes);
+    silences::register(&mut routes);
+    views::register(&mut routes);
+    runbooks::register(&mut routes);
     routes
 }
 

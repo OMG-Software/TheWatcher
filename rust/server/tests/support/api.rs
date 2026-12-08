@@ -60,7 +60,8 @@ impl HttpReply {
 #[derive(Debug, Clone)]
 pub struct HttpClient {
     port: u16,
-    /// Sent with every request (for example `Cookie`).
+    /// Sent with every request (for example `Cookie`), unless the request
+    /// names the same header itself: then only the request's one is sent.
     pub default_headers: Vec<(String, String)>,
 }
 
@@ -88,9 +89,13 @@ impl HttpClient {
             "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
             self.port
         );
+        // A signed-in client acting as another user must not send two Cookie
+        // headers: the server would read the first one.
+        let overridden = |name: &str| headers.iter().any(|(own, _)| own.eq_ignore_ascii_case(name));
         let all_headers = self
             .default_headers
             .iter()
+            .filter(|(name, _)| !overridden(name))
             .map(|(name, value)| (name.as_str(), value.as_str()))
             .chain(headers.iter().copied());
         for (name, value) in all_headers {
