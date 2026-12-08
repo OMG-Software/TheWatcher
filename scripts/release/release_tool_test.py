@@ -1730,6 +1730,19 @@ class GivenTheRustupInstaller(unittest.TestCase):
         # THEN it fetches the musl rustup-init for the host's architecture
         self.assertIn(f"/{self.HOST_ARCH}-unknown-linux-musl/rustup-init", downloads, result.stderr)
 
+    def test_when_the_tests_run_on_alpine_then_the_musl_test_is_not_skipped(self):
+        # Alpine's release jobs are the only place the musl test can run (linux-build.sh runs
+        # `meson test`, which includes this file), and meson sees only this file's exit status,
+        # so a test skipped inside it still shows as OK.
+        # /etc/alpine-release is checked here because it does not depend on HOST_IS_MUSL's
+        # loader test, so a broken check fails here instead of quietly skipping that test.
+        if not Path("/etc/alpine-release").exists():
+            self.skipTest("not Alpine")
+        # GIVEN the tests run on Alpine
+        # THEN the host is seen as musl on a release architecture, so the musl test runs
+        self.assertIsNotNone(self.HOST_ARCH, platform.machine())
+        self.assertTrue(self.HOST_IS_MUSL, f"no /lib/ld-musl-{self.HOST_ARCH}.so.1")
+
     @needs_posix_shell
     def test_when_the_machine_is_not_a_release_architecture_then_nothing_is_downloaded(self):
         # GIVEN a machine with no pinned rustup-init

@@ -256,7 +256,10 @@ value is in
 `https://static.rust-lang.org/rustup/archive/<version>/<target>/rustup-init.sha256`.
 The script picks musl when musl's loader (`/lib/ld-musl-<arch>.so.1`) exists.
 `release_tool_test.py` checks that choice against the host it runs on, so the
-musl side is only tested in the Alpine jobs and is skipped everywhere else.
+musl side is only tested in the Alpine jobs, where `linux-build.sh` runs it as
+part of `meson test`, and is skipped everywhere else. On Alpine (found by
+`/etc/alpine-release`), another test fails if the musl test would be skipped:
+meson sees only the file's exit status, so a skipped test inside it shows as OK.
 
 To change the Rust toolchain the release builds the agent with, edit
 `RUST_VERSION` in the workflow's top-level `env:` in
