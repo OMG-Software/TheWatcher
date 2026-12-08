@@ -82,6 +82,18 @@ fn connected_agent() -> (DataPlaneFixture, AgentPeer) {
     (fx, peer)
 }
 
+/// As [`connected_agent`], once the server has stored a METRICS frame from the
+/// agent. The API queues a command only for an agent whose route the server has
+/// learned and answers 409 otherwise (#54). The route is learned before the
+/// frame's metrics are stored, so a stored row means a command can be queued;
+/// without the wait the command can reach the API before the frame is handled.
+fn reachable_agent() -> (DataPlaneFixture, AgentPeer) {
+    let (fx, peer) = connected_agent();
+    peer.send_cpu("dp-agent", 5.0);
+    assert!(fx.wait_for_rows("dp-agent", 1));
+    (fx, peer)
+}
+
 // ── Every frame type of an approved agent ────────────────────────────────────
 
 #[test]
@@ -194,8 +206,7 @@ fn receive_command(peer: &AgentPeer) -> CommandMessage {
 #[test]
 fn given_a_queued_disconnect_command_when_the_agent_acknowledges_it_then_the_agent_is_marked_disconnected() {
     // GIVEN a connected agent with a DISCONNECT command queued
-    let (fx, peer) = connected_agent();
-    peer.send_cpu("dp-agent", 5.0);
+    let (fx, peer) = reachable_agent();
     assert_eq!(fx.queue("dp-agent", "disconnect"), 200);
     let message = receive_command(&peer);
     assert_eq!(message.command_type, CommandType::Disconnect as u8);
@@ -215,9 +226,8 @@ fn given_a_queued_disconnect_command_when_the_agent_acknowledges_it_then_the_age
 fn given_a_queued_pause_command_when_the_agent_acknowledges_it_then_the_agent_is_in_maintenance_with_the_command_reason()
  {
     // GIVEN a connected agent with a PAUSE command queued
-    let (fx, peer) = connected_agent();
-    peer.send_cpu("dp-agent", 5.0);
-    fx.queue("dp-agent", "pause");
+    let (fx, peer) = reachable_agent();
+    assert_eq!(fx.queue("dp-agent", "pause"), 200);
     let message = receive_command(&peer);
 
     // WHEN the agent acknowledges it
