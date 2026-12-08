@@ -58,6 +58,16 @@ back to a managed virtual environment and finally to
 `pip --break-system-packages`. `pip install --user` is not used directly
 because current distributions mark the system Python as externally managed.
 
+On openSUSE and the RHEL family it also installs `findutils`, and the final
+check stops the setup when `find` is missing. libtool uses `find` to put a
+convenience library's objects into a static library. Without it,
+`libsodium-sys-stable` builds a `libsodium.a` with no CPU-specific code, and the
+Rust agent fails to link with undefined `*_avx2_implementation` or
+`*_armcrypto_implementation` symbols. The openSUSE container image has no
+`find`. Alpine needs no `findutils`: its busybox provides `find`
+(`/usr/bin/find`), with the `-type`, `-name` and `-o` options libtool uses.
+Debian, Ubuntu and Arch ship GNU `find` in their base images.
+
 ### BSD
 
 The BSD setup script supports FreeBSD, DragonFly (pkg), OpenBSD (pkg_add), and
@@ -155,10 +165,68 @@ should pass `-Dpostgres=enabled`. `TheWatcherServer --version` prints
 is passed to every C++ target as `THEWATCHER_VERSION` (see `common/version.hpp`)
 and `TheWatcherServer --version` / `TheWatcherAgent --version` print it.
 `dashboard/package.json`, `dashboard/package-lock.json`,
-`packaging/windows/TheWatcher.iss` and the newest `CHANGELOG.md` section must
+`packaging/windows/TheWatcher.iss`, the newest `CHANGELOG.md` section, and the
+Rust agent (`[workspace.package] version` in `agent-rs/Cargo.toml` and the
+`thewatcher` and `thewatcher-agent` entries of `agent-rs/Cargo.lock`) must
 carry the same number. `scripts/check_version_consistency.py` verifies this; it
-runs as the `version_consistency` Meson test and in a CI job. Bump all of them
-together.
+runs as the `version_consistency` Meson test and in a CI job, and its own tests
+(`scripts/check_version_consistency_test.py`, the
+`version_consistency_checker` Meson test) run in the same job. Bump all of them
+together. After changing the version in `agent-rs/Cargo.toml`, run
+`cargo update --workspace` in `agent-rs/` to rewrite the two lock entries (it
+changes nothing else in the lock file). Every `cargo build`, `test`, `check`
+and `clippy` in CI, in the release and in this document passes `--locked`,
+which refuses a lock file that no longer matches `Cargo.toml` instead of
+rewriting it.
+
+## Rust agent
+
+The agent in `agent-rs/` is a Cargo workspace: `thewatcher` (library),
+`agent` (the `thewatcher-agent` package, whose binary is `TheWatcherAgent`) and
+`vendor/zmq-sys` (a patched copy of the `zmq-sys` crate that builds libzmq 4.3.5
+with CURVE, linked to libsodium). It is the agent the Linux packages and the
+Windows installer ship; FreeBSD and source builds use the C++ agent, which stays
+in the Meson build. See [Rolling release](releases.md).
+
+- **Toolchain.** Rust installed with [rustup](https://rustup.rs), edition 2024.
+  The minimum supported version is the `rust-version` in `agent-rs/Cargo.toml`
+  (CI builds with it). Add the `rustfmt` and `clippy` components for the
+  checks below. The release builds use the pinned `RUST_VERSION` in
+  `.github/workflows/release.yml`. On Windows use the MSVC toolchain
+  (`x86_64-pc-windows-msvc`) from a Developer Prompt or with Visual Studio's C++
+  tools installed.
+- **Linux system packages.** libzmq and libsodium are compiled from source by
+  the build (`zeromq-src` and `libsodium-sys-stable`, the latter through
+  `./configure && make`), so install a C and C++ compiler and `make`:
+  `build-essential` on Debian and Ubuntu, `gcc-c++ make` on Fedora and the RHEL
+  family, `base-devel` on Arch, `build-base` on Alpine. No libzmq or libsodium
+  development package is needed, and none is used if present. The release
+  containers get all of this from `scripts/setup-build-env-linux.sh`.
+- **Windows.** libzmq is compiled with the MSVC toolchain. libsodium is not:
+  `libsodium-sys-stable` downloads libsodium's signed prebuilt static library
+  during the build and checks its signature, so a Windows build needs network
+  access (the Linux build does not).
+- **Cargo.lock.** Commit it and build with `--locked`, as CI and the release
+  do, so a build uses exactly the recorded dependency versions.
+
+Build and test from `agent-rs/`:
+
+```sh
+cd agent-rs
+cargo build --release --locked          # target/release/TheWatcherAgent
+cargo test --workspace --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+CI (`.github/workflows/ci.yml`) runs the last three on Ubuntu 24.04 and Windows
+with the current stable toolchain (`rust-agent`), and
+`cargo +<rust-version> check --workspace --locked` on Ubuntu with the declared
+minimum (`rust-agent-msrv`). `rust-agent-e2e` runs the end-to-end test
+(`agent/tests/e2e_server.rs`) on Ubuntu 22.04: the Rust agent against the
+server binary that the `Linux` job builds with Meson and archives
+([Rust agent](rust-agent.md#testing)). `.github/workflows/release.yml` builds and tests
+the agent in release mode for the packages.
 
 ## Sanitizer and debug builds
 
@@ -196,8 +264,9 @@ down.
 
 ## CI Build Artifacts
 
-CI runs these jobs: `clang-format`, `version-consistency`, `Linux`, `Linux
-(ASan + UBSan, debug)`, `Windows`, and `FreeBSD`. The platform and sanitizer
+CI runs these jobs: `clang-format`, `version-consistency`, `Rust agent`,
+`Rust agent (minimum supported Rust version)`, `Rust agent against the C++
+server`, `Linux`, `Linux (ASan + UBSan, debug)`, `Windows`, and `FreeBSD`. The platform and sanitizer
 jobs run `meson compile` (which builds every target, including
 `TheWatcherServer` and `TheWatcherAgent`) and then the `thewatcher` test suite.
 

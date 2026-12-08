@@ -156,14 +156,19 @@ clocks, baselines) of agents that were deleted.
 
 ## Agent
 
+There are two implementations of the agent, with the same protocol, config,
+command line and service ([Rust agent](rust-agent.md)). The Linux packages and
+the Windows installer ship the Rust one. FreeBSD and source builds on other
+Unix systems use the C++ one. This section describes both.
+
 Files:
 
 ```text
-agent/main.cpp
-agent/config.cpp
-agent/enrollment.cpp
-agent/agent.cpp
-agent/collectors/*
+agent/main.cpp                  agent-rs/agent/src/{main,app,cli}.rs
+agent/config.cpp                agent-rs/thewatcher/src/config.rs
+agent/enrollment.cpp            agent-rs/agent/src/enrollment.rs
+agent/agent.cpp                 agent-rs/agent/src/runtime.rs
+agent/collectors/*              agent-rs/thewatcher/src/collectors/*
 ```
 
 Responsibilities:
@@ -190,9 +195,13 @@ The agent is always the side that establishes connections.
 - The IO thread owns the DEALER socket. It never blocks: sends are
   non-blocking, the socket only queues on completed connections
   (`ZMQ_IMMEDIATE`), and the outbox lock is never held across a ZeroMQ call.
-- The outbox is bounded. Heartbeats, acks and config requests are sent before
-  metrics, and when the server is unreachable the oldest metrics are dropped.
-  ZeroMQ PING/PONG keepalive detects half-open connections.
+- The outbox is bounded: 64 urgent frames (heartbeats, acks and config
+  requests) and 32 bulk frames (metrics and log matches, which share the one
+  limit). Urgent frames are sent before bulk ones, and when a class is full its
+  oldest frame is dropped, so while the server is unreachable the oldest bulk
+  frames, metrics or log matches, go first. A class with a limit of 0 holds
+  nothing and drops each frame as it arrives; both agents count every dropped
+  frame. ZeroMQ PING/PONG keepalive detects half-open connections.
 - The connection state follows the real handshake (socket monitor), not the
   `connect()` call. The agent greets the server and requests its config as soon
   as the handshake completes.

@@ -368,8 +368,9 @@ working document for audit, design review, and regression testing.
   quantifiers; the server rejects such a pattern with 400 when the config is
   saved and the agent refuses it again. Residual risk: the check is
   structural and conservative, so an unusual pattern that it accepts could
-  still be slow on a 4 KiB line; a linear-time engine such as RE2 would remove
-  that risk.
+  still be slow on a 4 KiB line in the C++ agent. The Rust agent, which the
+  Linux packages and the Windows installer ship, matches with the linear-time
+  Rust `regex` crate, which removes that risk there.
 - The built-in first-run admin account cannot be disabled or deleted on either
   storage backend, and no-op disable/delete requests return an error instead
   of `{"ok":true}`.

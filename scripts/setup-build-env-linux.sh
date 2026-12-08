@@ -162,13 +162,16 @@ install_packages_rhel() {
     else
         die "Neither dnf nor yum is available."
     fi
+    # findutils: libtool runs `find` to gather a convenience library's objects
+    # into a static library (libsodium for the Rust agent); without it the
+    # archive silently misses them. Minimal images may not have it.
     local -a packages=(
         gcc gcc-c++ clang lld
         git pkgconfig
         autoconf automake libtool make cmake ninja-build
         unzip zip ca-certificates
         python3 python3-pip
-        gawk
+        gawk findutils
     )
     # Container images ship curl-minimal, which conflicts with the full curl
     # package ("package curl-minimal conflicts with curl"). Any working curl is
@@ -198,13 +201,15 @@ install_packages_arch() {
 }
 
 install_packages_suse() {
+    # findutils: the openSUSE image has no `find`, which libtool needs to build
+    # libsodium.a for the Rust agent (see install_packages_rhel).
     $SUDO zypper --non-interactive install -y \
         gcc gcc-c++ clang lld \
         git pkg-config \
         autoconf automake libtool make cmake ninja \
         unzip zip curl ca-certificates \
         python3 python3-pip \
-        gawk
+        gawk findutils
     $SUDO zypper --non-interactive install -y postgresql-devel \
         || log_warn "postgresql-devel unavailable; the server will build without PostgreSQL."
     $SUDO zypper --non-interactive install -y python3-pipx \
@@ -215,6 +220,8 @@ install_packages_suse() {
 }
 
 install_packages_alpine() {
+    # No findutils: busybox provides the `find` that libtool needs (and that
+    # verify_environment requires), with the -type, -name and -o it uses.
     $SUDO apk add --no-cache \
         build-base clang lld \
         git pkgconf \
@@ -285,7 +292,9 @@ verify_environment() {
 
     local failed=0
 
-    for tool in git make cmake pkg-config curl python3; do
+    # find: without it libtool builds incomplete static libraries and says
+    # nothing, so a missing find must stop the setup here.
+    for tool in git make cmake pkg-config curl python3 find; do
         if has_cmd "$tool"; then
             log_info "$tool: $(command -v "$tool")"
         else

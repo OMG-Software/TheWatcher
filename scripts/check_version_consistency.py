@@ -3,12 +3,15 @@
 
 meson.build is the single source of truth. Checked against it:
   dashboard/package.json, dashboard/package-lock.json (both occurrences),
-  packaging/windows/TheWatcher.iss (default AppVersion), and the newest
-  released section of CHANGELOG.md.
+  packaging/windows/TheWatcher.iss (default AppVersion), the newest released
+  section of CHANGELOG.md, and the Rust agent: [workspace.package] version in
+  agent-rs/Cargo.toml and the `thewatcher` and `thewatcher-agent` entries of
+  agent-rs/Cargo.lock.
 
 Usage: check_version_consistency.py
 
 The repository root is derived from this file's location, not from arguments.
+The tests call main(root) with a scratch tree instead.
 """
 import json
 import pathlib
@@ -20,8 +23,40 @@ def read(root, rel):
     return (root / rel).read_text(encoding="utf-8")
 
 
-def main():
-    root = pathlib.Path(__file__).resolve().parents[1]
+def read_or_empty(root, rel):
+    """The file's text, or "" when it is absent, so a missing file is reported
+    as a missing version (a FAIL line) rather than as a traceback."""
+    try:
+        return read(root, rel)
+    except FileNotFoundError:
+        return ""
+
+
+def workspace_package_version(cargo_toml):
+    """`version` from the [workspace.package] table of a Cargo.toml, or None.
+
+    Regexes rather than tomllib, which Python 3.10 and older lack. The table
+    runs to the next `[` header or the end of the file, so a `version` key in a
+    later table is not read."""
+    header = re.search(r"^\[workspace\.package\][ \t]*$", cargo_toml, re.M)
+    if not header:
+        return None
+    rest = cargo_toml[header.end() :]
+    next_header = re.search(r"^\[", rest, re.M)
+    table = rest[: next_header.start()] if next_header else rest
+    version = re.search(r'^version\s*=\s*"([^"]+)"', table, re.M)
+    return version.group(1) if version else None
+
+
+def locked_version(cargo_lock, package):
+    """The version Cargo.lock records for the package with exactly this name, or None."""
+    entry = re.search(r'^name = "' + re.escape(package) + r'"\nversion = "([^"]+)"', cargo_lock, re.M)
+    return entry.group(1) if entry else None
+
+
+def main(root=None):
+    if root is None:
+        root = pathlib.Path(__file__).resolve().parents[1]
     match = re.search(r"project\((?:[^)]*?)version:\s*'([^']+)'", read(root, "meson.build"), re.S)
     if not match:
         print("could not find the project version in meson.build", file=sys.stderr)
@@ -42,6 +77,11 @@ def main():
 
     changelog = re.search(r"^## \[(\d+\.\d+\.\d+)\]", read(root, "CHANGELOG.md"), re.M)
     found["CHANGELOG.md (newest section)"] = changelog.group(1) if changelog else None
+
+    found["agent-rs/Cargo.toml"] = workspace_package_version(read_or_empty(root, "agent-rs/Cargo.toml"))
+    lock_text = read_or_empty(root, "agent-rs/Cargo.lock")
+    for package in ("thewatcher", "thewatcher-agent"):
+        found[f"agent-rs/Cargo.lock ({package})"] = locked_version(lock_text, package)
 
     bad = {name: value for name, value in found.items() if value != expected}
     for name, value in found.items():

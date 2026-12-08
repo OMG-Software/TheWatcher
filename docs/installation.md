@@ -88,6 +88,18 @@ builddir-release\server\TheWatcherServer.exe
 builddir-release\agent\TheWatcherAgent.exe
 ```
 
+That agent is the C++ one. The Windows installer and the Linux packages ship
+the Rust agent instead, built with Cargo ([Rust agent](rust-agent.md)):
+
+```powershell
+cd agent-rs
+cargo build --release --locked
+```
+
+It is written to `agent-rs\target\release\TheWatcherAgent.exe`
+(`agent-rs/target/release/TheWatcherAgent` on Linux). Either binary runs with
+the same config and options.
+
 The dashboard production bundle is written to `dashboard\dist`:
 
 ```powershell

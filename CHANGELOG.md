@@ -5,6 +5,115 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-08
+
+### Fixed
+
+- The C++ agent's outbox (`agent/outbox.hpp`) no longer has undefined
+  behaviour when a frame class has a limit of 0. Queuing a frame in such a
+  class called `pop_front` on an empty queue; now the frame is dropped and
+  counted, as the Rust agent's outbox does. The agent's limits (64 urgent,
+  32 bulk) never hit this.
+
+### Removed
+
+- `agent/enrollment_client.cpp`: a declaration of an `EnrollmentClient` class
+  that was never defined, built or used. The agent enrolls through
+  `agent/enrollment.cpp`.
+
+## [0.11.0] - 2026-12-08
+
+### Added
+
+- A Rust implementation of the agent in `agent-rs/` (docs/rust-agent.md), a
+  drop-in replacement for the C++ agent on Linux and Windows: the same
+  `TheWatcherAgent` binary name, `TheWatcherAgent.conf` keys, command-line
+  options, exit codes, Windows service and wire protocol. It covers enrollment
+  with SEC-08 server-key pinning, the CURVE data plane with the SEC-02 socket
+  limits and keepalives, heartbeats, config requests and updates, every
+  operator command, the bounded outbox, all six collectors (CPU, memory, disk,
+  process, network, log), `--init-config` and the Windows service. It is a
+  Cargo workspace: the `thewatcher` library (no networking) and the
+  `thewatcher-agent` binary crate. Its tests port the C++ agent's scenarios
+  (GIVEN/WHEN/THEN), and an end-to-end test runs it against the Meson-built
+  server. The C++ agent is kept, and is still built and tested everywhere, so
+  FreeBSD and other Unix systems keep an agent ([ADR-0008](docs/adr/0008-linux-and-windows-packages-ship-the-rust-agent.md)).
+- `agent-rs/vendor/zmq-sys`: the `zmq-sys` crate patched to build libzmq 4.3.5
+  with libsodium, so the Rust agent's libzmq has CURVE. Both are compiled in
+  statically ([ADR-0009](docs/adr/0009-the-rust-agent-builds-libzmq-with-libsodium.md)).
+- CI jobs for the Rust agent (`agent-rs/`): `cargo fmt --check`, `cargo clippy
+  -D warnings` and `cargo test` on Ubuntu 24.04 and Windows with the stable
+  toolchain, and a `cargo check` with the workspace's declared `rust-version`.
+- `scripts/check_raii_locks.py` skips directories tagged with a
+  `CACHEDIR.TAG`, such as Cargo's `agent-rs/target/`. libzmq's C++ sources,
+  unpacked there by the Rust build, otherwise failed a local run.
+- CI job `rust-agent-e2e`: the Rust agent's end-to-end test
+  (`agent-rs/agent/tests/e2e_server.rs`) against the server binary the `linux`
+  job builds with Meson.
+- `scripts/check_version_consistency.py` also checks the Rust workspace version
+  (`agent-rs/Cargo.toml` and the `thewatcher` and `thewatcher-agent` entries of
+  `agent-rs/Cargo.lock`). Its own tests, `scripts/check_version_consistency_test.py`,
+  are the `version_consistency_checker` Meson test and run in CI.
+
+### Changed
+
+- The Linux agent packages and the Windows agent installer now ship the Rust
+  agent. The release builds it with one pinned toolchain (`RUST_VERSION` in
+  `.github/workflows/release.yml`): inside each distro container after the
+  Meson build and tests, and on Windows in the MSVC environment after
+  `meson-build.cmd`. On Alpine it links dynamically against the distro's
+  `libstdc++`. FreeBSD packages and source builds keep the C++ agent, which is
+  still built and tested everywhere. The Linux builds install the toolchain
+  with `scripts/release/install-rustup.sh`, which runs a pinned rustup only
+  after its `rustup-init` matches a sha256 kept in the script.
+- `scripts/setup-build-env-linux.sh` installs `findutils` on openSUSE and the
+  RHEL family, and fails when `find` is missing. The openSUSE image has no
+  `find`, so libtool built a `libsodium.a` without its CPU-specific code, and
+  the Rust agent failed to link there.
+- Behaviour that differs in the Rust agent (docs/rust-agent.md):
+  - Log monitor patterns are matched with the linear-time Rust `regex` crate,
+    so a pattern cannot backtrack exponentially. The whole line, up to 64 KiB,
+    is searched, where the C++ agent searches its first 4 KiB. Some ECMAScript
+    syntax is read differently (look-ahead is refused, `[` inside a class
+    opens a nested class, `\<` and `\>` are word boundaries). A pattern the
+    agent cannot compile is skipped with a warning, as before.
+  - `Ctrl+C` and `SIGTERM` stop the agent on Linux. The C++ agent blocks both
+    in every thread but one, and its console `Ctrl+C` did nothing on Linux.
+    Every ZeroMQ call is retried on `EINTR` instead.
+  - A process whose `/proc/<pid>/stat` cannot be parsed is skipped, not
+    reported with zeros. A process table that cannot be read is logged as an
+    error.
+  - On Linux, a log path with a `..` after a directory that does not exist
+    is refused rather than normalised. On Windows both agents resolve `..`
+    by name, as Windows does when opening a path.
+  - A log file whose real location the OS cannot report after it is opened
+    (Linux without `/proc`) is not read. The C++ agent reads it after
+    checking only the path it opened, as it always does on FreeBSD, where it
+    has no way to ask.
+  - An error from one collector is logged and the rest of the snapshot is
+    still sent; the C++ agent drops the whole pass. A worker thread that
+    panics, or an IO thread that can no longer poll its sockets, makes the
+    agent exit with status 1 (a service-specific error under the Windows
+    service manager), so it is restarted.
+  - A server message that is not exactly an empty delimiter and a payload is
+    dropped whole, never read as the start of the next message.
+  - When `TheWatcherAgent.conf` has only one of `AGENT_PUBLIC_KEY` and
+    `AGENT_SECRET_KEY`, the other is filled in so the two are one pair: the
+    public key is derived from the secret key, and a public key without its
+    secret is replaced with a whole new pair. The C++ agent fills the missing
+    one from an unrelated new pair, which the server's handshake rejects. A
+    secret key that is not a CURVE key then stops the agent with an error.
+  - A process's CPU percent is only computed against an earlier sample of the
+    same process: a new process that reuses an exited one's pid (told apart by
+    its start time) reports 0 on its first update, like any new process. The
+    C++ agent compares the two processes.
+
+### Fixed
+
+- The dashboard test for a bookmarked view that no longer exists (#165) waits
+  for the `#view-N` hash to be cleared. The hash is cleared in an effect that
+  can run after the agents appear, so the test failed now and then in CI.
+
 ## [0.10.3] - 2026-12-01
 
 ### Added

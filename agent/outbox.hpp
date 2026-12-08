@@ -31,12 +31,19 @@ public:
     }
 
     // Queues `frame`. When its class is full the oldest frame of that class is
-    // dropped, so memory stays bounded while the server is unreachable.
+    // dropped, so memory stays bounded while the server is unreachable. A class
+    // with a limit of 0 holds nothing: its frames are dropped as they arrive.
     void push(Bytes frame, FramePriority priority)
     {
         std::lock_guard<std::mutex> lock(mutex_);
         auto& queue = priority == FramePriority::Urgent ? urgent_ : bulk_;
         const auto limit = priority == FramePriority::Urgent ? max_urgent_ : max_bulk_;
+        if (limit == 0)
+        {
+            // The queue is empty, so there is no oldest frame to make room.
+            ++dropped_;
+            return;
+        }
         if (queue.size() >= limit)
         {
             queue.pop_front();

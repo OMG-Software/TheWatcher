@@ -10,6 +10,7 @@ import hashlib
 import io
 import json
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -1479,6 +1480,282 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
             self.assertIn("--ignore-scripts", line)
 
 
+class GivenTheRustAgentInTheRelease(unittest.TestCase):
+    """The Linux packages and the Windows installer ship the Rust agent
+    (agent-rs/); FreeBSD keeps the C++ agent. None of the builds can run here, so
+    these pin how the workflow, the Linux build script and the installer script
+    are wired together."""
+
+    WORKFLOW = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    LINUX_BUILD = (REPO_ROOT / "scripts" / "release" / "linux-build.sh").read_text(encoding="utf-8")
+    INSTALLER = (REPO_ROOT / "packaging" / "windows" / "TheWatcher.iss").read_text(encoding="utf-8")
+
+    job_text = GivenTheReleaseWorkflow.job_text
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = cls.WORKFLOW
+
+    # -- one pinned toolchain --------------------------------------------------
+
+    def test_when_the_rust_version_is_chosen_then_it_is_set_once_for_the_whole_workflow(self):
+        self.assertEqual(len(re.findall(r"RUST_VERSION:", self.WORKFLOW)), 1)
+        self.assertRegex(self.WORKFLOW, r'(?m)^env:\n(  #.*\n)*  RUST_VERSION: "\d+\.\d+\.\d+"\n')
+
+    def test_when_a_linux_build_runs_then_the_container_gets_the_pinned_rust_version(self):
+        self.assertIn("--env RUST_VERSION", self.job_text("linux"))
+
+    # -- Linux -----------------------------------------------------------------
+
+    def test_when_the_linux_build_needs_a_toolchain_then_it_refuses_to_run_without_a_version(self):
+        self.assertIn('${RUST_VERSION:?', self.LINUX_BUILD)
+
+    def test_when_the_linux_build_installs_rust_then_it_uses_the_pinned_rustup_installer(self):
+        # The unpinned sh.rustup.rs script would run as root unverified; see
+        # GivenTheRustupInstaller for the checks the pinned one makes.
+        self.assertIn('sh scripts/release/install-rustup.sh "${RUST_VERSION}"', self.LINUX_BUILD)
+        self.assertNotIn("sh.rustup.rs", self.LINUX_BUILD)
+
+    def test_when_the_linux_build_installs_rust_then_the_toolchain_stays_outside_the_workspace(self):
+        # The workspace is handed back to the runner user (and cached or
+        # uploaded); a root-owned toolchain in it would only get in the way.
+        self.assertRegex(self.LINUX_BUILD, r"RUSTUP_HOME=/\S+")
+        self.assertRegex(self.LINUX_BUILD, r"CARGO_HOME=/\S+")
+
+    def test_when_the_linux_build_runs_then_the_rust_agent_is_built_and_tested_after_the_meson_tests(self):
+        meson_tests = self.LINUX_BUILD.index('meson test -C "${BUILD_DIR}"')
+        build = self.LINUX_BUILD.index("cargo build --release --locked")
+        test = self.LINUX_BUILD.index("cargo test --release --locked")
+        self.assertLess(meson_tests, build)
+        self.assertLess(build, test)
+
+    def test_when_the_agent_package_is_staged_then_it_holds_the_rust_binary_not_the_meson_one(self):
+        self.assertIn('agent_bin="agent-rs/target/release/TheWatcherAgent"', self.LINUX_BUILD)
+        self.assertIn('install -m 0755 "${agent_bin}" "${STAGE_DIR}/TheWatcherAgent"', self.LINUX_BUILD)
+        self.assertNotIn("${BUILD_DIR}/agent/TheWatcherAgent", self.LINUX_BUILD)
+        # The server still comes from Meson.
+        self.assertIn("${BUILD_DIR}/server/TheWatcherServer", self.LINUX_BUILD)
+
+    def test_when_the_rust_agent_is_staged_then_it_must_not_need_libzmq_or_libsodium_at_run_time(self):
+        # Both are linked statically; a shared one would be a missing dependency
+        # of the package. Same check as the server's libpq one, inverted.
+        self.assertRegex(self.LINUX_BUILD, r"readelf -d .*agent_bin.*\| grep -E 'NEEDED\.\*\(libzmq\|libsodium\)'")
+
+    def test_when_the_build_runs_on_musl_then_the_agent_links_dynamically_like_the_cpp_agent(self):
+        # Alpine's musl target is static by default, which needs a static
+        # libstdc++ for libzmq. -crt-static off keeps the dependency on the
+        # distro's libstdc++ package that the catalogue already lists.
+        self.assertIn("-musl", self.LINUX_BUILD)
+        self.assertIn("-C target-feature=-crt-static", self.LINUX_BUILD)
+
+    def test_when_a_distro_package_depends_on_libraries_then_the_agent_does_not_name_libzmq_or_libsodium(self):
+        catalogue = json.loads(REAL_CATALOGUE.read_text(encoding="utf-8"))
+        for distro in catalogue["distros"]:
+            for dependency in distro["depends"]:
+                with self.subTest(distro=distro["id"], dependency=dependency):
+                    self.assertNotRegex(dependency, r"zmq|zeromq|sodium")
+
+    def test_when_the_release_machinery_changes_then_a_change_to_the_rust_agent_runs_the_release_build(self):
+        self.assertRegex(self.WORKFLOW, r"(?m)^      - agent-rs/\*\*$")
+
+    # -- Windows ---------------------------------------------------------------
+
+    def test_when_the_windows_job_builds_then_the_rust_agent_follows_the_meson_build_in_the_same_environment(self):
+        windows = self.job_text("windows")
+        meson = windows.index("meson-build.cmd")
+        build = windows.index("cargo build --release --locked")
+        test = windows.index("cargo test --release --locked")
+        package = windows.index("- name: Package")
+        self.assertLess(meson, build)
+        self.assertLess(build, test)
+        self.assertLess(test, package)
+
+    def test_when_the_windows_job_builds_rust_then_it_uses_the_pinned_msvc_toolchain(self):
+        windows = self.job_text("windows")
+        self.assertIn("$env:RUST_VERSION-x86_64-pc-windows-msvc", windows)
+        self.assertIn("--profile minimal", windows)
+
+    def test_when_the_windows_job_stages_the_agent_then_the_installer_finds_the_rust_executable(self):
+        windows = self.job_text("windows")
+        self.assertIn("agent-rs/target/release/TheWatcherAgent.exe", windows)
+        self.assertIn("release-stage/agent", windows)
+
+    def test_when_the_agent_installer_is_compiled_then_it_installs_the_staged_rust_executable(self):
+        agent = GivenTheWindowsInstallerScript.packaging_sections("agent")
+        self.assertIn(r'Source: "..\..\release-stage\agent\TheWatcherAgent.exe"', agent)
+        self.assertNotIn(r"builddir-release\agent", agent)
+        # The server's executable is still the Meson build.
+        server = GivenTheWindowsInstallerScript.packaging_sections("server")
+        self.assertIn(r"builddir-release\server\TheWatcherServer.exe", server)
+
+    def test_when_the_installer_scripts_are_compiled_early_then_the_stand_in_is_where_the_script_looks(self):
+        installers = self.job_text("installers")
+        self.assertIn("release-stage/agent/TheWatcherAgent.exe", installers)
+        self.assertNotIn("builddir-release/agent/TheWatcherAgent.exe", installers)
+
+    # -- FreeBSD ---------------------------------------------------------------
+
+    def test_when_freebsd_is_released_then_it_keeps_the_cpp_agent(self):
+        freebsd = self.job_text("freebsd")
+        package = (REPO_ROOT / "scripts" / "release" / "freebsd-package.sh").read_text(encoding="utf-8")
+        for text in (freebsd, package):
+            self.assertNotRegex(text, r"(?i)cargo|rustup|agent-rs|RUST_VERSION")
+        # Both packages are staged from the Meson build tree.
+        self.assertIn('"builddir-release/${component}/${binary}"', package)
+
+
+class GivenTheRustupInstaller(unittest.TestCase):
+    """install-rustup.sh runs rustup-init as root in every Linux release container, so the
+    binary must be the one whose sha256 is pinned in the script. The download is replaced by a
+    stub here: the real one cannot be checked without the network, and a tampered one is the
+    case that matters."""
+
+    SCRIPT = REPO_ROOT / "scripts" / "release" / "install-rustup.sh"
+    # Every target a release container can be: x86_64 and aarch64, glibc and (Alpine) musl.
+    TARGETS = ("X86_64_GNU", "AARCH64_GNU", "X86_64_MUSL", "AARCH64_MUSL")
+
+    # The script picks musl or glibc by whether musl's loader is on disk, a file test that no
+    # stub can answer, so only this host's own C library can be checked. The release runs
+    # these tests on Alpine (musl) and on glibc distros, which covers both. HOST_ARCH is None
+    # on a machine with no pinned rustup-init.
+    HOST_ARCH = {"x86_64": "x86_64", "amd64": "x86_64", "aarch64": "aarch64", "arm64": "aarch64"}.get(
+        platform.machine().lower()
+    )
+    HOST_IS_MUSL = (
+        sys.platform.startswith("linux") and HOST_ARCH is not None and Path(f"/lib/ld-musl-{HOST_ARCH}.so.1").exists()
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = cls.SCRIPT.read_text(encoding="utf-8")
+
+    def run_installer(self, machine):
+        """Runs the script with `uname -m` answering `machine` and a curl that saves an
+        impostor rustup-init, which leaves a marker file behind if it is ever run."""
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            marker = Path(tmp) / "impostor-ran"
+            curl_log = Path(tmp) / "curl.log"
+            impostor = '#!/bin/sh\\ntouch "$MARKER"\\n'
+            stub_bodies = {
+                "uname": f'#!/bin/sh\necho "{machine}"\n',
+                # Writes the impostor to the path after --output.
+                "curl": (
+                    '#!/bin/sh\necho "$*" >> "$CURL_LOG"\n'
+                    'while [ $# -gt 0 ]; do\n'
+                    f'  if [ "$1" = "--output" ]; then printf \'{impostor}\' > "$2"; fi\n'
+                    "  shift\n"
+                    "done\n"
+                ),
+            }
+            for name, body in stub_bodies.items():
+                stub = stubs / name
+                stub.write_bytes(body.encode("utf-8"))
+                stub.chmod(0o755)
+            env = dict(os.environ)
+            env.update(
+                {
+                    "STUBS": shell_path(stubs),
+                    "SCRIPT": shell_path(self.SCRIPT),
+                    "MARKER": shell_path(marker),
+                    "CURL_LOG": shell_path(curl_log),
+                }
+            )
+            sh = shutil.which("sh")
+            self.assertIsNotNone(sh, "no sh on PATH")
+            result = subprocess.run(
+                [sh, "-c", 'PATH="$STUBS:$PATH" exec sh "$SCRIPT" 1.0.0'],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            downloads = curl_log.read_text(encoding="utf-8") if curl_log.exists() else ""
+            return result, marker.exists(), downloads
+
+    # -- what is pinned -----------------------------------------------------------
+
+    def test_when_rustup_is_installed_then_its_version_is_pinned(self):
+        self.assertRegex(self.text, r'(?m)^RUSTUP_VERSION="\d+\.\d+\.\d+"$')
+
+    def test_when_rustup_is_installed_then_every_release_target_has_a_pinned_sha256(self):
+        for target in self.TARGETS:
+            with self.subTest(target=target):
+                self.assertRegex(self.text, rf'(?m)^SHA256_{target}="[0-9a-f]{{64}}"$')
+
+    def test_when_rustup_init_is_downloaded_then_it_comes_from_the_versioned_archive(self):
+        self.assertIn(
+            "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${target}/rustup-init", self.text
+        )
+
+    def test_when_the_toolchain_is_installed_then_it_is_the_requested_one_with_the_minimal_profile(self):
+        self.assertIn('--default-toolchain "${toolchain}"', self.text)
+        self.assertIn("--profile minimal", self.text)
+        self.assertIn("--no-modify-path", self.text)
+
+    # -- behaviour ----------------------------------------------------------------
+
+    @needs_posix_shell
+    def test_when_the_download_does_not_match_the_pinned_sha256_then_it_is_never_run(self):
+        # GIVEN a download that is not the pinned rustup-init
+        # WHEN the installer runs on an x86_64 host
+        result, impostor_ran, downloads = self.run_installer("x86_64")
+
+        # THEN it stops with an error after the download, and the downloaded file never ran
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("sha256", result.stderr)
+        self.assertIn("/rustup-init", downloads)
+        self.assertFalse(impostor_ran)
+
+    @needs_posix_shell
+    def test_when_the_host_is_not_musl_then_the_glibc_build_is_fetched(self):
+        if self.HOST_ARCH is None or self.HOST_IS_MUSL:
+            self.skipTest("needs an x86_64 or aarch64 host without musl")
+        # GIVEN a host whose C library is not musl
+        # WHEN the installer runs
+        result, _, downloads = self.run_installer(self.HOST_ARCH)
+
+        # THEN it fetches the glibc rustup-init for the host's architecture
+        self.assertIn(f"/{self.HOST_ARCH}-unknown-linux-gnu/rustup-init", downloads, result.stderr)
+
+    @needs_posix_shell
+    def test_when_the_host_is_musl_then_the_musl_build_is_fetched(self):
+        if not self.HOST_IS_MUSL:
+            self.skipTest("needs a musl host (Alpine)")
+        # GIVEN a host whose C library is musl
+        # WHEN the installer runs
+        result, _, downloads = self.run_installer(self.HOST_ARCH)
+
+        # THEN it fetches the musl rustup-init for the host's architecture
+        self.assertIn(f"/{self.HOST_ARCH}-unknown-linux-musl/rustup-init", downloads, result.stderr)
+
+    def test_when_the_tests_run_on_alpine_then_the_musl_test_is_not_skipped(self):
+        # Alpine's release jobs are the only place the musl test can run (linux-build.sh runs
+        # `meson test`, which includes this file), and meson sees only this file's exit status,
+        # so a test skipped inside it still shows as OK.
+        # /etc/alpine-release is checked here because it does not depend on HOST_IS_MUSL's
+        # loader test, so a broken check fails here instead of quietly skipping that test.
+        if not Path("/etc/alpine-release").exists():
+            self.skipTest("not Alpine")
+        # GIVEN the tests run on Alpine
+        # THEN the host is seen as musl on a release architecture, so the musl test runs
+        self.assertIsNotNone(self.HOST_ARCH, platform.machine())
+        self.assertTrue(self.HOST_IS_MUSL, f"no /lib/ld-musl-{self.HOST_ARCH}.so.1")
+
+    @needs_posix_shell
+    def test_when_the_machine_is_not_a_release_architecture_then_nothing_is_downloaded(self):
+        # GIVEN a machine with no pinned rustup-init
+        # WHEN the installer runs
+        result, impostor_ran, downloads = self.run_installer("riscv64")
+
+        # THEN it stops before downloading anything
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsupported machine riscv64", result.stderr)
+        self.assertEqual(downloads, "")
+        self.assertFalse(impostor_ran)
+
+
 class GivenTheLinuxSetupScript(unittest.TestCase):
     """The release builds install their toolchain with scripts/setup-build-env-linux.sh,
     so a distro it cannot set up cannot be released. The distro itself is only
@@ -1501,6 +1778,22 @@ class GivenTheLinuxSetupScript(unittest.TestCase):
         body = self.function_body("enable_rhel_build_repo")
         self.assertIn('"fedora"', body)
         self.assertLess(body.index("crb"), body.index("powertools"))
+
+    def test_when_installing_on_opensuse_then_findutils_is_requested(self):
+        # libtool gathers a convenience library's objects with `find` when it
+        # builds a static library. The openSUSE image has no `find`, so the Rust
+        # agent's libsodium.a lost its CPU-specific code and the link failed.
+        self.assertRegex(self.function_body("install_packages_suse"), r"\bfindutils\b")
+
+    def test_when_installing_on_a_rhel_family_distro_then_findutils_is_requested(self):
+        # Minimal RHEL-family images can lack it too.
+        self.assertRegex(self.function_body("install_packages_rhel"), r"\bfindutils\b")
+
+    def test_when_the_environment_is_verified_then_find_is_a_required_tool(self):
+        # Without `find` libtool fails silently, so the setup must stop instead.
+        body = self.function_body("verify_environment")
+        tools = re.search(r"for tool in ([^;]*);", body).group(1).split()
+        self.assertIn("find", tools)
 
 
 @unittest.skipUnless(shutil.which("bash"), "needs bash (FreeBSD does not ship it)")
@@ -1527,7 +1820,11 @@ install_packages_rhel
         # The script goes in on stdin, as bytes, not as `bash -c "..."` or text:
         # on Windows the command-line quoting mangles the many double quotes in
         # a long script, and text mode would turn every \n into \r\n.
-        result = subprocess.run(["bash"], input=harness.encode("utf-8"), capture_output=True, check=False)
+        # An absolute path: Windows looks a bare "bash" up in System32 before
+        # PATH, which finds WSL's launcher rather than Git Bash.
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash, "no bash on PATH")
+        result = subprocess.run([bash], input=harness.encode("utf-8"), capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         return result.stdout.decode("utf-8").split()
 

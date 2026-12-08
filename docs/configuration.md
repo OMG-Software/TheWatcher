@@ -392,6 +392,12 @@ up to 64 KiB, and the reported line is not cut to 4 KiB. A pattern that nests
 groups more than 16 levels deep is skipped with a warning. These limits keep
 the regex engine's stack use bounded (#140).
 
+The Rust agent (shipped in the Linux packages and the Windows installer)
+searches the whole line, up to the same 64 KiB, because its regex engine has
+no stack to bound. It also reads some pattern syntax differently from the C++
+agent; a pattern it cannot compile is skipped with a warning. See
+[Rust agent](rust-agent.md#log-monitoring).
+
 Patterns that can backtrack exponentially are rejected (#169): the server
 answers 400 when a collector config is saved with one, and the agent skips it
 with a warning. Refused are back-references (`\1`, `\k`); a repeated group

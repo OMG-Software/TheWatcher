@@ -31,9 +31,13 @@ Violation = namedtuple("Violation", ["line", "call"])
 CPP_SUFFIXES = {".cpp", ".cc", ".cxx", ".hpp", ".hh", ".hxx", ".h", ".ipp", ".inl"}
 
 # Directories that hold no first-party code: third-party sources and npm
-# packages. Hidden directories (.git, .claude worktrees, .clwb) and meson
-# build directories (recognised by their meson-private folder) are skipped too.
+# packages. Hidden directories (.git, .claude worktrees, .clwb), meson build
+# directories (recognised by their meson-private folder) and cache directories
+# such as Cargo's target/ (recognised by their CACHEDIR.TAG) are skipped too.
 SKIPPED_DIRS = {"subprojects", "node_modules"}
+
+# The first bytes of a valid CACHEDIR.TAG (https://bford.info/cachedir/).
+CACHEDIR_TAG_SIGNATURE = b"Signature: 8a477f597d28d172789f06886806bc55"
 
 _MEMBER_CALLS = (
     "lock",
@@ -221,6 +225,17 @@ def find_violations(source):
     return violations
 
 
+def _is_build_output(path):
+    """True for a meson build directory or a tagged cache directory (Cargo's target/)."""
+    if os.path.isdir(os.path.join(path, "meson-private")):
+        return True
+    try:
+        with open(os.path.join(path, "CACHEDIR.TAG"), "rb") as tag:
+            return tag.read(len(CACHEDIR_TAG_SIGNATURE)) == CACHEDIR_TAG_SIGNATURE
+    except OSError:
+        return False
+
+
 def _source_files(root):
     for directory, subdirs, files in os.walk(root):
         subdirs[:] = sorted(
@@ -228,7 +243,7 @@ def _source_files(root):
             for d in subdirs
             if not d.startswith(".")
             and d not in SKIPPED_DIRS
-            and not os.path.isdir(os.path.join(directory, d, "meson-private"))
+            and not _is_build_output(os.path.join(directory, d))
         )
         for name in sorted(files):
             if Path(name).suffix in CPP_SUFFIXES:

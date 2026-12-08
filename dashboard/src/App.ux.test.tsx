@@ -161,7 +161,9 @@ describe('GIVEN an active view that is gone (issue #165)', () => {
 
     expect(await screen.findByText('web-01')).toBeInTheDocument();
     expect(screen.queryByText(/Filtered to view/)).toBeNull();
-    expect(window.location.hash).not.toBe('#view-99');
+    // The view is dropped while rendering, but the hash only in the effect that
+    // follows, which can run after the agents are already on screen.
+    await waitFor(() => expect(window.location.hash).not.toBe('#view-99'));
   });
 
   it('WHEN the view exists THEN only its agents show, with its name', async () => {

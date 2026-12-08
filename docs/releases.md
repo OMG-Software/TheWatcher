@@ -34,6 +34,15 @@ server packages also carry the dashboard bundle.
 | Arch Linux (`x86_64` only) | `thewatcher-{server,agent}-arch-x86_64.pkg.tar.zst` |
 | FreeBSD 14 | `thewatcher-{server,agent}-freebsd-14-amd64.pkg` |
 | Windows (`x86_64`) | `thewatcher-{server,agent}-windows-x86_64.exe` (one installer each) |
+
+**Which agent is in which package.** The Linux agent packages and the Windows
+agent installer carry the **Rust agent** (`agent-rs/`). The FreeBSD agent
+package carries the **C++ agent** (`agent/`), and so does every build from
+source. Both are named `TheWatcherAgent` and have the same command line, config
+and service, so the install scripts and installers do not tell them apart. The
+servers are always the C++ server. The C++ agent is still built and tested on
+every platform in every release build; on Linux and Windows it is just not
+packaged.
 | All | `SHA256SUMS` |
 
 Pick the package built for your distro and CPU. Each Linux package is built
@@ -145,7 +154,20 @@ and on pull requests that touch the release machinery. Only `main` publishes.
 2. **dashboard** builds `dashboard/dist` once.
 3. **linux** (one job per distro and architecture) builds and runs the full
    `meson test` inside that distro's container with
-   `scripts/release/linux-build.sh`, packages with a pinned, checksum-verified
+   `scripts/release/linux-build.sh`. After the Meson build and tests, that script
+   installs the Rust toolchain named by `RUST_VERSION` with
+   `scripts/release/install-rustup.sh` (a pinned rustup whose `rustup-init` must
+   match a sha256 in the script before it runs; minimal profile, outside the
+   workspace), builds and tests `agent-rs/` with
+   `cargo build --release --locked` and `cargo test --release --locked`, and
+   stages `agent-rs/target/release/TheWatcherAgent` as the agent; the server is
+   still the Meson binary. libzmq and libsodium are compiled into the Rust
+   binary (the script fails if it lists either as a shared library), so the
+   agent packages' `depends` stay glibc, `libstdc++` and `libgcc`, as before. On
+   Alpine, Rust's musl target would link statically, which needs a static
+   `libstdc++` for libzmq; the script builds with
+   `-C target-feature=-crt-static` instead, so the binary uses the distro's
+   `libstdc++` like the C++ agent did. The packages are then made with a pinned, checksum-verified
    [nfpm](https://nfpm.goreleaser.com) (`release_tool.py package-scripts`
    writes the maintainer scripts, `nfpm-config` the package definition), then
    installs the packages into a clean container of the same distro. There
@@ -158,8 +180,13 @@ and on pull requests that touch the release machinery. Only `main` publishes.
    natively on Arm runners.
 4. **installers** compiles both installer scripts against stand-in files in
    about a minute, so a script error fails fast. **windows** waits for it, then
-   builds and tests with `meson-build.cmd`, stages the MSVC runtime DLLs and
-   builds one Inno Setup installer per component from
+   builds and tests with `meson-build.cmd`, then builds and tests the Rust agent
+   in the same MSVC environment (`cargo build --release --locked`, with the
+   MSVC toolchain pinned by `RUST_VERSION`) and stages its `TheWatcherAgent.exe`
+   in `release-stage\agent`, which is where the agent installer reads it. The
+   server installer still takes the Meson-built server. The Rust agent uses the
+   default dynamic C runtime, so the app-local MSVC runtime DLLs staged next to
+   each executable cover it. It builds one Inno Setup installer per component from
    `packaging/windows/TheWatcher.iss` (selected with `THEWATCHER_COMPONENT`).
    The compiler is Inno Setup 7, installed by
    `scripts/release/install-inno-setup.ps1` from a pinned, checksum- and
@@ -167,7 +194,8 @@ and on pull requests that touch the release machinery. Only `main` publishes.
    It then installs both installers on the runner, checks the running services,
    configs and firewall rule, upgrades the server over itself, and uninstalls.
 5. **freebsd** builds and tests in a FreeBSD 14 VM with `meson-build-bsd.sh`
-   and creates the `.pkg` files with `pkg create`, then installs them in the VM
+   and creates the `.pkg` files with `pkg create` (both binaries from the Meson
+   build: FreeBSD ships the C++ agent), then installs them in the VM
    and checks the running services, a removal and a reinstall
    (`scripts/release/freebsd-smoke.sh`).
 6. **publish** needs every job above. It writes `SHA256SUMS`, uploads the
@@ -219,6 +247,27 @@ too old for the Meson that script installs.
 To change the nfpm version, update `NFPM_VERSION` and both tarball checksums in
 `scripts/release/install-nfpm.sh` together; the values are in the release's
 `checksums.txt`.
+
+To change the rustup version the Linux builds install the toolchain with,
+update `RUSTUP_VERSION` and the four `SHA256_*` values in
+`scripts/release/install-rustup.sh` together: x86_64 and aarch64, each for glibc
+(`*-unknown-linux-gnu`) and for musl (`*-unknown-linux-musl`, Alpine). Each
+value is in
+`https://static.rust-lang.org/rustup/archive/<version>/<target>/rustup-init.sha256`.
+The script picks musl when musl's loader (`/lib/ld-musl-<arch>.so.1`) exists.
+`release_tool_test.py` checks that choice against the host it runs on, so the
+musl side is only tested in the Alpine jobs, where `linux-build.sh` runs it as
+part of `meson test`, and is skipped everywhere else. On Alpine (found by
+`/etc/alpine-release`), another test fails if the musl test would be skipped:
+meson sees only the file's exit status, so a skipped test inside it shows as OK.
+
+To change the Rust toolchain the release builds the agent with, edit
+`RUST_VERSION` in the workflow's top-level `env:` in
+`.github/workflows/release.yml`. It is the only place: the Linux containers
+receive it from there and the Windows job uses it for its rustup install. Keep
+it at or above the `rust-version` in `agent-rs/Cargo.toml`. CI tests the current
+stable toolchain and the `rust-version` itself (see
+[Build environment](build-environment.md#rust-agent)).
 
 To change the Inno Setup version, update `$Version` and `$Sha256` in
 `scripts/release/install-inno-setup.ps1` together. The hash is the installer's
