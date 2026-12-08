@@ -109,3 +109,13 @@ memory_collector_test = executable(
   dependencies: [collectors_dep, common_dep, catch2_dep, platform_deps],
 )
 test('memory_collector', memory_collector_test)
+
+# The free-port helpers in test_support/net_helpers.hpp, which the agent
+# runtime tests use.
+net_helpers_test = executable(
+  'net_helpers_test',
+  ['net_helpers_test.cpp'],
+  include_directories: root_inc,
+  dependencies: [catch2_dep, cppzmq_dep, platform_deps],
+)
+test('net_helpers', net_helpers_test)

@@ -121,8 +121,9 @@ install_packages_debian() {
         unzip zip curl ca-certificates \
         python3 python3-pip python3-venv \
         gawk
-    # libpq headers: without them the server builds without PostgreSQL.
-    $SUDO apt-get install -y libpq-dev || log_warn "libpq-dev unavailable; the server will build without PostgreSQL."
+    # libpq's development files: the server's `postgres` Cargo feature, which the
+    # Linux releases build, links libpq and does not link without them.
+    $SUDO apt-get install -y libpq-dev || log_warn "libpq-dev unavailable; the server cannot be built with PostgreSQL support (--features thewatcher-server/postgres)."
     # pipx is shipped on Debian 12+ / Ubuntu 22.04+; best-effort.
     $SUDO apt-get install -y pipx || log_warn "pipx package unavailable; will fall back to a managed venv for meson/ninja."
     if [ "$SKIP_NODE" -eq 0 ]; then
@@ -180,7 +181,7 @@ install_packages_rhel() {
         packages+=(curl)
     fi
     $PKG "${packages[@]}"
-    $PKG libpq-devel || log_warn "libpq-devel unavailable; the server will build without PostgreSQL."
+    $PKG libpq-devel || log_warn "libpq-devel unavailable; the server cannot be built with PostgreSQL support (--features thewatcher-server/postgres)."
     $PKG pipx || log_warn "pipx package unavailable; will fall back to a managed venv for meson/ninja."
     if [ "$SKIP_NODE" -eq 0 ]; then
         $PKG nodejs npm
@@ -211,7 +212,7 @@ install_packages_suse() {
         python3 python3-pip \
         gawk findutils
     $SUDO zypper --non-interactive install -y postgresql-devel \
-        || log_warn "postgresql-devel unavailable; the server will build without PostgreSQL."
+        || log_warn "postgresql-devel unavailable; the server cannot be built with PostgreSQL support (--features thewatcher-server/postgres)."
     $SUDO zypper --non-interactive install -y python3-pipx \
         || log_warn "python3-pipx package unavailable; will fall back to a managed venv for meson/ninja."
     if [ "$SKIP_NODE" -eq 0 ]; then

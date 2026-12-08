@@ -2,7 +2,7 @@
 # Build and test TheWatcher with Meson + Ninja on Linux.
 # This wrapper builds the release configuration.
 # Dependencies are built as local static Meson subprojects.
-# Extra arguments are passed to `meson setup` (for example -Dpostgres=enabled).
+# Extra arguments are passed to `meson setup` (for example -Dsystem_zeromq=true).
 
 set -euo pipefail
 

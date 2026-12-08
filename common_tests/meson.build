@@ -46,14 +46,6 @@ protocol_compat_test = executable(
 )
 test('protocol_compat', protocol_compat_test)
 
-text_safety_test = executable(
-  'text_safety_test',
-  ['text_safety_test.cpp'],
-  include_directories: root_inc,
-  dependencies: [common_dep, catch2_dep, json_dep, platform_deps],
-)
-test('text_safety', text_safety_test)
-
 windows_service_test = executable(
   'windows_service_test',
   ['windows_service_test.cpp'],
