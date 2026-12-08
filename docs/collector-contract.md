@@ -26,8 +26,9 @@ fn name(&self) -> &'static str;
 fn update(&mut self, metrics: &mut SystemMetrics) -> anyhow::Result<()>;
 ```
 
-An `Err` is logged and the other collectors still run, as an exception from a
-C++ collector is. Both agents fill the same fields with the same values; the
+An `Err` is logged, and the other collectors still run and the snapshot is
+still sent. In the C++ agent an exception from one collector ends the pass and
+no snapshot is sent. Both agents fill the same fields with the same values; the
 deliberate differences are listed in
 [Rust agent](rust-agent.md#differences-from-the-c-agent).
 

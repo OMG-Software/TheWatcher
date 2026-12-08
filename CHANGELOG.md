@@ -60,6 +60,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     error.
   - A log path whose missing part contains `..` is refused rather than
     normalised.
+  - An error from one collector is logged and the rest of the snapshot is
+    still sent; the C++ agent drops the whole pass. A worker thread that
+    panics, or an IO thread that can no longer poll its sockets, makes the
+    agent exit with status 1 (a service-specific error under the Windows
+    service manager), so it is restarted.
+  - A server message that is not exactly an empty delimiter and a payload is
+    dropped whole, never read as the start of the next message.
 
 ## [0.10.3] - 2026-12-01
 

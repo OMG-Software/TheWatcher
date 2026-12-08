@@ -139,11 +139,13 @@ The release workflow builds the packaged agent with the toolchain pinned by
 - **Live collector tests** read the machine the tests run on (its CPUs, disks,
   interfaces and the test process itself), as the C++ tests do.
 - **End-to-end test** (`agent/tests/e2e_server.rs`). It starts the Meson-built
-  C++ server and the Rust `TheWatcherAgent` binary, approves the enrollment
-  through the REST API, and checks that metrics arrive and that the server key
-  is pinned in the agent's config. It needs the server binary, so it is
-  `#[ignore]`d in a plain `cargo test`. Run it with the path in
-  `THEWATCHER_SERVER_BIN`:
+  C++ server (CURVE keys, an enrollment token, a fresh SQLite database) and the
+  Rust `TheWatcherAgent` binary. It approves the enrollment through the REST
+  API and checks that metrics arrive and that the server key and its
+  fingerprint are pinned in the agent's config. A second scenario sends a
+  disconnect through the REST API and checks that the agent exits with status
+  0. The test needs the server binary, so it is `#[ignore]`d in a plain
+  `cargo test`. Run it with the path in `THEWATCHER_SERVER_BIN`:
 
   ```powershell
   $env:THEWATCHER_SERVER_BIN = "O:\path\to\builddir-release\server\TheWatcherServer.exe"
@@ -151,7 +153,11 @@ The release workflow builds the packaged agent with the toolchain pinned by
   ```
 
   With `--ignored` and no `THEWATCHER_SERVER_BIN`, the test fails rather
-  than passing without having run.
+  than passing without having run. The server refuses a config directory
+  whose parent directories other accounts can change, which on Windows can
+  include `%TEMP%` and the repository, so on Windows the test works under
+  `%ProgramData%`, elsewhere under the temp directory. `THEWATCHER_E2E_DIR`
+  picks another base directory. Each run removes its own directory.
 
 ## Differences from the C++ agent
 
@@ -194,6 +200,25 @@ differs is a bug.
   refused (fail closed); the C++ agent normalises it. On Windows, the `\\?\`
   prefix is removed only from drive and UNC paths before comparing them with
   `LOG_ALLOWED_DIRS`.
+
+### Runtime
+
+- **A failing collector.** An error from one collector is logged, and the
+  other collectors still report and the snapshot is sent. In the C++ agent an
+  exception from one collector ends the pass, and no snapshot is sent. A
+  status request (`GET_STATUS`) is therefore always acknowledged as sent; the
+  C++ agent's `status collection failed` acknowledgement does not occur.
+- **A failing worker thread.** If a worker thread panics, or the IO thread
+  can no longer poll its sockets, the agent stops, logs why, and exits with
+  status 1. Under the Windows service manager it stops with a service-specific
+  error. Either way the service manager restarts it
+  ([ADR-0004](adr/0004-the-agent-is-restarted-only-after-a-failure.md)). The
+  C++ agent ended the process in these cases.
+- **A malformed server message.** A message from the server is read whole,
+  and one that is not exactly an empty delimiter and a payload is dropped
+  with a warning. The C++ agent read two parts, and a message with more parts
+  could leave it reading the rest as the next message.
+- **Sockets** are created when the agent starts, not when it is constructed.
 
 ### Processes
 
