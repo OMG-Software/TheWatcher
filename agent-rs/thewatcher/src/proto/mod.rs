@@ -9,6 +9,13 @@
 
 pub mod cbor;
 
+use minicbor::Decoder;
+
+use cbor::{
+    Seq, put_array, put_bool, put_bytes, put_int64, put_string, put_uint8, read_bool, read_bytes, read_int64,
+    read_string, read_uint8,
+};
+
 /// Wire protocol version carried by every frame. 1 is the legacy four-element
 /// frame without a version field.
 pub const PROTOCOL_VERSION: u8 = 2;
@@ -114,31 +121,161 @@ pub struct ProtoError(pub String);
 
 /// A message with a CBOR wire form.
 pub trait Wire: Sized {
-    /// Appends this value's CBOR encoding.
-    fn encode(&self, e: &mut minicbor::Encoder<&mut Vec<u8>>) -> Result<(), ProtoError>;
+    /// Appends this value's CBOR encoding (see [`cbor`] for the integer widths).
+    fn encode(&self, out: &mut Vec<u8>);
     /// Reads one value; extra trailing array elements are skipped.
-    fn decode(d: &mut minicbor::Decoder<'_>) -> Result<Self, ProtoError>;
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError>;
 }
 
 /// Serializes a value to CBOR bytes.
-pub fn pack<T: Wire>(_value: &T) -> Vec<u8> {
-    todo!("proto workstream")
+pub fn pack<T: Wire>(value: &T) -> Vec<u8> {
+    let mut out = Vec::new();
+    value.encode(&mut out);
+    out
 }
 
 /// Decodes a value from a whole CBOR buffer: rejects an empty buffer, a
 /// payload that fails the SEC-03 structural scan ([`cbor::validate_structure`]),
 /// trailing bytes, or a shape that does not match `T`.
-pub fn unpack<T: Wire>(_bytes: &[u8]) -> Result<T, ProtoError> {
-    todo!("proto workstream")
+pub fn unpack<T: Wire>(bytes: &[u8]) -> Result<T, ProtoError> {
+    if bytes.is_empty() {
+        return Err(ProtoError("Cannot decode empty CBOR buffer".to_string()));
+    }
+    // SEC-03: refuse hostile nesting and declared lengths before decoding. The
+    // scan also guarantees `bytes` is exactly one item.
+    cbor::validate_structure(bytes)?;
+
+    let mut d = Decoder::new(bytes);
+    let value = T::decode(&mut d)?;
+    if d.position() != bytes.len() {
+        return Err(ProtoError("Trailing bytes after CBOR payload".to_string()));
+    }
+    Ok(value)
 }
 
-pub fn encode_frame(_frame: &Frame) -> Vec<u8> {
-    todo!("proto workstream: pack(frame)")
+pub fn encode_frame(frame: &Frame) -> Vec<u8> {
+    pack(frame)
 }
 
-pub fn decode_frame(_bytes: &[u8]) -> Result<Frame, ProtoError> {
-    todo!("proto workstream: unpack(bytes)")
+pub fn decode_frame(bytes: &[u8]) -> Result<Frame, ProtoError> {
+    unpack(bytes)
 }
 
 // ── CBOR codecs ──────────────────────────────────────────────────────────────
-// `impl Wire for ...` for Frame, EnrollRequest, EnrollResponse and LogMatch go here.
+
+impl Wire for Frame {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 5);
+        put_uint8(out, self.frame_type);
+        put_string(out, &self.agent_id);
+        put_int64(out, self.timestamp_ms);
+        put_bytes(out, &self.payload);
+        put_uint8(out, self.protocol_version);
+    }
+
+    /// Decodes an array of at least four elements: type, agent id, timestamp,
+    /// payload, then the optional protocol version (absent means a legacy
+    /// version-1 peer). Further elements are unknown future fields and are
+    /// ignored. A version this build does not understand is an error.
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 4, "Invalid Frame CBOR payload")?;
+        let frame_type = seq.field(d, read_uint8)?;
+        let agent_id = seq.field(d, read_string)?;
+        let timestamp_ms = seq.field(d, read_int64)?;
+        let payload = seq.field(d, read_bytes)?;
+        let protocol_version = seq.optional(d, read_uint8)?.unwrap_or(LEGACY_PROTOCOL_VERSION);
+        seq.finish(d)?;
+        if !(LEGACY_PROTOCOL_VERSION..=PROTOCOL_VERSION).contains(&protocol_version) {
+            return Err(ProtoError("Unsupported protocol version".to_string()));
+        }
+        Ok(Self {
+            frame_type,
+            agent_id,
+            timestamp_ms,
+            payload,
+            protocol_version,
+        })
+    }
+}
+
+impl Wire for EnrollRequest {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 5);
+        put_string(out, &self.agent_id);
+        put_string(out, &self.hostname);
+        put_string(out, &self.platform);
+        put_string(out, &self.curve_public_key_z85);
+        put_string(out, &self.enrollment_token);
+    }
+
+    /// 0.7.x agents send 4 elements (no enrollment token); current agents send
+    /// 5. Both are accepted so old agents can still enroll after a server
+    /// upgrade: a missing token decodes as empty and so fails the server's
+    /// ENROLLMENT_TOKEN comparison when one is configured.
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 4, "Invalid EnrollRequest CBOR payload")?;
+        let agent_id = seq.field(d, read_string)?;
+        let hostname = seq.field(d, read_string)?;
+        let platform = seq.field(d, read_string)?;
+        let curve_public_key_z85 = seq.field(d, read_string)?;
+        let enrollment_token = seq.optional(d, read_string)?.unwrap_or_default();
+        seq.finish(d)?;
+        Ok(Self {
+            agent_id,
+            hostname,
+            platform,
+            curve_public_key_z85,
+            enrollment_token,
+        })
+    }
+}
+
+impl Wire for EnrollResponse {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 4);
+        put_bool(out, self.approved);
+        put_string(out, &self.message);
+        put_string(out, &self.server_public_key_z85);
+        put_string(out, &self.server_public_key_fingerprint);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 4, "Invalid EnrollResponse CBOR payload")?;
+        let approved = seq.field(d, read_bool)?;
+        let message = seq.field(d, read_string)?;
+        let server_public_key_z85 = seq.field(d, read_string)?;
+        let server_public_key_fingerprint = seq.field(d, read_string)?;
+        seq.finish(d)?;
+        Ok(Self {
+            approved,
+            message,
+            server_public_key_z85,
+            server_public_key_fingerprint,
+        })
+    }
+}
+
+impl Wire for LogMatch {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 4);
+        put_string(out, &self.indicator_name);
+        put_string(out, &self.path);
+        put_string(out, &self.matched_line);
+        put_string(out, &self.severity);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 4, "Invalid LogMatch CBOR payload")?;
+        let indicator_name = seq.field(d, read_string)?;
+        let path = seq.field(d, read_string)?;
+        let matched_line = seq.field(d, read_string)?;
+        let severity = seq.field(d, read_string)?;
+        seq.finish(d)?;
+        Ok(Self {
+            indicator_name,
+            path,
+            matched_line,
+            severity,
+        })
+    }
+}
