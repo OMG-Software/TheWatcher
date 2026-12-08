@@ -11,8 +11,8 @@ Related guides: [Windows](windows-installation.md),
 [Rolling Release](releases.md).
 
 The unit files below use systemd. On Alpine (OpenRC) or another supervisor, run
-the same command lines as the same users under that supervisor. FreeBSD is
-covered in [Installation](installation.md#linux-and-bsd).
+the same command lines as the same users under that supervisor. FreeBSD has no server, only the
+C++ agent; see [Installation](installation.md#linux-and-bsd).
 
 > **Packages set the service up (0.10.3 and later).** Installing a server package
 > creates the service user, the private config directory and the config, installs

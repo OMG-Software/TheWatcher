@@ -1,7 +1,7 @@
 # REST API Reference
 
-The server's REST API is implemented in `server/api.cpp` and consumed by the
-dashboard. Input limits live in `server/api_validation.hpp`. This page lists
+The server's REST API is implemented in `rust/server/src/api/` and consumed by
+the dashboard. Input limits live in `rust/server/src/validation.rs`. This page lists
 every route, the role it needs, what it accepts and returns, and the errors it
 can answer with.
 
@@ -43,6 +43,14 @@ the agent's groups gets `403`. The legacy role names `admin`, `operator` and
   nothing is truncated, so `until_ms: 0.5` cannot become the `0` "until resumed"
   value.
 - Success responses are JSON: `{"ok": true}`, the created id, or the resource.
+- The HTTP layer limits what a client can send: 5 seconds to read a request
+  head or a body chunk, to write a response and to keep an idle connection
+  open; 100 requests per connection; a request line over 8192 bytes is `414`;
+  a header line over 8192 bytes or more than 100 headers is `400` and closes
+  the connection; a body over 100 MiB is `413`. A request head too large for
+  any of these limits to apply (more than 200 headers, or more than about
+  800 KiB in all) is refused with `431` before it is read further. Error
+  responses close the connection, and no `Server` header is sent.
 - Ids in a path (`:id` for alerts, windows, silences, runbooks, views, users)
   are positive decimal integers. Agent ids are opaque strings.
 

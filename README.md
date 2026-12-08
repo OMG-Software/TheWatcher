@@ -4,11 +4,13 @@
 
 TheWatcher is a platform agnostic server/endpoint monitoring platform trying to be better than the complex and ugly solutions that are currently out there.
 
-It's been created in C++20 with deployable user-space
-agents, a ZeroMQ/LibSodium data plane, a server that stores its data in SQLite or PostgreSQL, and a React dashboard.
-The agent also has a Rust implementation (`rust/`), which the Linux packages
-and the Windows installer ship. The C++ agent stays for FreeBSD and other Unix
-systems ([Rust agent](docs/rust-agent.md)).
+It consists of deployable user-space agents, a ZeroMQ/LibSodium data plane, a
+server that stores its data in SQLite or PostgreSQL, and a React dashboard.
+The server is written in Rust (`rust/server`, Linux and Windows;
+[Rust server](docs/rust-server.md)). The agent has a Rust implementation
+(`rust/agent`), which the Linux packages and the Windows installer ship, and a
+C++20 implementation (`agent/`), which stays for FreeBSD and other Unix systems
+([Rust agent](docs/rust-agent.md)). FreeBSD has the agent only, no server.
 
 Agents initiate all network connections. They enroll with the server, submit
 metrics periodically, send heartbeats, and request current runtime config after
@@ -18,21 +20,26 @@ agents offline when `last_seen` exceeds the configured threshold.
 
 ## Quick Start
 
-Build everything from a Visual Studio developer PowerShell prompt:
+Install [Rust](https://rustup.rs) and build the server and the Rust agent
+from a Visual Studio developer PowerShell prompt:
 
 ```powershell
 .\scripts\setup-build-env.cmd -SkipWsl
-.\meson-build.cmd
+cd rust
+cargo build --release --locked
 ```
 
-(On Linux: `./scripts/setup-build-env-linux.sh` then
-`meson setup builddir-release --buildtype=release && meson test -C builddir-release --print-errorlogs`.
-On BSD: `./scripts/setup-build-env-bsd.sh` and the same meson commands.)
+(On Linux: `./scripts/setup-build-env-linux.sh` then the same `cargo` commands;
+add `--features thewatcher-server/postgres` for PostgreSQL support.) The C++
+agent, used on FreeBSD and other Unix systems, is built with Meson:
+`.\meson-build.cmd` on Windows, or
+`meson setup builddir-release --buildtype=release && meson test -C builddir-release --print-errorlogs`
+on Linux; on BSD run `./scripts/setup-build-env-bsd.sh` first.
 
 Start the server in foreground mode:
 
 ```powershell
-.\builddir-release\server\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
+.\rust\target\release\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
 ```
 
 Create or edit the agent config:
@@ -44,7 +51,7 @@ THEWATCHER_SERVER=127.0.0.1
 Start the agent in foreground mode:
 
 ```powershell
-.\builddir-release\agent\TheWatcherAgent.exe --config C:\ProgramData\TheWatcher\TheWatcherAgent.conf
+.\rust\target\release\TheWatcherAgent.exe --config C:\ProgramData\TheWatcher\TheWatcherAgent.conf
 ```
 
 Run the dashboard during development:
@@ -70,8 +77,8 @@ the agent writes back to `TheWatcherAgent.conf`.
   nginx, Apache httpd, Caddy or IIS, with example configuration.
 - [Installation](docs/installation.md): build outputs, install locations,
   Windows service installation, non-Windows supervision.
-- [Rolling Release](docs/releases.md): prebuilt Linux, FreeBSD, and Windows
-  packages published from `main`, how to install and verify them. Installing
+- [Rolling Release](docs/releases.md): prebuilt Linux and Windows packages
+  (and a FreeBSD agent package) published from `main`, how to install and verify them. Installing
   one sets the service up (an agent only needs to be told where its server is).
 - [Configuration](docs/configuration.md): every server and agent config option,
   default config paths, generated files, and command-line overrides.
@@ -91,13 +98,17 @@ the agent writes back to `TheWatcherAgent.conf`.
   coding workflow, and how to extend the product end to end.
 - [Progress Tracker](docs/01-progress-tracker.md): alpha, beta, and v1
   production release Done/TODO tracking.
+- [Rust Server](docs/rust-server.md): the server's crate layout, features
+  (PostgreSQL), how to build, test and run it, and where it differs from the
+  C++ server it replaced.
 - [Rust Agent](docs/rust-agent.md): the Rust implementation of the agent,
   where it ships, how it maps to the C++ agent, how to build and test it, and
   where the two agents differ.
 - [Collector Contract](docs/collector-contract.md): how collectors populate
   `SystemMetrics` and what to change when adding a collector.
 - [Build Environment](docs/build-environment.md): Windows, Linux, and BSD
-  toolchain setup for the Meson build.
+  toolchain setup for the Cargo build (server, Rust agent) and the Meson build
+  (C++ agent).
 - [Logging](docs/logging.md): log file locations and startup diagnostics.
 - [Service Installation](docs/service-installation.md): focused Windows service
   command reference.
@@ -107,18 +118,19 @@ the agent writes back to `TheWatcherAgent.conf`.
 
 ## Main Targets
 
-```powershell
-meson compile -C builddir-release TheWatcherServer TheWatcherAgent
-meson test    -C builddir-release server_config store
-meson test    -C builddir-release server_agent_integration
-```
-
-The Rust agent is built with Cargo:
+The server and the Rust agent are built with Cargo:
 
 ```powershell
 cd rust
 cargo build --release --locked
 cargo test --workspace --locked
+```
+
+The C++ agent is built with Meson:
+
+```powershell
+meson compile -C builddir-release TheWatcherAgent
+meson test    -C builddir-release --suite thewatcher --print-errorlogs
 ```
 
 The dashboard is built with npm:

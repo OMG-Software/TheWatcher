@@ -102,8 +102,8 @@ working document for audit, design review, and regression testing.
   ingest: invalid UTF-8 is replaced with U+FFFD before status evaluation,
   storage, webhooks and reports (so JSON serialisation cannot throw and
   PostgreSQL cannot reject the row), and every such string is passed through
-  one log sanitiser (`thewatcher::text::sanitize_log_text`, in
-  `common/text_safety.hpp`) before it is logged. The sanitiser replaces
+  one log sanitiser (`thewatcher::text_safety::sanitize_log_text`, in
+  `rust/thewatcher/src/text_safety.rs`) before it is logged. The sanitiser replaces
   control characters, Unicode line separators and invalid bytes with `?` and
   truncates, so an agent cannot forge log lines or inject terminal escapes.
   retention pruning run on the server's receive clock.
@@ -322,7 +322,7 @@ working document for audit, design review, and regression testing.
   encryption. Unknown keys only warn, so a config from a newer release still
   loads after a downgrade; the residual risk is a typo in an optional key being
   noticed only in the log.
-- REST API inputs are bounded by one set of limits (`server/api_validation.hpp`,
+- REST API inputs are bounded by one set of limits (`rust/server/src/validation.rs`,
   listed in [api.md](api.md)): string lengths, list sizes, numeric ranges and
   timestamps, so oversized records cannot bloat the database or the dashboard
   poll. Ids are parsed strictly (400 for malformed, 404 for unknown; a group user gets
@@ -334,8 +334,8 @@ working document for audit, design review, and regression testing.
 - Deleting an agent also deletes its silences, maintenance windows, runbooks and
   view references in one transaction, so a re-enrolled agent with the same id
   cannot inherit a silence that suppresses its alerts.
-- The API still needs a global request-body size limit in httplib or a fronting
-  reverse proxy; this is a residual risk.
+- The API refuses request bodies over 100 MiB (413) and has no tighter global
+  limit; a fronting reverse proxy should set one. This is a residual risk.
 - An hourly retention job prunes metrics, status history, handled alerts, log
   matches, expired silences and ended maintenance windows, independent of
   agent traffic, so a flapping indicator or noisy log watch cannot grow the
@@ -395,7 +395,8 @@ working document for audit, design review, and regression testing.
 ## Webhook SSRF Controls
 
 Alert and report webhook URLs are parsed by a shared validator. It accepts only
-plain HTTP URLs supported by the current httplib build and rejects malformed
+plain `http://` URLs (the server's webhook client has no TLS and does not
+follow redirects) and rejects malformed
 authorities, userinfo, invalid ports, localhost, loopback, private, link-local,
 multicast, documentation, benchmark, and other non-public literal IP ranges.
 IPv6 literals are parsed before range checks so alternate textual forms of the

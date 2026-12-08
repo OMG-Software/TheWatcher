@@ -1,0 +1,214 @@
+# Rust Server
+
+`TheWatcherServer` is written in Rust. It replaced the C++ server as a direct
+replacement: an operator, a package script, an agent or the dashboard sees no
+change.
+
+- The binary is still `TheWatcherServer` (`TheWatcherServer.exe` on Windows) and
+  is installed in the same place.
+- It reads and writes the same `TheWatcherServer.conf`, with the same keys,
+  defaults, ranges and error messages ([Configuration](configuration.md)).
+- It takes the same command line (`--config`, `--log-level`, `--genkey`,
+  `--init-config`, `--db-path`, `--service`, `--service-name`,
+  `--install-service`, `--uninstall-service`, `--version`, `--help`; see
+  [Running](running.md)) and exits with the same status codes.
+- On Windows it registers the same service, under the same name, with the same
+  arguments ([Service Installation](service-installation.md)).
+- The REST API is the same: paths, JSON, status codes, error messages, roles and
+  group scoping ([REST API](api.md), [Authorization](authorization.md)).
+- The SQLite and PostgreSQL schemas are the same, so an existing database opens
+  unchanged and agents, users and sessions carry over.
+- The wire protocol (CBOR frames, protocol version 2) and the CURVE and ZAP
+  rules agents are admitted by are the same, so every agent, Rust or C++, keeps
+  working and keeps its approval.
+
+Why it was rewritten, and why it supports fewer platforms than the C++ server,
+is in
+[ADR-0010](adr/0010-the-server-is-written-in-rust-for-linux-and-windows.md).
+
+## Where it runs
+
+| Platform | Server |
+| --- | --- |
+| Linux (deb, rpm, Arch, Alpine packages) | Rust server, with PostgreSQL support |
+| Windows (Inno Setup installer) | Rust server, SQLite only |
+| FreeBSD and other Unix systems | none |
+
+The server builds only for Linux and Windows. FreeBSD has the C++ agent and no
+server: run the server on Linux or Windows and monitor FreeBSD hosts with the
+agent. A FreeBSD host that ran the C++ server needs it moved to Linux or Windows
+before upgrading; its agents keep working against the new server.
+
+## Layout
+
+The server is the `thewatcher-server` package of the Cargo workspace in `rust/`
+(see also [Rust agent](rust-agent.md#layout)):
+
+```text
+rust/
+  thewatcher/       Library shared with the agent: protocol and CBOR (including
+                    the lossy decoder the server uses), crypto, text safety,
+                    metrics, collector config, limits, logging, secure files.
+  host/             thewatcher-host, shared with the agent: signals, the Windows
+                    service, service definitions, ZeroMQ socket settings.
+  server/           thewatcher-server: the library thewatcher_server and the
+                    binary TheWatcherServer (src/main.rs).
+    src/app.rs        entry point: run modes, logging, signals, service mode
+    src/cli.rs        command line, usage and version text
+    src/config.rs     TheWatcherServer.conf (src/config/private_directory.rs)
+    src/server/       the ZeroMQ loop: enrollment, data plane, command dispatch
+    src/zap.rs        the ZAP handler binding CURVE keys to agent ids
+    src/api/          the REST API: HTTP server, router, request and response,
+                      route groups
+    src/store/        the Store trait; sqlite.rs and postgres.rs backends
+    src/status_engine.rs, alert_pipeline.rs, offline_alerts.rs,
+    notification_worker.rs, webhook.rs, report_generator.rs, runbook.rs,
+    retention.rs, command_ack.rs
+    src/validation.rs, json.rs, view_config.rs, indicators.rs, agent_id.rs
+    src/sodium.rs     libsodium FFI: password hashes, SHA-256, random bytes,
+                      constant-time compare (ADR-0012)
+    src/session_token.rs
+    tests/            unit, integration and end-to-end tests
+  vendor/zmq-sys/   the patched zmq-sys that builds libzmq with CURVE
+```
+
+How the threads and the runtime fit together is in
+[Architecture](architecture.md#server-threading). The REST API runs on hyper 1
+and tokio; its handlers are synchronous and run on a bounded blocking pool
+(`4 * max(8, cores - 1)` threads). The HTTP behaviour keeps cpp-httplib 0.63's
+limits, which the C++ server used: 5 second read, write and keep-alive timeouts,
+100 requests per connection, an 8192-byte request line (`414`) and header lines,
+at most 100 headers (`400` and close), 100 MiB bodies (`413`), no `Server`
+header, and `Connection: close` on errors ([REST API](api.md#requests-and-responses)).
+
+Passwords are hashed with libsodium's `crypto_pwhash_str`, and session tokens and
+SHA-256 digests come from libsodium too, called through FFI exactly as the C++
+server did, so existing hashes verify ([ADR-0012](adr/0012-the-rust-server-uses-libsodium-for-passwords-hashes-and-tokens.md)).
+The webhook client is a plain `http://` client on `std::net` that follows no
+redirects, as the C++ client was.
+
+## Building and testing
+
+Toolchain setup, system packages and the CI jobs are in
+[Build Environment](build-environment.md#rust-server-and-agent). In short, from
+`rust/`:
+
+```powershell
+cargo build --release --locked      # target\release\TheWatcherServer.exe
+cargo test --workspace --locked
+cargo fmt --all --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+```
+
+The release workflow builds the packaged server with the toolchain pinned by
+`RUST_VERSION` ([Rolling Release](releases.md)).
+
+Tests are written GIVEN/WHEN/THEN, one behaviour each, named
+`given_<state>_when_<action>_then_<outcome>`. They port the scenarios of the
+C++ server's tests, which are removed. Tests that need a whole server start one
+in the test process through `tests/support/server_fixture.rs` on OS-assigned
+ports, and an Argon2 password hash costs real time, so the login timing
+scenarios have a test binary of their own (`tests/login_timing.rs`) and measure
+one at a time.
+
+Run one test file with `cargo test -p thewatcher-server --test store_users
+--locked`.
+
+### PostgreSQL
+
+PostgreSQL storage (`DB_TYPE=postgres`) is behind the cargo feature `postgres`.
+The store calls libpq directly through `pq-sys`, so `POSTGRES_DSN` reaches libpq
+unchanged and keeps every libpq feature (`sslmode=verify-full`, `sslrootcert`,
+client certificates, password and service files)
+([ADR-0011](adr/0011-the-rust-server-reaches-postgresql-through-libpq.md)).
+
+| Feature | Meaning |
+| --- | --- |
+| (none) | SQLite only. `DB_TYPE=postgres` stops at startup with `Unsupported db_type: postgres`; `--version` prints `PostgreSQL support: disabled`. The Windows build. |
+| `postgres` | PostgreSQL through the system libpq, linked dynamically. Needs libpq's development files at build time (`libpq-dev`, `libpq-devel`) and libpq at run time. The Linux releases. |
+| `postgres-bundled` | As `postgres`, with libpq compiled from source and without TLS, for a machine with no libpq (development on Windows). For local compile checks; never used for releases. |
+
+Enable a feature through the workspace, for example
+`cargo test --workspace --locked --features thewatcher-server/postgres`.
+
+The PostgreSQL tests run in CI only: `rust-linux` has a PostgreSQL 16 service
+and sets `THEWATCHER_REQUIRE_POSTGRES=1`, which turns an unreachable server into
+a failure. Locally the tests skip, with a note on stderr, unless
+`THEWATCHER_POSTGRES_TEST_DSN` names a database; there is no default DSN. Every
+test works in its own `tw_test_*` schema. See
+[Development](development.md#postgresql-tests) for setting up a private cluster.
+
+### End-to-end tests
+
+Two end-to-end tests start real binaries. Both are `#[ignore]`d in a plain
+`cargo test`, and fail rather than pass if run with `--ignored` without their
+binary, so a skipped test never looks like a pass. CI runs both.
+
+- **Rust agent against the Rust server**
+  (`rust/agent/tests/e2e_server.rs`), run with `THEWATCHER_SERVER_BIN` set to
+  the server binary ([Rust agent](rust-agent.md#testing)). `rust-linux` and
+  `rust-windows` run it.
+- **C++ agent against the Rust server**
+  (`rust/server/tests/e2e_cpp_agent.rs`): the server runs in the test process
+  and the Meson-built C++ agent is started from `THEWATCHER_CPP_AGENT_BIN`. It
+  checks enrollment, approval through the REST API, metrics, the saved key pin
+  and a disconnect. The `cpp-agent-e2e` CI job runs it on the agent the `Linux`
+  job built, which keeps the FreeBSD agent's protocol covered:
+
+  ```bash
+  THEWATCHER_CPP_AGENT_BIN=/path/to/builddir-release/agent/TheWatcherAgent \
+    cargo test -p thewatcher-server --test e2e_cpp_agent --locked -- --ignored --nocapture
+  ```
+
+  Like the agent's test, it works under `%ProgramData%` on Windows (the agent
+  refuses a config directory other accounts can change) and under the temp
+  directory elsewhere; `THEWATCHER_E2E_DIR` picks another base directory.
+
+## Running
+
+Run it as in [Running](running.md): the foreground binary with
+`--config <path>`, or the service. `--init-config` creates a first config (a
+CURVE keypair, `API_HOST=127.0.0.1` and a random `ENROLLMENT_TOKEN`) and leaves
+an existing one alone.
+
+```bash
+./target/release/TheWatcherServer --init-config --config /tmp/tw/TheWatcherServer.conf
+./target/release/TheWatcherServer --config /tmp/tw/TheWatcherServer.conf
+```
+
+The server refuses a config directory whose parent directories other accounts
+can change, so use a private directory (`C:\ProgramData\TheWatcher` on Windows).
+
+## Differences from the C++ server
+
+The Rust server does what the C++ server did wherever that was deliberate. The
+differences below are the ones a user can see. Anything else that differs is a
+bug.
+
+- **Enrollment length checks.** The hostname and platform lengths are checked
+  after invalid UTF-8 has been replaced with U+FFFD, not before. A name whose
+  invalid bytes only fit the limit before replacement is refused instead of
+  stored over the limit.
+- **Store reads and NUL bytes.** A store read that fails is reported as an
+  error (a `500` from the API) where the C++ server took it for "no rows", and
+  a value with an interior NUL byte is refused instead of being cut short at
+  the NUL.
+- **Very large request heads.** A request with more than 200 headers, or a
+  head larger than cpp-httplib ever accepted, is answered `431` where the C++
+  server answered `400` ([ADR-0013](adr/0013-the-rust-servers-rest-api-runs-on-hyper-with-cpp-httplibs-limits.md)).
+  Within those bounds the `400`, `413` and `414` limits are the same.
+- **Scheduled report ties.** The report's top-5 agents are ordered by age, and
+  ties are ordered by agent id. The C++ server left ties in an unspecified order.
+- **A malformed `agents.operator_disconnected` setting.** A stored value that
+  cannot be read is treated as empty (no operator-disconnected agents).
+- **Log file.** If the log file cannot be opened the server says so on the
+  console and keeps running; the C++ server was silent.
+- **No FreeBSD (or other Unix) build.** See [Where it runs](#where-it-runs).
+
+## Changing the server
+
+A change to the REST API, the store or the wire protocol is made in the Rust
+server. A change to the wire protocol or to the agent config format is also
+made in the C++ agent and `common/` (see
+[Rust agent](rust-agent.md#changing-the-agent)). The steps for a new collector
+or command are in [Development](development.md).

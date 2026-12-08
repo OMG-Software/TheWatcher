@@ -99,7 +99,7 @@ cd dashboard
 npm.cmd run build
 ```
 
-The production bundle is written to `dashboard/dist/`. The C++ server does not
+The production bundle is written to `dashboard/dist/`. The server does not
 serve this bundle: it only exposes the `/api` REST endpoints. Host `dist/`
 separately (for example behind a reverse proxy that also forwards `/api` to the
 server; see [Reverse Proxy](reverse-proxy.md)) over HTTPS, because the session

@@ -12,8 +12,10 @@ Default paths:
 ```text
 Windows: C:\ProgramData\TheWatcher\TheWatcherServer.conf
 Linux: /etc/thewatcher/TheWatcherServer.conf
-FreeBSD/OpenBSD/NetBSD/DragonFly: /usr/local/etc/thewatcher/TheWatcherServer.conf
 ```
+
+The server (the Rust `TheWatcherServer`) runs on Linux and Windows only; the
+FreeBSD package has the C++ agent and no server.
 
 On Windows the common application data folder comes from the system; if it
 cannot be determined the server stops with an error asking for `--config`
@@ -82,10 +84,6 @@ directory (a home directory is fine). A server started by hand against a
 directory with loose permissions, which worked before, now stops until it is
 fixed.
 
-On the BSDs an existing `/etc/thewatcher/TheWatcherServer.conf` is still used
-when no file exists under `/usr/local/etc/thewatcher/`, so upgrades keep their
-settings.
-
 The server uses `--config <path>` when provided. Otherwise it uses the platform
 default path. If the file does not exist, the server creates it and generates a
 CURVE keypair. Existing config files above 1 MiB, or with any single line above
@@ -115,7 +113,7 @@ Options:
 | `API_HOST` | `0.0.0.0` | HTTP REST API bind host. |
 | `API_PORT` | `8080` | HTTP REST API port consumed by the dashboard. Must be a number from 1 to 65535. |
 | `DB_PATH` | `thewatcher.db` | SQLite database path when `DB_TYPE` is `sqlite`. Relative paths resolve beside the active server config file so server restarts from different working directories keep using the same database. |
-| `DB_TYPE` | `sqlite` | Storage backend: `sqlite` (default) or `postgres`. `postgres` needs a server binary built with PostgreSQL support (libpq; Meson detects it and the build message says whether PostgreSQL support is enabled; see [Build Environment](build-environment.md)); a binary built without it stops at startup with `Unsupported db_type: postgres`. Any other value is a config error at startup (`must be 'sqlite' or 'postgres'`), and `postgres` with an empty `POSTGRES_DSN` is too. |
+| `DB_TYPE` | `sqlite` | Storage backend: `sqlite` (default) or `postgres`. `postgres` needs a server binary built with PostgreSQL support (the `postgres` cargo feature, which links libpq; the Linux packages have it, the Windows installer does not, and `TheWatcherServer --version` says whether a binary does; see [Build Environment](build-environment.md#postgresql-support-in-the-server)); a binary built without it stops at startup with `Unsupported db_type: postgres`. Any other value is a config error at startup (`must be 'sqlite' or 'postgres'`), and `postgres` with an empty `POSTGRES_DSN` is too. |
 | `POSTGRES_DSN` | empty | libpq connection string (`host=... port=... dbname=... user=... password=... sslmode=require`) or `postgresql://` URI, used when `DB_TYPE` is `postgres`. The store uses the schema selected by `options=-csearch_path=NAME` (default `public`), creates its tables on first start, and reconnects after a dropped connection. Add `connect_timeout=5`. It usually holds a password, so keep the config file owner-only like `SERVER_SECRET_KEY`; the password is redacted wherever the DSN is logged. The server always runs its PostgreSQL work at READ COMMITTED: a `default_transaction_isolation` set in the DSN `options` or on the role or database is overridden for its connections. Ignored when `DB_TYPE` is `sqlite`. |
 | `OFFLINE_AFTER_SECONDS` | `60` | Default offline timeout. Approved connected agents are marked disconnected when `last_seen` is older than the effective timeout `max(base, 3 x the agent's heartbeat interval)`, where base is the `offline_after_seconds` runtime setting if saved in the dashboard, else this value. Must be a number from 0 to 604800; negative values are rejected. `0` disables automatic offline marking (a warning is logged at startup), unless a positive `offline_after_seconds` is saved in the dashboard, which then takes over. |
 | `SERVER_PUBLIC_KEY` | generated | Server CURVE public key. Approved enrollment responses include this key and its fingerprint so agents can learn and pin it. |

@@ -191,7 +191,7 @@ name and CPU, and `memory_rss_bytes` and `memory_vms_bytes` are 0.
    specialisations (the CBOR wire format), and add the field to
    `SystemMetrics`.
 2. Add the JSON mapping for the struct and the new `SystemMetrics` field to
-   `server/api_json.hpp` (the REST API form).
+   `rust/server/src/json.rs` (the REST API form, a `ToJson` implementation).
 3. Add collector source/header files under `agent/collectors/`.
 4. Add the files to `agent/collectors/meson.build`.
 5. Register the collector in `Agent::Agent()` in `agent/agent.cpp`.
@@ -201,8 +201,8 @@ name and CPU, and `memory_rss_bytes` and `memory_vms_bytes` are 0.
    `rust/thewatcher/src/collectors/`, its registration in
    `rust/agent/src/collector_set.rs`, and tests in
    `rust/thewatcher/tests/`.
-8. Update `integration_tests/server_agent_integration_test.cpp` if the metric
-   must be proven through the server API.
+8. Update `rust/server/tests/integration_server_agent.rs` if the metric must
+   be proven through the server API.
 9. Update `dashboard/src/models.ts`, `dashboard/src/status.ts`, and
    the matching file under `dashboard/src/pages/` or `dashboard/src/components/` if the metric is displayed.
 10. Update docs and changelog.
@@ -214,7 +214,7 @@ More end-to-end extension guidance is in [Development](development.md).
 Run collector and integration tests:
 
 ```powershell
-meson test -C builddir-release collector_contract server_agent_integration --print-errorlogs
+meson test -C builddir-release collector_contract --print-errorlogs
 cd rust
 cargo test --workspace --locked
 ```

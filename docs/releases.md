@@ -1,6 +1,7 @@
 # Rolling Release
 
-Every push to `main` publishes a build of the server and agent to the
+Every push to `main` publishes a build of the server and agent (FreeBSD: the
+agent only) to the
 **`latest`** release on GitHub. It is a pre-release, so GitHub's "Latest" badge
 stays free for versioned releases. The tag `latest` always points at the
 commit that was built, and the release's assets are replaced on each run.
@@ -17,10 +18,14 @@ upgrades an older one) and in the release notes.
 
 ## Assets
 
-Every platform has exactly two packages, a server package and an agent
+Linux and Windows have exactly two packages, a server package and an agent
 package, and both are attached to the release for download. Nothing bundles
 the two. The agent is the "client": install it on each monitored host. The
-server packages also carry the dashboard bundle.
+server packages also carry the dashboard bundle. **FreeBSD has an agent package
+only:** the server is written in Rust for Linux and Windows
+([ADR-0010](adr/0010-the-server-is-written-in-rust-for-linux-and-windows.md)),
+so run the server on Linux or Windows and monitor FreeBSD hosts with the
+agent.
 
 | Platform | Assets (`<arch>` is `x86_64` or `aarch64`) |
 | --- | --- |
@@ -32,17 +37,18 @@ server packages also carry the dashboard bundle.
 | openSUSE Tumbleweed | `thewatcher-{server,agent}-opensuse-tumbleweed-<arch>.rpm` |
 | Alpine 3.22 | `thewatcher-{server,agent}-alpine-3.22-<arch>.apk` |
 | Arch Linux (`x86_64` only) | `thewatcher-{server,agent}-arch-x86_64.pkg.tar.zst` |
-| FreeBSD 14 | `thewatcher-{server,agent}-freebsd-14-amd64.pkg` |
+| FreeBSD 14 | `thewatcher-agent-freebsd-14-amd64.pkg` (agent only) |
 | Windows (`x86_64`) | `thewatcher-{server,agent}-windows-x86_64.exe` (one installer each) |
 
-**Which agent is in which package.** The Linux agent packages and the Windows
-agent installer carry the **Rust agent** (`rust/`). The FreeBSD agent
-package carries the **C++ agent** (`agent/`), and so does every build from
-source. Both are named `TheWatcherAgent` and have the same command line, config
-and service, so the install scripts and installers do not tell them apart. The
-servers are always the C++ server. The C++ agent is still built and tested on
-every platform in every release build; on Linux and Windows it is just not
-packaged.
+**Which program is in which package.** The Linux and Windows server packages
+carry the **Rust server** (`rust/server`). The Linux agent packages and the
+Windows agent installer carry the **Rust agent** (`rust/agent`). The FreeBSD
+agent package carries the **C++ agent** (`agent/`), and so does every agent
+built from source with Meson. Both agents are named `TheWatcherAgent` and have
+the same command line, config and service, so the install scripts and
+installers do not tell them apart. The C++ agent is still built and tested in
+the Linux, Windows and FreeBSD release builds; on Linux and Windows it is just
+not packaged.
 | All | `SHA256SUMS` |
 
 Pick the package built for your distro and CPU. Each Linux package is built
@@ -88,7 +94,8 @@ sudo pkg add ./thewatcher-agent-freebsd-14-amd64.pkg
 
 Package managers install the dependencies listed in the package (the C++
 runtime, the package that provides `useradd` (or `openrc` on Alpine) and, for
-the server on Linux, `libpq`).
+the server on Linux, `libpq`). The server and the Rust agent link libzmq and
+libsodium statically, so those need not be installed.
 
 **Installing sets the service up.** The package creates the service user and the
 config, installs a service definition, enables it, starts it, and, for the
@@ -117,12 +124,12 @@ See [Installation](installation.md#windows-exe-installers).
 
 ## What is in the packages
 
-| Item | Linux | FreeBSD |
+| Item | Linux | FreeBSD (agent only) |
 | --- | --- | --- |
-| Server binary | `/usr/bin/TheWatcherServer` | `/usr/local/bin/TheWatcherServer` |
+| Server binary | `/usr/bin/TheWatcherServer` | none |
 | Agent binary | `/usr/bin/TheWatcherAgent` | `/usr/local/bin/TheWatcherAgent` |
-| Dashboard bundle (server package) | `/usr/share/thewatcher/dashboard` | `/usr/local/share/thewatcher/dashboard` |
-| Service definition | systemd unit `/usr/lib/systemd/system/thewatcher-<component>.service` (deb, rpm, Arch) or OpenRC script `/etc/init.d/thewatcher-<component>` (Alpine) | rc.d script `/usr/local/etc/rc.d/thewatcher_<component>` |
+| Dashboard bundle (server package) | `/usr/share/thewatcher/dashboard` | none |
+| Service definition | systemd unit `/usr/lib/systemd/system/thewatcher-<component>.service` (deb, rpm, Arch) or OpenRC script `/etc/init.d/thewatcher-<component>` (Alpine) | rc.d script `/usr/local/etc/rc.d/thewatcher_agent` |
 | Setup helper (one copy per package, so both can be installed together) | `/usr/lib/thewatcher/service-setup-<component>` | `/usr/local/libexec/thewatcher/service-setup-<component>` |
 | Licence | `/usr/share/doc/thewatcher-<component>/` | `/usr/local/share/doc/thewatcher-<component>/` |
 
@@ -137,9 +144,10 @@ Not included yet:
 - **Signatures.** Packages and `SHA256SUMS` are unsigned.
 
 Database support differs by platform. The Linux server is built with
-PostgreSQL support and depends on `libpq`; the build fails if it does not link
-it. The Windows and FreeBSD servers are SQLite-only, as in CI. Build from
-source for PostgreSQL there.
+PostgreSQL support (the `postgres` cargo feature) and depends on `libpq`; the
+build fails if it does not link it. The Windows server is SQLite-only, as in CI.
+Build from source with the `postgres` feature for PostgreSQL there
+([Build Environment](build-environment.md#postgresql-support-in-the-server)).
 
 ## How the pipeline works
 
@@ -149,55 +157,59 @@ and on pull requests that touch the release machinery. Only `main` publishes.
 1. **prepare** runs the tooling tests (`release_tool_test.py`, and the tests of
    the service setup helpers, `service_setup_test.py` and
    `freebsd_setup_test.py`, which run them against a fake root with stand-in
-   commands), reads the version from `meson.build`, and expands
+   commands; the FreeBSD one covers the agent only), reads the version from `meson.build`, and expands
    `packaging/linux/distros.json` into the build matrix.
 2. **dashboard** builds `dashboard/dist` once.
 3. **linux** (one job per distro and architecture) builds and runs the full
-   `meson test` inside that distro's container with
-   `scripts/release/linux-build.sh`. After the Meson build and tests, that script
-   installs the Rust toolchain named by `RUST_VERSION` with
-   `scripts/release/install-rustup.sh` (a pinned rustup whose `rustup-init` must
-   match a sha256 in the script before it runs; minimal profile, outside the
-   workspace), builds and tests `rust/` with
-   `cargo build --release --locked` and `cargo test --release --locked`, and
-   stages `rust/target/release/TheWatcherAgent` as the agent; the server is
-   still the Meson binary. libzmq and libsodium are compiled into the Rust
-   binary (the script fails if it lists either as a shared library), so the
-   agent packages' `depends` stay glibc, `libstdc++` and `libgcc`, as before. On
-   Alpine, Rust's musl target would link statically, which needs a static
-   `libstdc++` for libzmq; the script builds with
-   `-C target-feature=-crt-static` instead, so the binary uses the distro's
-   `libstdc++` like the C++ agent did. The packages are then made with a pinned, checksum-verified
-   [nfpm](https://nfpm.goreleaser.com) (`release_tool.py package-scripts`
-   writes the maintainer scripts, `nfpm-config` the package definition), then
-   installs the packages into a clean container of the same distro. There
-   `smoke-install.sh` checks that both binaries report the project version, and
-   `smoke-service.sh` checks that the install created the service user, the
-   config and its permissions and the enabled service, then runs the server and
-   the agent as their service users and checks that the server receives the
-   agent's enrollment request (with the server's own token) and the agent sees
-   it pending, and finally runs an upgrade. `aarch64` jobs run
-   natively on Arm runners.
+   `meson test` (the C++ agent and the repository's checks) inside that
+   distro's container with `scripts/release/linux-build.sh`. After the Meson
+   build and tests, that script installs the Rust toolchain named by
+   `RUST_VERSION` with `scripts/release/install-rustup.sh` (a pinned rustup
+   whose `rustup-init` must match a sha256 in the script before it runs;
+   minimal profile, outside the workspace), builds and tests `rust/` with
+   `cargo build --release --locked --features thewatcher-server/postgres` and
+   `cargo test --release --locked --features thewatcher-server/postgres`
+   (libpq's development files come from the setup script; the PostgreSQL tests
+   skip, because no release container has a database), and stages
+   `rust/target/release/TheWatcherServer` and `TheWatcherAgent`. The script
+   fails if the server does not link `libpq`, and if either binary lists libzmq
+   or libsodium as a shared library: both are compiled into the Rust binaries,
+   so the agent package's `depends` stay glibc, `libstdc++` and `libgcc`, and
+   the server's add `libpq`. On Alpine, Rust's musl target would link
+   statically, which needs a static `libstdc++` for libzmq and a static libpq;
+   the script builds with `-C target-feature=-crt-static` instead, so the
+   binaries use the distro's `libstdc++` and libpq. The packages are then made
+   with a pinned, checksum-verified [nfpm](https://nfpm.goreleaser.com)
+   (`release_tool.py package-scripts` writes the maintainer scripts,
+   `nfpm-config` the package definition), then installs the packages into a
+   clean container of the same distro. There `smoke-install.sh` checks that both
+   binaries report the project version, and `smoke-service.sh` checks that the
+   install created the service user, the config and its permissions and the
+   enabled service, then runs the server and the agent as their service users
+   and checks that the server receives the agent's enrollment request (with the
+   server's own token) and the agent sees it pending, and finally runs an
+   upgrade. `aarch64` jobs run natively on Arm runners.
 4. **installers** compiles both installer scripts against stand-in files in
    about a minute, so a script error fails fast. **windows** waits for it, then
-   builds and tests with `meson-build.cmd`, then builds and tests the Rust agent
-   in the same MSVC environment (`cargo build --release --locked`, with the
-   MSVC toolchain pinned by `RUST_VERSION`) and stages its `TheWatcherAgent.exe`
-   in `release-stage\agent`, which is where the agent installer reads it. The
-   server installer still takes the Meson-built server. The Rust agent uses the
-   default dynamic C runtime, so the app-local MSVC runtime DLLs staged next to
-   each executable cover it. It builds one Inno Setup installer per component from
+   builds and tests with `meson-build.cmd` (the C++ agent), then builds and
+   tests the Rust workspace in the same MSVC environment
+   (`cargo build --release --locked`, with the MSVC toolchain pinned by
+   `RUST_VERSION`, and no PostgreSQL feature) and stages `TheWatcherServer.exe`
+   in `release-stage\server` and `TheWatcherAgent.exe` in `release-stage\agent`,
+   which is where the installers read them. The Rust binaries use the default
+   dynamic C runtime, so the app-local MSVC runtime DLLs staged next to each
+   executable cover them. It builds one Inno Setup installer per component from
    `packaging/windows/TheWatcher.iss` (selected with `THEWATCHER_COMPONENT`).
    The compiler is Inno Setup 7, installed by
    `scripts/release/install-inno-setup.ps1` from a pinned, checksum- and
    signature-verified download, because the runner image only ships version 6.
    It then installs both installers on the runner, checks the running services,
    configs and firewall rule, upgrades the server over itself, and uninstalls.
-5. **freebsd** builds and tests in a FreeBSD 14 VM with `meson-build-bsd.sh`
-   and creates the `.pkg` files with `pkg create` (both binaries from the Meson
-   build: FreeBSD ships the C++ agent), then installs them in the VM
-   and checks the running services, a removal and a reinstall
-   (`scripts/release/freebsd-smoke.sh`).
+5. **freebsd** builds and tests the C++ agent in a FreeBSD 14 VM with
+   `meson-build-bsd.sh` and creates the agent's `.pkg` with `pkg create`, then
+   installs it in the VM and checks the running service, a removal and a
+   reinstall (`scripts/release/freebsd-smoke.sh`). There is no FreeBSD server
+   package.
 6. **publish** needs every job above. It writes `SHA256SUMS`, uploads the
    assets, and only then moves the `latest` tag and rewrites the release notes,
    so a failed upload never advertises a build whose assets did not arrive.
@@ -213,7 +225,7 @@ and on pull requests that touch the release machinery. Only `main` publishes.
 The workflow token is read-only everywhere except the publish job. Runs on
 `main` are serialised, and a running publish is never cancelled.
 
-Linux release builds pass `-Dwerror=false`. `ci.yml` keeps warnings as errors
+Linux release builds pass `-Dwerror=false` to Meson (the C++ agent). `ci.yml` keeps warnings as errors
 on one compiler; rolling distros ship newer compilers whose new warnings must
 not block a release. They still appear in the job log.
 
@@ -261,13 +273,13 @@ part of `meson test`, and is skipped everywhere else. On Alpine (found by
 `/etc/alpine-release`), another test fails if the musl test would be skipped:
 meson sees only the file's exit status, so a skipped test inside it shows as OK.
 
-To change the Rust toolchain the release builds the agent with, edit
+To change the Rust toolchain the release builds the server and the agent with, edit
 `RUST_VERSION` in the workflow's top-level `env:` in
 `.github/workflows/release.yml`. It is the only place: the Linux containers
 receive it from there and the Windows job uses it for its rustup install. Keep
 it at or above the `rust-version` in `rust/Cargo.toml`. CI tests the current
 stable toolchain and the `rust-version` itself (see
-[Build environment](build-environment.md#rust-agent)).
+[Build environment](build-environment.md#rust-server-and-agent)).
 
 To change the Inno Setup version, update `$Version` and `$Sha256` in
 `scripts/release/install-inno-setup.ps1` together. The hash is the installer's
@@ -289,6 +301,9 @@ and the dashboard is installed with `npm ci --ignore-scripts`. The tests in
 python3 scripts/release/release_tool_test.py       # or: meson test --suite release
 actionlint .github/workflows/release.yml
 ```
+
+The Rust workspace is checked by the Rust CI jobs
+([Build Environment](build-environment.md#ci-jobs-for-rust)).
 
 The container, nfpm and FreeBSD steps only run on GitHub. A pull request that
 changes the release machinery runs the whole build (without publishing) for

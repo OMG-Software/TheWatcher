@@ -1,7 +1,8 @@
 # Architecture
 
 TheWatcher has four primary runtime pieces: server, agent, common protocol, and
-dashboard.
+dashboard. The server is written in Rust ([Rust server](rust-server.md)); the
+agent has a Rust and a C++ implementation ([Rust agent](rust-agent.md)).
 
 This document describes how the system works. Why it is not built another way,
 where that would otherwise be easy to undo by accident, is in the
@@ -9,22 +10,25 @@ where that would otherwise be easy to undo by accident, is in the
 
 ## Server
 
-Files:
+Files (the crate `thewatcher-server`, in `rust/server/src/`):
 
 ```text
-server/main.cpp
-server/server.cpp
-server/api.cpp
-server/store_sqlite.cpp
-server/store_postgres.cpp
-server/status_engine.cpp
-server/alert_pipeline.cpp
-server/offline_alerts.cpp
-server/notification_worker.cpp
-server/report_generator.cpp
-server/zap_handler.cpp
-server/config.cpp
+main.rs, app.rs, cli.rs          entry point, run modes, command line
+config.rs                        TheWatcherServer.conf
+server/                          ZeroMQ loop: data plane and enrollment
+api/                             REST API
+store/ (sqlite.rs, postgres.rs)  Store trait and both backends
+status_engine.rs
+alert_pipeline.rs
+offline_alerts.rs
+notification_worker.rs
+report_generator.rs
+zap.rs
 ```
+
+The server runs on Linux and Windows only. FreeBSD has the C++ agent, not the
+server
+([ADR-0010](adr/0010-the-server-is-written-in-rust-for-linux-and-windows.md)).
 
 Responsibilities:
 
@@ -39,7 +43,7 @@ Responsibilities:
   `router_endpoint()`, `enrollment_endpoint()` and `api_port()` once startup has
   succeeded. These wildcard values are for tests; the config loader does not
   treat them specially.
-- Persist agents and metrics through `Store`: `SqliteStore` (default) or `PostgresStore` (`DB_TYPE=postgres`).
+- Persist agents and metrics through the `Store` trait: `SqliteStore` (default) or `PostgresStore` (`DB_TYPE=postgres`).
 - Persist users, groups, sessions, status history, alerts, silences, views,
   runbooks, maintenance windows, log matches, and server settings.
 - Persist per-agent CPU, memory, disk, and network status thresholds.
@@ -57,13 +61,38 @@ Responsibilities:
 
 The server does not initiate network connections to agents.
 
+### Server threading
+
+- **The loop thread** owns the ZeroMQ context (2 IO threads), the CURVE ROUTER
+  socket, the enrollment REP socket and the ZAP handler's inproc socket. It
+  polls the sockets and, once a second, runs the maintenance tick (below). The
+  `StatusEngine`, the learned command routes and the dispatch bookkeeping
+  belong to it and are used by no other thread.
+- **The API runtime** is a tokio multi-thread runtime with 2 worker threads
+  (named `api`). It accepts connections, parses HTTP/1 (hyper) and enforces
+  the connection limits. Every handler is synchronous and runs on the
+  runtime's bounded blocking pool (`4 * max(8, cores - 1)` threads, the most
+  cpp-httplib's pool grew to), so a slow database call never stalls the IO workers.
+  Handlers see the loop's state only through thread-safe copies (for example
+  the set of agents that have a learned route).
+- **The notification worker** is one thread with a bounded queue
+  ([Delivery worker](#delivery-worker)).
+- **The main thread** waits for a stop signal (or the Windows service
+  manager's stop) or for the server thread to die, then stops everything and
+  joins.
+- **The store** has one database connection behind one mutex
+  ([Store threading and transactions](#store-threading-and-transactions)).
+
+Every lock is held through a guard (`MutexGuard`), as the RAII-lock rule in
+[Development](development.md#coding-standards) requires.
+
 ### Status Engine Lifecycle
 
 The server owns one long-lived `StatusEngine`. Its per-agent state (stale-value
 clocks and the anomaly baseline cache, keyed by agent and indicator) therefore
 survives from one metrics frame to the next. The engine is only used from the
-server's run loop thread. It is built with the server's `AlertPipeline` and
-so is destroyed before it. `evaluate_metrics` no longer prunes anything.
+server's run loop thread. It shares the server's `AlertPipeline`.
+`evaluate_metrics` does not prune anything.
 
 Status rules:
 
@@ -117,7 +146,7 @@ independent of any agent traffic. It:
 2. runs the retention job at most once an hour (`run_retention`).
 
 The once-a-second offline scan sits next to it. The rule lives in
-`OfflineAlerts` (`server/offline_alerts.cpp`), which marks silent agents
+`OfflineAlerts` (`offline_alerts.rs`), which marks silent agents
 offline and then raises their `Heartbeat` alerts through `AlertPipeline`:
 
 - Base timeout: the `offline_after_seconds` server setting (dashboard Settings,
@@ -158,8 +187,9 @@ clocks, baselines) of agents that were deleted.
 
 There are two implementations of the agent, with the same protocol, config,
 command line and service ([Rust agent](rust-agent.md)). The Linux packages and
-the Windows installer ship the Rust one. FreeBSD and source builds on other
-Unix systems use the C++ one. This section describes both.
+the Windows installer ship the Rust one. FreeBSD (which has no server) and
+source builds on other Unix systems use the C++ one. This section describes
+both.
 
 Files:
 
@@ -232,8 +262,14 @@ common/zmq_retry.hpp
 common/log_settings.hpp
 ```
 
+`common/` is the C++ agent's. The Rust agent and the Rust server share the
+library `rust/thewatcher` (protocol, metrics, commands, crypto, logging) and
+`rust/host` (signals, Windows service, ZeroMQ settings); the
+[Rust agent](rust-agent.md#where-each-c-piece-went) page maps one to the other.
+
 Protocol frames are CBOR-encoded `thewatcher::proto::Frame` values (libcbor
-0.13.0). Each frame is a definite-length CBOR array of `[type, agent_id,
+0.13.0 in the C++ agent, the Rust `thewatcher::proto` encoder in the Rust
+agent and the server; the bytes are identical). Each frame is a definite-length CBOR array of `[type, agent_id,
 timestamp_ms, payload, protocol_version]`. The payload is itself a CBOR-encoded
 buffer whose shape is determined by `FrameType`.
 
@@ -279,26 +315,29 @@ Frame types:
 | `ENROLL_RESPONSE` | Server to agent | Pending, approved, or rejected enrollment state. Approved responses include the server public key and BLAKE2b-256 fingerprint. |
 | `CONFIG_REQUEST` | Agent to server | Requests current runtime settings after metrics submission. |
 
-Commands are defined in `common/commands.hpp` and CBOR-serialised. Metrics are
-defined in `common/metrics.hpp`, CBOR-serialised on the wire, persisted as a
-CBOR BLOB in the store, and converted to JSON inside `server/api.cpp` (via
-`server/api_json.hpp`'s nlohmann adapters) when served to the dashboard.
+Commands are defined in `common/commands.hpp` (C++) and `thewatcher::commands`
+(Rust) and CBOR-serialised. Metrics are defined in `common/metrics.hpp` and
+`thewatcher::metrics`, CBOR-serialised on the wire, persisted as a CBOR BLOB in
+the store, and converted to JSON in the server's API (`json.rs`'s `ToJson`
+mappings, nlohmann-compatible, and `api/render.rs`) when served to the dashboard. The server
+decodes agent frames with the lossy decoder (`thewatcher::proto::lossy`), which
+replaces invalid UTF-8 with U+FFFD ([Data-plane liveness](#data-plane-liveness-and-session-binding)).
 
 ## Storage
 
 Files:
 
 ```text
-server/store.hpp
-server/store_sqlite.cpp
-server/store_sqlite.hpp
-server/store_postgres.cpp
-server/store_postgres.hpp
+rust/server/src/store/mod.rs               Store trait, records, make_store
+rust/server/src/store/sqlite.rs            SqliteStore (rusqlite, SQLite built in)
+rust/server/src/store/sqlite/              schema, row mapping
+rust/server/src/store/postgres.rs          PostgresStore (libpq)
+rust/server/src/store/postgres/            schema, RAII wrappers over libpq
 ```
 
 `Store` is the server storage boundary. `SqliteStore` and `PostgresStore`
-(the latter only compiled when PostgreSQL support is enabled at build time;
-see [Build Environment](build-environment.md)) both persist:
+(the latter only compiled when the `postgres` cargo feature is enabled at build
+time; see [Rust server](rust-server.md#postgresql)) both persist:
 
 - agent identity and enrollment state;
 - approved/rejected flags;
@@ -314,8 +353,8 @@ see [Build Environment](build-environment.md)) both persist:
 - silences, saved views, runbooks, maintenance windows, and matched log lines.
 
 Schema migrations are additive and idempotent in both backends:
-`SqliteStore::init_schema()` adds missing columns after a column check;
-`PostgresStore::init_schema()` uses `ADD COLUMN IF NOT EXISTS` and
+the SQLite schema setup adds missing columns after a column check; the
+PostgreSQL one uses `ADD COLUMN IF NOT EXISTS` and
 `current_schema()`, so the store lives in whichever schema the connection's
 `search_path` selects (set it with `options=-csearch_path=myschema` in
 `POSTGRES_DSN`; the default is `public`). The PostgreSQL constructor runs the
@@ -328,7 +367,8 @@ transaction pooling mode.
 ### SQLite and PostgreSQL behave the same
 
 Both backends sit behind the `Store` interface and the same scenario list
-(`server_tests/store_test.cpp`) runs against each. Where they used to differ,
+(`rust/server/tests/store_*.rs`, run through `store_scenarios!`) runs against
+each. Where they used to differ,
 the contract is now:
 
 | Behaviour | Both backends |
@@ -349,54 +389,51 @@ atomic on the database (not only under the in-process mutex).
 
 ### PostgreSQL connection recovery
 
-`postgres::Connection` (`server/postgres_raii.hpp`) runs every statement
+`postgres::raii::Connection` (`store/postgres/raii.rs`) runs every statement
 through `exec`/`exec_params`. A connection found dead before a statement is
 reset (`PQreset`, three attempts, 100/200 ms apart) and the statement runs. If
 the connection dies during a `SELECT`, the `SELECT` is retried once on the new
 connection. A write that dies with the connection is not repeated, because it
-may already have been applied: it throws, and the next call reconnects. A
+may already have been applied: it returns an error, and the next call reconnects. A
 connection lost inside a transaction is never reset mid-transaction; the call
-throws, the guard rolls back, and the next call reconnects. After a pgBouncer
+fails, the guard rolls back, and the next call reconnects. After a pgBouncer
 restart or failover the server therefore recovers by itself, with at most one
-failed write per outage. `PostgresStore::set_statement_hook` is a test seam (unset in production) that lets the tests cut the connection while a statement or transaction is in flight. Add `connect_timeout=5` to `POSTGRES_DSN` so a
+failed write per outage. `PostgresStore::set_statement_hook` is a test seam (unset in production) that lets the tests cut the connection while a statement or transaction is in flight.
+Add `connect_timeout=5` to `POSTGRES_DSN` so a
 black-holed server does not stall a call for the OS default.
 
 ### Store threading and transactions
 
-Files: `server/store_synchronized.hpp`, `server/sqlite_raii.hpp`,
-`server/postgres_raii.hpp`.
+Files: `store/mod.rs` (`Synchronized`), `store/postgres/raii.rs`.
 
 - One database connection per store, and a connection is used by one thread
-  at a time. `make_store()` wraps the backend in `SynchronizedStore`, which
-  holds a single mutex for the whole of every public call. A transaction
-  lives inside one call, so no other call can run inside it. The wrapper
-  implements the full `Store` interface: a new pure virtual method that is
-  not forwarded there does not compile, so the lock cannot be forgotten. The
-  compiler enforces this only for pure virtuals (`= 0`); a virtual with a
-  default implementation would not need an override and would run unlocked,
-  so every `Store` method is declared pure (today none has a default body)
-  and new ones must be too. Each forwarder takes the lock with
-  `const auto lock = lock_for_call(__func__);`, and new ones must too. Tests
-  can install a lock observer (`set_lock_observer`) that is told, with the
-  method's name, when a call has to wait for the lock and when it takes it;
-  race tests use it to prove that two calls really overlapped instead of
-  inferring it from sleeps. Production installs none and takes the same path
-  without the reports: `lock_for_call` tries the lock and, if another call
-  holds it, blocks on a new `std::unique_lock`. The mutex is only ever held
-  by a `unique_lock`, never by a bare `lock()` or `unlock()`, so it is
-  released however the call ends.
-  Backends never call back into the wrapper. Tests that construct
-  `SqliteStore` or `PostgresStore` directly are single-threaded.
+  at a time. The store interface is declared once, in one macro in
+  `store/mod.rs`, which generates the `Backend` trait the databases implement
+  (`&mut self`), the `Store` trait the rest of the server calls (`&self`) and
+  the forwarders in `Synchronized`. `make_store()` wraps the backend in
+  `Synchronized`, which holds a single mutex for the whole of every public
+  call. A transaction lives inside one call, so no other call can run inside
+  it. Because the forwarders are generated from the one declaration, a new
+  store method cannot be added without its lock. Tests can install a lock
+  observer (`Synchronized::with_lock_observer`) that is told, with the method's
+  name, when a call has to wait for the lock and when it takes it; race tests
+  use it to prove that two calls really overlapped instead of inferring it
+  from sleeps. Production installs none and takes the lock directly. The mutex
+  is only ever held by a guard, so it is released however the call ends. A
+  poisoned mutex (a thread panicked while holding it) is still taken, so one
+  panic does not stop every later call. Backends never call back into the
+  wrapper. Tests that construct `SqliteStore` or `PostgresStore` directly are
+  single-threaded.
 - A method that writes more than one row or statement is atomic. Use the
-  RAII guard (`sqlite::Transaction`, `postgres::Transaction`): it begins on
-  construction, rolls back on destruction unless `commit()` succeeded, and
-  never throws from the destructor, so the original error is kept. Do not
-  start a transaction inside another one: share a private helper that does
-  not begin its own (see `replace_agent_groups`).
+  RAII guard (`postgres::raii::Transaction` for PostgreSQL; SQLite uses
+  rusqlite's transaction): it begins on construction, rolls back on drop unless
+  `commit()` succeeded, and never fails from the drop, so the original error
+  is kept. Do not start a transaction inside another one: share a private
+  helper that does not begin its own (see `replace_agent_groups`).
   PostgreSQL runs at READ COMMITTED whatever the DSN, role or database
-  default says: `postgres::Connection` sets it as the session default right
-  after connecting (this covers single-statement writes such as the login's
-  `FOR SHARE` insert), and `postgres::Transaction` begins with
+  default says: `postgres::raii::Connection` sets it as the session default
+  right after connecting (this covers single-statement writes such as the
+  login's `FOR SHARE` insert), and `Transaction` begins with
   `BEGIN ISOLATION LEVEL READ COMMITTED`. The store's compare-and-swap updates
   and row locks rely on READ COMMITTED re-checking a row after waiting for its
   lock; under REPEATABLE READ or SERIALIZABLE (for example `options=-c
@@ -411,7 +448,7 @@ Files: `server/store_synchronized.hpp`, `server/sqlite_raii.hpp`,
   (`FOR UPDATE SKIP LOCKED`), leaving the rest to a later purge. Keep that
   order in new code so these cannot deadlock.
 - A store method that judges time inside a transaction takes a `WallClock`
-  (`std::function<int64_t()>`, milliseconds since the epoch) rather than a
+  (`&dyn Fn() -> i64`, milliseconds since the epoch) rather than a
   fixed time, and reads it after any wait for a lock and again after its last
   statement, just before the commit, so time spent waiting or running
   counts.
@@ -427,9 +464,9 @@ Files: `server/store_synchronized.hpp`, `server/sqlite_raii.hpp`,
   concurrently, or accept a possible duplicate Heartbeat alert during the
   upgrade. No unique index is used, so existing databases that already hold
   duplicates need no migration.
-- Read paths throw on a database error. `sqlite::step_row` returns false only
-  for `SQLITE_DONE`; "no rows" is never the result of a busy or failing
-  statement. SQLite waits up to 5 seconds for a lock (`busy_timeout`).
+- Read paths return an error on a database error; "no rows" is never the
+  result of a busy or failing statement. SQLite waits up to 5 seconds for a
+  lock (`busy_timeout`).
 - Never rewrite a whole agent row from a snapshot. Use the narrow setters
   (`touch_agent`, `set_agent_collection_interval`,
   `set_agent_heartbeat_interval`, `set_agent_process_limit`,
@@ -437,12 +474,13 @@ Files: `server/store_synchronized.hpp`, `server/sqlite_raii.hpp`,
   `set_agent_thresholds`, `set_agent_description`) or, for the configure
   modal, `save_agent_configuration`, which applies every field and the group
   memberships in one transaction. `upsert_agent` is for enrollment only.
-- Database handles and statements are owned by RAII types
-  (`sqlite::Connection`, `sqlite::Stmt`, `postgres::Connection`).
+- Database handles are owned by RAII types (rusqlite's `Connection`;
+  `postgres::raii::{Connection, PgResult, Transaction}`, which free the libpq
+  connection and results on drop).
 
 ## REST API
 
-Implemented in `server/api.cpp`. The complete route list with roles, request
+Implemented in `rust/server/src/api/` (hyper 1 on tokio; see [Server threading](#server-threading)). The complete route list with roles, request
 and response shapes, error codes and input limits is in [api.md](api.md); the
 table below is a summary of the main endpoints.
 
@@ -507,19 +545,19 @@ deletion.
 
 Every alert kind (metric transitions from `StatusEngine`, the offline-agent
 `Heartbeat` alert, and `LOG_MATCH` alerts) is raised through
-`AlertPipeline::raise` (`server/alert_pipeline.cpp`). In order it:
+`AlertPipeline::raise` (`alert_pipeline.rs`). In order it:
 
 1. rejects a severity other than `yellow`, `amber` or `red`;
 2. skips the alert while the agent is in maintenance;
 3. skips it when a silence matches the agent and indicator. This is the only
    silence check: a rule for an indicator kind (`disk`) also covers its
-   per-item indicators (`disk:/`), see `indicators.hpp`;
+   per-item indicators (`disk:/`), see `indicators.rs`;
 4. optionally de-duplicates: log-match and offline alerts are skipped while an
    unacknowledged alert with the same agent, indicator and severity is open,
    so 100 matching log lines leave one open alert (metric alerts are already
    limited to worsening transitions);
 5. attaches the matching runbook URL through the one resolver,
-   `resolve_runbook_url` (`server/runbook.cpp`): the agent's own runbook beats a
+   `resolve_runbook_url` (`runbook.rs`): the agent's own runbook beats a
    generic one, an exact indicator beats its kind beats `*`, and a stored URL
    that is not valid http(s) is skipped. It then stores the alert and queues the
    `notifications.webhook_url` webhook, whose payload also carries the agent's
@@ -531,11 +569,11 @@ alert fields) is added in that one function.
 
 ### Delivery worker
 
-`NotificationWorker` (`server/notification_worker.cpp`) owns a `std::jthread`
+`NotificationWorker` (`notification_worker.rs`) owns a thread
 and a bounded queue (256 entries). The data plane only validates the URL
 (`parse_webhook_url`, unchanged), builds the JSON payload and calls `submit`,
 which never blocks: if the queue is full the notification is dropped and
-logged. The worker does the HTTP POST with 2 s (alerts) or 5 s (reports)
+logged. The worker does the HTTP POST (`webhook.rs`: a small `http://` client on `std::net`, no redirects, no TLS) with 2 s (alerts) or 5 s (reports)
 connect, read and write timeouts, treats only a 2xx response as delivered, and
 retries a failed alert webhook up to 3 times with a 1 s, then 2 s, backoff. It
 never reads or writes the store; results go back to the server loop, which
@@ -613,7 +651,7 @@ The dashboard talks only to the server API. It never talks directly to agents.
 ## Data-Plane Liveness And Session Binding
 
 - The ROUTER and each agent DEALER enable ZMTP heartbeats (10 s interval,
-  30 s timeout and TTL) and TCP keepalive (`common/zmq_liveness.hpp`), so a
+  30 s timeout and TTL) and TCP keepalive (`common/zmq_liveness.hpp`, `thewatcher_host::zmq_settings`), so a
   peer that disappears without closing its connection is dropped within about
   30 s. The ROUTER also enables `ZMQ_ROUTER_HANDOVER`, so a reconnecting agent
   replaces a stale connection that still holds its routing id.
@@ -626,9 +664,12 @@ The dashboard talks only to the server API. It never talks directly to agents.
   even when the same key is approved again.
 - Every frame's `agent_id` must have the enrollment format (1 to 64 letters,
   digits, `.`, `_` or `-`), also when CURVE is off; other frames are dropped
-  before any lookup or storage (`server/agent_id.hpp`).
+  before any lookup or storage (`agent_id.rs`).
 - An approved agent that enrolls with a different key gets a "public key
   mismatch" refusal. To rotate a key, delete the agent and approve the new
   enrollment; see `docs/threat-model.md`.
 - Invalid UTF-8 in agent-reported strings is replaced with U+FFFD on ingest
-  (`server/ingest_sanitize.hpp`).
+  (the lossy decoders in `thewatcher::proto::lossy`). The enrollment length
+  checks on hostname and platform run after that replacement, so a name whose
+  invalid bytes only fit the limit before replacement is refused rather than
+  stored over the limit.

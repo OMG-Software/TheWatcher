@@ -42,7 +42,7 @@ connect to the VIP so failover is transparent to them.
 
 | Component | Version | Notes |
 |---|---|---|
-| TheWatcher | current release | built with PostgreSQL support, see [Build Environment](build-environment.md) |
+| TheWatcher | current release | Linux package or a build with the `postgres` cargo feature, see [Build Environment](build-environment.md#postgresql-support-in-the-server) |
 | PostgreSQL | ≥ 14 | streaming replication optional but recommended |
 | pgBouncer | ≥ 1.18 | transaction-pool mode |
 | keepalived | ≥ 2.2 | VRRP for VIP management |

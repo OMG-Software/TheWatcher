@@ -1,8 +1,8 @@
 # API authorization policy
 
 Who may call what, per role. The table at the end is enforced by
-`server_tests/api_authorization_matrix_test.cpp`: every route registered in
-`server/api.cpp` is called once per role and must return the status stated
+`rust/server/tests/api_authorization_matrix.rs`: every route registered in
+`rust/server/src/api/` is called once per role and must return the status stated
 there. A new route needs a row in that test and a line here.
 
 ## Roles

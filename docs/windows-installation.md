@@ -128,7 +128,8 @@ TRUSTED_PROXIES=127.0.0.1,::1
 (`C:\ProgramData\TheWatcher\thewatcher.db`), which is already inside the
 protected directory. For PostgreSQL see `DB_TYPE` and `POSTGRES_DSN` in
 [Configuration](configuration.md); the Windows server build is SQLite-only
-unless you build from source with PostgreSQL support.
+unless you build from source with the `postgres` cargo feature
+([Build Environment](build-environment.md#postgresql-support-in-the-server)).
 
 ### 2.3 Open the firewall and start
 
