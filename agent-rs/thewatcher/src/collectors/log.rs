@@ -150,7 +150,7 @@ struct OpenedFile {
     id: u64,
     size: u64,
     /// Where the OS says the opened object really lives; `None` when it cannot
-    /// tell (the caller then relies on its pre-open check).
+    /// tell (Linux without /proc), and the file is then not read.
     real_path: Option<PathBuf>,
 }
 
@@ -180,6 +180,16 @@ impl OpenedFile {
         use std::os::windows::fs::FileExt;
         self.file.seek_read(buffer, offset)
     }
+}
+
+/// True when an opened file may be read: the OS reported where the opened
+/// object really lives (`real_path`), and that is under an allowed directory.
+/// When the OS cannot say, the file is refused (fail closed): the check before
+/// the open cannot rule out a directory in the path being swapped for a
+/// symlink between that check and the open, and `O_NOFOLLOW` only guards the
+/// last component.
+fn opened_file_is_allowed(real_path: Option<&Path>, allowed_dirs: &[PathBuf]) -> bool {
+    real_path.is_some_and(|opened| is_path_allowed(opened, allowed_dirs))
 }
 
 /// Linux: opens read-only with `O_NOFOLLOW` and `O_NONBLOCK`, then requires a
@@ -543,14 +553,16 @@ fn tail_file(
         }
     };
 
-    // Re-check containment on the object we actually opened. Where the OS cannot
-    // report its location (no /proc) the pre-open check above is all there is.
-    if file
-        .real_path
-        .as_deref()
-        .is_some_and(|opened| !is_path_allowed(opened, allowed_dirs))
-    {
-        log::warn!("LogCollector opened file outside LOG_ALLOWED_DIRS path={}", config.path);
+    // Re-check containment on the object we actually opened.
+    if !opened_file_is_allowed(file.real_path.as_deref(), allowed_dirs) {
+        if file.real_path.is_none() {
+            log::warn!(
+                "LogCollector cannot tell where the opened file lives (is /proc mounted?); not reading path={}",
+                config.path
+            );
+        } else {
+            log::warn!("LogCollector opened file outside LOG_ALLOWED_DIRS path={}", config.path);
+        }
         states.remove(&key);
         return;
     }
@@ -796,5 +808,41 @@ mod weakly_canonical_tests {
         let parent = weakly_canonical(dir.path().parent().expect("a parent")).expect("the parent resolves");
         assert_eq!(resolved, parent.join("outside.log"));
         assert!(!has_parent_dir(&resolved), "{}", resolved.display());
+    }
+}
+
+#[cfg(test)]
+mod opened_file_tests {
+    use super::*;
+
+    fn allowed() -> Vec<PathBuf> {
+        vec![std::env::temp_dir().join("allowed")]
+    }
+
+    #[test]
+    fn given_an_opened_file_the_os_cannot_locate_when_checked_then_it_is_refused() {
+        // GIVEN a file opened where the OS cannot report its real path (Linux without /proc)
+        // WHEN its location is checked against the allowlist
+        // THEN it is refused: the check before the open cannot rule out a
+        // directory swapped for a symlink between that check and the open
+        assert!(!opened_file_is_allowed(None, &allowed()));
+    }
+
+    #[test]
+    fn given_an_opened_file_inside_an_allowed_directory_when_checked_then_it_is_allowed() {
+        // GIVEN a file whose real path is under an allowed directory
+        let inside = std::env::temp_dir().join("allowed").join("app.log");
+
+        // WHEN / THEN it may be read
+        assert!(opened_file_is_allowed(Some(&inside), &allowed()));
+    }
+
+    #[test]
+    fn given_an_opened_file_outside_every_allowed_directory_when_checked_then_it_is_refused() {
+        // GIVEN a file whose real path is outside the allowlist (a swapped-in symlink led there)
+        let outside = std::env::temp_dir().join("elsewhere").join("secret.log");
+
+        // WHEN / THEN it is refused
+        assert!(!opened_file_is_allowed(Some(&outside), &allowed()));
     }
 }

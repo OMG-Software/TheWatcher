@@ -70,6 +70,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - On Linux, a log path with a `..` after a directory that does not exist
     is refused rather than normalised. On Windows both agents resolve `..`
     by name, as Windows does when opening a path.
+  - A log file whose real location the OS cannot report after it is opened
+    (Linux without `/proc`) is not read. The C++ agent reads it after
+    checking only the path it opened, as it always does on FreeBSD, where it
+    has no way to ask.
   - An error from one collector is logged and the rest of the snapshot is
     still sent; the C++ agent drops the whole pass. A worker thread that
     panics, or an IO thread that can no longer poll its sockets, makes the
