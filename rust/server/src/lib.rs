@@ -9,6 +9,7 @@
 
 pub mod agent_id;
 pub mod alert_pipeline;
+pub mod api;
 pub mod cli;
 pub mod command_ack;
 pub mod config;
@@ -30,3 +31,4 @@ pub mod store;
 pub mod validation;
 pub mod view_config;
 pub mod webhook;
+pub mod zap;

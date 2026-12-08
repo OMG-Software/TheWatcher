@@ -2,6 +2,7 @@
 //! only some of them.
 #![allow(dead_code)]
 
+pub mod api;
 pub mod engine;
 pub mod http_listener;
 #[cfg(feature = "postgres")]
