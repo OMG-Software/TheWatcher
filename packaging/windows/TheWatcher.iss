@@ -24,7 +24,7 @@
 #define FirewallRuleName "TheWatcher server (agents)"
 #define AppVersion GetEnv("THEWATCHER_VERSION")
 #if AppVersion == ""
-#define AppVersion "0.10.3"
+#define AppVersion "0.11.0"
 #endif
 #define Component GetEnv("THEWATCHER_COMPONENT")
 #if (Component != "server") && (Component != "agent")

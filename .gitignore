@@ -33,6 +33,8 @@ dashboard/src/**/*.d.ts
 
 build/
 build-*/
+# Cargo build output of the Rust agent.
+agent-rs/target/
 builddir/
 builddir-*/
 meson-*/

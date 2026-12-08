@@ -1,0 +1,39 @@
+# TheWatcher agent, Rust implementation (Linux and Windows).
+#
+# The C++ agent in agent/ stays the agent for every other platform (FreeBSD and
+# older or less common Unix systems). Both agents speak the same wire protocol
+# to the same C++ server and read the same TheWatcherAgent.conf; see
+# docs/rust-agent.md.
+#
+#   thewatcher/  library: protocol, crypto, config, collectors, logging. No
+#                networking, so it type-checks for Linux from a Windows host
+#                (cargo check -p thewatcher --target x86_64-unknown-linux-gnu).
+#   agent/       the TheWatcherAgent binary: enrollment, the ZeroMQ data plane,
+#                the runtime threads, the CLI and the Windows service.
+[workspace]
+resolver = "3"
+members = ["thewatcher", "agent"]
+
+[workspace.package]
+# Must equal the project version in ../meson.build
+# (scripts/check_version_consistency.py enforces it).
+version = "0.11.0"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+# Every unsafe block states why it is sound, in a `// SAFETY:` comment.
+undocumented_unsafe_blocks = "deny"
+# A lock guard is RAII; dropping it by hand or leaking it defeats that.
+mem_forget = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

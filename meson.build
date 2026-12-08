@@ -1,7 +1,7 @@
 project(
   'thewatcher',
   ['c', 'cpp'],
-  version: '0.10.3',
+  version: '0.11.0',
   default_options: [
     'cpp_std=c++20',
     'default_library=static',
