@@ -47,7 +47,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Meson build and tests, and on Windows in the MSVC environment after
   `meson-build.cmd`. On Alpine it links dynamically against the distro's
   `libstdc++`. FreeBSD packages and source builds keep the C++ agent, which is
-  still built and tested everywhere.
+  still built and tested everywhere. The Linux builds install the toolchain
+  with `scripts/release/install-rustup.sh`, which runs a pinned rustup only
+  after its `rustup-init` matches a sha256 kept in the script.
 - `scripts/setup-build-env-linux.sh` installs `findutils` on openSUSE and the
   RHEL family, and fails when `find` is missing. The openSUSE image has no
   `find`, so libtool built a `libsodium.a` without its CPU-specific code, and
@@ -74,6 +76,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     service manager), so it is restarted.
   - A server message that is not exactly an empty delimiter and a payload is
     dropped whole, never read as the start of the next message.
+  - When `TheWatcherAgent.conf` has only one of `AGENT_PUBLIC_KEY` and
+    `AGENT_SECRET_KEY`, the other is filled in so the two are one pair: the
+    public key is derived from the secret key, and a public key without its
+    secret is replaced with a whole new pair. The C++ agent fills the missing
+    one from an unrelated new pair, which the server's handshake rejects. A
+    secret key that is not a CURVE key then stops the agent with an error.
+  - A process's CPU percent is only computed against an earlier sample of the
+    same process: a new process that reuses an exited one's pid (told apart by
+    its start time) reports 0 on its first update, like any new process. The
+    C++ agent compares the two processes.
 
 ## [0.10.3] - 2026-12-01
 

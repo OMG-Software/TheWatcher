@@ -20,6 +20,7 @@ fn given_a_stat_line_when_parsed_then_name_state_cpu_threads_and_memory_are_read
     assert_eq!(stat.num_threads, 4);
     assert_eq!(stat.vsize_bytes, 12_345_678);
     assert_eq!(stat.rss_pages, 2048);
+    assert_eq!(stat.start_ticks, 987_654, "starttime, field 22");
 }
 
 #[test]
@@ -45,6 +46,7 @@ fn given_a_truncated_or_malformed_line_when_parsed_then_it_is_rejected() {
     assert!(parse_proc_stat("1234 sshd S 1").is_none());
     assert!(parse_proc_stat("1234 (sshd) S 1 1234").is_none());
     assert!(parse_proc_stat(&STAT_LINE.replace(" 70 30 ", " x 30 ")).is_none());
+    assert!(parse_proc_stat(&STAT_LINE.replace(" 987654 ", " soon ")).is_none());
 }
 
 #[test]

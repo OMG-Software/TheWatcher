@@ -170,8 +170,12 @@ carry the same number. `scripts/check_version_consistency.py` verifies this; it
 runs as the `version_consistency` Meson test and in a CI job, and its own tests
 (`scripts/check_version_consistency_test.py`, the
 `version_consistency_checker` Meson test) run in the same job. Bump all of them
-together; `cargo update --workspace` (or any `cargo build`) rewrites the two
-lock entries after `Cargo.toml` changes.
+together. After changing the version in `agent-rs/Cargo.toml`, run
+`cargo update --workspace` in `agent-rs/` to rewrite the two lock entries (it
+changes nothing else in the lock file). Every `cargo build`, `test`, `check`
+and `clippy` in CI, in the release and in this document passes `--locked`,
+which refuses a lock file that no longer matches `Cargo.toml` instead of
+rewriting it.
 
 ## Rust agent
 

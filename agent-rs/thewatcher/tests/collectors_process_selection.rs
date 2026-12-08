@@ -1,10 +1,12 @@
 //! Pure helpers of the process collector: names, watch matching, CPU percent
 //! and the choice of which processes are reported (issues #95 and #137).
 
+use std::time::{Duration, Instant};
+
 use thewatcher::collector_config::ProcessWatchConfig;
 use thewatcher::collectors::process::{
-    ProcRecord, argv0_basename, cpu_percent_of_one_core, executable_basename, open_process_should_retry_limited,
-    process_matches_watch, select_reported_processes,
+    CpuSample, ProcRecord, argv0_basename, cpu_percent_of_one_core, cpu_percent_since, executable_basename,
+    open_process_should_retry_limited, process_matches_watch, select_reported_processes,
 };
 
 fn proc(pid: u32, name: &str, cpu: f64, exe_name: &str) -> ProcRecord {
@@ -148,6 +150,65 @@ fn given_a_zero_interval_or_tick_rate_when_cpu_percent_is_computed_then_it_is_ze
     // THEN it is 0 rather than a division by zero
     assert_eq!(cpu_percent_of_one_core(100, 0.0, 100.0), 0.0);
     assert_eq!(cpu_percent_of_one_core(100, 1.0, 0.0), 0.0);
+}
+
+// ── CPU percent between two updates ──────────────────────────────────────────
+
+/// A process that started at `start_time` and had used `cpu_ticks` at `taken_at`.
+fn sample(start_time: u64, cpu_ticks: u64, taken_at: Instant) -> CpuSample {
+    CpuSample {
+        start_time,
+        cpu_ticks,
+        taken_at,
+    }
+}
+
+#[test]
+fn given_no_earlier_sample_of_a_pid_when_cpu_percent_is_computed_then_it_is_zero() {
+    // GIVEN a process seen for the first time
+    let now = Instant::now();
+
+    // WHEN its CPU percent is computed
+    // THEN it is 0: CPU percent needs two samples
+    assert_eq!(cpu_percent_since(None, &sample(500, 900, now), 100.0), 0.0);
+}
+
+#[test]
+fn given_two_samples_of_the_same_process_when_cpu_percent_is_computed_then_it_is_the_share_of_one_core() {
+    // GIVEN two samples of one process a second apart, 50 ticks apart at 100 ticks per second
+    let earlier = Instant::now();
+    let previous = sample(500, 100, earlier);
+    let current = sample(500, 150, earlier + Duration::from_secs(1));
+
+    // WHEN its CPU percent is computed
+    // THEN it is half a core
+    assert_eq!(cpu_percent_since(Some(&previous), &current, 100.0), 50.0);
+}
+
+#[test]
+fn given_a_pid_reused_by_a_later_process_when_cpu_percent_is_computed_then_it_is_zero() {
+    // GIVEN an earlier sample of the pid from a process that has since exited,
+    // and a new process with the same pid that started later and used more CPU
+    let earlier = Instant::now();
+    let previous = sample(500, 100, earlier);
+    let current = sample(700, 400, earlier + Duration::from_secs(1));
+
+    // WHEN the new process's CPU percent is computed
+    // THEN it is 0, as for any process seen for the first time, not the
+    // difference between two unrelated processes
+    assert_eq!(cpu_percent_since(Some(&previous), &current, 100.0), 0.0);
+}
+
+#[test]
+fn given_cpu_time_that_went_backwards_when_cpu_percent_is_computed_then_it_is_zero() {
+    // GIVEN two samples of one process where the later one used less CPU
+    let earlier = Instant::now();
+    let previous = sample(500, 400, earlier);
+    let current = sample(500, 100, earlier + Duration::from_secs(1));
+
+    // WHEN its CPU percent is computed
+    // THEN it is 0 rather than an underflow
+    assert_eq!(cpu_percent_since(Some(&previous), &current, 100.0), 0.0);
 }
 
 // ── Which processes are reported ─────────────────────────────────────────────

@@ -108,9 +108,10 @@ fn given_settings_at_the_edges_when_the_agent_is_constructed_then_it_succeeds() 
 // ── Stopping ─────────────────────────────────────────────────────────────────
 
 #[test]
-fn given_endpoints_where_nothing_listens_when_a_stop_precedes_start_then_start_returns_at_once_and_the_stop_sticks() {
-    // GIVEN an agent pointed at endpoints where nothing listens
-    let config = make_config(&free_endpoint(), &free_endpoint());
+fn given_endpoints_where_nothing_answers_when_a_stop_precedes_start_then_start_returns_at_once_and_the_stop_sticks() {
+    // GIVEN an agent pointed at endpoints where nothing answers
+    let (enrollment, data) = (ReservedEndpoint::new(), ReservedEndpoint::new());
+    let config = make_config(enrollment.endpoint(), data.endpoint());
     let mut agent = new_agent(config);
 
     // WHEN a stop is requested before start (the signal arrives early)
@@ -165,7 +166,8 @@ fn given_an_enrollment_server_that_never_answers_when_a_stop_is_requested_then_s
     // GIVEN an enrollment server that never answers
     let silent = SilentEnrollmentStub::new();
     let source = StopSource::new();
-    let config = make_config(silent.endpoint(), &free_endpoint());
+    let data = ReservedEndpoint::new();
+    let config = make_config(silent.endpoint(), data.endpoint());
     let mut agent = Agent::new(config, AgentTimings::default(), source.clone()).expect("a valid config");
     let returned = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&returned);
@@ -190,9 +192,10 @@ fn given_an_enrollment_server_that_never_answers_when_a_stop_is_requested_then_s
 #[test]
 fn given_an_enrolled_agent_whose_server_is_unreachable_when_it_is_stopped_and_dropped_then_it_finishes_within_two_seconds()
  {
-    // GIVEN an enrolled agent whose data endpoint has no listener
+    // GIVEN an enrolled agent whose data endpoint never answers
     let enrollment = EnrollmentStub::new();
-    let mut config = make_config(enrollment.endpoint(), &free_endpoint());
+    let data = ReservedEndpoint::new();
+    let mut config = make_config(enrollment.endpoint(), data.endpoint());
     config.collection_interval = 1;
     let mut agent = new_agent(config);
     agent.start().expect("the agent starts");

@@ -185,16 +185,10 @@ impl AgentConfig {
             apply_key_values(&mut cfg, &read_key_value_file(path)?)?;
             if cfg.agent_id.is_empty() || cfg.agent_public_key.is_empty() || cfg.agent_secret_key.is_empty() {
                 log::info!("Agent config is missing identity fields; generating stable identity values");
-                let pair = new_key_pair()?;
                 if cfg.agent_id.is_empty() {
                     cfg.agent_id = generate_uuid()?;
                 }
-                if cfg.agent_public_key.is_empty() {
-                    cfg.agent_public_key = pair.public_key_z85;
-                }
-                if cfg.agent_secret_key.is_empty() {
-                    cfg.agent_secret_key = pair.secret_key_z85;
-                }
+                cfg.complete_key_pair()?;
                 cfg.save(path)?;
             }
             log::debug!(
@@ -373,6 +367,31 @@ impl AgentConfig {
         self.agent_id = generate_uuid()?;
         self.agent_public_key = pair.public_key_z85;
         self.agent_secret_key = pair.secret_key_z85;
+        Ok(())
+    }
+
+    /// Fills in whichever CURVE key is missing so that the two still form one
+    /// pair (filling it from an unrelated new pair would leave a pair the
+    /// server's handshake rejects). The public key is derived from a secret
+    /// key that is present. A public key without its secret is useless, so a
+    /// missing secret key means a whole new pair. Both keys present are kept
+    /// as they are.
+    fn complete_key_pair(&mut self) -> Result<(), ConfigError> {
+        if self.agent_secret_key.is_empty() {
+            if !self.agent_public_key.is_empty() {
+                log::warn!("AGENT_SECRET_KEY is missing; replacing AGENT_PUBLIC_KEY with a new key pair");
+            }
+            let pair = new_key_pair()?;
+            self.agent_public_key = pair.public_key_z85;
+            self.agent_secret_key = pair.secret_key_z85;
+        } else if self.agent_public_key.is_empty() {
+            let secret = crypto::z85_decode(&self.agent_secret_key).map_err(|error| {
+                ConfigError::Invalid(format!(
+                    "AGENT_SECRET_KEY is not a CURVE key, so AGENT_PUBLIC_KEY cannot be derived from it: {error}"
+                ))
+            })?;
+            self.agent_public_key = crypto::z85_encode(&crypto::public_key_for_secret(&secret));
+        }
         Ok(())
     }
 }

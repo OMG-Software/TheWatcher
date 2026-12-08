@@ -227,6 +227,28 @@ differs is a bug.
 - If the process table cannot be read at all, the agent logs an error and
   sends no process list for that pass. The C++ agent sent an empty list without
   logging.
+- CPU percent compares a process only with an earlier sample of the same
+  process. Each sample keeps the process's start time (`starttime` from
+  `/proc/<pid>/stat` on Linux, the creation time from `GetProcessTimes` on
+  Windows), so a new process that reuses an exited one's pid reports 0 on its
+  first update, like any new process. The C++ agent keys its samples by pid
+  alone and reports the difference between the two processes.
+
+### Config
+
+If `TheWatcherAgent.conf` has only one half of the agent's CURVE key pair, the
+other half is filled in so the two still match, and the file is saved:
+
+- `AGENT_SECRET_KEY` without `AGENT_PUBLIC_KEY`: the public key is derived from
+  the secret key. A secret key that is not a 40-character Z85 CURVE key stops
+  the agent with an error naming `AGENT_SECRET_KEY`.
+- `AGENT_PUBLIC_KEY` without `AGENT_SECRET_KEY`: a public key is useless
+  without its secret, so both are replaced with a new pair (logged as a
+  warning).
+
+The C++ agent fills the missing half from an unrelated new pair, so the agent
+then fails every CURVE handshake. When both keys are present, neither agent
+checks that they belong together.
 
 ### Signals
 

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use tempfile::TempDir;
 use thewatcher::config::{AgentConfig, ConfigError};
+use thewatcher::crypto;
 use thewatcher::log_settings::LogLevel;
 
 const PUBLIC_KEY: &str = "1234567890123456789012345678901234567890";
@@ -141,6 +142,79 @@ fn given_a_config_without_identity_fields_when_loaded_then_missing_ones_are_gene
     assert_eq!(reloaded.agent_public_key, cfg.agent_public_key);
     assert_eq!(reloaded.agent_secret_key, cfg.agent_secret_key);
     assert_eq!(reloaded.collection_interval, 45);
+}
+
+/// True when `public_z85` is the public key of `secret_z85`.
+fn is_key_pair(public_z85: &str, secret_z85: &str) -> bool {
+    let secret = crypto::z85_decode(secret_z85).expect("the secret key is Z85");
+    crypto::z85_encode(&crypto::public_key_for_secret(&secret)) == public_z85
+}
+
+#[test]
+fn given_a_config_without_keys_when_loaded_then_the_generated_keys_are_one_pair() {
+    // GIVEN a file with an agent id but no keys
+    let dir = TempDir::new().expect("tempdir");
+    let path = write_config(&dir, "c.conf", "AGENT_ID=keep-me\n");
+
+    // WHEN loaded
+    let cfg = load(&path).expect("load");
+
+    // THEN the public key belongs to the secret key
+    assert!(is_key_pair(&cfg.agent_public_key, &cfg.agent_secret_key));
+}
+
+#[test]
+fn given_a_secret_key_without_its_public_key_when_loaded_then_the_public_key_is_derived_from_it_and_saved() {
+    // GIVEN a file with an agent id and a secret key, but no public key
+    let pair = crypto::generate_curve_keypair().expect("a key pair");
+    let dir = TempDir::new().expect("tempdir");
+    let text = format!("AGENT_ID=keep-me\nAGENT_SECRET_KEY={}\n", pair.secret_key_z85);
+    let path = write_config(&dir, "c.conf", &text);
+
+    // WHEN loaded
+    let cfg = load(&path).expect("load");
+
+    // THEN the secret key is kept and the public key is its own, also after a reload
+    assert_eq!(cfg.agent_secret_key, pair.secret_key_z85);
+    assert_eq!(cfg.agent_public_key, pair.public_key_z85);
+    let reloaded = load(&path).expect("reload");
+    assert_eq!(reloaded.agent_public_key, pair.public_key_z85);
+    assert_eq!(reloaded.agent_secret_key, pair.secret_key_z85);
+}
+
+#[test]
+fn given_a_public_key_without_its_secret_key_when_loaded_then_both_are_replaced_by_a_new_pair() {
+    // GIVEN a file with an agent id and a public key, but no secret key
+    let old = crypto::generate_curve_keypair().expect("a key pair");
+    let dir = TempDir::new().expect("tempdir");
+    let text = format!("AGENT_ID=keep-me\nAGENT_PUBLIC_KEY={}\n", old.public_key_z85);
+    let path = write_config(&dir, "c.conf", &text);
+
+    // WHEN loaded
+    let cfg = load(&path).expect("load");
+
+    // THEN a public key without its secret is useless, so a whole new pair replaces it
+    assert_ne!(cfg.agent_public_key, old.public_key_z85);
+    assert!(is_key_pair(&cfg.agent_public_key, &cfg.agent_secret_key));
+    let reloaded = load(&path).expect("reload");
+    assert_eq!(reloaded.agent_public_key, cfg.agent_public_key);
+    assert_eq!(reloaded.agent_secret_key, cfg.agent_secret_key);
+    assert_eq!(reloaded.agent_id, "keep-me");
+}
+
+#[test]
+fn given_a_secret_key_that_is_not_z85_and_no_public_key_when_loaded_then_it_is_rejected() {
+    // GIVEN a secret key no public key can be derived from
+    let dir = TempDir::new().expect("tempdir");
+    let text = "AGENT_ID=keep-me\nAGENT_SECRET_KEY=not-a-key\n";
+    let path = write_config(&dir, "c.conf", text);
+
+    // WHEN loaded
+    let message = invalid_message(load(&path));
+
+    // THEN loading fails naming the key, and the file is left as it was
+    assert!(message.contains("AGENT_SECRET_KEY"), "{message}");
+    assert_eq!(fs::read_to_string(&path).expect("read"), text);
 }
 
 #[test]

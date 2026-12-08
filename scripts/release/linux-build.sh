@@ -75,16 +75,10 @@ agent_bin="agent-rs/target/release/TheWatcherAgent"
 # fix-up above never touches it. The setup script has already installed what the
 # build needs besides Rust: a C/C++ compiler and make (libzmq and libsodium are
 # compiled from source by agent-rs/vendor/zmq-sys and libsodium-sys-stable) and
-# curl.
+# curl. install-rustup.sh only runs a rustup-init whose sha256 it has pinned.
 export RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
 log "Installing Rust ${RUST_VERSION}"
-rustup_init="$(mktemp)"
-# HTTPS only, including after redirects; --retry-all-errors rides out a
-# download that fails once (as in install-nfpm.sh).
-curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL --retry 6 --retry-all-errors \
-    --output "${rustup_init}" https://sh.rustup.rs
-sh "${rustup_init}" -y --profile minimal --default-toolchain "${RUST_VERSION}" --no-modify-path
-rm -f "${rustup_init}"
+sh scripts/release/install-rustup.sh "${RUST_VERSION}"
 PATH="${CARGO_HOME}/bin:${PATH}"
 export PATH
 

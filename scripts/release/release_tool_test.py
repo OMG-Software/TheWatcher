@@ -1509,10 +1509,11 @@ class GivenTheRustAgentInTheRelease(unittest.TestCase):
     def test_when_the_linux_build_needs_a_toolchain_then_it_refuses_to_run_without_a_version(self):
         self.assertIn('${RUST_VERSION:?', self.LINUX_BUILD)
 
-    def test_when_the_linux_build_installs_rust_then_it_uses_rustup_over_https_with_the_minimal_profile(self):
-        self.assertIn("https://sh.rustup.rs", self.LINUX_BUILD)
-        self.assertIn("--profile minimal", self.LINUX_BUILD)
-        self.assertIn('--default-toolchain "${RUST_VERSION}"', self.LINUX_BUILD)
+    def test_when_the_linux_build_installs_rust_then_it_uses_the_pinned_rustup_installer(self):
+        # The unpinned sh.rustup.rs script would run as root unverified; see
+        # GivenTheRustupInstaller for the checks the pinned one makes.
+        self.assertIn('sh scripts/release/install-rustup.sh "${RUST_VERSION}"', self.LINUX_BUILD)
+        self.assertNotIn("sh.rustup.rs", self.LINUX_BUILD)
 
     def test_when_the_linux_build_installs_rust_then_the_toolchain_stays_outside_the_workspace(self):
         # The workspace is handed back to the runner user (and cached or
@@ -1602,6 +1603,113 @@ class GivenTheRustAgentInTheRelease(unittest.TestCase):
         self.assertIn('"builddir-release/${component}/${binary}"', package)
 
 
+class GivenTheRustupInstaller(unittest.TestCase):
+    """install-rustup.sh runs rustup-init as root in every Linux release container, so the
+    binary must be the one whose sha256 is pinned in the script. The download is replaced by a
+    stub here: the real one cannot be checked without the network, and a tampered one is the
+    case that matters."""
+
+    SCRIPT = REPO_ROOT / "scripts" / "release" / "install-rustup.sh"
+    # Every target a release container can be: x86_64 and aarch64, glibc and (Alpine) musl.
+    TARGETS = ("X86_64_GNU", "AARCH64_GNU", "X86_64_MUSL", "AARCH64_MUSL")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.text = cls.SCRIPT.read_text(encoding="utf-8")
+
+    def run_installer(self, machine):
+        """Runs the script with `uname -m` answering `machine` and a curl that saves an
+        impostor rustup-init, which leaves a marker file behind if it is ever run."""
+        with tempfile.TemporaryDirectory() as tmp:
+            stubs = Path(tmp) / "bin"
+            stubs.mkdir()
+            marker = Path(tmp) / "impostor-ran"
+            curl_log = Path(tmp) / "curl.log"
+            impostor = '#!/bin/sh\\ntouch "$MARKER"\\n'
+            stub_bodies = {
+                "uname": f'#!/bin/sh\necho "{machine}"\n',
+                # Writes the impostor to the path after --output.
+                "curl": (
+                    '#!/bin/sh\necho "$*" >> "$CURL_LOG"\n'
+                    'while [ $# -gt 0 ]; do\n'
+                    f'  if [ "$1" = "--output" ]; then printf \'{impostor}\' > "$2"; fi\n'
+                    "  shift\n"
+                    "done\n"
+                ),
+            }
+            for name, body in stub_bodies.items():
+                stub = stubs / name
+                stub.write_bytes(body.encode("utf-8"))
+                stub.chmod(0o755)
+            env = dict(os.environ)
+            env.update(
+                {
+                    "STUBS": shell_path(stubs),
+                    "SCRIPT": shell_path(self.SCRIPT),
+                    "MARKER": shell_path(marker),
+                    "CURL_LOG": shell_path(curl_log),
+                }
+            )
+            sh = shutil.which("sh")
+            self.assertIsNotNone(sh, "no sh on PATH")
+            result = subprocess.run(
+                [sh, "-c", 'PATH="$STUBS:$PATH" exec sh "$SCRIPT" 1.0.0'],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            downloads = curl_log.read_text(encoding="utf-8") if curl_log.exists() else ""
+            return result, marker.exists(), downloads
+
+    # -- what is pinned -----------------------------------------------------------
+
+    def test_when_rustup_is_installed_then_its_version_is_pinned(self):
+        self.assertRegex(self.text, r'(?m)^RUSTUP_VERSION="\d+\.\d+\.\d+"$')
+
+    def test_when_rustup_is_installed_then_every_release_target_has_a_pinned_sha256(self):
+        for target in self.TARGETS:
+            with self.subTest(target=target):
+                self.assertRegex(self.text, rf'(?m)^SHA256_{target}="[0-9a-f]{{64}}"$')
+
+    def test_when_rustup_init_is_downloaded_then_it_comes_from_the_versioned_archive(self):
+        self.assertIn(
+            "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${target}/rustup-init", self.text
+        )
+
+    def test_when_the_toolchain_is_installed_then_it_is_the_requested_one_with_the_minimal_profile(self):
+        self.assertIn('--default-toolchain "${toolchain}"', self.text)
+        self.assertIn("--profile minimal", self.text)
+        self.assertIn("--no-modify-path", self.text)
+
+    # -- behaviour ----------------------------------------------------------------
+
+    @needs_posix_shell
+    def test_when_the_download_does_not_match_the_pinned_sha256_then_it_is_never_run(self):
+        # GIVEN a download that is not the pinned rustup-init
+        # WHEN the installer runs on an x86_64 host
+        result, impostor_ran, downloads = self.run_installer("x86_64")
+
+        # THEN it stops with an error and the downloaded file never ran
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("sha256", result.stderr)
+        self.assertFalse(impostor_ran)
+        # ...after fetching the glibc x86_64 build (this host is not musl)
+        self.assertIn("/x86_64-unknown-linux-gnu/rustup-init", downloads)
+
+    @needs_posix_shell
+    def test_when_the_machine_is_not_a_release_architecture_then_nothing_is_downloaded(self):
+        # GIVEN a machine with no pinned rustup-init
+        # WHEN the installer runs
+        result, impostor_ran, downloads = self.run_installer("riscv64")
+
+        # THEN it stops before downloading anything
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("unsupported machine riscv64", result.stderr)
+        self.assertEqual(downloads, "")
+        self.assertFalse(impostor_ran)
+
+
 class GivenTheLinuxSetupScript(unittest.TestCase):
     """The release builds install their toolchain with scripts/setup-build-env-linux.sh,
     so a distro it cannot set up cannot be released. The distro itself is only
@@ -1666,7 +1774,11 @@ install_packages_rhel
         # The script goes in on stdin, as bytes, not as `bash -c "..."` or text:
         # on Windows the command-line quoting mangles the many double quotes in
         # a long script, and text mode would turn every \n into \r\n.
-        result = subprocess.run(["bash"], input=harness.encode("utf-8"), capture_output=True, check=False)
+        # An absolute path: Windows looks a bare "bash" up in System32 before
+        # PATH, which finds WSL's launcher rather than Git Bash.
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash, "no bash on PATH")
+        result = subprocess.run([bash], input=harness.encode("utf-8"), capture_output=True, check=False)
         self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
         return result.stdout.decode("utf-8").split()
 
