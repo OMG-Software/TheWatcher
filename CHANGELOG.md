@@ -5,6 +5,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.11.1] - 2026-12-08
+
+### Fixed
+
+- The C++ agent's outbox (`agent/outbox.hpp`) no longer has undefined
+  behaviour when a frame class has a limit of 0. Queuing a frame in such a
+  class called `pop_front` on an empty queue; now the frame is dropped and
+  counted, as the Rust agent's outbox does. The agent's limits (64 urgent,
+  32 bulk) never hit this.
+
+### Removed
+
+- `agent/enrollment_client.cpp`: a declaration of an `EnrollmentClient` class
+  that was never defined, built or used. The agent enrolls through
+  `agent/enrollment.cpp`.
+
 ## [0.11.0] - 2026-12-08
 
 ### Added

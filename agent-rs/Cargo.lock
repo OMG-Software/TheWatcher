@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "thewatcher"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "blake2",
@@ -892,7 +892,7 @@ dependencies = [
 
 [[package]]
 name = "thewatcher-agent"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "libc",

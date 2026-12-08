@@ -65,3 +65,29 @@ SCENARIO("The outbox stays bounded while nothing is sent")
         }
     }
 }
+
+SCENARIO("An outbox class with a limit of zero drops every frame it is given")
+{
+    GIVEN("an outbox that may hold no metrics")
+    {
+        Outbox outbox(/*max_urgent=*/64, /*max_bulk=*/0);
+
+        WHEN("metrics and a heartbeat are queued")
+        {
+            outbox.push(frame(1), FramePriority::Bulk);
+            outbox.push(frame(2), FramePriority::Bulk);
+            outbox.push(frame(3), FramePriority::Bulk);
+            outbox.push(frame(9), FramePriority::Urgent);
+
+            THEN("each metric is dropped and counted, and the heartbeat is still sent")
+            {
+                REQUIRE(outbox.size() == 1);
+                REQUIRE(outbox.dropped() == 3);
+                const auto first = outbox.pop();
+                REQUIRE(first.has_value());
+                REQUIRE((*first)[0] == 9);
+                REQUIRE_FALSE(outbox.pop().has_value());
+            }
+        }
+    }
+}
