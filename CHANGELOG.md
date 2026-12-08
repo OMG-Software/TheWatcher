@@ -14,9 +14,6 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   class called `pop_front` on an empty queue; now the frame is dropped and
   counted, as the Rust agent's outbox does. The agent's limits (64 urgent,
   32 bulk) never hit this.
-- The dashboard test for a bookmarked view that no longer exists (#165) waits
-  for the `#view-N` hash to be cleared. The hash is cleared in an effect that
-  can run after the agents appear, so the test failed now and then in CI.
 
 ### Removed
 
@@ -86,8 +83,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - A process whose `/proc/<pid>/stat` cannot be parsed is skipped, not
     reported with zeros. A process table that cannot be read is logged as an
     error.
-  - A log path whose missing part contains `..` is refused rather than
-    normalised.
+  - On Linux, a log path with a `..` after a directory that does not exist
+    is refused rather than normalised. On Windows both agents resolve `..`
+    by name, as Windows does when opening a path.
+  - A log file whose real location the OS cannot report after it is opened
+    (Linux without `/proc`) is not read. The C++ agent reads it after
+    checking only the path it opened, as it always does on FreeBSD, where it
+    has no way to ask.
   - An error from one collector is logged and the rest of the snapshot is
     still sent; the C++ agent drops the whole pass. A worker thread that
     panics, or an IO thread that can no longer poll its sockets, makes the
@@ -105,6 +107,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     same process: a new process that reuses an exited one's pid (told apart by
     its start time) reports 0 on its first update, like any new process. The
     C++ agent compares the two processes.
+
+### Fixed
+
+- The dashboard test for a bookmarked view that no longer exists (#165) waits
+  for the `#view-N` hash to be cleared. The hash is cleared in an effect that
+  can run after the agents appear, so the test failed now and then in CI.
 
 ## [0.10.3] - 2026-12-01
 

@@ -30,6 +30,11 @@ const ADMIN_PASSWORD: &str = "look_at_me";
 /// The agent asks again every 10 s while its enrollment is pending.
 const ENROLLMENT_WAIT: Duration = Duration::from_secs(60);
 const STEP: Duration = Duration::from_millis(250);
+/// How many times the server is started, each time on new ports, before the
+/// test gives up. A port is free when it is chosen but must be released for
+/// the server to bind it, and another process can take it in between: the
+/// server then exits while starting, and the next attempt picks new ports.
+const SERVER_START_ATTEMPTS: u32 = 3;
 
 /// A free loopback port, held by the returned listener until it is dropped:
 /// the ports the server needs are then distinct, and no one else can take
@@ -209,8 +214,6 @@ impl Server {
         let dir = ScratchDir::new();
         let keys = generate_curve_keypair().expect("server keys");
         let token = generate_hex_token(16).expect("enrollment token");
-        let reservations = [reserve_port(), reserve_port(), reserve_port()];
-        let [data_port, enrollment_port, api_port] = reservations.each_ref().map(|(_, port)| *port);
         // `--init-config` creates the missing directories private, which the
         // server insists on; then the config it wrote is replaced with ours.
         let config_path = dir.path().join("server").join("TheWatcherServer.conf");
@@ -229,48 +232,62 @@ impl Server {
             String::from_utf8_lossy(&init.stdout),
             String::from_utf8_lossy(&init.stderr)
         );
-        fs::write(
-            &config_path,
-            format!(
-                "BIND_ADDRESS=tcp://127.0.0.1:{data_port}\n\
-                 ENROLLMENT_ADDRESS=tcp://127.0.0.1:{enrollment_port}\n\
-                 API_HOST=127.0.0.1\n\
-                 API_PORT={api_port}\n\
-                 DB_PATH={}\n\
-                 ENROLLMENT_TOKEN={token}\n\
-                 SERVER_PUBLIC_KEY={}\n\
-                 SERVER_SECRET_KEY={}\n",
-                db_path.display(),
-                keys.public_key_z85,
-                keys.secret_key_z85
-            ),
-        )
-        .expect("write the server config");
 
-        let mut command = Command::new(&binary);
-        command.arg("--config").arg(&config_path).current_dir(dir.path());
-        // Free the ports for the server just before it binds them.
-        drop(reservations);
-        let mut process = ChildGuard::spawn("server", command, dir.path().join("server.out"));
+        let mut last_output = String::new();
+        for attempt in 1..=SERVER_START_ATTEMPTS {
+            let reservations = [reserve_port(), reserve_port(), reserve_port()];
+            let [data_port, enrollment_port, api_port] = reservations.each_ref().map(|(_, port)| *port);
+            fs::write(
+                &config_path,
+                format!(
+                    "BIND_ADDRESS=tcp://127.0.0.1:{data_port}\n\
+                     ENROLLMENT_ADDRESS=tcp://127.0.0.1:{enrollment_port}\n\
+                     API_HOST=127.0.0.1\n\
+                     API_PORT={api_port}\n\
+                     DB_PATH={}\n\
+                     ENROLLMENT_TOKEN={token}\n\
+                     SERVER_PUBLIC_KEY={}\n\
+                     SERVER_SECRET_KEY={}\n",
+                    db_path.display(),
+                    keys.public_key_z85,
+                    keys.secret_key_z85
+                ),
+            )
+            .expect("write the server config");
 
-        let base = format!("http://127.0.0.1:{api_port}");
-        let api = wait_for("the server's API to accept a login", Duration::from_secs(30), || {
-            assert!(
-                process.exited().is_none(),
-                "the server exited early:\n{}",
-                process.output()
+            let mut command = Command::new(&binary);
+            command.arg("--config").arg(&config_path).current_dir(dir.path());
+            // Free the ports for the server just before it binds them.
+            drop(reservations);
+            let log = dir.path().join(format!("server-{attempt}.out"));
+            let mut process = ChildGuard::spawn("server", command, log);
+
+            // Some(None): the server exited before its API answered.
+            let base = format!("http://127.0.0.1:{api_port}");
+            let started = wait_for("the server's API to accept a login", Duration::from_secs(30), || {
+                if process.exited().is_some() {
+                    return Some(None);
+                }
+                Api::login(&base).ok().map(Some)
+            });
+            if let Some(api) = started {
+                return Self {
+                    _process: process,
+                    api,
+                    enrollment: format!("tcp://127.0.0.1:{enrollment_port}"),
+                    data: format!("tcp://127.0.0.1:{data_port}"),
+                    token,
+                    public_key: keys.public_key_z85,
+                    dir,
+                };
+            }
+            last_output = process.output();
+            eprintln!(
+                "The server exited while starting (attempt {attempt} of {SERVER_START_ATTEMPTS}); \
+                 trying again on new ports:\n{last_output}"
             );
-            Api::login(&base).ok()
-        });
-        Self {
-            _process: process,
-            api,
-            enrollment: format!("tcp://127.0.0.1:{enrollment_port}"),
-            data: format!("tcp://127.0.0.1:{data_port}"),
-            token,
-            public_key: keys.public_key_z85,
-            dir,
         }
+        panic!("the server exited while starting, {SERVER_START_ATTEMPTS} times; the last time:\n{last_output}");
     }
 
     /// Writes an agent config that enrolls here and returns its path. The agent
