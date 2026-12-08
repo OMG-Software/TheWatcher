@@ -1,0 +1,574 @@
+//! The server: the ROUTER data plane, the enrollment socket, the REST API, the
+//! ZAP handler and storage, run as one loop (port of `server/server.hpp` and
+//! `server/server.cpp`; the pieces that were separate headers live in
+//! [`router_send`] and [`startup_signal`]).
+//!
+//! [`Server::run`] owns the sockets and the one thread that touches them. The
+//! per-frame work is in [`data_plane`] (ROUTER frames, learned routes, command
+//! dispatch) and [`enrollment`] (the unauthenticated REP socket); this file
+//! holds construction, the poll loop and the once-a-second maintenance tick.
+//!
+//! Where Rust differs from the C++: there are no exceptions, so every handler
+//! returns a `Result` and the loop logs an error instead of catching it
+//! (SEC-01 still holds: nothing a handler returns ends the loop); `run` takes
+//! `&self` and the state only the loop touches sits behind one mutex that the
+//! loop holds for the whole run, so a `Server` can be shared as
+//! `Arc<Server>` and stopped from another thread.
+
+mod data_plane;
+mod enrollment;
+pub mod router_send;
+pub mod startup_signal;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
+
+use anyhow::Context as _;
+use thewatcher::crypto::z85_decode;
+use thewatcher_host::zmq_settings::{
+    DATA_PLANE_MAX_MESSAGE_BYTES, ENROLL_MAX_MESSAGE_BYTES, ENROLL_SEND_TIMEOUT_MS, HANDSHAKE_IVL_MS,
+    apply_connection_liveness, retry_on_eintr,
+};
+
+use crate::alert_pipeline::AlertPipeline;
+use crate::api::{ApiServer, DEFAULT_LOGIN_IP_WINDOW_MS, DEFAULT_LOGIN_LOCKOUT_MS};
+use crate::config::ServerConfig;
+use crate::notification_worker::{NotificationKind, NotificationWorker};
+use crate::offline_alerts::OfflineAlerts;
+use crate::report_generator::{
+    build_report_notification, load_report_last_sent_ms, load_report_schedule, report_due, report_retry_delay_ms,
+};
+use crate::retention::run_retention;
+use crate::setting_parse::parse_int_setting;
+use crate::status_engine::StatusEngine;
+use crate::store::{Store, make_store};
+use crate::zap::ZapHandler;
+use startup_signal::StartupSignal;
+
+/// Wall-clock milliseconds since the Unix epoch.
+pub fn now_ms() -> i64 {
+    crate::api::now_ms()
+}
+
+/// How long one poll waits for traffic before the loop looks at the clock and
+/// at the stop request.
+const POLL_INTERVAL_MS: i64 = 100;
+
+/// Issue #47: nothing one iteration of the loop fails with (a SQLite or
+/// Postgres error, a socket error) may end the loop. The failure is logged and
+/// retried after a growing pause. Only a run of this many failures in a row is
+/// treated as fatal and returned from `run`, so the process exits non-zero and
+/// the supervisor restarts it.
+const FATAL_FAILURE_STREAK: u32 = 50;
+
+/// How long a dispatched command waits for its ACK before it is forgotten (M-8).
+const COMMAND_TTL_MS: i64 = 5 * 60 * 1000;
+
+/// Retention (#76) runs at most once an hour.
+const RETENTION_INTERVAL_MS: i64 = 3_600_000;
+
+/// A command dispatched to a specific agent, awaiting its ACK.
+/// SEC-04: `target_agent_id` lets the server verify that the ACK really
+/// comes from the agent the command was sent to.
+struct DispatchedCommand {
+    /// The wire value of the command type (an unknown one is kept as sent).
+    command_type: u8,
+    dispatched_at_ms: i64,
+    target_agent_id: String,
+}
+
+/// Issue #141: where an agent is reachable and when it last sent a frame there.
+struct AgentRoute {
+    routing_id: Vec<u8>,
+    last_frame: Instant,
+}
+
+/// Scheduled digest delivery state (#49). The last-sent time itself is
+/// persisted in the `reports.last_sent_ms` setting.
+#[derive(Default)]
+struct ReportState {
+    in_flight: bool,
+    failures: i32,
+    next_attempt_ms: i64,
+}
+
+/// What only the loop thread touches. Declared apart from [`Server`] so one
+/// mutex, held by the loop for the whole run, covers all of it.
+struct LoopState {
+    /// #43: one engine for the life of the server, so its per-agent stale and
+    /// baseline caches survive between frames.
+    status_engine: StatusEngine,
+    offline_alerts: OfflineAlerts,
+    /// command_id -> dispatched command; evicted on matching ACK or TTL expiry.
+    dispatched_commands: HashMap<String, DispatchedCommand>,
+    /// Issue #141: agent_id -> ROUTER routing id of the connection that last
+    /// sent an authenticated, approved frame for that agent, and when. Commands
+    /// go only to this learned route, never to a routing id equal to the
+    /// agent_id: the peer chooses its own routing id, so another agent could
+    /// claim it. `route_owners` is the reverse index (routing id -> agent_id).
+    agent_routes: HashMap<String, AgentRoute>,
+    route_owners: HashMap<Vec<u8>, String>,
+    /// agent_id -> last enrollment request time (ms); used for rate limiting.
+    enrollment_last_request_ms: HashMap<String, i64>,
+    /// SEC-05: peer address -> last enrollment request time (ms); a second,
+    /// milder rate limit keyed by connection source instead of the
+    /// attacker-chosen agent_id.
+    enrollment_peer_last_request_ms: HashMap<String, i64>,
+    last_retention_run_ms: i64,
+    report: ReportState,
+}
+
+/// The endpoints the sockets actually bound.
+struct Endpoints {
+    router: String,
+    enrollment: String,
+}
+
+/// Orchestrates the ROUTER (metric/command data plane), enrollment REP socket,
+/// REST API, ZAP auth handler, and storage backend.
+pub struct Server {
+    config: ServerConfig,
+    ctx: zmq::Context,
+    /// Outbound webhooks and report digests run on this worker's own thread so
+    /// a slow endpoint cannot stall the data plane (#48).
+    notifier: Arc<NotificationWorker>,
+    store: Arc<dyn Store>,
+    zap: Arc<ZapHandler>,
+    api: ApiServer,
+    /// The one path every alert takes (#52).
+    alerts: Arc<AlertPipeline>,
+    /// Copy of the agents that have a learned route, for the API threads (the
+    /// routes themselves belong to the loop thread).
+    reachable_agents: Arc<Mutex<HashSet<String>>>,
+    /// Written by `run` before it signals startup.
+    endpoints: OnceLock<Endpoints>,
+    /// Set by `stop` and never cleared, so a stop that arrives before or
+    /// during startup is not lost.
+    stop_requested: AtomicBool,
+    state: Mutex<LoopState>,
+}
+
+/// Writes a NOTICE entry: the `log` crate has no level between info and warning.
+fn notice(message: &str) {
+    thewatcher::logging::install().write(thewatcher::log_settings::LogLevel::Notice, "server", message);
+}
+
+fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Server {
+    /// Opens the store named by `config.db_type` ("postgres" or sqlite),
+    /// creates the ZAP handler and API server, and preloads the keys of
+    /// approved agents into ZAP, bound to their agent ids (SEC-04). Store
+    /// errors are returned.
+    pub fn new(config: ServerConfig) -> anyhow::Result<Self> {
+        log::debug!(
+            "Creating server bind={} enrollment={} api={}:{} db_type={} db_path={} offline_after_seconds={}",
+            config.bind_address,
+            config.enrollment_address,
+            config.api_host,
+            config.api_port,
+            config.db_type,
+            config.db_path,
+            config.offline_after_seconds
+        );
+        let db_target = if config.db_type == "postgres" {
+            &config.postgres_dsn
+        } else {
+            &config.db_path
+        };
+        let store = make_store(&config.db_type, db_target)?;
+        // 2 IO threads.
+        let ctx = zmq::Context::new();
+        ctx.set_io_threads(2).context("Cannot configure the ZeroMQ context")?;
+        let zap = Arc::new(ZapHandler::new(&ctx).context("Cannot start the ZAP handler")?);
+        let api_port =
+            u16::try_from(config.api_port).with_context(|| format!("Invalid API port {}", config.api_port))?;
+        let api = ApiServer::new(
+            Arc::clone(&store),
+            Arc::clone(&zap),
+            &config.api_host,
+            api_port,
+            DEFAULT_LOGIN_LOCKOUT_MS,
+            DEFAULT_LOGIN_IP_WINDOW_MS,
+        )?;
+        // SEC-12: login throttling honours X-Forwarded-For / X-Real-IP only from these peers.
+        api.set_trusted_proxies(&config.trusted_proxies);
+        // #54: the API refuses commands for an agent with no live route, not
+        // just one stored as disconnected (the stored flag survives a restart).
+        let reachable_agents = Arc::new(Mutex::new(HashSet::new()));
+        {
+            let reachable = Arc::clone(&reachable_agents);
+            api.set_connectivity_check(move |agent_id| locked(&reachable).contains(agent_id));
+        }
+        let notifier = Arc::new(NotificationWorker::new());
+        let alerts = Arc::new(AlertPipeline::with_worker(Arc::clone(&store), Arc::clone(&notifier)));
+        let offline_alerts = OfflineAlerts::new(Arc::clone(&store), Arc::clone(&alerts), config.offline_after_seconds);
+        // #43: built once the pipeline exists; the engine routes its alerts through it.
+        let status_engine = StatusEngine::with_pipeline(Arc::clone(&store), Arc::clone(&alerts));
+
+        // Pre-load all already-approved agents into the ZAP key set so they can
+        // reconnect after a server restart without needing re-approval. SEC-04:
+        // each key is bound to its agent_id so ZAP can report the authenticated
+        // identity for every CURVE peer.
+        for agent in store.list_agents()? {
+            if agent.approved {
+                zap.add_key(&agent.curve_public_key_z85, &agent.agent_id);
+                log::debug!("Loaded approved agent key into ZAP id={}", agent.agent_id);
+            }
+        }
+
+        Ok(Self {
+            config,
+            ctx,
+            notifier,
+            store,
+            zap,
+            api,
+            alerts,
+            reachable_agents,
+            endpoints: OnceLock::new(),
+            stop_requested: AtomicBool::new(false),
+            state: Mutex::new(LoopState {
+                status_engine,
+                offline_alerts,
+                dispatched_commands: HashMap::new(),
+                agent_routes: HashMap::new(),
+                route_owners: HashMap::new(),
+                enrollment_last_request_ms: HashMap::new(),
+                enrollment_peer_last_request_ms: HashMap::new(),
+                last_retention_run_ms: 0,
+                report: ReportState::default(),
+            }),
+        })
+    }
+
+    /// The endpoint the ROUTER actually bound, e.g. "tcp://127.0.0.1:41873"
+    /// when the config said "tcp://127.0.0.1:*". Valid once `run` has called
+    /// `startup.succeed()`: it is written before that call, so waiting on the
+    /// `StartupSignal` gives the happens-before. Empty before then.
+    pub fn router_endpoint(&self) -> &str {
+        self.endpoints.get().map_or("", |endpoints| endpoints.router.as_str())
+    }
+
+    /// The endpoint the enrollment socket actually bound; see
+    /// [`router_endpoint`](Self::router_endpoint).
+    pub fn enrollment_endpoint(&self) -> &str {
+        self.endpoints
+            .get()
+            .map_or("", |endpoints| endpoints.enrollment.as_str())
+    }
+
+    /// The port the REST API listens on (the OS-assigned one when the config
+    /// said 0). Valid on the same terms as the endpoints; 0 before then.
+    pub fn api_port(&self) -> u16 {
+        self.api.port()
+    }
+
+    /// Thread-safe: true when `agent_id` has a learned route. Used by API threads.
+    pub fn has_route(&self, agent_id: &str) -> bool {
+        locked(&self.reachable_agents).contains(agent_id)
+    }
+
+    /// Asks `run` to return. Never cleared, so a stop that arrives before or
+    /// during startup is not lost.
+    pub fn stop(&self) {
+        log::trace!("Stop requested");
+        self.stop_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Blocks until `stop` is called or a fatal error occurs. Binds the ROUTER
+    /// (CURVE when a server key is set) and enrollment REP sockets, starts the
+    /// API, then polls them. SEC-01: a handler error is logged and never ends
+    /// the loop. SEC-02: message size and handshake time are bounded. Calls
+    /// `startup.succeed()` once ready; a failure before that (a socket bind
+    /// failure, say) is returned and also reported with `startup.fail()`.
+    pub fn run(&self, startup: Option<&StartupSignal>) -> anyhow::Result<()> {
+        let mut state = locked(&self.state);
+        let result = self.run_loop(&mut state, startup);
+        if let (Err(error), Some(startup)) = (&result, startup) {
+            startup.fail(error);
+        }
+        // Stopping twice, or without a start, is harmless.
+        self.api.stop();
+        if result.is_ok() {
+            log::info!("Stopped.");
+        }
+        result
+    }
+
+    fn router_socket(&self) -> anyhow::Result<zmq::Socket> {
+        let router = self.ctx.socket(zmq::ROUTER)?;
+        router.set_linger(0)?;
+        // Sending to an identity with no live connection fails with EHOSTUNREACH
+        // instead of silently dropping the frame, so dispatch_commands can tell
+        // that a command was not delivered (#54).
+        router.set_router_mandatory(true)?;
+        // SEC-02: reject oversize messages at the socket layer and bound the
+        // connection handshake so hostile peers cannot exhaust server memory.
+        router.set_maxmsgsize(DATA_PLANE_MAX_MESSAGE_BYTES)?;
+        router.set_handshake_ivl(HANDSHAKE_IVL_MS)?;
+        // #143: heartbeats and TCP keepalive drop peers that vanished without
+        // closing, and handover lets a reconnecting agent replace a connection
+        // that still holds its routing id. Handover is safe because the routing
+        // id is only an address: identity comes from ZAP (#141, SEC-04), commands
+        // go to the route learned from authenticated frames, and every frame is
+        // checked against the session key (#144).
+        apply_connection_liveness(&router)?;
+        router.set_router_handover(true)?;
+
+        if self.config.server_public_key.is_empty() {
+            log::warn!("Server public key is empty; ROUTER socket CURVE encryption is disabled");
+        } else {
+            log::debug!("Configuring ROUTER socket as CURVE server");
+            let secret = z85_decode(&self.config.server_secret_key)
+                .map_err(|error| anyhow::anyhow!("Invalid server secret key: {error}"))?;
+            router.set_curve_server(true)?;
+            router.set_curve_secretkey(&secret)?;
+        }
+        Ok(router)
+    }
+
+    fn enrollment_socket(&self) -> anyhow::Result<zmq::Socket> {
+        // REP: plain-text enrollment handshake (no CURVE)
+        let enroll = self.ctx.socket(zmq::REP)?;
+        enroll.set_linger(0)?;
+        // SEC-02: enrollment frames are tiny; 64 KiB is a generous ceiling. The
+        // handshake and send timeouts keep unauthenticated peers from stalling
+        // the single data-plane thread.
+        enroll.set_maxmsgsize(ENROLL_MAX_MESSAGE_BYTES)?;
+        enroll.set_handshake_ivl(HANDSHAKE_IVL_MS)?;
+        enroll.set_sndtimeo(ENROLL_SEND_TIMEOUT_MS)?;
+        Ok(enroll)
+    }
+
+    fn bound_endpoint(socket: &zmq::Socket) -> anyhow::Result<String> {
+        socket
+            .get_last_endpoint()?
+            .map_err(|raw| anyhow::anyhow!("The bound endpoint is not text: {raw:?}"))
+    }
+
+    fn run_loop(&self, state: &mut LoopState, startup: Option<&StartupSignal>) -> anyhow::Result<()> {
+        // ROUTER: encrypted data plane for metric/heartbeat/ack traffic
+        let router = self.router_socket()?;
+        router.bind(&self.config.bind_address)?;
+        let router_endpoint = Self::bound_endpoint(&router)?;
+        log::info!("ROUTER bound to {router_endpoint}");
+
+        let enroll = self.enrollment_socket()?;
+        enroll.bind(&self.config.enrollment_address)?;
+        let enrollment_endpoint = Self::bound_endpoint(&enroll)?;
+        log::info!("Enrollment REP bound to {enrollment_endpoint}");
+
+        self.api.start()?;
+        log::info!("REST API on {}:{}", self.config.api_host, self.api.port());
+
+        // The endpoints are written before startup is signalled, so a waiter
+        // on the signal sees them. A second run keeps the first's values.
+        let _ = self.endpoints.set(Endpoints {
+            router: router_endpoint,
+            enrollment: enrollment_endpoint,
+        });
+        // A stop() that arrived while the sockets were binding stays in effect:
+        // stop_requested is only ever set by stop(), never cleared here.
+        if let Some(startup) = startup {
+            startup.succeed();
+        }
+        let mut next_offline_scan = Instant::now();
+        let mut failure_streak: u32 = 0;
+        while !self.stop_requested.load(Ordering::SeqCst) {
+            match self.iterate(state, &router, &enroll, &mut next_offline_scan) {
+                Ok(()) => failure_streak = 0,
+                Err(error) => {
+                    failure_streak += 1;
+                    log::error!("Server loop error ({failure_streak} in a row): {error}");
+                    if failure_streak >= FATAL_FAILURE_STREAK {
+                        return Err(error);
+                    }
+                    // Back off up to 5 s, in short slices so stop() stays responsive.
+                    let pause = Duration::from_millis(u64::from((failure_streak * 100).min(5000)));
+                    let slice = Duration::from_millis(50);
+                    let mut waited = Duration::ZERO;
+                    while waited < pause && !self.stop_requested.load(Ordering::SeqCst) {
+                        std::thread::sleep(slice);
+                        waited += slice;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// One turn of the loop: poll, handle what arrived, dispatch commands and,
+    /// once a second, run the tick.
+    fn iterate(
+        &self,
+        state: &mut LoopState,
+        router: &zmq::Socket,
+        enroll: &zmq::Socket,
+        next_offline_scan: &mut Instant,
+    ) -> anyhow::Result<()> {
+        let mut items = [router.as_poll_item(zmq::POLLIN), enroll.as_poll_item(zmq::POLLIN)];
+        // EINTR from a signal is a retry, not an error (issue #84).
+        retry_on_eintr(|| zmq::poll(&mut items, POLL_INTERVAL_MS))?;
+        let router_ready = items[0].is_readable();
+        let enroll_ready = items[1].is_readable();
+
+        if router_ready {
+            // SEC-01: no handler error may end the loop: the ROUTER has no
+            // reply state, so logging and continuing is always safe.
+            if let Err(error) = self.handle_router_frame(state, router) {
+                log::error!("ROUTER handler error: {error}");
+            }
+        }
+        if enroll_ready {
+            // handle_enrollment guarantees a reply on every path; this is a
+            // last-resort backstop for failures before its internal handling.
+            if let Err(error) = self.handle_enrollment(state, enroll) {
+                log::error!("Enrollment handler error: {error}");
+            }
+        }
+
+        self.dispatch_commands(state, router);
+        if Instant::now() >= *next_offline_scan {
+            // Advance first so a failing check is retried once a second
+            // instead of on every poll.
+            *next_offline_scan = Instant::now() + Duration::from_secs(1);
+            self.tick(state, now_ms())?;
+        }
+        Ok(())
+    }
+
+    /// The once-a-second work: offline scan and route expiry, escalation,
+    /// maintenance, command eviction and the scheduled report.
+    fn tick(&self, state: &mut LoopState, now: i64) -> anyhow::Result<()> {
+        if state.offline_alerts.detection_enabled()? {
+            // #46: the cutoff is per agent (dashboard setting, heartbeat
+            // interval). Raising marks silent agents offline first.
+            state.offline_alerts.raise_for_offline_agents(now)?;
+            self.expire_routes(state)?;
+        }
+
+        // Escalate unacknowledged alerts older than the configurable timeout.
+        let escalation_seconds = parse_int_setting(
+            &self.store.get_setting("escalation_timeout_seconds", "3600")?,
+            3600,
+            "escalation_timeout_seconds",
+        );
+        if escalation_seconds > 0 {
+            let cutoff = now - i64::from(escalation_seconds) * 1000;
+            self.store.escalate_old_alerts(cutoff, now)?;
+        }
+
+        self.run_periodic_maintenance(state, now);
+
+        // Evict dispatched commands that never received an ACK (M-8).
+        state.dispatched_commands.retain(|command_id, command| {
+            let stale = now - command.dispatched_at_ms > COMMAND_TTL_MS;
+            if stale {
+                log::debug!("Evicting stale dispatched command id={command_id}");
+            }
+            !stale
+        });
+
+        // A bad report setting or a failing webhook must not stop the loop.
+        if let Err(error) = self.maybe_send_report(state, now) {
+            log::error!("Scheduled report failed: {error}");
+        }
+        Ok(())
+    }
+
+    /// Runs the traffic-independent periodic jobs, about once a second from
+    /// the loop whether or not any agent is sending data. It ends timed and
+    /// scheduled maintenance (#44, #45) and, at most once an hour, prunes data
+    /// past its retention period (#76). It also purges expired sessions, so an
+    /// idle server still does. Other periodic jobs that must not depend on
+    /// traffic belong here. Errors are logged so a failing job cannot stop the
+    /// server loop.
+    fn run_periodic_maintenance(&self, state: &mut LoopState, now: i64) {
+        // Timed manual maintenance and scheduled windows share one state machine.
+        if let Err(error) = state.status_engine.reconcile_maintenance(now) {
+            log::error!("Maintenance reconcile failed: {error}");
+        }
+
+        // Expired sessions are also purged from requests; doing it here too
+        // means an idle server (no logins, no dashboard) does not keep them. The
+        // API object spaces the purges five minutes apart and retries after a
+        // failure.
+        self.api.purge_expired_sessions_if_due(now);
+
+        if now - state.last_retention_run_ms >= RETENTION_INTERVAL_MS {
+            // Set first: a failing prune is retried next hour, not every second.
+            state.last_retention_run_ms = now;
+            if let Err(error) = run_retention(self.store.as_ref(), now) {
+                log::error!("Retention run failed: {error}");
+            }
+        }
+    }
+
+    /// Sends the scheduled digest when one is due (#48, #49). Building the
+    /// payload is quick and happens here; the HTTP POST runs on the
+    /// notification worker. The last-sent time lives in the
+    /// `reports.last_sent_ms` setting, so a restart inside the scheduled hour
+    /// does not send it again. A failed delivery (no response or a non-2xx
+    /// status) is retried with backoff while the scheduled hour lasts.
+    fn maybe_send_report(&self, state: &mut LoopState, now: i64) -> anyhow::Result<()> {
+        // Record the outcome of digests the worker finished since the last tick.
+        for result in self.notifier.drain_results() {
+            if result.kind != NotificationKind::ReportDigest {
+                continue;
+            }
+            state.report.in_flight = false;
+            if result.success {
+                state.report.failures = 0;
+                self.store.set_setting("reports.last_sent_ms", &now.to_string())?;
+                log::info!("Reports: digest delivered status={}", result.http_status);
+            } else {
+                state.report.failures += 1;
+                let delay = report_retry_delay_ms(state.report.failures);
+                state.report.next_attempt_ms = now + delay;
+                log::warn!(
+                    "Reports: digest delivery failed status={}, retry in {} s",
+                    result.http_status,
+                    delay / 1000
+                );
+            }
+        }
+
+        if state.report.in_flight || now < state.report.next_attempt_ms {
+            return Ok(());
+        }
+        if self.store.get_setting("reports.enabled", "false")? != "true" {
+            return Ok(());
+        }
+
+        let schedule = load_report_schedule(self.store.as_ref())?;
+        let last_sent_ms = load_report_last_sent_ms(self.store.as_ref())?;
+        if !report_due(&schedule, last_sent_ms, now) {
+            state.report.failures = 0; // outside the slot: start the next one fresh
+            return Ok(());
+        }
+
+        let Some(notification) = build_report_notification(self.store.as_ref(), now)? else {
+            // No usable URL: check again in a minute rather than every second.
+            state.report.next_attempt_ms = now + report_retry_delay_ms(1);
+            return Ok(());
+        };
+        log::info!("Sending scheduled fleet digest report");
+        if self.notifier.submit(notification) {
+            state.report.in_flight = true;
+        } else {
+            state.report.next_attempt_ms = now + report_retry_delay_ms(1);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}

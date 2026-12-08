@@ -9,6 +9,7 @@
 
 pub mod agent_id;
 pub mod alert_pipeline;
+pub mod app;
 pub mod api;
 pub mod cli;
 pub mod command_ack;
@@ -22,6 +23,7 @@ pub mod peer_address;
 pub mod report_generator;
 pub mod retention;
 pub mod runbook;
+pub mod server;
 pub mod session_token;
 pub mod setting_parse;
 pub mod sodium;

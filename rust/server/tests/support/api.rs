@@ -85,13 +85,14 @@ impl HttpClient {
         let mut stream = TcpStream::connect(("127.0.0.1", self.port)).ok()?;
         stream.set_read_timeout(Some(Duration::from_secs(10))).ok()?;
         stream.set_write_timeout(Some(Duration::from_secs(10))).ok()?;
-        let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n",
-            self.port
-        );
         // A signed-in client acting as another user must not send two Cookie
-        // headers: the server would read the first one.
+        // headers: the server would read the first one. The same goes for a
+        // request that names its own Host (a proxied request).
         let overridden = |name: &str| headers.iter().any(|(own, _)| own.eq_ignore_ascii_case(name));
+        let mut head = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\n");
+        if !overridden("Host") {
+            head.push_str(&format!("Host: 127.0.0.1:{}\r\n", self.port));
+        }
         let all_headers = self
             .default_headers
             .iter()

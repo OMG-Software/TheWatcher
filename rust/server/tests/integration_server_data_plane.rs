@@ -1,0 +1,409 @@
+//! Data-plane tests through a running `Server` with CURVE keys and a stub
+//! agent (issues #59, #143, #144, #157, #56). Port of the data-plane scenarios
+//! of `integration_tests/server_data_plane_test.cpp`; the log-forging scenario
+//! is in `integration_server_log_forging.rs` because it owns the process-wide
+//! logger.
+//!
+//! Maintenance coverage here is limited to the data-plane entry points (a
+//! PAUSE command reaching the agent and its ACK arriving); the maintenance
+//! scheduling and expiry logic is covered with the status-engine work.
+
+mod support;
+
+use std::ops::Deref;
+use std::time::Duration;
+
+use serde_json::Value;
+use support::agent_peer::AgentPeer;
+use support::server_fixture::{ServerFixture, ServerFixtureOptions, find_agent, get_json};
+use support::timing::eventually;
+use thewatcher::commands::{CommandMessage, CommandType, ConfigUpdate};
+use thewatcher::crypto::{CurveKeyPair, generate_curve_keypair};
+use thewatcher::proto::{self, FrameType, LogMatch};
+
+const WAIT: Duration = Duration::from_secs(5);
+const POLL: Duration = Duration::from_millis(50);
+
+struct DataPlaneFixture(ServerFixture);
+
+impl Deref for DataPlaneFixture {
+    type Target = ServerFixture;
+
+    fn deref(&self) -> &ServerFixture {
+        &self.0
+    }
+}
+
+impl DataPlaneFixture {
+    fn start() -> Self {
+        let mut fixture = ServerFixture::new(&ServerFixtureOptions::with_curve(true));
+        fixture.start_and_login();
+        Self(fixture)
+    }
+
+    fn connect(&self, keys: &CurveKeyPair, routing_id: &str) -> AgentPeer {
+        let config = &self.0.runner.config;
+        AgentPeer::connect(&config.bind_address, &config.server_public_key, keys, routing_id)
+    }
+
+    fn agent(&self, agent_id: &str) -> Option<Value> {
+        find_agent(&self.0.client, agent_id)
+    }
+
+    fn last_seen(&self, agent_id: &str) -> i64 {
+        self.agent(agent_id)
+            .and_then(|agent| agent["last_seen"].as_i64())
+            .unwrap_or(0)
+    }
+
+    fn wait_for_rows(&self, agent_id: &str, rows: usize) -> bool {
+        eventually(|| self.0.metric_rows(agent_id) == rows, WAIT, POLL)
+    }
+
+    /// Queues a command through the API (empty body).
+    fn queue(&self, agent_id: &str, command: &str) -> u16 {
+        self.0
+            .client
+            .post_json(&format!("/api/agents/{agent_id}/{command}"), &[], "")
+            .map_or(0, |reply| reply.status)
+    }
+}
+
+fn keys() -> CurveKeyPair {
+    generate_curve_keypair().expect("generate a key pair")
+}
+
+/// A CURVE server with an approved agent `dp-agent` connected through a stub peer.
+fn connected_agent() -> (DataPlaneFixture, AgentPeer) {
+    let fx = DataPlaneFixture::start();
+    let keys = keys();
+    fx.enroll_and_approve_with_key("dp-agent", &keys.public_key_z85);
+    let peer = fx.connect(&keys, "");
+    (fx, peer)
+}
+
+// ── Every frame type of an approved agent ────────────────────────────────────
+
+#[test]
+fn given_an_approved_agent_when_it_sends_a_metrics_frame_then_the_metrics_are_stored() {
+    // GIVEN a CURVE server with an approved agent connected through a stub peer
+    let (fx, peer) = connected_agent();
+
+    // WHEN the agent sends a METRICS frame
+    peer.send_cpu("dp-agent", 12.0);
+
+    // THEN the metrics are stored
+    assert!(fx.wait_for_rows("dp-agent", 1));
+}
+
+#[test]
+fn given_an_approved_agent_when_it_sends_a_metrics_frame_then_the_agent_is_marked_connected() {
+    // GIVEN a CURVE server with an approved agent connected through a stub peer
+    let (fx, peer) = connected_agent();
+
+    // WHEN the agent sends a METRICS frame
+    peer.send_cpu("dp-agent", 12.0);
+
+    // THEN the agent is marked connected
+    assert!(fx.wait_for_rows("dp-agent", 1));
+    let agent = fx.agent("dp-agent").expect("the agent is listed");
+    assert_eq!(agent["connected"], true);
+}
+
+#[test]
+fn given_an_approved_agent_when_it_sends_a_heartbeat_frame_then_last_seen_advances_and_no_metrics_are_stored() {
+    // GIVEN a CURVE server with an approved agent connected through a stub peer
+    let (fx, peer) = connected_agent();
+    let before = fx.last_seen("dp-agent");
+    std::thread::sleep(Duration::from_millis(50)); // the clock must tick past `before`
+
+    // WHEN the agent sends a HEARTBEAT frame
+    peer.send("dp-agent", FrameType::Heartbeat, Vec::new());
+
+    // THEN last_seen advances and no metrics are stored
+    assert!(eventually(|| fx.last_seen("dp-agent") > before, WAIT, POLL));
+    assert_eq!(fx.metric_rows("dp-agent"), 0);
+}
+
+#[test]
+fn given_an_approved_agent_when_it_sends_a_config_request_frame_then_it_receives_its_config_update() {
+    // GIVEN a CURVE server with an approved agent connected through a stub peer
+    let (_fx, peer) = connected_agent();
+
+    // WHEN the agent sends a CONFIG_REQUEST frame
+    peer.send("dp-agent", FrameType::ConfigRequest, Vec::new());
+    let reply = peer.receive(Duration::from_secs(3));
+
+    // THEN it receives its CONFIG_UPDATE
+    let reply = reply.expect("a reply");
+    assert_eq!(reply.frame_type, FrameType::ConfigUpdate as u8);
+    assert_eq!(reply.agent_id, "dp-agent");
+    assert!(proto::unpack::<ConfigUpdate>(&reply.payload).is_ok());
+}
+
+#[test]
+fn given_an_approved_agent_when_it_sends_a_log_match_frame_then_the_match_is_stored() {
+    // GIVEN a CURVE server with an approved agent connected through a stub peer
+    let (fx, peer) = connected_agent();
+
+    // WHEN the agent sends a LOG_MATCH frame
+    let matched = LogMatch {
+        indicator_name: "app-errors".to_string(),
+        path: "/var/log/app.log".to_string(),
+        matched_line: "ERROR something broke".to_string(),
+        severity: "red".to_string(),
+    };
+    peer.send("dp-agent", FrameType::LogMatch, proto::pack(&matched));
+
+    // THEN the match is stored
+    assert!(eventually(|| fx.log_matches("dp-agent").len() == 1, WAIT, POLL));
+}
+
+#[test]
+fn given_an_approved_agent_when_it_sends_a_log_match_frame_then_an_alert_is_raised_on_its_indicator() {
+    // GIVEN a CURVE server with an approved agent connected through a stub peer
+    let (fx, peer) = connected_agent();
+
+    // WHEN the agent sends a LOG_MATCH frame
+    let matched = LogMatch {
+        indicator_name: "app-errors".to_string(),
+        path: "/var/log/app.log".to_string(),
+        matched_line: "ERROR something broke".to_string(),
+        severity: "red".to_string(),
+    };
+    peer.send("dp-agent", FrameType::LogMatch, proto::pack(&matched));
+
+    // THEN an alert is raised on its indicator
+    assert!(eventually(|| fx.log_matches("dp-agent").len() == 1, WAIT, POLL));
+    let alerts = get_json(&fx.client, "/api/alerts").expect("the alerts listing");
+    let found = alerts
+        .as_array()
+        .expect("an array")
+        .iter()
+        .any(|alert| alert["agent_id"] == "dp-agent" && alert["indicator"] == "app-errors");
+    assert!(found, "{alerts}");
+}
+
+/// Waits for the command the server sends to the peer.
+fn receive_command(peer: &AgentPeer) -> CommandMessage {
+    let command = peer.receive(Duration::from_secs(3)).expect("a command frame");
+    assert_eq!(command.frame_type, FrameType::Command as u8);
+    proto::unpack::<CommandMessage>(&command.payload).expect("a command message")
+}
+
+#[test]
+fn given_a_queued_disconnect_command_when_the_agent_acknowledges_it_then_the_agent_is_marked_disconnected() {
+    // GIVEN a connected agent with a DISCONNECT command queued
+    let (fx, peer) = connected_agent();
+    peer.send_cpu("dp-agent", 5.0);
+    assert_eq!(fx.queue("dp-agent", "disconnect"), 200);
+    let message = receive_command(&peer);
+    assert_eq!(message.command_type, CommandType::Disconnect as u8);
+
+    // WHEN the agent acknowledges it
+    peer.send_ack("dp-agent", &message, true, "bye");
+
+    // THEN the agent is marked disconnected
+    assert!(eventually(
+        || fx.agent("dp-agent").is_some_and(|agent| agent["connected"] == false),
+        WAIT,
+        POLL
+    ));
+}
+
+#[test]
+fn given_a_queued_pause_command_when_the_agent_acknowledges_it_then_the_agent_is_in_maintenance_with_the_command_reason()
+ {
+    // GIVEN a connected agent with a PAUSE command queued
+    let (fx, peer) = connected_agent();
+    peer.send_cpu("dp-agent", 5.0);
+    fx.queue("dp-agent", "pause");
+    let message = receive_command(&peer);
+
+    // WHEN the agent acknowledges it
+    peer.send_ack("dp-agent", &message, true, "paused");
+
+    // THEN the agent is in maintenance with the command reason
+    assert!(eventually(
+        || fx
+            .agent("dp-agent")
+            .is_some_and(|agent| agent["maintenance"] == true && agent["maintenance_reason"] == "command"),
+        WAIT,
+        POLL
+    ));
+}
+
+// ── A command for an agent that has not sent a frame is dropped ──────────────
+
+#[test]
+fn given_an_approved_agent_that_has_sent_no_frame_when_a_command_is_queued_and_it_connects_afterwards_then_the_stale_command_is_not_delivered()
+ {
+    // GIVEN a CURVE server with an approved agent that has sent no frame
+    let fx = DataPlaneFixture::start();
+    let keys = keys();
+    fx.enroll_and_approve_with_key("dp-silent", &keys.public_key_z85);
+
+    // WHEN a command is queued for it and it connects afterwards
+    fx.queue("dp-silent", "restart_collectors");
+    std::thread::sleep(Duration::from_millis(500)); // let the dispatch pass see no route
+    let peer = fx.connect(&keys, "");
+    peer.send_cpu("dp-silent", 1.0);
+
+    // THEN the stale command is not delivered
+    assert!(peer.receive(Duration::from_secs(1)).is_none());
+    assert_eq!(fx.error(), None);
+}
+
+// ── Frames that claim another agent's id ─────────────────────────────────────
+
+#[test]
+fn given_a_peer_using_an_approved_agents_key_when_it_claims_a_different_agent_id_then_nothing_is_stored_for_either_id()
+{
+    // GIVEN a CURVE server with an approved agent and a peer using that agent's key
+    let fx = DataPlaneFixture::start();
+    let keys = keys();
+    fx.enroll_and_approve_with_key("dp-real", &keys.public_key_z85);
+    let peer = fx.connect(&keys, "");
+
+    // WHEN it claims a different agent_id
+    peer.send_cpu("dp-someone-else", 90.0);
+    // The legitimate id on the same connection is handled after the forged
+    // frame, so once it is stored the forged one has been dealt with.
+    peer.send_cpu("dp-real", 1.0);
+    assert!(fx.wait_for_rows("dp-real", 1));
+
+    // THEN nothing is stored for the claimed id, and the real id has only its own frame
+    assert_eq!(fx.metric_rows("dp-someone-else"), 0);
+    assert_eq!(fx.metric_rows("dp-real"), 1);
+}
+
+// ── Sessions of a deleted agent (#144, #183) ─────────────────────────────────
+
+/// An approved agent with a live session on `old_keys`, then deleted and approved
+/// again with `new_keys`. Returns the fixture, the old session and the row count.
+fn deleted_and_reapproved(
+    agent_id: &str,
+    old_keys: &CurveKeyPair,
+    new_keys: &CurveKeyPair,
+) -> (DataPlaneFixture, AgentPeer, usize) {
+    let fx = DataPlaneFixture::start();
+    fx.enroll_and_approve_with_key(agent_id, &old_keys.public_key_z85);
+    let old_session = fx.connect(old_keys, "");
+    old_session.send_cpu(agent_id, 10.0);
+    assert!(fx.wait_for_rows(agent_id, 1));
+
+    let deleted = fx
+        .client
+        .delete(&format!("/api/agents/{agent_id}"), &[])
+        .expect("the API answers the delete");
+    assert_eq!(deleted.status, 200);
+    // Per-agent_id enrollment rate limit is 10 s.
+    std::thread::sleep(Duration::from_secs(11));
+    fx.enroll_and_approve_with_key(agent_id, &new_keys.public_key_z85);
+    let rows = fx.metric_rows(agent_id);
+    (fx, old_session, rows)
+}
+
+/// No signal says a dropped frame was dropped; wait out a pass of the loop.
+fn grace_for_a_dropped_frame() {
+    std::thread::sleep(Duration::from_millis(500));
+}
+
+#[test]
+fn given_a_deleted_agent_approved_again_with_a_new_key_when_the_old_session_sends_metrics_then_they_are_dropped() {
+    // GIVEN an approved agent with a live session on K1, deleted and approved again with K2 (issue #144)
+    let (k1, k2) = (keys(), keys());
+    let (fx, old_session, rows_before) = deleted_and_reapproved("dp-rotated", &k1, &k2);
+
+    // WHEN the old K1 session sends metrics
+    old_session.send_cpu("dp-rotated", 99.0);
+    grace_for_a_dropped_frame();
+
+    // THEN they are dropped
+    assert_eq!(fx.metric_rows("dp-rotated"), rows_before);
+}
+
+#[test]
+fn given_a_deleted_agent_approved_again_with_a_new_key_when_a_new_session_connects_then_it_is_accepted() {
+    // GIVEN an approved agent with a live session on K1, deleted and approved again with K2 (issue #144)
+    let (k1, k2) = (keys(), keys());
+    let (fx, _old_session, rows_before) = deleted_and_reapproved("dp-rotated", &k1, &k2);
+
+    // WHEN a new K2 session sends metrics
+    let new_session = fx.connect(&k2, "");
+    new_session.send_cpu("dp-rotated", 20.0);
+
+    // THEN they are accepted
+    assert!(fx.wait_for_rows("dp-rotated", rows_before + 1));
+}
+
+#[test]
+fn given_a_deleted_agent_approved_again_with_the_same_key_when_the_old_session_sends_metrics_then_they_are_dropped() {
+    // GIVEN an approved agent with a live session on K, deleted and approved again with K (issue #183)
+    let key = keys();
+    let (fx, old_session, rows_before) = deleted_and_reapproved("dp-revived", &key, &key);
+
+    // WHEN the session opened before the deletion sends metrics
+    old_session.send_cpu("dp-revived", 99.0);
+    grace_for_a_dropped_frame();
+
+    // THEN they are dropped
+    assert_eq!(fx.metric_rows("dp-revived"), rows_before);
+}
+
+#[test]
+fn given_a_deleted_agent_approved_again_with_the_same_key_when_a_new_session_connects_then_it_is_accepted() {
+    // GIVEN an approved agent with a live session on K, deleted and approved again with K (issue #183)
+    let key = keys();
+    let (fx, _old_session, rows_before) = deleted_and_reapproved("dp-revived", &key, &key);
+
+    // WHEN a new session with the same key sends metrics
+    let new_session = fx.connect(&key, "");
+    new_session.send_cpu("dp-revived", 20.0);
+
+    // THEN they are accepted
+    assert!(fx.wait_for_rows("dp-revived", rows_before + 1));
+}
+
+// ── A reconnecting agent replaces its dead connection (#143) ─────────────────
+
+/// An agent whose old connection is still open on the server under the same
+/// routing id, and a fresh connection under that id.
+fn reconnected() -> (DataPlaneFixture, AgentPeer, AgentPeer) {
+    let fx = DataPlaneFixture::start();
+    let keys = keys();
+    fx.enroll_and_approve_with_key("dp-reconnect", &keys.public_key_z85);
+    let dead = fx.connect(&keys, "dp-reconnect");
+    dead.send_cpu("dp-reconnect", 10.0);
+    assert!(fx.wait_for_rows("dp-reconnect", 1));
+    let fresh = fx.connect(&keys, "dp-reconnect");
+    (fx, dead, fresh)
+}
+
+#[test]
+fn given_an_old_connection_still_open_when_the_agent_reconnects_with_the_same_routing_id_then_the_new_connection_is_served()
+ {
+    // GIVEN an agent whose old connection is still open on the server under the same routing id
+    let (fx, _dead, fresh) = reconnected();
+
+    // WHEN the agent reconnects with the same routing id and sends metrics
+    fresh.send_cpu("dp-reconnect", 20.0);
+
+    // THEN the new connection is served
+    assert!(fx.wait_for_rows("dp-reconnect", 2));
+}
+
+#[test]
+fn given_an_old_connection_still_open_when_the_agent_reconnects_with_the_same_routing_id_then_a_command_reaches_the_new_connection()
+ {
+    // GIVEN an agent whose old connection is still open on the server under the same routing id
+    let (fx, _dead, fresh) = reconnected();
+
+    // WHEN the agent reconnects with the same routing id and sends metrics, and a command is queued
+    fresh.send_cpu("dp-reconnect", 20.0);
+    assert!(fx.wait_for_rows("dp-reconnect", 2));
+    fx.queue("dp-reconnect", "restart_collectors");
+
+    // THEN a command reaches the new connection
+    assert!(fresh.receive(Duration::from_secs(3)).is_some());
+}
