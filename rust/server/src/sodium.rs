@@ -38,7 +38,7 @@ pub fn random_bytes(out: &mut [u8]) -> Result<(), SodiumError> {
 }
 
 /// `byte_count` random bytes as lowercase hex (`sodium_bin2hex`): 32 bytes for
-/// a session token or a CSRF token, 8 for a command id.
+/// a session token, 8 for a command id.
 pub fn random_hex(byte_count: usize) -> Result<String, SodiumError> {
     let mut bytes = vec![0u8; byte_count];
     random_bytes(&mut bytes)?;

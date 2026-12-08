@@ -828,13 +828,11 @@ pub fn make_store(db_type: &str, db_path_or_dsn: &str) -> anyhow::Result<Arc<dyn
     };
     log::debug!("Creating store db_type={db_type} target={logged_target}");
     match db_type {
-        // PORTING: the SQLite store port replaces this arm with
-        // `Ok(Arc::new(Synchronized::new(sqlite::SqliteStore::open(db_path_or_dsn)?)))`.
-        "sqlite" => anyhow::bail!("the SQLite store is not ported yet"),
-        // PORTING: the PostgreSQL store port replaces this arm with
-        // `Ok(Arc::new(Synchronized::new(postgres::PostgresStore::connect(db_path_or_dsn)?)))`.
+        "sqlite" => Ok(Arc::new(Synchronized::new(sqlite::SqliteStore::open(db_path_or_dsn)?))),
         #[cfg(feature = "postgres")]
-        "postgres" => anyhow::bail!("the PostgreSQL store is not ported yet"),
+        "postgres" => Ok(Arc::new(Synchronized::new(postgres::PostgresStore::connect(
+            db_path_or_dsn,
+        )?))),
         other => anyhow::bail!("Unsupported db_type: {other}"),
     }
 }
