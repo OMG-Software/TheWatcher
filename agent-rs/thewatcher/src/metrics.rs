@@ -108,4 +108,301 @@ pub struct SystemMetrics {
 }
 
 // ── CBOR codecs ──────────────────────────────────────────────────────────────
-// `impl crate::proto::Wire for ...` for every type above goes here.
+
+use minicbor::Decoder;
+
+use crate::proto::cbor::{
+    Seq, put_array, put_bool, put_double, put_double_vec, put_int, put_string, put_uint64, put_vec, read_bool,
+    read_double, read_double_vec, read_int, read_string, read_uint32, read_uint64, read_vec,
+};
+use crate::proto::{ProtoError, Wire};
+
+impl Wire for CpuMetrics {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 12);
+        put_double(out, self.usage_percent);
+        put_double(out, self.user_percent);
+        put_double(out, self.system_percent);
+        put_double(out, self.idle_percent);
+        put_double(out, self.iowait_percent);
+        put_double_vec(out, &self.per_core_usage);
+        put_double(out, self.frequency_mhz);
+        put_int(out, self.num_physical_cores);
+        put_int(out, self.num_logical_cores);
+        put_double(out, self.load_avg_1m);
+        put_double(out, self.load_avg_5m);
+        put_double(out, self.load_avg_15m);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 12, "Invalid CpuMetrics CBOR payload")?;
+        let usage_percent = seq.field(d, read_double)?;
+        let user_percent = seq.field(d, read_double)?;
+        let system_percent = seq.field(d, read_double)?;
+        let idle_percent = seq.field(d, read_double)?;
+        let iowait_percent = seq.field(d, read_double)?;
+        let per_core_usage = seq.field(d, read_double_vec)?;
+        let frequency_mhz = seq.field(d, read_double)?;
+        let num_physical_cores = seq.field(d, read_int)?;
+        let num_logical_cores = seq.field(d, read_int)?;
+        let load_avg_1m = seq.field(d, read_double)?;
+        let load_avg_5m = seq.field(d, read_double)?;
+        let load_avg_15m = seq.field(d, read_double)?;
+        seq.finish(d)?;
+        Ok(Self {
+            usage_percent,
+            user_percent,
+            system_percent,
+            idle_percent,
+            iowait_percent,
+            per_core_usage,
+            frequency_mhz,
+            num_physical_cores,
+            num_logical_cores,
+            load_avg_1m,
+            load_avg_5m,
+            load_avg_15m,
+        })
+    }
+}
+
+impl Wire for MemoryMetrics {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 10);
+        put_uint64(out, self.total_bytes);
+        put_uint64(out, self.used_bytes);
+        put_uint64(out, self.free_bytes);
+        put_uint64(out, self.available_bytes);
+        put_uint64(out, self.cached_bytes);
+        put_uint64(out, self.buffers_bytes);
+        put_double(out, self.usage_percent);
+        put_uint64(out, self.swap_total_bytes);
+        put_uint64(out, self.swap_used_bytes);
+        put_uint64(out, self.swap_free_bytes);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 10, "Invalid MemoryMetrics CBOR payload")?;
+        let total_bytes = seq.field(d, read_uint64)?;
+        let used_bytes = seq.field(d, read_uint64)?;
+        let free_bytes = seq.field(d, read_uint64)?;
+        let available_bytes = seq.field(d, read_uint64)?;
+        let cached_bytes = seq.field(d, read_uint64)?;
+        let buffers_bytes = seq.field(d, read_uint64)?;
+        let usage_percent = seq.field(d, read_double)?;
+        let swap_total_bytes = seq.field(d, read_uint64)?;
+        let swap_used_bytes = seq.field(d, read_uint64)?;
+        let swap_free_bytes = seq.field(d, read_uint64)?;
+        seq.finish(d)?;
+        Ok(Self {
+            total_bytes,
+            used_bytes,
+            free_bytes,
+            available_bytes,
+            cached_bytes,
+            buffers_bytes,
+            usage_percent,
+            swap_total_bytes,
+            swap_used_bytes,
+            swap_free_bytes,
+        })
+    }
+}
+
+impl Wire for DiskMetrics {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 9);
+        put_string(out, &self.device);
+        put_string(out, &self.mount_point);
+        put_string(out, &self.filesystem);
+        put_uint64(out, self.total_bytes);
+        put_uint64(out, self.used_bytes);
+        put_uint64(out, self.free_bytes);
+        put_double(out, self.usage_percent);
+        put_uint64(out, self.read_bytes_per_sec);
+        put_uint64(out, self.write_bytes_per_sec);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 9, "Invalid DiskMetrics CBOR payload")?;
+        let device = seq.field(d, read_string)?;
+        let mount_point = seq.field(d, read_string)?;
+        let filesystem = seq.field(d, read_string)?;
+        let total_bytes = seq.field(d, read_uint64)?;
+        let used_bytes = seq.field(d, read_uint64)?;
+        let free_bytes = seq.field(d, read_uint64)?;
+        let usage_percent = seq.field(d, read_double)?;
+        let read_bytes_per_sec = seq.field(d, read_uint64)?;
+        let write_bytes_per_sec = seq.field(d, read_uint64)?;
+        seq.finish(d)?;
+        Ok(Self {
+            device,
+            mount_point,
+            filesystem,
+            total_bytes,
+            used_bytes,
+            free_bytes,
+            usage_percent,
+            read_bytes_per_sec,
+            write_bytes_per_sec,
+        })
+    }
+}
+
+impl Wire for TemperatureMetrics {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 3);
+        put_string(out, &self.sensor_name);
+        put_string(out, &self.sensor_label);
+        put_double(out, self.temperature_celsius);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 3, "Invalid TemperatureMetrics CBOR payload")?;
+        let sensor_name = seq.field(d, read_string)?;
+        let sensor_label = seq.field(d, read_string)?;
+        let temperature_celsius = seq.field(d, read_double)?;
+        seq.finish(d)?;
+        Ok(Self {
+            sensor_name,
+            sensor_label,
+            temperature_celsius,
+        })
+    }
+}
+
+impl Wire for ProcessInfo {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 8);
+        put_uint64(out, u64::from(self.pid));
+        put_string(out, &self.name);
+        put_string(out, &self.status);
+        put_double(out, self.cpu_percent);
+        put_uint64(out, self.memory_rss_bytes);
+        put_uint64(out, self.memory_vms_bytes);
+        put_string(out, &self.username);
+        put_int(out, self.num_threads);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 8, "Invalid ProcessInfo CBOR payload")?;
+        let pid = seq.field(d, read_uint32)?;
+        let name = seq.field(d, read_string)?;
+        let status = seq.field(d, read_string)?;
+        let cpu_percent = seq.field(d, read_double)?;
+        let memory_rss_bytes = seq.field(d, read_uint64)?;
+        let memory_vms_bytes = seq.field(d, read_uint64)?;
+        let username = seq.field(d, read_string)?;
+        let num_threads = seq.field(d, read_int)?;
+        seq.finish(d)?;
+        Ok(Self {
+            pid,
+            name,
+            status,
+            cpu_percent,
+            memory_rss_bytes,
+            memory_vms_bytes,
+            username,
+            num_threads,
+        })
+    }
+}
+
+impl Wire for NetworkMetrics {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 13);
+        put_string(out, &self.interface_name);
+        put_uint64(out, self.bytes_sent_per_sec);
+        put_uint64(out, self.bytes_recv_per_sec);
+        put_uint64(out, self.packets_sent_per_sec);
+        put_uint64(out, self.packets_recv_per_sec);
+        put_uint64(out, self.errors_in);
+        put_uint64(out, self.errors_out);
+        put_uint64(out, self.drops_in);
+        put_uint64(out, self.drops_out);
+        put_string(out, &self.ip_address);
+        put_string(out, &self.mac_address);
+        put_bool(out, self.is_up);
+        put_bool(out, self.is_loopback);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 12, "Invalid NetworkMetrics CBOR payload")?;
+        let interface_name = seq.field(d, read_string)?;
+        let bytes_sent_per_sec = seq.field(d, read_uint64)?;
+        let bytes_recv_per_sec = seq.field(d, read_uint64)?;
+        let packets_sent_per_sec = seq.field(d, read_uint64)?;
+        let packets_recv_per_sec = seq.field(d, read_uint64)?;
+        let errors_in = seq.field(d, read_uint64)?;
+        let errors_out = seq.field(d, read_uint64)?;
+        let drops_in = seq.field(d, read_uint64)?;
+        let drops_out = seq.field(d, read_uint64)?;
+        let ip_address = seq.field(d, read_string)?;
+        let mac_address = seq.field(d, read_string)?;
+        let is_up = seq.field(d, read_bool)?;
+        // Element 13 (is_loopback) is absent from agents older than 0.9.0.
+        let is_loopback = seq.optional(d, read_bool)?.unwrap_or_default();
+        seq.finish(d)?;
+        Ok(Self {
+            interface_name,
+            bytes_sent_per_sec,
+            bytes_recv_per_sec,
+            packets_sent_per_sec,
+            packets_recv_per_sec,
+            errors_in,
+            errors_out,
+            drops_in,
+            drops_out,
+            ip_address,
+            mac_address,
+            is_up,
+            is_loopback,
+        })
+    }
+}
+
+impl Wire for SystemMetrics {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 11);
+        self.cpu.encode(out);
+        self.memory.encode(out);
+        put_vec(out, &self.disks);
+        put_vec(out, &self.temperatures);
+        put_vec(out, &self.top_processes);
+        put_vec(out, &self.networks);
+        put_string(out, &self.os_name);
+        put_string(out, &self.os_version);
+        put_string(out, &self.hostname);
+        put_string(out, &self.platform);
+        put_double(out, self.uptime_seconds);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 11, "Invalid SystemMetrics CBOR payload")?;
+        let cpu = seq.field(d, CpuMetrics::decode)?;
+        let memory = seq.field(d, MemoryMetrics::decode)?;
+        let disks = seq.field(d, read_vec)?;
+        let temperatures = seq.field(d, read_vec)?;
+        let top_processes = seq.field(d, read_vec)?;
+        let networks = seq.field(d, read_vec)?;
+        let os_name = seq.field(d, read_string)?;
+        let os_version = seq.field(d, read_string)?;
+        let hostname = seq.field(d, read_string)?;
+        let platform = seq.field(d, read_string)?;
+        let uptime_seconds = seq.field(d, read_double)?;
+        seq.finish(d)?;
+        Ok(Self {
+            cpu,
+            memory,
+            disks,
+            temperatures,
+            top_processes,
+            networks,
+            os_name,
+            os_version,
+            hostname,
+            platform,
+            uptime_seconds,
+        })
+    }
+}

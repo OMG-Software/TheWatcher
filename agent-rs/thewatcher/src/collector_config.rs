@@ -178,4 +178,233 @@ impl Default for CollectorConfig {
 }
 
 // ── CBOR codecs ──────────────────────────────────────────────────────────────
-// `impl crate::proto::Wire for ...` for every type above goes here.
+
+use minicbor::Decoder;
+
+use crate::proto::cbor::{
+    Seq, put_array, put_bool, put_double, put_int, put_string, put_vec, read_bool, read_double, read_int, read_string,
+    read_vec,
+};
+use crate::proto::{ProtoError, Wire};
+
+impl Wire for PercentThresholds {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 3);
+        put_double(out, self.warning_percent);
+        put_double(out, self.degraded_percent);
+        put_double(out, self.critical_percent);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 3, "Invalid PercentThresholds CBOR payload")?;
+        let warning_percent = seq.field(d, read_double)?;
+        let degraded_percent = seq.field(d, read_double)?;
+        let critical_percent = seq.field(d, read_double)?;
+        seq.finish(d)?;
+        Ok(Self {
+            warning_percent,
+            degraded_percent,
+            critical_percent,
+        })
+    }
+}
+
+impl Wire for NetworkThresholds {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 3);
+        put_double(out, self.warning_mbps);
+        put_double(out, self.degraded_mbps);
+        put_double(out, self.critical_mbps);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 3, "Invalid NetworkThresholds CBOR payload")?;
+        let warning_mbps = seq.field(d, read_double)?;
+        let degraded_mbps = seq.field(d, read_double)?;
+        let critical_mbps = seq.field(d, read_double)?;
+        seq.finish(d)?;
+        Ok(Self {
+            warning_mbps,
+            degraded_mbps,
+            critical_mbps,
+        })
+    }
+}
+
+impl Wire for AnomalyConfig {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 2);
+        put_double(out, self.multiplier);
+        put_int(out, self.baseline_window_hours);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 2, "Invalid AnomalyConfig CBOR payload")?;
+        let multiplier = seq.field(d, read_double)?;
+        let baseline_window_hours = seq.field(d, read_int)?;
+        seq.finish(d)?;
+        Ok(Self {
+            multiplier,
+            baseline_window_hours,
+        })
+    }
+}
+
+impl Wire for DiskMonitorConfig {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 5);
+        put_string(out, &self.mount_point);
+        put_string(out, &self.device);
+        put_bool(out, self.enabled);
+        self.thresholds.encode(out);
+        self.anomaly.encode(out);
+    }
+
+    /// The anomaly settings are element 5; older servers send four elements.
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 4, "Invalid DiskMonitorConfig CBOR payload")?;
+        let mount_point = seq.field(d, read_string)?;
+        let device = seq.field(d, read_string)?;
+        let enabled = seq.field(d, read_bool)?;
+        let thresholds = seq.field(d, PercentThresholds::decode)?;
+        let anomaly = seq.optional(d, AnomalyConfig::decode)?.unwrap_or_default();
+        seq.finish(d)?;
+        Ok(Self {
+            mount_point,
+            device,
+            enabled,
+            thresholds,
+            anomaly,
+        })
+    }
+}
+
+impl Wire for NetworkInterfaceConfig {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 4);
+        put_string(out, &self.interface_name);
+        put_bool(out, self.enabled);
+        self.thresholds.encode(out);
+        self.anomaly.encode(out);
+    }
+
+    /// The anomaly settings are element 4; older servers send three elements.
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 3, "Invalid NetworkInterfaceConfig CBOR payload")?;
+        let interface_name = seq.field(d, read_string)?;
+        let enabled = seq.field(d, read_bool)?;
+        let thresholds = seq.field(d, NetworkThresholds::decode)?;
+        let anomaly = seq.optional(d, AnomalyConfig::decode)?.unwrap_or_default();
+        seq.finish(d)?;
+        Ok(Self {
+            interface_name,
+            enabled,
+            thresholds,
+            anomaly,
+        })
+    }
+}
+
+impl Wire for ProcessWatchConfig {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 3);
+        put_string(out, &self.name);
+        put_int(out, self.expected_count);
+        put_bool(out, self.enabled);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 3, "Invalid ProcessWatchConfig CBOR payload")?;
+        let name = seq.field(d, read_string)?;
+        let expected_count = seq.field(d, read_int)?;
+        let enabled = seq.field(d, read_bool)?;
+        seq.finish(d)?;
+        Ok(Self {
+            name,
+            expected_count,
+            enabled,
+        })
+    }
+}
+
+impl Wire for LogMonitorConfig {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 5);
+        put_string(out, &self.path);
+        put_string(out, &self.pattern);
+        put_string(out, &self.indicator_name);
+        put_string(out, &self.severity);
+        put_bool(out, self.enabled);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 5, "Invalid LogMonitorConfig CBOR payload")?;
+        let path = seq.field(d, read_string)?;
+        let pattern = seq.field(d, read_string)?;
+        let indicator_name = seq.field(d, read_string)?;
+        let severity = seq.field(d, read_string)?;
+        let enabled = seq.field(d, read_bool)?;
+        seq.finish(d)?;
+        Ok(Self {
+            path,
+            pattern,
+            indicator_name,
+            severity,
+            enabled,
+        })
+    }
+}
+
+impl Wire for CollectorConfig {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 14);
+        self.cpu.encode(out);
+        self.memory.encode(out);
+        put_int(out, self.cpu_readings);
+        put_int(out, self.memory_readings);
+        put_int(out, self.disk_readings);
+        put_int(out, self.network_readings);
+        put_int(out, self.process_readings);
+        put_vec(out, &self.disks);
+        put_vec(out, &self.networks);
+        put_vec(out, &self.processes);
+        self.cpu_anomaly.encode(out);
+        self.memory_anomaly.encode(out);
+        put_int(out, self.stale_after_seconds);
+        put_vec(out, &self.logs);
+    }
+
+    /// Ten elements are required. The two anomaly configs (elements 11 and 12
+    /// together), the staleness setting (13) and the log monitors (14) were
+    /// appended over time; whatever an older server leaves out keeps its default.
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 10, "Invalid CollectorConfig CBOR payload")?;
+        let mut c = Self {
+            cpu: seq.field(d, PercentThresholds::decode)?,
+            memory: seq.field(d, PercentThresholds::decode)?,
+            cpu_readings: seq.field(d, read_int)?,
+            memory_readings: seq.field(d, read_int)?,
+            disk_readings: seq.field(d, read_int)?,
+            network_readings: seq.field(d, read_int)?,
+            process_readings: seq.field(d, read_int)?,
+            disks: seq.field(d, read_vec)?,
+            networks: seq.field(d, read_vec)?,
+            processes: seq.field(d, read_vec)?,
+            ..Self::default()
+        };
+        // The pair is only read when both are present (C++: size >= 12); a lone
+        // eleventh element is skipped, and nothing after it can exist.
+        if seq.at_least(d, 2)? {
+            c.cpu_anomaly = seq.field(d, AnomalyConfig::decode)?;
+            c.memory_anomaly = seq.field(d, AnomalyConfig::decode)?;
+            if let Some(stale_after_seconds) = seq.optional(d, read_int)? {
+                c.stale_after_seconds = stale_after_seconds;
+            }
+            if let Some(logs) = seq.optional(d, read_vec)? {
+                c.logs = logs;
+            }
+        }
+        seq.finish(d)?;
+        Ok(c)
+    }
+}

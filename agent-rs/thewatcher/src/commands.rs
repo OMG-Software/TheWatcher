@@ -100,4 +100,115 @@ impl Default for ConfigUpdate {
 }
 
 // ── CBOR codecs ──────────────────────────────────────────────────────────────
-// `impl crate::proto::Wire for ...` for every type above goes here.
+
+use minicbor::Decoder;
+
+use crate::proto::cbor::{
+    Seq, put_array, put_bool, put_bytes, put_int, put_string, put_uint8, read_bool, read_bytes, read_int_narrowed,
+    read_string, read_uint8,
+};
+use crate::proto::{ProtoError, Wire};
+
+// Integers here are read with `read_int_narrowed`: a wire int64 outside the
+// `int` range is an error rather than a silent wrap (2^32 + 5 must not become 5).
+
+impl Wire for CommandMessage {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 3);
+        put_uint8(out, self.command_type);
+        put_string(out, &self.command_id);
+        put_bytes(out, &self.args);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 3, "Invalid CommandMessage CBOR payload")?;
+        let command_type = seq.field(d, read_uint8)?;
+        let command_id = seq.field(d, read_string)?;
+        let args = seq.field(d, read_bytes)?;
+        seq.finish(d)?;
+        Ok(Self {
+            command_type,
+            command_id,
+            args,
+        })
+    }
+}
+
+impl Wire for AckMessage {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 3);
+        put_string(out, &self.command_id);
+        put_bool(out, self.success);
+        put_string(out, &self.message);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 3, "Invalid AckMessage CBOR payload")?;
+        let command_id = seq.field(d, read_string)?;
+        let success = seq.field(d, read_bool)?;
+        let message = seq.field(d, read_string)?;
+        seq.finish(d)?;
+        Ok(Self {
+            command_id,
+            success,
+            message,
+        })
+    }
+}
+
+impl Wire for SetIntervalArgs {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 1);
+        put_int(out, self.interval_seconds);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 1, "Invalid SetIntervalArgs CBOR payload")?;
+        let interval_seconds = seq.field(d, read_int_narrowed)?;
+        seq.finish(d)?;
+        Ok(Self { interval_seconds })
+    }
+}
+
+impl Wire for SetProcessLimitArgs {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 1);
+        put_int(out, self.limit);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 1, "Invalid SetProcessLimitArgs CBOR payload")?;
+        let limit = seq.field(d, read_int_narrowed)?;
+        seq.finish(d)?;
+        Ok(Self { limit })
+    }
+}
+
+impl Wire for ConfigUpdate {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 4);
+        put_int(out, self.interval_seconds);
+        put_int(out, self.process_limit);
+        self.collector_config.encode(out);
+        put_int(out, self.heartbeat_interval_seconds);
+    }
+
+    /// The heartbeat interval is element 4; older servers send three elements
+    /// and the default (5 seconds) applies.
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 3, "Invalid ConfigUpdate CBOR payload")?;
+        let interval_seconds = seq.field(d, read_int_narrowed)?;
+        let process_limit = seq.field(d, read_int_narrowed)?;
+        let collector_config = seq.field(d, CollectorConfig::decode)?;
+        let heartbeat_interval_seconds = seq
+            .optional(d, read_int_narrowed)?
+            .unwrap_or(Self::default().heartbeat_interval_seconds);
+        seq.finish(d)?;
+        Ok(Self {
+            interval_seconds,
+            process_limit,
+            collector_config,
+            heartbeat_interval_seconds,
+        })
+    }
+}
