@@ -28,6 +28,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - CI jobs for the Rust agent (`agent-rs/`): `cargo fmt --check`, `cargo clippy
   -D warnings` and `cargo test` on Ubuntu 24.04 and Windows with the stable
   toolchain, and a `cargo check` with the workspace's declared `rust-version`.
+- `scripts/check_raii_locks.py` skips directories tagged with a
+  `CACHEDIR.TAG`, such as Cargo's `agent-rs/target/`. libzmq's C++ sources,
+  unpacked there by the Rust build, otherwise failed a local run.
 - CI job `rust-agent-e2e`: the Rust agent's end-to-end test
   (`agent-rs/agent/tests/e2e_server.rs`) against the server binary the `linux`
   job builds with Meson.

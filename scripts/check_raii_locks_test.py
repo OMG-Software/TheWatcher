@@ -201,6 +201,21 @@ class GivenASourceTree(unittest.TestCase):
         code, output = self.run_main()
         self.assertEqual(code, 0, output)
 
+    def test_when_bare_calls_are_only_in_a_cargo_target_directory_then_the_check_passes(self):
+        # Cargo unpacks libzmq's C++ sources under target/; it tags the
+        # directory with CACHEDIR.TAG.
+        self.write("agent-rs/target/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+        self.write("agent-rs/target/debug/build/zmq-sys-1/out/source/src/mutex.hpp", "m.unlock();\n")
+        self.write("server/ok.cpp", "int x;\n")
+        code, output = self.run_main()
+        self.assertEqual(code, 0, output)
+
+    def test_when_a_directory_named_target_is_not_cache_tagged_then_it_is_still_checked(self):
+        self.write("agent/target/a.cpp", "m.lock();\n")
+        code, output = self.run_main()
+        self.assertEqual(code, 1, output)
+        self.assertIn(str(Path("agent/target/a.cpp")) + ":1:", output)
+
     def test_when_a_non_cpp_file_mentions_a_bare_call_then_it_is_ignored(self):
         self.write("docs/notes.md", "Never write m.lock();\n")
         self.write("server/script.py", "lock.acquire(); m.lock()\n")

@@ -106,7 +106,11 @@ npm.cmd test      # Vitest + jsdom + React Testing Library UI tests; see docs/da
   `raii_locks_checker` (the checker's own tests) and `raii_locks` (the
   source tree) in the `lint` suite. Run it locally with
   `python3 scripts/check_raii_locks.py .`. It is a textual check: it blanks
-  comments and string literals, then matches the calls by name.
+  comments and string literals, then matches the calls by name. It skips
+  third-party and build directories: `subprojects/`, `node_modules/`, hidden
+  directories, Meson build directories and directories tagged with a
+  `CACHEDIR.TAG` (Cargo's `agent-rs/target/`, which holds libzmq's sources).
+  The Rust agent holds its locks through guards, which the language enforces.
 - Release builds on Ubuntu turn on glibc's `_FORTIFY_SOURCE`, which marks
   functions such as `system()` and `write()` `warn_unused_result`; with
   `werror=true` an ignored result fails the build. Debug builds do not, so
