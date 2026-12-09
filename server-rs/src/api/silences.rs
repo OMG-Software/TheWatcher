@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::indicators;
 use crate::json;
-use crate::store::SilenceRecord;
+use crate::store::{SessionRecord, SilenceRecord};
 use crate::validation::{self, limits};
 
 use super::Api;
@@ -66,9 +66,7 @@ fn create_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
         return Err(ApiError::bad_request("indicator must be 1 to 256 characters"));
     }
     rec.reason = json::value(&body, "reason", String::new())?;
-    if !is_global_role(&session.role) && (rec.agent_id == "*" || !api.can_access_agent(&session, &rec.agent_id)?) {
-        return Err(ApiError::forbidden("silence is outside the user's groups"));
-    }
+    require_silence_scope(api, &session, &rec.agent_id)?;
     api.check_body_agent(&rec.agent_id, true)?;
     validation::require_valid(validation::check_text(
         "reason",
@@ -84,11 +82,20 @@ fn create_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     ))?;
     rec.until_ms = json_integer(json::at(&body, "until_ms")?, "until_ms")?;
     validation::require_valid(check_timestamp("until_ms", rec.until_ms))?;
-    rec.created_by = session.username.clone();
     rec.created_at = now_ms();
     if rec.until_ms <= rec.created_at {
         return Err(ApiError::bad_request("until_ms must be in the future"));
     }
+    // The scope is checked again under the change lock, on the caller's role
+    // and groups and the agent as they are now: nothing is written on access
+    // revoked while the request waited.
+    let (_change_guard, session) = api.change_lock_authorized(|| {
+        let session = api.require_role(req, "operator")?;
+        require_silence_scope(api, &session, &rec.agent_id)?;
+        api.check_body_agent(&rec.agent_id, true)?;
+        Ok(session)
+    })?;
+    rec.created_by = session.username.clone();
     let silence_id = api.store().create_silence(&rec)?;
     log::info!(
         "Created silence silence_id={silence_id} agent_id={} indicator={} by={}",
@@ -104,6 +111,29 @@ fn create_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
 fn delete_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let session = api.require_role(req, "operator")?;
     let silence_id = req.path_id()?;
+    require_deletable_silence(api, &session, silence_id)?;
+    // Checked again under the change lock, on the silence and the caller's
+    // role and groups as they are now.
+    let (_change_guard, ()) = api.change_lock_authorized(|| {
+        let session = api.require_role(req, "operator")?;
+        require_deletable_silence(api, &session, silence_id)
+    })?;
+    api.store().delete_silence(silence_id)?;
+    res.set_json(&json!({ "ok": true }));
+    Ok(())
+}
+
+/// A group user may only manage silences of agents in its groups, never a
+/// `*` silence that covers every agent.
+fn require_silence_scope(api: &Api, session: &SessionRecord, agent_id: &str) -> Result<(), ApiError> {
+    if !is_global_role(&session.role) && (agent_id == "*" || !api.can_access_agent(session, agent_id)?) {
+        return Err(ApiError::forbidden("silence is outside the user's groups"));
+    }
+    Ok(())
+}
+
+/// Silence `silence_id` exists (404) and is within `session`'s scope (403).
+fn require_deletable_silence(api: &Api, session: &SessionRecord, silence_id: i64) -> Result<(), ApiError> {
     let Some(found) = api
         .store()
         .list_silences()?
@@ -112,10 +142,5 @@ fn delete_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     else {
         return Err(ApiError::not_found("silence not found"));
     };
-    if !is_global_role(&session.role) && (found.agent_id == "*" || !api.can_access_agent(&session, &found.agent_id)?) {
-        return Err(ApiError::forbidden("silence is outside the user's groups"));
-    }
-    api.store().delete_silence(silence_id)?;
-    res.set_json(&json!({ "ok": true }));
-    Ok(())
+    require_silence_scope(api, session, &found.agent_id)
 }

@@ -190,12 +190,11 @@ fn given_malformed_json_when_posted_then_it_is_400_with_the_nlohmann_message() {
     // WHEN a login body is not JSON
     let reply = fx.client.post_json("/api/login", &[], "{not json").unwrap();
 
-    // THEN it is 400 with nlohmann's parse error text
+    // THEN it is 400 with nlohmann/json 3.12.0's parse error text, word for word
     assert_eq!(reply.status, 400);
-    let message = reply.json()["error"].as_str().unwrap().to_string();
-    assert!(
-        message.starts_with("[json.exception.parse_error.101] parse error at line 1, column 2"),
-        "{message}"
+    assert_eq!(
+        reply.json()["error"],
+        "[json.exception.parse_error.101] parse error at line 1, column 3: syntax error while parsing object key - invalid literal; last read: '{no'; expected string literal"
     );
 }
 
@@ -481,6 +480,28 @@ fn given_a_route_with_a_json_body_when_a_second_content_type_header_is_not_json_
         .unwrap();
 
     // THEN the conflicting media types are refused like a non-JSON one
+    assert_eq!(reply.status, 415);
+    assert_eq!(reply.text(), r#"{"error":"Content-Type must be application/json"}"#);
+}
+
+#[test]
+fn given_a_route_with_a_json_body_when_a_second_content_type_header_is_empty_then_it_is_415() {
+    // GIVEN a running server
+    let fx = ApiFixture::new();
+
+    // WHEN a login arrives with a JSON Content-Type followed by an empty one
+    let reply = fx
+        .client
+        .send(
+            "POST",
+            "/api/login",
+            // The listed header is written first, the body's (empty) after it.
+            &[("Content-Type", "application/json")],
+            Some(("", br#"{"username":"a","password":"b"}"#)),
+        )
+        .unwrap();
+
+    // THEN two Content-Type headers are refused whatever the second one holds
     assert_eq!(reply.status, 415);
     assert_eq!(reply.text(), r#"{"error":"Content-Type must be application/json"}"#);
 }

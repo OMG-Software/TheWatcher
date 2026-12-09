@@ -42,6 +42,15 @@ fn create_group(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         return Err(ApiError::bad_request("group name must be between 1 and 64 characters"));
     }
     validation::require_valid(validation::check_no_nul("name", &name))?;
+    // The role is checked again under the change lock: an admin demoted while
+    // this request waited creates nothing.
+    let (_change_guard, ()) = api.change_lock_authorized(|| {
+        if can_manage_groups(&api.require_role(req, "viewer")?.role) {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden("permission denied"))
+        }
+    })?;
     // One atomic insert decides: two requests for a new name cannot both succeed.
     let Some(group_id) = api.store().create_group_if_absent(&name)? else {
         return Err(ApiError::conflict("a group with this name already exists"));

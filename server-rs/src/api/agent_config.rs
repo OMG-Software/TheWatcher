@@ -85,19 +85,26 @@ pub fn validate_collector_config(config: &CollectorConfig) -> Result<(), ApiErro
     count("processes", config.processes.len())?;
     count("logs", config.logs.len())?;
 
+    // Every text the config stores and sends to the agent: a NUL would be kept
+    // by SQLite, fail PostgreSQL's bind, and end a C string early on the agent.
+    let no_nul = |field: &str, value: &str| validation::require_valid(validation::check_no_nul(field, value));
     for disk in &config.disks {
+        no_nul("mount_point", &disk.mount_point)?;
+        no_nul("device", &disk.device)?;
         if disk.mount_point.is_empty() {
             return Err(invalid("disk mount_point is required".to_string()));
         }
         validate_percent_thresholds(&disk.thresholds, &format!("disk {}", disk.mount_point))?;
     }
     for network in &config.networks {
+        no_nul("interface_name", &network.interface_name)?;
         if network.interface_name.is_empty() {
             return Err(invalid("network interface_name is required".to_string()));
         }
         validate_network_thresholds(&network.thresholds, &format!("network {}", network.interface_name))?;
     }
     for process in &config.processes {
+        no_nul("process name", &process.name)?;
         if process.name.is_empty() {
             return Err(invalid("process name is required".to_string()));
         }
@@ -111,6 +118,9 @@ pub fn validate_collector_config(config: &CollectorConfig) -> Result<(), ApiErro
     // SEC-10: log-monitor entries name files the agent will read whose
     // contents then surface on the dashboard: validate them strictly.
     for log in &config.logs {
+        no_nul("log path", &log.path)?;
+        no_nul("log pattern", &log.pattern)?;
+        no_nul("log indicator_name", &log.indicator_name)?;
         if log.path.is_empty() {
             return Err(invalid("log path is required".to_string()));
         }

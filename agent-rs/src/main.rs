@@ -6,5 +6,5 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    thewatcher_agent::app::run(std::env::args_os().map(|arg| arg.to_string_lossy().into_owned()))
+    thewatcher_agent::app::run(std::env::args_os())
 }

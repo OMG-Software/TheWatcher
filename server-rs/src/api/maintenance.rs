@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 
 use crate::json;
-use crate::store::MaintenanceWindowRecord;
+use crate::store::{MaintenanceWindowRecord, SessionRecord};
 use crate::validation::{self, limits};
 
 use super::Api;
@@ -55,11 +55,7 @@ fn create_window(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
         reason: json::value(&body, "reason", String::new())?,
         ..MaintenanceWindowRecord::default()
     };
-    if !is_global_role(&session.role)
-        && (record.agent_id == "*" || !api.can_access_agent(&session, &record.agent_id)?)
-    {
-        return Err(ApiError::forbidden(OUTSIDE_GROUPS));
-    }
+    require_window_scope(api, &session, &record.agent_id)?;
     api.check_body_agent(&record.agent_id, true)?;
     validation::require_valid(validation::check_text(
         "reason",
@@ -67,13 +63,22 @@ fn create_window(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
         limits::REASON_BYTES,
         false,
     ))?;
-    record.created_by = session.username;
-    record.created_at = now_ms();
     validation::require_valid(check_timestamp("start_ms", record.start_ms))?;
     validation::require_valid(check_timestamp("end_ms", record.end_ms))?;
     if record.end_ms <= record.start_ms {
         return Err(ApiError::bad_request("end_ms must be after start_ms"));
     }
+    // The scope is checked again under the change lock, on the caller's role
+    // and groups and the agent as they are now: nothing is written on access
+    // revoked while the request waited.
+    let (_change_guard, session) = api.change_lock_authorized(|| {
+        let session = api.require_role(req, "operator")?;
+        require_window_scope(api, &session, &record.agent_id)?;
+        api.check_body_agent(&record.agent_id, true)?;
+        Ok(session)
+    })?;
+    record.created_by = session.username;
+    record.created_at = now_ms();
     let window_id = api.store().create_maintenance_window(&record)?;
     res.set_json(&json!({ "window_id": window_id }));
     Ok(())
@@ -82,14 +87,32 @@ fn create_window(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
 fn delete_window(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let session = api.require_role(req, "operator")?;
     let window_id = req.path_id()?;
+    require_deletable_window(api, &session, window_id)?;
+    // Checked again under the change lock, on the window and the caller's
+    // role and groups as they are now.
+    let (_change_guard, ()) = api.change_lock_authorized(|| {
+        let session = api.require_role(req, "operator")?;
+        require_deletable_window(api, &session, window_id)
+    })?;
+    api.store().delete_maintenance_window(window_id)?;
+    res.set_json(&json!({ "ok": true }));
+    Ok(())
+}
+
+/// A group user may only manage windows of agents in its groups, never the
+/// `*` window that covers every agent.
+fn require_window_scope(api: &Api, session: &SessionRecord, agent_id: &str) -> Result<(), ApiError> {
+    if !is_global_role(&session.role) && (agent_id == "*" || !api.can_access_agent(session, agent_id)?) {
+        return Err(ApiError::forbidden(OUTSIDE_GROUPS));
+    }
+    Ok(())
+}
+
+/// Window `window_id` exists (404) and is within `session`'s scope (403).
+fn require_deletable_window(api: &Api, session: &SessionRecord, window_id: i64) -> Result<(), ApiError> {
     let windows = api.store().list_maintenance_windows()?;
     let Some(found) = windows.iter().find(|window| window.window_id == window_id) else {
         return Err(ApiError::not_found("maintenance window not found"));
     };
-    if !is_global_role(&session.role) && (found.agent_id == "*" || !api.can_access_agent(&session, &found.agent_id)?) {
-        return Err(ApiError::forbidden(OUTSIDE_GROUPS));
-    }
-    api.store().delete_maintenance_window(window_id)?;
-    res.set_json(&json!({ "ok": true }));
-    Ok(())
+    require_window_scope(api, session, &found.agent_id)
 }

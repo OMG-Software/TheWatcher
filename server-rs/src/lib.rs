@@ -17,6 +17,7 @@ pub mod config;
 pub mod dsn_redaction;
 pub mod indicators;
 pub mod json;
+pub mod json_syntax;
 pub mod notification_worker;
 pub mod offline_alerts;
 pub mod peer_address;

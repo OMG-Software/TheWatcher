@@ -14,6 +14,7 @@
 //! and `--init-config`. What follows (the log file, the service, the server)
 //! belongs to `app.rs`.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -108,6 +109,9 @@ pub enum CliError {
     CannotCreateConfig(String),
     /// `--log-level` is not a level.
     InvalidLogLevel(String),
+    /// An argument that is not valid Unicode, shown with its invalid code
+    /// units replaced.
+    NotUnicode(String),
 }
 
 impl CliError {
@@ -120,6 +124,7 @@ impl CliError {
             Self::CannotChooseConfigPath(reason) => format!("Cannot choose a config path: {reason}"),
             Self::ConfigDirectory(reason) | Self::InvalidLogLevel(reason) => reason.clone(),
             Self::CannotCreateConfig(reason) => format!("Cannot create the config: {reason}"),
+            Self::NotUnicode(argument) => format!("Argument is not valid Unicode: {argument}"),
         }
     }
 
@@ -148,6 +153,19 @@ fn value_of<S: AsRef<str>>(args: &mut impl Iterator<Item = S>, option: &str) -> 
     args.next()
         .map(|value| value.as_ref().to_string())
         .ok_or_else(|| CliError::UnknownArgument(option.to_string()))
+}
+
+/// The arguments after the program name, as text. One that is not valid
+/// Unicode is refused rather than changed: replacing its invalid bytes would
+/// turn a path into a different one, and the paths the server keeps (the config
+/// path and those derived from it) are text.
+pub fn arguments_as_text<I: IntoIterator<Item = OsString>>(args: I) -> Result<Vec<String>, CliError> {
+    args.into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|arg| CliError::NotUnicode(arg.to_string_lossy().into_owned()))
+        })
+        .collect()
 }
 
 /// Parses the arguments after the program name.
@@ -339,6 +357,62 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Invocation, CliError> {
         parse_args(args.iter().copied())
+    }
+
+    /// `prefix` followed by a code unit that is not valid Unicode on this
+    /// platform: byte 0xFF on Unix, an unpaired surrogate on Windows.
+    fn not_unicode(prefix: &str) -> OsString {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let mut bytes = prefix.as_bytes().to_vec();
+            bytes.push(0xFF);
+            OsString::from_vec(bytes)
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStringExt;
+            let mut wide: Vec<u16> = prefix.encode_utf16().collect();
+            wide.push(0xD800);
+            OsString::from_wide(&wide)
+        }
+    }
+
+    // ---- arguments that are not Unicode ------------------------------------
+
+    #[test]
+    fn given_an_argument_that_is_not_unicode_when_read_then_it_is_refused_rather_than_changed() {
+        // GIVEN a config path with a code unit that is not valid Unicode
+        let args = vec![OsString::from("--config"), not_unicode("/etc/thewatcher/server")];
+
+        // WHEN the arguments are read as text
+        let result = arguments_as_text(args);
+
+        // THEN the argument is refused, naming it, instead of being changed into another path
+        let Err(CliError::NotUnicode(shown)) = result else {
+            panic!("expected a refusal, got {result:?}");
+        };
+        assert!(shown.starts_with("/etc/thewatcher/server"), "{shown}");
+        assert_eq!(
+            CliError::NotUnicode(shown.clone()).message(),
+            format!("Argument is not valid Unicode: {shown}")
+        );
+        assert!(!CliError::NotUnicode(shown).prints_usage());
+    }
+
+    #[test]
+    fn given_unicode_arguments_when_read_then_they_are_kept_as_given() {
+        // GIVEN arguments with non-ASCII text
+        let args = vec![OsString::from("--config"), OsString::from("/srv/données/server.conf")];
+
+        // WHEN read as text
+        let result = arguments_as_text(args);
+
+        // THEN they are kept exactly
+        assert_eq!(
+            result,
+            Ok(vec!["--config".to_string(), "/srv/données/server.conf".to_string()])
+        );
     }
 
     fn run_options(args: &[&str]) -> Options {

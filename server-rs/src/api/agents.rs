@@ -154,6 +154,9 @@ fn approve_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
 fn reject_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     require_global_operator(api, req)?;
     let id = req.path_param("id");
+    // The role is checked again under the change lock: an operator demoted
+    // while this request waited for it rejects nothing.
+    let (_change_guard, ()) = api.change_lock_authorized(|| require_global_operator(api, req))?;
     if api.store().get_agent(id)?.is_none() {
         return Err(ApiError::not_found("agent not found"));
     }
@@ -187,7 +190,15 @@ fn set_agent_groups(api: &Api, req: &Request, res: &mut Response) -> HandlerResu
     }
     // A Configure save in progress writes the groups it read: the change
     // lock keeps this replacement from landing between its read and write.
-    let (_change_guard, ()) = api.change_lock_authorized(|| require_global_operator(api, req))?;
+    // The agent is looked up again under it, so an agent deleted while this
+    // request waited is a 404 rather than a change to an agent that is gone.
+    let (_change_guard, ()) = api.change_lock_authorized(|| {
+        require_global_operator(api, req)?;
+        match api.store().get_agent(id)? {
+            Some(_) => Ok(()),
+            None => Err(ApiError::not_found("agent not found")),
+        }
+    })?;
     api.store().set_agent_groups(id, &group_ids)?;
     log::info!("Updated agent groups id={id} group_count={}", group_ids.len());
     ok(res)
@@ -236,6 +247,9 @@ fn set_description(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
         limits::NOTE_BYTES,
         false,
     ))?;
+    // Access is checked again under the change lock, so nothing is written
+    // for a caller whose access was revoked while it waited.
+    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
     api.store().set_agent_description(id, &description)?;
     log::info!("Set agent description agent_id={id} by={}", session.username);
     ok(res)

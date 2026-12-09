@@ -61,11 +61,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     concurrent requests cannot bind one CURVE key to two agents or overwrite
     each other's changes. Every change of access (creating a user, a user's
     role, groups, account or password, an agent's groups) takes that lock,
-    and the requests that hold it check the caller's access again under it,
-    so nothing is written on access revoked while a request waited for the
-    lock. Interval and process limit changes also admit their command again
-    under it, and command routes expire only under it, so an admitted command
-    is sent before its agent's route can expire.
+    and so does every route that checks the caller's access and then writes
+    (agents, commands and maintenance, alerts, silences, maintenance windows,
+    runbooks, settings, groups, views and users): each checks the caller's
+    access again under it, so nothing is written on access revoked while a
+    request waited for the lock. Interval and process limit changes also
+    admit their command again under it, and command routes expire only under
+    it, so an admitted command is sent before its agent's route can expire.
   - With offline detection off, an agent's command route still expires after
     three heartbeat intervals without a frame, so commands for a silent agent
     are refused with 409 instead of being sent to a dead route. Routes also
@@ -92,6 +94,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     started, instead of accepting webhooks that would never be sent.
   - A request with more than 200 headers, or a header block larger than
     cpp-httplib ever accepted, is answered 431 where the C++ server answered 400.
+  - A malformed JSON body gets nlohmann/json's error message word for word,
+    and a NUL byte after a document ends it, as in the C++ server; a document
+    nested more than 128 levels deep is refused (nlohmann had no limit).
+  - A command-line argument that is not valid Unicode is refused with an error
+    by the server and the agent, rather than changed into a different path; the
+    C++ programs took its bytes as they were.
   - A log file that cannot be opened is reported on the console at startup;
     the C++ server carried on silently.
 - The Rust code is laid out like the C++ code: the agent in `agent-rs/`, the

@@ -2,10 +2,67 @@
 //! command line is refused. The help text and messages must match the C++
 //! agent, because installers and package scripts call the binary.
 
+use std::ffi::OsString;
+
 use thewatcher::crypto::CurveKeyPair;
 use thewatcher_agent::cli::{
-    CliError, DEFAULT_SERVICE_NAME, EXIT_USAGE, Invocation, Options, genkey_text, parse_args, usage, version_line,
+    CliError, DEFAULT_SERVICE_NAME, EXIT_USAGE, Invocation, Options, arguments_as_text, genkey_text, parse_args, usage,
+    version_line,
 };
+
+/// `prefix` followed by a code unit that is not valid Unicode on this
+/// platform: byte 0xFF on Unix, an unpaired surrogate on Windows.
+fn not_unicode(prefix: &str) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        let mut bytes = prefix.as_bytes().to_vec();
+        bytes.push(0xFF);
+        OsString::from_vec(bytes)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        let mut wide: Vec<u16> = prefix.encode_utf16().collect();
+        wide.push(0xD800);
+        OsString::from_wide(&wide)
+    }
+}
+
+#[test]
+fn given_an_argument_that_is_not_unicode_when_read_then_it_is_refused_rather_than_changed() {
+    // GIVEN a config path with a code unit that is not valid Unicode
+    let args = vec![OsString::from("--config"), not_unicode("/etc/thewatcher/agent")];
+
+    // WHEN the arguments are read as text
+    let result = arguments_as_text(args);
+
+    // THEN the argument is refused, naming it, instead of being changed into another path
+    let Err(CliError::NotUnicode(shown)) = result else {
+        panic!("expected a refusal, got {result:?}");
+    };
+    assert!(shown.starts_with("/etc/thewatcher/agent"), "{shown}");
+    assert_eq!(
+        CliError::NotUnicode(shown.clone()).message(),
+        format!("Argument is not valid Unicode: {shown}")
+    );
+    assert!(!CliError::NotUnicode(shown).prints_usage());
+}
+
+#[test]
+fn given_unicode_arguments_when_read_then_they_are_kept_as_given() {
+    // GIVEN arguments with non-ASCII text
+    let args = vec![OsString::from("--config"), OsString::from("/srv/données/agent.conf")];
+
+    // WHEN read as text
+    let result = arguments_as_text(args);
+
+    // THEN they are kept exactly
+    assert_eq!(
+        result,
+        Ok(vec!["--config".to_string(), "/srv/données/agent.conf".to_string()])
+    );
+}
 
 fn parse(args: &[&str]) -> Result<Invocation, CliError> {
     parse_args(args.iter().copied())

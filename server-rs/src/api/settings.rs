@@ -96,9 +96,13 @@ fn bounded_setting(body: &Value, key: &str, min: i64, max: i64) -> Result<Option
 
 /// PUT /api/settings: update configurable server settings (global roles; webhook URLs: admin only).
 fn put_settings(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let admin = require_global_role(api, req)?;
-    let store = api.store();
+    require_global_role(api, req)?;
     let body = parse_json_body(req)?;
+    // Everything below runs under the change lock, with the role read again
+    // under it: a caller demoted while it waited changes nothing, and an
+    // admin who has become an operator cannot change a webhook URL.
+    let (_change_guard, admin) = api.change_lock_authorized(|| require_global_role(api, req))?;
+    let store = api.store();
     // Every field is read and checked before anything is written, and the
     // writes are applied together in one transaction at the end, so a request
     // that fails anywhere (a bad field, a store error) changes no setting.

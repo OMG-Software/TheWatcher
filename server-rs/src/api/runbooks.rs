@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::indicators;
 use crate::json;
 use crate::runbook::is_valid_runbook_url;
-use crate::store::RunbookRecord;
+use crate::store::{RunbookRecord, SessionRecord};
 use crate::validation::{self, limits};
 
 use super::Api;
@@ -52,18 +52,7 @@ fn create_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     // SEC-11: an optional agent_id scopes the runbook to one agent;
     // it is only shown to sessions that can see that agent.
     let agent_id: String = json::value(&body, "agent_id", String::new())?;
-    if agent_id.is_empty() {
-        if normalize_role(&session.role) != "global_admin" {
-            return Err(ApiError::forbidden("permission denied"));
-        }
-    } else {
-        if api.store().get_agent(&agent_id)?.is_none() {
-            return Err(ApiError::not_found("agent not found"));
-        }
-        if !api.can_access_agent(&session, &agent_id)? {
-            return Err(ApiError::forbidden("agent is outside the user's groups"));
-        }
-    }
+    require_runbook_scope(api, &session, &agent_id)?;
     let mut rec = RunbookRecord {
         agent_id,
         indicator: indicators::canonical(&json::value(&body, "indicator", "*".to_string())?),
@@ -90,6 +79,13 @@ fn create_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     if !matches!(rec.status.as_str(), "yellow" | "amber" | "red") {
         return Err(ApiError::bad_request("status must be yellow, amber, or red"));
     }
+    // The permission is checked again under the change lock, on the role and
+    // groups as they are now: nothing is written on access revoked while the
+    // request waited.
+    let (_change_guard, ()) = api.change_lock_authorized(|| {
+        let session = api.require_role(req, "operator")?;
+        require_runbook_scope(api, &session, &rec.agent_id)
+    })?;
     rec.runbook_id = api.store().create_runbook(&rec)?;
     res.status = 201;
     res.set_json(&runbook_to_json(&rec));
@@ -102,6 +98,40 @@ fn create_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
 fn delete_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let session = api.require_role(req, "operator")?;
     let runbook_id = req.path_id()?;
+    require_deletable_runbook(api, &session, runbook_id)?;
+    // Checked again under the change lock, on the runbook and the caller's
+    // role and groups as they are now.
+    let (_change_guard, ()) = api.change_lock_authorized(|| {
+        let session = api.require_role(req, "operator")?;
+        require_deletable_runbook(api, &session, runbook_id)
+    })?;
+    api.store().delete_runbook(runbook_id)?;
+    res.set_json(&json!({ "ok": true }));
+    Ok(())
+}
+
+/// Who may create a runbook for `agent_id`: a global admin for a global one
+/// (empty `agent_id`), an operator with access to the agent otherwise (404
+/// when there is no such agent).
+fn require_runbook_scope(api: &Api, session: &SessionRecord, agent_id: &str) -> Result<(), ApiError> {
+    if agent_id.is_empty() {
+        if normalize_role(&session.role) != "global_admin" {
+            return Err(ApiError::forbidden("permission denied"));
+        }
+        return Ok(());
+    }
+    if api.store().get_agent(agent_id)?.is_none() {
+        return Err(ApiError::not_found("agent not found"));
+    }
+    if !api.can_access_agent(session, agent_id)? {
+        return Err(ApiError::forbidden("agent is outside the user's groups"));
+    }
+    Ok(())
+}
+
+/// Runbook `runbook_id` exists (404) and `session` may delete it (403): the
+/// same permission as creating it.
+fn require_deletable_runbook(api: &Api, session: &SessionRecord, runbook_id: i64) -> Result<(), ApiError> {
     let Some(found) = api
         .store()
         .list_runbooks()?
@@ -113,12 +143,10 @@ fn delete_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     let allowed = if found.agent_id.is_empty() {
         normalize_role(&session.role) == "global_admin"
     } else {
-        api.can_access_agent(&session, &found.agent_id)?
+        api.can_access_agent(session, &found.agent_id)?
     };
     if !allowed {
         return Err(ApiError::forbidden("permission denied"));
     }
-    api.store().delete_runbook(runbook_id)?;
-    res.set_json(&json!({ "ok": true }));
     Ok(())
 }

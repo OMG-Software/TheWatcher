@@ -225,22 +225,25 @@ impl Api {
         &self.zap
     }
 
-    /// Held by every route that reads or checks an agent or a view and then
-    /// changes it: the Configure save, the thresholds, interval, process
-    /// limit, group and runbook routes, approval and deletion (with their ZAP
-    /// key binding), and view creation, update and deletion. Every change of
-    /// access holds it too: a user's role or groups, creating, disabling,
-    /// enabling or deleting a user, a password change (which ends the
-    /// account's other sessions: all of them for an admin's reset, all but
-    /// the one that made it for a self-service change), and an agent's groups
-    /// or its deletion. These routes take it through [`Api::change_lock_authorized`],
-    /// so the caller's access is checked under it as well; the exception is a
-    /// self-service password change, whose store write itself applies only
-    /// while the request's session is still live. A check made under
-    /// it cannot be overtaken by another of these writes before its own write
-    /// lands, so no save is lost to a stale read, nothing is written on access
-    /// revoked in between, and no key ends up bound twice or removed from the
-    /// agent that now owns it.
+    /// Held by every route that checks the caller's access, or reads what it
+    /// changes, and then writes: the agent routes (the Configure save, the
+    /// thresholds, interval, process limit, group, description and runbook
+    /// routes, approval, rejection and deletion with their ZAP key binding),
+    /// the command, pause, resume and maintenance routes, the alert, silence,
+    /// maintenance window, runbook link, settings, group, view and user
+    /// routes. Every change of access holds it too: a user's role or groups,
+    /// creating, disabling, enabling or deleting a user, a password change
+    /// (which ends the account's other sessions: all of them for an admin's
+    /// reset, all but the one that made it for a self-service change), and an
+    /// agent's groups or its deletion. These routes take it through
+    /// [`Api::change_lock_authorized`], so the caller's access is checked under
+    /// it as well; the exception is a self-service password change, whose
+    /// store write itself applies only while the request's session is still
+    /// live. A check made under it cannot be overtaken by another of these
+    /// writes before its own write lands, so no save is lost to a stale read,
+    /// nothing is written on access revoked in between, and no key ends up
+    /// bound twice or removed from the agent that now owns it. A new write
+    /// route that checks access takes it the same way.
     ///
     /// The server loop takes it to expire routes, without waiting (see
     /// [`Api::try_change_lock`]), so a command admitted under it is queued,

@@ -37,7 +37,9 @@ pub fn truncate_utf8(value: &mut String, max_bytes: usize) {
 /// is tolerated for backward compatibility. Content-Type is a single-value
 /// field, so a request with two of them is refused as well, whatever they say.
 pub fn is_json_content_type(request: &Request) -> bool {
-    if !request.header_at("Content-Type", 1).is_empty() {
+    // Two Content-Type headers are refused whatever the second one holds, an
+    // empty value included.
+    if request.header_count("Content-Type") > 1 {
         return false;
     }
     let content_type = request.header("Content-Type");

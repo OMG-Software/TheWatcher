@@ -197,6 +197,17 @@ bug.
   error (a `500` from the API) where the C++ server took it for "no rows", and
   a value with an interior NUL byte is refused instead of being cut short at
   the NUL.
+- **Command-line arguments that are not valid Unicode.** An argument that is
+  not valid UTF-8 (on Windows, UTF-16 with an unpaired surrogate) is refused
+  with `Argument is not valid Unicode: ...` and exit status 1. The C++ server
+  took the bytes as they were; the Rust server keeps its config and database
+  paths as text, so it refuses such an argument rather than change it into a
+  different path. The Rust agent does the same.
+- **Deeply nested JSON.** A malformed request body gets nlohmann/json's error
+  message word for word, a NUL byte after a document ends it, and a number too
+  large for a double is the same `out_of_range.406` error, all as the C++
+  server answered. A document nested more than 128 levels deep is refused with
+  `400`; nlohmann had no limit.
 - **Very large request heads.** A request with more than 200 headers, or a
   head larger than cpp-httplib ever accepted, is answered `431` where the C++
   server answered `400` ([ADR-0013](adr/0013-the-rust-servers-rest-api-runs-on-hyper-with-cpp-httplibs-limits.md)).
@@ -228,14 +239,19 @@ bug.
   can no longer bind one CURVE key to two agents or undo each other's changes.
   Every change of access takes that lock too (a user's role or groups,
   creating, disabling, enabling or deleting a user, a password change, an
-  agent's groups), and a request that holds it checks the caller's role and
-  groups again under it, so nothing is written on access revoked while the
-  request waited: not a view, an agent's settings or thresholds, a new user,
-  or a change to another user by an admin who has just been demoted. (A
-  self-service password change is stored only while its session is still
-  live, checked in the same store statement.) An interval or process limit
-  change also admits its command again under the lock, so an agent that went
-  offline meanwhile gets `409` with nothing stored, and routes expire only
+  agent's groups), and so does every route that checks the caller's access
+  and then writes: it checks the caller's role and groups again under the
+  lock, so nothing is written on access revoked while the request waited. That
+  covers views, an agent's settings, thresholds, description, runbook and
+  groups, rejecting an agent, commands, pausing, resuming and maintenance,
+  acknowledging and archiving alerts (one by one or in bulk), silences,
+  maintenance windows, runbook links, settings, groups and users, and a change
+  to another user by an admin who has just been demoted. (A self-service
+  password change is stored only while its session is still live, checked in
+  the same store statement.) An agent deleted while a change of its groups
+  waited is `404`. An interval or process limit change also admits its
+  command again under the lock, so an agent that went offline meanwhile gets
+  `409` with nothing stored, and routes expire only
   under it, so an admitted command is sent before its agent's route can
   expire.
   Entering maintenance sets the flag and clears the agent's active alerts in

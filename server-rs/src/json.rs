@@ -7,7 +7,10 @@
 //! `value(key, default)`, objects are written with their keys sorted, NaN is
 //! written as `null`. A JSON error is the client's fault (answered 400 with
 //! its message), so the messages keep nlohmann's texts, for example
-//! `[json.exception.type_error.302] type must be number, but is string`.
+//! `[json.exception.type_error.302] type must be number, but is string`, and
+//! a malformed document is checked by a port of nlohmann's parser
+//! ([`crate::json_syntax`]), which accepts what it accepted and words the
+//! error as it did.
 //!
 //! `serde_json::Value` holds the documents. Its map is a `BTreeMap` (the
 //! `preserve_order` feature must stay off), so keys come out sorted exactly
@@ -44,10 +47,16 @@ pub fn type_name(value: &Value) -> &'static str {
     }
 }
 
-/// Parses a whole document (`json::parse`). A leading UTF-8 byte order mark is
-/// skipped, as nlohmann does; anything after the value is an error.
+/// Parses a whole document (`json::parse`). nlohmann's syntax decides what is
+/// accepted and the message for what is not ([`crate::json_syntax::check`]):
+/// a leading UTF-8 byte order mark is skipped, anything but white space after
+/// the value is an error, and a NUL byte between tokens ends the input. The
+/// value is then built from the accepted bytes.
 pub fn parse(text: &[u8]) -> Result<Value, JsonError> {
-    let text = text.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(text);
+    let document = crate::json_syntax::check(text)?;
+    let text = &text[document];
+    // A document nlohmann accepts that serde_json refuses nests more than 128
+    // deep (nlohmann has no limit): that error keeps serde_json's reason.
     serde_json::from_slice(text).map_err(|error| {
         let full = error.to_string();
         // serde_json appends " at line L column C"; the position goes first here.

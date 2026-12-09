@@ -100,6 +100,9 @@ fn send_command(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // not the agent is online. Nothing is changed or queued before this.
     api.admit_command(id)?;
 
+    // Access and admission are checked again under the change lock, so no
+    // command is queued for a caller whose access was revoked while it waited.
+    let _change_guard = lock_for_command(api, req, id)?;
     let command_id = api.random_command_id()?;
     log::debug!(
         "Queued command id={command_id} agent={id} type={} args_size={}",
@@ -128,6 +131,14 @@ fn lock_for_command<'a>(api: &'a Api, req: &Request, id: &str) -> Result<MutexGu
         api.require_agent_access(req, "operator", id)?;
         api.admit_command(id)
     })?;
+    Ok(guard)
+}
+
+/// The change lock, with the caller's operator access to agent `id` checked
+/// again under it: for a change that applies whether or not the agent is
+/// connected (maintenance).
+fn lock_for_agent<'a>(api: &'a Api, req: &Request, id: &str) -> Result<MutexGuard<'a, ()>, ApiError> {
+    let (guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
     Ok(guard)
 }
 
@@ -217,6 +228,9 @@ fn start_maintenance(api: &Api, req: &Request, res: &mut Response) -> HandlerRes
     if until != 0 {
         validation::require_valid(check_timestamp("until_ms", until))?;
     }
+    // Access is checked again under the change lock: nothing is changed for a
+    // caller whose access was revoked while it waited.
+    let _change_guard = lock_for_agent(api, req, id)?;
     // One transaction: a failure leaves the agent out of maintenance with its
     // alerts open, rather than in maintenance with them still showing.
     api.store().enter_agent_maintenance(id, &reason, until, now_ms())?;
@@ -236,6 +250,8 @@ fn simple_command(api: &Api, req: &Request, res: &mut Response, command_type: Co
     // dropped by the server, so refuse it instead of reporting
     // success. Nothing is changed or queued.
     api.admit_command(id)?;
+    // Access and admission are checked again under the change lock.
+    let _change_guard = lock_for_command(api, req, id)?;
     match command_type {
         CommandType::Pause => {
             api.store().enter_agent_maintenance(id, "command", 0, now_ms())?;

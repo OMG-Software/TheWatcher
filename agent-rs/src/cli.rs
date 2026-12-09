@@ -5,6 +5,7 @@
 //! and the error messages are byte-for-byte the C++ agent's, because installers
 //! and package scripts call the binary with these options.
 
+use std::ffi::OsString;
 use std::fmt;
 
 use thewatcher::crypto::CurveKeyPair;
@@ -89,6 +90,9 @@ pub enum CliError {
     InitOptionsWithoutInitConfig,
     /// `--init-config` without `--server-host`.
     InitConfigNeedsServerHost,
+    /// An argument that is not valid Unicode, shown with its invalid code
+    /// units replaced.
+    NotUnicode(String),
 }
 
 impl CliError {
@@ -103,6 +107,7 @@ impl CliError {
                 "--server-host and --enrollment-token can only be used with --init-config".to_string()
             }
             Self::InitConfigNeedsServerHost => "--init-config needs --server-host <host>".to_string(),
+            Self::NotUnicode(argument) => format!("Argument is not valid Unicode: {argument}"),
         }
     }
 
@@ -130,6 +135,19 @@ fn value_of<S: AsRef<str>>(args: &mut impl Iterator<Item = S>, option: &str) -> 
     args.next()
         .map(|value| value.as_ref().to_string())
         .ok_or_else(|| CliError::UnknownArgument(option.to_string()))
+}
+
+/// The arguments after the program name, as text. One that is not valid
+/// Unicode is refused rather than changed: replacing its invalid bytes would
+/// turn a path into a different one, and the paths the agent keeps (the config
+/// path and those derived from it) are text.
+pub fn arguments_as_text<I: IntoIterator<Item = OsString>>(args: I) -> Result<Vec<String>, CliError> {
+    args.into_iter()
+        .map(|arg| {
+            arg.into_string()
+                .map_err(|arg| CliError::NotUnicode(arg.to_string_lossy().into_owned()))
+        })
+        .collect()
 }
 
 /// Parses the arguments after the program name.

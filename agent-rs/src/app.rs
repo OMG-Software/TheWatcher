@@ -9,6 +9,7 @@
 //! that cannot be loaded, a failed service command or a fatal error. The SCM and
 //! systemd restart only after a non-zero status (ADR-0004).
 
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -46,7 +47,7 @@ fn failure(message: &str) -> ExitCode {
 
 /// Runs the agent for `args` (the process arguments, program name first) and
 /// returns the process exit status.
-pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
+pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
     let stop = StopSource::new();
     // First, so a signal that arrives during startup is not lost. Without the
     // handlers the agent still runs; it just cannot be stopped by a signal.
@@ -59,8 +60,12 @@ pub fn run(args: impl IntoIterator<Item = String>) -> ExitCode {
     };
 
     let mut args = args.into_iter();
-    let program = args.next().unwrap_or_else(|| "TheWatcherAgent".to_string());
-    match cli::parse_args(args) {
+    // Only shown in the usage text, so an invalid code unit may be replaced.
+    let program = args.next().map_or_else(
+        || "TheWatcherAgent".to_string(),
+        |program| program.to_string_lossy().into_owned(),
+    );
+    match cli::arguments_as_text(args).and_then(cli::parse_args) {
         Ok(Invocation::Help) => {
             print_out(&cli::usage(&program));
             ExitCode::SUCCESS

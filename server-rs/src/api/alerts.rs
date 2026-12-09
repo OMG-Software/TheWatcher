@@ -1,6 +1,8 @@
 //! `/api/alerts`: list, acknowledge, bulk acknowledge, bulk archive and
 //! archive (the alert routes of `server/api.cpp`).
 
+use std::sync::MutexGuard;
+
 use serde_json::{Value, json};
 
 use crate::json;
@@ -129,10 +131,26 @@ fn acknowledge_alert(api: &Api, req: &Request, res: &mut Response) -> HandlerRes
         let body = parse_object_lenient(&req.body)?;
         note = read_note(&body)?;
     }
+    let (_change_guard, session) = lock_for_alert(api, req, alert_id)?;
     api.store()
         .acknowledge_alert(alert_id, &session.username, now_ms(), &note)?;
     res.set_json(&json!({ "ok": true }));
     Ok(())
+}
+
+/// The change lock, with the caller's role and its access to alert
+/// `alert_id` checked again under it: nothing is written on access revoked
+/// while the request waited. Returns the lock and the session as it is now.
+fn lock_for_alert<'a>(
+    api: &'a Api,
+    req: &Request,
+    alert_id: i64,
+) -> Result<(MutexGuard<'a, ()>, SessionRecord), ApiError> {
+    api.change_lock_authorized(|| {
+        let session = api.require_role(req, "operator")?;
+        require_accessible_alert(api, &session, alert_id)?;
+        Ok(session)
+    })
 }
 
 /// Parses a body that must be a JSON object; anything else, malformed or not,
@@ -145,9 +163,8 @@ fn parse_object_lenient(body: &[u8]) -> Result<Value, ApiError> {
 }
 
 /// Parses the {"alert_ids": [...]} body of the bulk routes and returns the
-/// body and the ids that exist, are not archived and are visible to the
-/// session, using one store query. Malformed bodies are a 400.
-fn bulk_alert_ids(api: &Api, req: &Request, session: &SessionRecord) -> Result<(Value, Vec<i64>), ApiError> {
+/// body and the ids it names. Malformed bodies are a 400.
+fn bulk_request(req: &Request) -> Result<(Value, Vec<i64>), ApiError> {
     if req.body.is_empty() {
         return Err(ApiError::bad_request("body required"));
     }
@@ -163,43 +180,76 @@ fn bulk_alert_ids(api: &Api, req: &Request, session: &SessionRecord) -> Result<(
         ids.len(),
         limits::MAX_IDS_PER_REQUEST,
     ))?;
-    let mut query = AlertQuery {
-        visible_to_user_id: visible_to(session),
-        ..AlertQuery::default()
-    };
+    let mut alert_ids = Vec::with_capacity(ids.len());
     for id in ids {
         if !json::is_number_integer(id) || json::get::<i64>(id)? <= 0 {
             return Err(ApiError::bad_request("alert_ids must be positive integers"));
         }
-        query.alert_ids.push(json::get::<i64>(id)?);
+        alert_ids.push(json::get::<i64>(id)?);
     }
-    if query.alert_ids.is_empty() {
-        return Ok((body, Vec::new()));
-    }
-    let allowed = api
-        .store()
-        .query_alerts(&query)?
-        .iter()
-        .map(|alert| alert.alert_id)
-        .collect();
-    Ok((body, allowed))
+    Ok((body, alert_ids))
+}
+
+/// What a bulk alert request may change, read under the change lock.
+struct BulkTargets {
+    /// The caller's session as it is now.
+    session: SessionRecord,
+    /// The alerts named that exist, are not archived and are visible to it.
+    alert_ids: Vec<i64>,
+}
+
+/// The change lock, with the caller's role read again under it, and the ids
+/// among `alert_ids` that exist, are not archived and are visible to the
+/// caller as it is now (one store query). An alert whose agent left the
+/// caller's groups while the request waited is not among them.
+fn lock_for_bulk<'a>(
+    api: &'a Api,
+    req: &Request,
+    alert_ids: Vec<i64>,
+) -> Result<(MutexGuard<'a, ()>, BulkTargets), ApiError> {
+    api.change_lock_authorized(|| {
+        let session = api.require_role(req, "operator")?;
+        if alert_ids.is_empty() {
+            return Ok(BulkTargets {
+                session,
+                alert_ids: Vec::new(),
+            });
+        }
+        let query = AlertQuery {
+            visible_to_user_id: visible_to(&session),
+            alert_ids,
+            ..AlertQuery::default()
+        };
+        let allowed = api
+            .store()
+            .query_alerts(&query)?
+            .iter()
+            .map(|alert| alert.alert_id)
+            .collect();
+        Ok(BulkTargets {
+            session,
+            alert_ids: allowed,
+        })
+    })
 }
 
 fn bulk_acknowledge(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
-    let (body, allowed_ids) = bulk_alert_ids(api, req, &session)?;
+    api.require_role(req, "operator")?;
+    let (body, alert_ids) = bulk_request(req)?;
     let note = read_note(&body)?;
+    let (_change_guard, targets) = lock_for_bulk(api, req, alert_ids)?;
     api.store()
-        .bulk_acknowledge_alerts(&allowed_ids, &session.username, now_ms(), &note)?;
-    res.set_json(&json!({ "ok": true, "count": allowed_ids.len() }));
+        .bulk_acknowledge_alerts(&targets.alert_ids, &targets.session.username, now_ms(), &note)?;
+    res.set_json(&json!({ "ok": true, "count": targets.alert_ids.len() }));
     Ok(())
 }
 
 fn bulk_archive(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
-    let (_, allowed_ids) = bulk_alert_ids(api, req, &session)?;
-    api.store().bulk_soft_delete_alerts(&allowed_ids, now_ms())?;
-    res.set_json(&json!({ "ok": true, "count": allowed_ids.len() }));
+    api.require_role(req, "operator")?;
+    let (_, alert_ids) = bulk_request(req)?;
+    let (_change_guard, targets) = lock_for_bulk(api, req, alert_ids)?;
+    api.store().bulk_soft_delete_alerts(&targets.alert_ids, now_ms())?;
+    res.set_json(&json!({ "ok": true, "count": targets.alert_ids.len() }));
     Ok(())
 }
 
@@ -207,6 +257,7 @@ fn archive_alert(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
     let session = api.require_role(req, "operator")?;
     let alert_id = req.path_id()?;
     require_accessible_alert(api, &session, alert_id)?;
+    let (_change_guard, _) = lock_for_alert(api, req, alert_id)?;
     api.store().soft_delete_alert(alert_id, now_ms())?;
     res.set_json(&json!({ "ok": true }));
     Ok(())

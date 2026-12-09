@@ -244,6 +244,11 @@ differs is a bug.
   and one that is not exactly an empty delimiter and a payload is dropped
   with a warning. The C++ agent read two parts, and a message with more parts
   could leave it reading the rest as the next message.
+- **Command-line arguments that are not valid Unicode.** An argument that is
+  not valid UTF-8 (on Windows, UTF-16 with an unpaired surrogate) is refused
+  with `Argument is not valid Unicode: ...` and exit status 1, rather than
+  changed into a different path: the agent keeps its config path as text,
+  where the C++ agent took the bytes as they were.
 - **Sockets** are created when the agent starts, not when it is constructed.
 
 ### Processes
