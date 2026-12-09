@@ -111,7 +111,7 @@ jobs:
           npm ci --ignore-scripts
           npm run build
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dashboard-dist
           path: dashboard/dist/
@@ -204,7 +204,7 @@ jobs:
             --env THEWATCHER_SERVER=localhost --env ENROLLMENT_TOKEN=smoke-token \
             "$IMAGE" sh -c 'sh /release/smoke-install.sh && sh /release/smoke-service.sh'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-linux-${{ matrix.distro }}-${{ matrix.arch }}
           path: release-out/
@@ -212,7 +212,7 @@ jobs:
 
       - name: Archive Meson logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: meson-logs-${{ matrix.distro }}-${{ matrix.arch }}
           path: builddir-release/meson-logs/
@@ -513,7 +513,7 @@ jobs:
           Assert-That (Test-Path (Join-Path $configDir 'TheWatcherServer.conf')) 'uninstalling keeps the server config and its keys'
           Assert-That ((Get-FileHash $passwordFile).Hash -eq $passwordHash) 'uninstalling keeps the first admin password with the database it belongs to'
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-windows
           path: release-out/
@@ -563,7 +563,7 @@ jobs:
             # Installs the package and checks that the service comes up.
             sh scripts/release/freebsd-smoke.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: release-freebsd
           path: release-out/
