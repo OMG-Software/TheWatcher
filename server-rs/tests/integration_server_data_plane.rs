@@ -455,3 +455,39 @@ fn given_offline_detection_disabled_when_a_connected_agent_falls_silent_then_its
     assert!(refused, "the silent agent's route expires with offline detection off");
     drop(peer);
 }
+
+#[test]
+fn given_an_offline_scan_that_keeps_failing_when_a_connected_agent_falls_silent_then_its_route_still_expires() {
+    // GIVEN offline detection on (base 1 s), an agent with a one-second
+    // heartbeat whose route the server has learned, and a database that
+    // refuses to mark any agent offline, so every offline scan fails
+    let fx = DataPlaneFixture::start_with(&ServerFixtureOptions {
+        offline_after_seconds: Some(1),
+        ..ServerFixtureOptions::with_curve(true)
+    });
+    let keys = keys();
+    fx.enroll_and_approve_with_key("dp-agent", &keys.public_key_z85);
+    let db = rusqlite::Connection::open(fx.scratch_dir().join("thewatcher.db")).unwrap();
+    db.execute("UPDATE agents SET heartbeat_interval=1 WHERE agent_id='dp-agent';", [])
+        .unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_offline BEFORE UPDATE OF connected ON agents \
+         WHEN NEW.connected=0 BEGIN SELECT RAISE(ABORT,'injected fault'); END;",
+    )
+    .unwrap();
+    let peer = fx.connect(&keys, "");
+    peer.send_cpu("dp-agent", 5.0);
+    assert!(fx.wait_for_rows("dp-agent", 1));
+    assert_eq!(fx.queue("dp-agent", "get_status"), 200, "the route is learned");
+
+    // WHEN the agent, still connected, sends nothing for more than three heartbeats
+    let refused = eventually(
+        || fx.queue("dp-agent", "get_status") == 409,
+        Duration::from_secs(10),
+        Duration::from_millis(250),
+    );
+
+    // THEN its route is dropped although marking it offline fails
+    assert!(refused, "the route expires even when the offline scan fails");
+    drop(peer);
+}

@@ -224,7 +224,7 @@ impl Server {
 
         // Issue #141: learn where this agent is reachable. With CURVE the frame
         // passed the ZAP identity check, so this connection belongs to agent_id.
-        self.learn_route(state, agent_id, &identity_msg);
+        self.learn_route(state, agent_id, &identity_msg, record.heartbeat_interval);
 
         // Update last_seen timestamp for every inbound frame.
         let was_offline = !record.connected;
@@ -514,13 +514,16 @@ impl Server {
     /// Issue #141: records that `agent_id` is reachable at `routing_id` (the
     /// connection of a frame that passed the identity checks). A routing id
     /// reaches at most one agent: another agent's route with the same id is
-    /// removed.
-    fn learn_route(&self, state: &mut LoopState, agent_id: &str, routing_id: &[u8]) {
+    /// removed. `heartbeat_seconds` is the agent's heartbeat interval as
+    /// stored now; route expiry uses it.
+    fn learn_route(&self, state: &mut LoopState, agent_id: &str, routing_id: &[u8], heartbeat_seconds: i32) {
         let now = Instant::now();
         if let Some(known) = state.agent_routes.get_mut(agent_id)
             && known.routing_id == routing_id
         {
-            known.last_frame = now; // usual case: same connection as before
+            // Usual case: same connection as before.
+            known.last_frame = now;
+            known.heartbeat_seconds = heartbeat_seconds;
             return;
         }
 
@@ -535,6 +538,7 @@ impl Server {
             AgentRoute {
                 routing_id: routing_id.to_vec(),
                 last_frame: now,
+                heartbeat_seconds,
             },
         );
         state.route_owners.insert(routing_id.to_vec(), agent_id.to_string());
@@ -561,18 +565,19 @@ impl Server {
     /// Drops routes whose agent has sent no frame for its route timeout (the
     /// per-agent offline timeout, or three heartbeats with offline detection
     /// off), so a closed connection's routing id cannot receive that agent's
-    /// commands and the API refuses commands for it.
+    /// commands and the API refuses commands for it. One store read per call
+    /// (the offline setting), none per route: each route carries the
+    /// heartbeat interval its last frame was checked against.
     pub(super) fn expire_routes(&self, state: &mut LoopState) -> anyhow::Result<()> {
+        if state.agent_routes.is_empty() {
+            return Ok(());
+        }
+        let timeouts = state.offline_alerts.route_timeouts()?;
         let now = Instant::now();
         let mut expired = Vec::new();
         for (agent_id, route) in &state.agent_routes {
-            let heartbeat = self
-                .store
-                .get_agent(agent_id)?
-                .map_or(0, |agent| agent.heartbeat_interval);
-            let timeout = Duration::from_secs(
-                u64::try_from(state.offline_alerts.route_timeout_seconds_for(heartbeat)?).unwrap_or(0),
-            );
+            let timeout =
+                Duration::from_secs(u64::try_from(timeouts.seconds_for(route.heartbeat_seconds)).unwrap_or(0));
             if now.saturating_duration_since(route.last_frame) > timeout {
                 expired.push(agent_id.clone());
             }

@@ -551,3 +551,56 @@ fn given_a_global_operator_creating_a_view_when_it_is_demoted_while_it_waits_the
     assert_eq!(create.get(), 400);
     assert!(race.store().list_views(0).unwrap().is_empty());
 }
+
+#[test]
+fn given_a_group_admin_creating_a_user_when_its_own_admin_role_is_revoked_while_it_waits_then_no_user_is_created() {
+    // GIVEN a group admin's creation of a user in its group, waiting for the
+    // change lock
+    let race = RaceFixture::new();
+    let group = race.fx.add_group("g");
+    let group_admin = race.fx.add_user("gadmin", "group_admin", &[group]);
+    let held = race.fx.api.api().change_lock();
+    let create = send_behind_the_lock(
+        &race,
+        "POST",
+        "/api/users".to_string(),
+        "gadmin",
+        json!({ "username": "newcomer", "password": "newcomer-pass", "role": "group_viewer", "group_ids": [group] }),
+    );
+
+    // WHEN the group admin is made a group viewer before the creation gets the lock
+    race.store()
+        .update_user_access(group_admin, Some("group_viewer"), None, &UserScope::default())
+        .unwrap();
+    drop(held);
+
+    // THEN its role is checked again under the lock: 403, and no user is created
+    assert_eq!(create.get(), 403);
+    assert!(role_of(&race, "newcomer").is_none());
+}
+
+#[test]
+fn given_an_interval_change_waiting_for_the_lock_when_the_agent_goes_offline_then_it_is_refused_and_nothing_changes() {
+    // GIVEN an operator's interval change for a reachable agent, admitted and
+    // waiting for the change lock
+    let race = RaceFixture::new();
+    operator_of_busy(&race);
+    let before = race.interval_of("busy");
+    let held = race.fx.api.api().change_lock();
+    let set = send_behind_the_lock(
+        &race,
+        "POST",
+        "/api/agents/busy/set_interval".to_string(),
+        "op",
+        json!({ "interval_seconds": before + 30 }),
+    );
+
+    // WHEN the agent's route goes before the change gets the lock
+    race.fx.agents_reachable.store(false, Ordering::SeqCst);
+    drop(held);
+
+    // THEN it is admitted again under the lock: 409, nothing stored, nothing queued
+    assert_eq!(set.get(), 409);
+    assert_eq!(race.interval_of("busy"), before);
+    assert!(race.fx.api.drain_commands().is_empty());
+}

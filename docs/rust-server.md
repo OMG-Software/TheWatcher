@@ -222,11 +222,13 @@ bug.
   changing views take one lock for the whole check-and-write, so two requests
   can no longer bind one CURVE key to two agents or undo each other's changes.
   Every change of access takes that lock too (a user's role or groups,
-  disabling, enabling or deleting a user, a password change, an agent's
-  groups), and a request that holds it checks the caller's role and groups
-  again under it, so nothing is written on access revoked while the request
-  waited: not a view, an agent's settings, or a change to another user by an
-  admin who has just been demoted.
+  creating, disabling, enabling or deleting a user, a password change, an
+  agent's groups), and a request that holds it checks the caller's role and
+  groups again under it, so nothing is written on access revoked while the
+  request waited: not a view, an agent's settings, a new user, or a change to
+  another user by an admin who has just been demoted. An interval or process
+  limit change also admits its command again under the lock, so an agent that
+  went offline meanwhile gets `409` with nothing stored.
   Entering maintenance sets the flag and clears the agent's active alerts in
   one transaction; a status transition is stored with the alert it raises in
   one transaction, so a failed alert is raised again by the next reading
@@ -247,7 +249,8 @@ bug.
   (`offline_after_seconds` 0 or less), an agent's command route still expires
   once it has sent nothing for three heartbeat intervals, so commands for it
   are refused with `409`. The C++ server kept such a route until a send to it
-  failed, and accepted the commands.
+  failed, and accepted the commands. Routes also expire when the offline scan
+  fails, where the C++ server skipped the expiry for that second.
 - **Webhook timeouts.** Name resolution and connecting share one delivery
   timeout. The C++ server waited for the resolver without a limit and gave
   each resolved address the whole timeout.

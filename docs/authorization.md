@@ -64,8 +64,8 @@ test. Do not change a single route to 404 without changing the rule.
   endpoint takes the same lock as the Configure save, so a runbook edit cannot
   be silently reverted by a save that read the agent earlier.
 - **Access revoked while a request waits.** Every change of access (a user's
-  role or groups, disabling, enabling or deleting a user, a password change,
-  an agent's groups or its deletion) holds that lock, as do the routes that
+  role or groups, creating, disabling, enabling or deleting a user, a password
+  change, an agent's groups or its deletion) holds that lock, as do the routes that
   check and then change agents, views and users. Those routes check the
   caller's role and groups again once they hold it, so a request that waited
   while its access was revoked gets the answer its new access gets (403 for

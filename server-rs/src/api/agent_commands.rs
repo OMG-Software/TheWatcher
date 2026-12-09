@@ -5,7 +5,11 @@
 //!
 //! Every route that queues a command checks the request body first (a
 //! malformed request is a 400 whether or not the agent is online) and then
-//! calls `admit_command` (#54) before it changes or queues anything.
+//! calls `admit_command` (#54) before it changes or queues anything. The
+//! interval and process-limit routes, which store the setting as well, admit
+//! the command again under the change lock.
+
+use std::sync::MutexGuard;
 
 use serde_json::json;
 use thewatcher::commands::{CommandMessage, CommandType, SetIntervalArgs, SetProcessLimitArgs};
@@ -114,6 +118,19 @@ fn send_command(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     Ok(())
 }
 
+/// Takes the change lock for a setting that is stored and then sent to the
+/// agent, checking the operator's access and admitting the command again
+/// under it: either may have changed while the request waited for the lock,
+/// and an agent that went offline meanwhile gets the same 409 as one that
+/// was offline from the start, with nothing stored or queued.
+fn lock_for_command<'a>(api: &'a Api, req: &Request, id: &str) -> Result<MutexGuard<'a, ()>, ApiError> {
+    let (guard, ()) = api.change_lock_authorized(|| {
+        api.require_agent_access(req, "operator", id)?;
+        api.admit_command(id)
+    })?;
+    Ok(guard)
+}
+
 /// POST /api/agents/:id/set_interval
 fn set_interval(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let id = req.path_param("id");
@@ -133,8 +150,8 @@ fn set_interval(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 
     // A Configure save in progress writes the interval it read: the change
     // lock orders this write (and its command) before or after it, never
-    // inside. Access is checked again under it.
-    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
+    // inside. Access and admission are checked again under it.
+    let _change_guard = lock_for_command(api, req, id)?;
     api.store().set_agent_collection_interval(id, secs)?;
 
     let command_id = api.random_command_id()?;
@@ -168,7 +185,7 @@ fn set_process_limit(api: &Api, req: &Request, res: &mut Response) -> HandlerRes
     log::info!("Setting process limit id={id} limit={limit}");
 
     // As for the interval: never inside a Configure save's read and write.
-    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
+    let _change_guard = lock_for_command(api, req, id)?;
     api.store().set_agent_process_limit(id, limit)?;
 
     let command_id = api.random_command_id()?;

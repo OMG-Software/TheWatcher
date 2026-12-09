@@ -571,3 +571,41 @@ fn given_a_mark_whose_clear_failed_to_save_when_the_agent_is_seen_again_then_the
     assert!(!offline.is_operator_disconnected("a1"));
     assert_eq!(faulty.stored_marks(), "[]");
 }
+
+// ── Route timeouts ──────────────────────────────────────────────────────────
+
+#[test]
+fn given_route_timeouts_read_for_a_tick_when_the_setting_changes_then_they_keep_the_value_read() {
+    // GIVEN route timeouts read once, with offline_after_seconds saved as 120
+    let store = memory_store();
+    store.set_setting("offline_after_seconds", "120").unwrap();
+    let alerts = offline_alerts(&store, 60);
+    let timeouts = alerts.route_timeouts().unwrap();
+
+    // WHEN the setting is changed to 0, turning offline detection off
+    store.set_setting("offline_after_seconds", "0").unwrap();
+
+    // THEN every route of that tick still gets the value read (the store is not
+    // read again per route), and the next tick's read sees the change
+    assert_eq!(timeouts.seconds_for(5), 120);
+    assert_eq!(timeouts.seconds_for(60), 180);
+    assert_eq!(alerts.route_timeouts().unwrap().seconds_for(5), 15);
+}
+
+#[test]
+fn given_offline_detection_off_when_a_route_timeout_is_computed_then_it_is_three_heartbeats_and_never_under_three_seconds()
+ {
+    // GIVEN offline detection turned off by the saved setting
+    let store = memory_store();
+    store.set_setting("offline_after_seconds", "0").unwrap();
+    let alerts = offline_alerts(&store, 60);
+    let timeouts = alerts.route_timeouts().unwrap();
+
+    // WHEN route timeouts are computed for several heartbeat intervals
+    // THEN each is three heartbeats, with a missing or invalid heartbeat taken
+    // as the shortest valid one (1 s)
+    assert_eq!(timeouts.seconds_for(5), 15);
+    assert_eq!(timeouts.seconds_for(60), 180);
+    assert_eq!(timeouts.seconds_for(0), 3);
+    assert_eq!(timeouts.seconds_for(-4), 3);
+}

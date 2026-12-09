@@ -26,6 +26,32 @@ pub fn effective_offline_timeout_seconds(offline_after_seconds: i32, heartbeat_i
     offline_after_seconds.max(OFFLINE_HEARTBEAT_MULTIPLE.saturating_mul(heartbeat_interval_seconds.max(0)))
 }
 
+/// The route timeouts of one server tick: the offline base is read from the
+/// store once (by [`OfflineAlerts::route_timeouts`]) and applied to every
+/// route, so expiring routes costs no store read per route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RouteTimeouts {
+    /// The saved or configured `offline_after_seconds`; not positive when
+    /// offline detection is off.
+    base_seconds: i32,
+}
+
+impl RouteTimeouts {
+    /// How long the route of an agent with this heartbeat interval may go
+    /// without a frame before the server drops it: the offline timeout, or,
+    /// with offline detection off, [`OFFLINE_HEARTBEAT_MULTIPLE`] heartbeat
+    /// intervals. An agent silent for that long cannot be reached, whether or
+    /// not its silence raises an alert, so commands for it are refused rather
+    /// than sent to a dead route. A non-positive heartbeat counts as the
+    /// shortest valid one.
+    pub fn seconds_for(&self, heartbeat_interval_seconds: i32) -> i32 {
+        if self.base_seconds > 0 {
+            return effective_offline_timeout_seconds(self.base_seconds, heartbeat_interval_seconds);
+        }
+        effective_offline_timeout_seconds(0, heartbeat_interval_seconds.max(HEARTBEAT_INTERVAL_RANGE.min))
+    }
+}
+
 /// Raises the "agent has gone offline" alert through the [`AlertPipeline`] and
 /// remembers agents an operator disconnected on purpose (#156).
 ///
@@ -120,14 +146,7 @@ impl OfflineAlerts {
     /// or 0 when offline detection is disabled. The saved setting wins over the
     /// configured default in both directions.
     pub fn timeout_seconds_for(&self, heartbeat_interval_seconds: i32) -> StoreResult<i32> {
-        let mut base_seconds = self.default_offline_after_seconds;
-        let setting = self.store.get_setting("offline_after_seconds", "")?;
-        if !setting.is_empty() {
-            match stoi(&setting) {
-                Some(parsed) => base_seconds = parsed,
-                None => log::warn!("Ignoring invalid offline_after_seconds setting '{setting}'"),
-            }
-        }
+        let base_seconds = self.base_seconds()?;
         // The saved setting overrides the config in both directions; detection is
         // off only when the resulting base is not positive.
         if base_seconds <= 0 {
@@ -139,22 +158,24 @@ impl OfflineAlerts {
         ))
     }
 
-    /// How long an agent's route may go without a frame before the server
-    /// drops it: the offline timeout, or, with offline detection off,
-    /// [`OFFLINE_HEARTBEAT_MULTIPLE`] heartbeat intervals. An agent silent for
-    /// that long cannot be reached, whether or not its silence raises an
-    /// alert, so commands for it are refused rather than sent to a dead route.
-    /// A non-positive heartbeat (a record that predates the setting) counts
-    /// as the shortest valid one.
-    pub fn route_timeout_seconds_for(&self, heartbeat_interval_seconds: i32) -> StoreResult<i32> {
-        let timeout = self.timeout_seconds_for(heartbeat_interval_seconds)?;
-        if timeout > 0 {
-            return Ok(timeout);
+    /// The route timeouts for one server tick, from one read of the setting.
+    pub fn route_timeouts(&self) -> StoreResult<RouteTimeouts> {
+        Ok(RouteTimeouts {
+            base_seconds: self.base_seconds()?,
+        })
+    }
+
+    /// The saved `offline_after_seconds`, else the configured default. Not
+    /// positive when offline detection is off.
+    fn base_seconds(&self) -> StoreResult<i32> {
+        let setting = self.store.get_setting("offline_after_seconds", "")?;
+        if setting.is_empty() {
+            return Ok(self.default_offline_after_seconds);
         }
-        Ok(effective_offline_timeout_seconds(
-            0,
-            heartbeat_interval_seconds.max(HEARTBEAT_INTERVAL_RANGE.min),
-        ))
+        Ok(stoi(&setting).unwrap_or_else(|| {
+            log::warn!("Ignoring invalid offline_after_seconds setting '{setting}'");
+            self.default_offline_after_seconds
+        }))
     }
 
     pub fn detection_enabled(&self) -> StoreResult<bool> {

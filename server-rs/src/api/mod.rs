@@ -229,9 +229,9 @@ impl Api {
     /// changes it: the Configure save, the interval, process limit, group and
     /// runbook routes, approval and deletion (with their ZAP key binding), and
     /// view creation, update and deletion. Every change of access holds it
-    /// too: a user's role or groups, disabling, enabling or deleting a user, a
-    /// password change (which ends sessions), and an agent's groups or its
-    /// deletion. These routes take it through [`Api::change_lock_authorized`],
+    /// too: a user's role or groups, creating, disabling, enabling or deleting
+    /// a user, a password change (which ends sessions), and an agent's groups
+    /// or its deletion. These routes take it through [`Api::change_lock_authorized`],
     /// so the caller's own access is checked under it as well. A check made
     /// under it cannot be overtaken by another of these writes before its own
     /// write lands, so no save is lost to a stale read, nothing is written on

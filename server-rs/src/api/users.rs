@@ -46,10 +46,7 @@ fn list_users(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 }
 
 fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
-    if !can_administer_users(&session.role) {
-        return Err(ApiError::forbidden("permission denied"));
-    }
+    let session = require_user_admin(api, req)?;
     let body = parse_json_body(req)?;
     let username: String = json::get_at(&body, "username")?;
     let password: String = json::get_at(&body, "password")?;
@@ -84,32 +81,24 @@ fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         group_ids.len(),
         limits::MAX_GROUP_IDS,
     ))?;
-    if api.store().get_user_by_username(&username)?.is_some() {
-        return Err(ApiError::conflict("a user with this name already exists"));
-    }
-    if let Some(missing) = api.first_missing_group(&group_ids)? {
-        return Err(ApiError::not_found(format!("group {missing} not found")));
-    }
-    if !is_global_role(&session.role) {
-        let allowed_groups = api.store().get_user_groups(session.user_id)?;
-        if group_ids.iter().any(|group_id| !allowed_groups.contains(group_id)) {
-            return Err(ApiError::bad_request(
-                "group admins can only assign users to their own groups",
-            ));
-        }
-        if is_global_role(&role) {
-            return Err(ApiError::bad_request("group admins can only create group-scoped users"));
-        }
-    }
+    // Checked here so a refused request costs no password hashing, and again
+    // under the change lock below.
+    check_new_user(api, &session, &username, &role, &group_ids)?;
+    let password_hash = hash_password(&password)?;
 
-    // One transaction: a failed membership write must not leave the user
-    // created without the groups the request asked for.
-    let user_id = api.store().create_user_with_groups(
-        &username,
-        &hash_password(&password)?,
-        &normalize_role(&role),
-        &group_ids,
-    )?;
+    // A new user's groups give access like a change of groups does, so the
+    // creation holds the change lock, and the admin's own role and groups,
+    // the name and the groups are checked again under it: an admin demoted
+    // or moved out of a group while the password was hashed is refused, and
+    // a second request for the same name gets 409, not a store error. One
+    // transaction: a failed membership write must not leave the user created
+    // without the groups the request asked for.
+    let user_id = {
+        let (_change_guard, session) = api.change_lock_authorized(|| require_user_admin(api, req))?;
+        check_new_user(api, &session, &username, &role, &group_ids)?;
+        api.store()
+            .create_user_with_groups(&username, &password_hash, &normalize_role(&role), &group_ids)?
+    };
     log::info!(
         "Created user username={username} role={role} group_count={}",
         group_ids.len()
@@ -122,6 +111,35 @@ fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         &username,
     );
     res.set_json(&json!({ "user_id": user_id }));
+    Ok(())
+}
+
+/// What a new user must satisfy for this admin: a free name, existing groups
+/// and, for a group admin, only its own groups and a group-scoped role.
+fn check_new_user(
+    api: &Api,
+    session: &SessionRecord,
+    username: &str,
+    role: &str,
+    group_ids: &[i64],
+) -> Result<(), ApiError> {
+    if api.store().get_user_by_username(username)?.is_some() {
+        return Err(ApiError::conflict("a user with this name already exists"));
+    }
+    if let Some(missing) = api.first_missing_group(group_ids)? {
+        return Err(ApiError::not_found(format!("group {missing} not found")));
+    }
+    if !is_global_role(&session.role) {
+        let allowed_groups = api.store().get_user_groups(session.user_id)?;
+        if group_ids.iter().any(|group_id| !allowed_groups.contains(group_id)) {
+            return Err(ApiError::bad_request(
+                "group admins can only assign users to their own groups",
+            ));
+        }
+        if is_global_role(role) {
+            return Err(ApiError::bad_request("group admins can only create group-scoped users"));
+        }
+    }
     Ok(())
 }
 

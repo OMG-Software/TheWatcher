@@ -43,7 +43,7 @@ use crate::report_generator::{
 use crate::retention::run_retention;
 use crate::setting_parse::parse_int_setting;
 use crate::status_engine::StatusEngine;
-use crate::store::{Store, make_store};
+use crate::store::{Store, StoreResult, make_store};
 use crate::zap::ZapHandler;
 use startup_signal::StartupSignal;
 
@@ -83,6 +83,10 @@ struct DispatchedCommand {
 struct AgentRoute {
     routing_id: Vec<u8>,
     last_frame: Instant,
+    /// The agent's heartbeat interval as stored when that frame arrived (the
+    /// frame handler reads the agent's record for every frame anyway), so
+    /// route expiry needs no store read per route.
+    heartbeat_seconds: i32,
 }
 
 /// Scheduled digest delivery state (#49). The last-sent time itself is
@@ -446,15 +450,15 @@ impl Server {
     /// The once-a-second work: offline scan and route expiry, escalation,
     /// maintenance, command eviction and the scheduled report.
     fn tick(&self, state: &mut LoopState, now: i64) -> anyhow::Result<()> {
-        if state.offline_alerts.detection_enabled()? {
-            // #46: the cutoff is per agent (dashboard setting, heartbeat
-            // interval). Raising marks silent agents offline first.
-            state.offline_alerts.raise_for_offline_agents(now)?;
-        }
-        // Routes expire whether or not offline detection is on: the API
-        // refuses commands for an agent with no route, and a silent agent's
-        // route is dead whether or not its silence raises an alert.
-        self.expire_routes(state)?;
+        let scanned = Self::scan_offline_agents(state, now);
+        // Routes expire whether or not offline detection is on, and whether
+        // or not the scan worked: the API refuses commands for an agent with
+        // no route, and a silent agent's route is dead whether or not its
+        // silence raises an alert. A scan error is still returned (after the
+        // expiry), so the loop logs and counts it.
+        let expired = self.expire_routes(state);
+        scanned?;
+        expired?;
 
         // Escalate unacknowledged alerts older than the configurable timeout.
         let escalation_seconds = parse_int_setting(
@@ -481,6 +485,16 @@ impl Server {
         // A bad report setting or a failing webhook must not stop the loop.
         if let Err(error) = self.maybe_send_report(state, now) {
             log::error!("Scheduled report failed: {error}");
+        }
+        Ok(())
+    }
+
+    /// #46: marks agents silent past their per-agent cutoff (dashboard
+    /// setting, heartbeat interval) offline and raises their alerts, when
+    /// offline detection is on.
+    fn scan_offline_agents(state: &mut LoopState, now: i64) -> StoreResult<()> {
+        if state.offline_alerts.detection_enabled()? {
+            state.offline_alerts.raise_for_offline_agents(now)?;
         }
         Ok(())
     }

@@ -173,7 +173,10 @@ offline and then raises their `Heartbeat` alerts through `AlertPipeline`:
 - The same per-agent timeout expires an agent's learned command route when it
   has sent no frame for that long. With offline detection off, routes still
   expire, after three heartbeat intervals (the floor of the rule above), so
-  the API refuses commands for a silent agent either way.
+  the API refuses commands for a silent agent either way. Expiry runs every
+  second even when the offline scan fails, and reads the setting once per
+  run: each route keeps the heartbeat interval stored when its last frame
+  was checked (the frame handler reads the agent's record anyway).
 - Agents in maintenance are never marked offline.
 - An agent an operator disconnected on purpose (#156) is marked offline but
   raises no alert until it sends a frame again.
@@ -593,8 +596,13 @@ alert fields) is added in that one function.
 `NotificationWorker` (`notification_worker.rs`) owns a thread
 and a bounded queue (256 entries). The data plane only validates the URL
 (`parse_webhook_url`, unchanged), builds the JSON payload and calls `submit`,
-which never blocks: if the queue is full the notification is dropped and
-logged. The worker does the HTTP POST (`webhook.rs`: a small `http://` client on `std::net`, no redirects, no TLS) with 2 s (alerts) or 5 s (reports)
+which never blocks: if the queue is full the notification is dropped,
+logged with the alert id and counted, as the C++ server did. This is a known
+limitation: the alert itself is stored and shown, but its webhook is lost and
+not retried, and the alert is still reported as raised. Delivery that
+survives a full queue (or a restart) would need a persisted outbox, a schema
+change the C++ server could not read, so it is left for a release that
+changes the schema. The worker does the HTTP POST (`webhook.rs`: a small `http://` client on `std::net`, no redirects, no TLS) with 2 s (alerts) or 5 s (reports)
 connect, read and write timeouts, treats only a 2xx response as delivered, and
 retries a failed alert webhook up to 3 times with a 1 s, then 2 s, backoff.
 The connect timeout covers resolving the host name too (the resolver runs on a
@@ -643,7 +651,10 @@ queued for later. Every route that queues a command (`pause`, `resume`,
 `restart_collectors`, `disconnect`, `get_status`, `command`, `set_interval`,
 `set_process_limit`) first calls one admission check and answers `409` with
 `agent is offline; command not queued` when the agent cannot receive it. The
-check changes nothing: no setting is stored and nothing is queued. "Can
+check changes nothing: no setting is stored and nothing is queued. The
+interval and process limit routes, which store the setting before queueing
+the command, make the check again once they hold the change lock, so an agent
+that went offline while they waited for it gets the same `409`. "Can
 receive" means the server holds a live route for the agent (it has sent an
 authenticated frame since the server started and the route has not expired),
 not just the persisted `connected` flag, which survives a restart. `POST
