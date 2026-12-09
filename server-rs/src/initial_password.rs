@@ -262,13 +262,16 @@ mod tests {
         // WHEN a password is made
         let password = generate().expect("a password");
 
-        // THEN it is six groups of four characters from the alphabet, joined by hyphens
+        // THEN it is six groups of four characters from the alphabet, joined by hyphens. The
+        // failure messages leave the password out, as everything but the installers does.
         let groups: Vec<&str> = password.split('-').collect();
-        assert_eq!(groups.len(), 6, "{password}");
-        for group in groups {
-            assert_eq!(group.len(), 4, "{password}");
-            assert!(group.chars().all(|c| ALPHABET.contains(c)), "{password}");
-        }
+        assert!(groups.len() == GROUPS, "the password is not six groups");
+        assert!(
+            groups
+                .iter()
+                .all(|group| group.len() == GROUP_LENGTH && group.chars().all(|c| ALPHABET.contains(c))),
+            "a group is not four characters from the alphabet"
+        );
     }
 
     #[test]

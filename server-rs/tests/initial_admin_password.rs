@@ -311,7 +311,10 @@ fn given_no_password_file_when_a_new_server_is_created_then_it_writes_one_beside
     // THEN the file holds a generated password that is the admin's, recorded as its first one,
     // and the log names the file but not the password
     let password = read_trimmed(&file);
-    assert!(looks_generated(&password), "{password}");
+    assert!(
+        looks_generated(&password),
+        "the file does not hold a generated password"
+    );
     let store = reopen(&db_path);
     let hash = admin_hash(&*store);
     assert!(sodium::verify_password(&hash, &password));
@@ -451,9 +454,12 @@ fn given_no_config_when_init_config_runs_then_it_writes_a_new_password_beside_it
 
     // THEN a generated password is written beside the config, and the output names the file only
     let password = read_trimmed(&file);
-    assert!(looks_generated(&password), "{password}");
+    assert!(
+        looks_generated(&password),
+        "the file does not hold a generated password"
+    );
     assert!(output.contains(&file.display().to_string()), "{output}");
-    assert!(!output.contains(&password), "{output}");
+    assert!(!output.contains(&password), "the output holds the password");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -516,5 +522,8 @@ fn given_a_password_file_from_before_and_no_database_when_init_config_creates_th
     // THEN the file holds a new generated password
     let password = read_trimmed(&file);
     assert_ne!(password, "left-from-before");
-    assert!(looks_generated(&password), "{password}");
+    assert!(
+        looks_generated(&password),
+        "the file does not hold a generated password"
+    );
 }

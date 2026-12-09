@@ -156,9 +156,11 @@ pub struct GroupRecord {
     pub built_in: bool,
 }
 
-/// The password a new database gives the built-in `thewatcher` account. It
-/// is published in the install guides, so it never opens a session: signing in
-/// with it must also set a new password (ADR-0014).
+/// The published password that releases before ADR-0016 gave the built-in
+/// `thewatcher` account. It is never a credential here: it is only compared
+/// against, to refuse it. A new database never gets it, as its first password
+/// or as a new one, and an older database's account that still has it gets no
+/// session: signing in with it must also set a new password (ADR-0014).
 pub const DEFAULT_ADMIN_PASSWORD: &str = "look_at_me";
 
 /// `server_settings` key: the hash the built-in admin was created with
