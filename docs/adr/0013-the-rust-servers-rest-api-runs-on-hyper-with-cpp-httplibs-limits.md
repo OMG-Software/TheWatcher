@@ -32,16 +32,16 @@ The rewrite is a direct replacement
 ## Decision
 
 - The API is an HTTP/1.1 server on hyper 1 (`http1` only), on a small tokio
-  runtime that the API server owns (`rust/server/src/api/server.rs`). The
+  runtime that the API server owns (`server-rs/src/api/server.rs`). The
   handlers stay synchronous, as in the C++ (`fn(&Api, &Request, &mut Response)`),
   and run on tokio's blocking pool, capped at 4 * max(8, cores - 1) so the store
   never stalls the I/O threads.
 - Routing is the server's own (`api/router.rs`): httplib-style paths with `:id`
   parameters, and the httplib answer for anything unmatched.
 - Every limit and answer listed above is reproduced and pinned by tests in
-  `rust/server/tests/api_framework.rs`.
+  `server-rs/tests/api_framework.rs`.
 - Webhooks and reports go out through a small HTTP/1.1 client on `std::net`
-  (`rust/server/src/webhook.rs`): `http://` only, no redirects, one timeout for
+  (`server-rs/src/webhook.rs`): `http://` only, no redirects, one timeout for
   connect, read and write, as before.
 
 ## Alternatives considered

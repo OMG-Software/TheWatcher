@@ -27,11 +27,15 @@ protocol, and the CURVE/ZAP rules agents are admitted by.
 
 ## Decision
 
-- The server is the `thewatcher-server` package of the Cargo workspace, which
-  moves from `agent-rs/` to `rust/` because it now holds both programs. Code the
-  agent and the server share lives in the `thewatcher` library (wire protocol,
-  CURVE keys, text safety, ...) and the new `thewatcher-host` library (signals,
-  Windows service, service definitions, ZeroMQ socket settings).
+- The server is the `thewatcher-server` package in `server-rs/`, beside the
+  agent's `agent-rs/`, as the C++ code has `agent/` beside `common/`. Code the
+  agent and the server share lives in `common-rs/`: the `thewatcher` library
+  (wire protocol, CURVE keys, text safety, ...), the new `thewatcher-host`
+  library (signals, Windows service, service definitions, ZeroMQ socket
+  settings) and the patched `vendor/zmq-sys`. All of them are members of one
+  Cargo workspace whose `Cargo.toml` and `Cargo.lock` are at the repository
+  root, so the agent and the server build against the same locked
+  dependencies and the same zmq-sys patch.
 - The C++ server (`server/`), its tests (`server_tests/`, `integration_tests/`)
   and the test helpers only they use are removed. Meson builds the C++ agent
   only.
@@ -53,6 +57,13 @@ protocol, and the CURVE/ZAP rules agents are admitted by.
   a time). Smaller steps. Rejected: the packages switch to the new server at
   once, so it has to do everything the C++ server did, and a mixed server would
   need a boundary that does not exist today.
+- **One `rust/` folder holding every crate.** The first layout of this rewrite:
+  the workspace in one place, away from the Meson files. Replaced at the
+  owner's request so each Rust folder sits beside its C++ counterpart.
+- **Separate workspaces for `agent-rs/` and `server-rs/`.** Each program
+  stands alone. Rejected: two lock files and two copies of the zmq-sys patch
+  would have to be kept in step by hand, and the shared crates would belong to
+  neither workspace.
 
 ## Consequences
 

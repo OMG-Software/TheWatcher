@@ -4,7 +4,8 @@ TheWatcher has two agents. They speak the same protocol and read the same
 config, take the same command line and install as the same service:
 
 - the **C++ agent** in `agent/`, built with Meson;
-- the **Rust agent** in `rust/`, built with Cargo.
+- the **Rust agent** in `agent-rs/`, built with Cargo (with the code it shares
+  with the server in `common-rs/`).
 
 The server cannot tell which one it is talking to, and the dashboard shows both
 the same way. The server is written in Rust too ([Rust server](rust-server.md));
@@ -52,18 +53,18 @@ C++ agent needs no operator action:
 ## Layout
 
 ```text
-rust/
-  Cargo.toml        Workspace: members, minimum Rust version, lints, release
-                    profile and the zmq-sys patch.
-  Cargo.lock        Committed; every build uses --locked.
-  rustfmt.toml      Formatting (cargo fmt).
+Cargo.toml          Workspace, at the repository root: members, minimum Rust
+                    version, lints, release profile and the zmq-sys patch.
+Cargo.lock          Committed; every build uses --locked.
+rustfmt.toml        Formatting (cargo fmt).
+agent-rs/           The TheWatcherAgent binary and its library: command line,
+                    enrollment, runtime threads.
+server-rs/          The TheWatcherServer binary (docs/rust-server.md).
+common-rs/          Shared by the agent and the server:
   thewatcher/       Library: protocol, config, crypto, collectors, logging,
                     outbox. No networking, so it builds and is tested on its own.
-  host/             thewatcher-host, shared with the server: signals, the
-                    Windows service, service definitions, ZeroMQ settings.
-  agent/            The TheWatcherAgent binary and its library: command line,
-                    enrollment, runtime threads.
-  server/           The TheWatcherServer binary (docs/rust-server.md).
+  host/             thewatcher-host: signals, the Windows service, service
+                    definitions, ZeroMQ settings.
   vendor/zmq-sys/   zmq-sys 0.12, patched to build libzmq with libsodium (CURVE).
 ```
 
@@ -103,12 +104,12 @@ them all. Locks are held only through guards, and `Drop` joins every thread.
 ## ZeroMQ and libsodium
 
 The `zmq` crate's own `zmq-sys` builds libzmq without CURVE, so the data plane
-could not be encrypted. `rust/vendor/zmq-sys` is the same crate, patched in
+could not be encrypted. `common-rs/vendor/zmq-sys` is the same crate, patched in
 through `[patch.crates-io]`, that builds libzmq 4.3.5 with libsodium from
 `libsodium-sys-stable`. Both are compiled from source and linked statically, so
 the binary needs neither installed.
 [ADR-0009](adr/0009-the-rust-agent-builds-libzmq-with-libsodium.md) records
-the choice and its alternatives. `rust/vendor/zmq-sys/README.md` says
+the choice and its alternatives. `common-rs/vendor/zmq-sys/README.md` says
 what differs from upstream (only `build/main.rs` and `Cargo.toml`). On Windows,
 `libsodium-sys-stable` downloads libsodium's signed prebuilt static library
 during the build and checks its signature, so a Windows build needs network
@@ -120,7 +121,7 @@ access the first time.
 
 Toolchain setup, the minimum Rust version and the CI jobs are in
 [Build Environment](build-environment.md#rust-server-and-agent). In short, from
-`rust/`:
+the repository root:
 
 ```powershell
 cargo build --release --locked      # target\release\TheWatcherAgent.exe
@@ -293,6 +294,6 @@ same.
 
 Until the C++ agent is retired, a change to agent behaviour is made in both
 agents, with the same tests in both (`agent_tests/` and the matching file under
-`rust/*/tests/`). This holds for collectors, commands, config keys and the
+`agent-rs/tests/` or `common-rs/*/tests/`). This holds for collectors, commands, config keys and the
 protocol. [Development](development.md#adding-a-new-collector-end-to-end) lists
 the steps for a new collector in each agent.

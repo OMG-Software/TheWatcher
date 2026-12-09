@@ -13,8 +13,8 @@
 #                        workflow).
 #
 # Output: release-stage/TheWatcherServer and release-stage/TheWatcherAgent,
-# stripped and ready for nfpm. Both are the Rust builds (rust/), built and
-# tested as one workspace. The server is built with its `postgres` feature, which
+# stripped and ready for nfpm. Both are the Rust builds (agent-rs/ and
+# server-rs/), built and tested as one workspace. The server is built with its `postgres` feature, which
 # links the system libpq dynamically: Linux releases include PostgreSQL support.
 # Without libpq's development files the server does not link, and a check below
 # makes sure the binary really depends on libpq. libzmq and libsodium are
@@ -72,13 +72,13 @@ meson compile -C "${BUILD_DIR}"
 log "Testing"
 meson test -C "${BUILD_DIR}" --print-errorlogs
 
-server_bin="rust/target/release/TheWatcherServer"
-agent_bin="rust/target/release/TheWatcherAgent"
+server_bin="target/release/TheWatcherServer"
+agent_bin="target/release/TheWatcherAgent"
 
 # The Rust server and agent. The toolchain lives outside the workspace, so the
 # ownership fix-up above never touches it. The setup script has already
 # installed what the build needs besides Rust: a C/C++ compiler and make
-# (libzmq and libsodium are compiled from source by rust/vendor/zmq-sys and
+# (libzmq and libsodium are compiled from source by common-rs/vendor/zmq-sys and
 # libsodium-sys-stable), curl, and libpq's development files (pq-sys asks
 # pg_config where libpq is; the link fails without them). install-rustup.sh
 # only runs a rustup-init whose sha256 it has pinned.
@@ -100,14 +100,14 @@ case "$(rustc -vV)" in
         ;;
 esac
 
-# --locked: build exactly what rust/Cargo.lock records. The postgres feature is
+# --locked: build exactly what Cargo.lock records. The postgres feature is
 # the server's; the agent has none. The PostgreSQL tests skip themselves without
 # THEWATCHER_POSTGRES_TEST_DSN, which no release container provides.
 log "Building the Rust server and agent"
-(cd rust && cargo build --release --locked --features thewatcher-server/postgres)
+cargo build --release --locked --features thewatcher-server/postgres
 
 log "Testing the Rust server and agent"
-(cd rust && cargo test --release --locked --features thewatcher-server/postgres)
+cargo test --release --locked --features thewatcher-server/postgres
 
 # libpq is linked dynamically, so its soname is in the binary's dependency list.
 if ! grep -aq 'libpq\.so' "${server_bin}"; then

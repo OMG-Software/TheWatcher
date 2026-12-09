@@ -7,7 +7,8 @@ and [Running](running.md).
 TheWatcher has two build systems:
 
 - The server (`TheWatcherServer`) and the Rust agent are built with Cargo from
-  `rust/`, on Linux and Windows ([Rust server and agent](#rust-server-and-agent)).
+  the repository root (`server-rs/`, `agent-rs/` and the shared `common-rs/`),
+  on Linux and Windows ([Rust server and agent](#rust-server-and-agent)).
 - The C++ agent (`agent/`, with `common/`) is built with Meson + Ninja on every
   platform, including FreeBSD and the other BSDs, which have no server.
 
@@ -160,19 +161,19 @@ PostgreSQL, and it is built with Cargo. Its `postgres` feature is described
 
 `meson.build` (`project(... version: ...)`) is the single source of truth. It
 is passed to every C++ target as `THEWATCHER_VERSION` (see `common/version.hpp`)
-and `TheWatcherAgent --version` prints it; `rust/` takes it from
+and `TheWatcherAgent --version` prints it; the Rust workspace takes it from
 `[workspace.package] version`, and both agents and the server print it.
 `dashboard/package.json`, `dashboard/package-lock.json`,
 `packaging/windows/TheWatcher.iss`, the newest `CHANGELOG.md` section, and the
-Rust workspace (`[workspace.package] version` in `rust/Cargo.toml` and the
+Rust workspace (`[workspace.package] version` in `Cargo.toml` and the
 `thewatcher`, `thewatcher-host`, `thewatcher-agent` and `thewatcher-server`
-entries of `rust/Cargo.lock`) must
+entries of `Cargo.lock`) must
 carry the same number. `scripts/check_version_consistency.py` verifies this; it
 runs as the `version_consistency` Meson test and in a CI job, and its own tests
 (`scripts/check_version_consistency_test.py`, the
 `version_consistency_checker` Meson test) run in the same job. Bump all of them
-together. After changing the version in `rust/Cargo.toml`, run
-`cargo update --workspace` in `rust/` to rewrite the lock entries (it
+together. After changing the version in `Cargo.toml`, run
+`cargo update --workspace` to rewrite the lock entries (it
 changes nothing else in the lock file). Every `cargo build`, `test`, `check`
 and `clippy` in CI, in the release and in this document passes `--locked`,
 which refuses a lock file that no longer matches `Cargo.toml` instead of
@@ -180,19 +181,20 @@ rewriting it.
 
 ## Rust server and agent
 
-`rust/` is a Cargo workspace: `thewatcher` (library), `host`
-(`thewatcher-host`: signals, Windows service, ZeroMQ settings), `agent` (the
-`thewatcher-agent` package, whose binary is `TheWatcherAgent`), `server` (the
-`thewatcher-server` package, whose binary is `TheWatcherServer`) and
-`vendor/zmq-sys` (a patched copy of the `zmq-sys` crate that builds libzmq 4.3.5
-with CURVE, linked to libsodium). The server is the only server, on Linux and
+The Rust code is one Cargo workspace, whose `Cargo.toml` and `Cargo.lock` are
+at the repository root: `agent-rs/` (the `thewatcher-agent` package, whose
+binary is `TheWatcherAgent`), `server-rs/` (the `thewatcher-server` package,
+whose binary is `TheWatcherServer`) and, shared by both, `common-rs/`:
+`thewatcher` (library), `host` (`thewatcher-host`: signals, Windows service,
+ZeroMQ settings) and `vendor/zmq-sys` (a patched copy of the `zmq-sys` crate
+that builds libzmq 4.3.5 with CURVE, linked to libsodium). The server is the only server, on Linux and
 Windows. The Linux packages and the Windows installer ship the Rust agent;
 FreeBSD (agent only) and source builds on other Unix systems use the C++ agent,
 which stays in the Meson build. See [Rolling release](releases.md),
 [Rust server](rust-server.md) and [Rust agent](rust-agent.md).
 
 - **Toolchain.** Rust installed with [rustup](https://rustup.rs), edition 2024.
-  The minimum supported version is the `rust-version` in `rust/Cargo.toml`
+  The minimum supported version is the `rust-version` in `Cargo.toml`
   (CI builds with it). Add the `rustfmt` and `clippy` components for the
   checks below. The release builds use the pinned `RUST_VERSION` in
   `.github/workflows/release.yml`. On Windows use the MSVC toolchain
@@ -214,10 +216,9 @@ which stays in the Meson build. See [Rolling release](releases.md),
 - **Cargo.lock.** Commit it and build with `--locked`, as CI and the release
   do, so a build uses exactly the recorded dependency versions.
 
-Build and test from `rust/`:
+Build and test from the repository root:
 
 ```sh
-cd rust
 cargo build --release --locked          # target/release/TheWatcherServer, TheWatcherAgent
 cargo test --workspace --locked
 cargo fmt --all --check
@@ -279,7 +280,7 @@ CI (`.github/workflows/ci.yml`) has these Rust jobs:
   thewatcher-server/postgres` on Ubuntu with the declared minimum.
 - `cpp-agent-e2e` (`C++ agent against the Rust server`): runs the Meson-built
   C++ agent (archived by the `Linux` job) against the Rust server
-  (`rust/server/tests/e2e_cpp_agent.rs`), which keeps FreeBSD's agent covered
+  (`server-rs/tests/e2e_cpp_agent.rs`), which keeps FreeBSD's agent covered
   ([Rust server](rust-server.md#end-to-end-tests)).
 
 `.github/workflows/release.yml` builds and tests the server and the agent in
@@ -359,7 +360,7 @@ packagefile overlays:
 - `cppzmq`, `nlohmann_json` and `catch2` from WrapDB.
 
 The Rust build does not use any of these: it fetches crates from crates.io
-(locked in `rust/Cargo.lock`).
+(locked in `Cargo.lock`).
 
 ## Troubleshooting
 

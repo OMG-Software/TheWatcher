@@ -85,7 +85,7 @@ fn stage_sodium_headers(include: &Path, out_dir: &Path) -> io::Result<PathBuf> {
     let original = fs::read_to_string(&export_h)?;
     fs::write(
         &export_h,
-        format!("/* Added by rust/vendor/zmq-sys: libsodium is linked statically. */\n#ifndef SODIUM_STATIC\n#define SODIUM_STATIC 1\n#endif\n{original}"),
+        format!("/* Added by common-rs/vendor/zmq-sys: libsodium is linked statically. */\n#ifndef SODIUM_STATIC\n#define SODIUM_STATIC 1\n#endif\n{original}"),
     )?;
     Ok(staged_include)
 }

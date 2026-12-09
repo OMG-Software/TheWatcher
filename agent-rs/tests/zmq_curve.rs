@@ -1,4 +1,4 @@
-//! The libzmq the agent links (rust/vendor/zmq-sys) must support CURVE:
+//! The libzmq the agent links (common-rs/vendor/zmq-sys) must support CURVE:
 //! the server only accepts CURVE-encrypted agents. These tests fail if the
 //! build ever falls back to a libzmq without libsodium.
 

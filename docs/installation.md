@@ -74,16 +74,16 @@ dashboard and serve the static files with a web server.
 
 ## Build Artifacts
 
-Build the server and the Rust agent from `rust/` ([Rust server](rust-server.md)):
+Build the server and the Rust agent from the repository root
+([Rust server](rust-server.md)):
 
 ```powershell
-cd rust
 cargo build --release --locked
 ```
 
-They are written to `rust\target\release\TheWatcherServer.exe` and
-`rust\target\release\TheWatcherAgent.exe` (without `.exe` under
-`rust/target/release/` on Linux). On Linux, add
+They are written to `target\release\TheWatcherServer.exe` and
+`target\release\TheWatcherAgent.exe` (without `.exe` under
+`target/release/` on Linux). On Linux, add
 `--features thewatcher-server/postgres` for PostgreSQL support (needs libpq's
 development files). The Windows server has no PostgreSQL support.
 
@@ -339,7 +339,7 @@ Foreground mode is the simplest local setup. No service registration is needed.
 Create the server config and print its public key:
 
 ```powershell
-.\rust\target\release\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
+.\target\release\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
 ```
 
 Stop it with `Ctrl+C` if you only wanted to create the config. Normal agents
@@ -365,7 +365,7 @@ Open the dashboard and approve the pending agent.
 Install the server service:
 
 ```powershell
-.\rust\target\release\TheWatcherServer.exe --install-service --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
+.\target\release\TheWatcherServer.exe --install-service --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
 ```
 
 Install the agent service:
@@ -386,7 +386,7 @@ sc.exe stop TheWatcherAgent
 Uninstall services:
 
 ```powershell
-.\rust\target\release\TheWatcherServer.exe --uninstall-service
+.\target\release\TheWatcherServer.exe --uninstall-service
 .\builddir-release\agent\TheWatcherAgent.exe --uninstall-service
 ```
 
@@ -412,9 +412,9 @@ rolling release ([Rolling Release](releases.md)) publishes both.
 
 Prerequisites:
 
-- Build the server and agent with `cargo build --release --locked` in `rust/`
-  (the installers ship the Rust builds; the release workflow stages them in
-  `release-stage\server` and `release-stage\agent`).
+- Build the server and agent with `cargo build --release --locked` from the
+  repository root (the installers ship the Rust builds; the release workflow
+  stages them in `release-stage\server` and `release-stage\agent`).
 - Build the dashboard with `npm.cmd run build` if the server installer should
   include static dashboard files.
 - Install Inno Setup 7 on the packaging machine. The release workflow uses

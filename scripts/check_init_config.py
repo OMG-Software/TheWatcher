@@ -15,10 +15,10 @@ A target is a fixed name; with none, the Meson-built C++ agent is checked:
 
   agent                relative to the Meson build root (a `meson test` sets
                        that through `workdir`)
-  rust-server-debug    rust/target/debug/TheWatcherServer
-  rust-server-release  rust/target/release/TheWatcherServer
-                       (the two Rust ones are relative to the rust/ directory,
-                       so run the script with rust/ as the working directory)
+  rust-server-debug    target/debug/TheWatcherServer
+  rust-server-release  target/release/TheWatcherServer
+                       (Cargo's output, relative to the repository root:
+                       run the script from there)
 
 Binaries are resolved from a fixed table relative to the current directory.
 Nothing from the command line is used as a program path.

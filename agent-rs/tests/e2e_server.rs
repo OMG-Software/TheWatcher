@@ -1,5 +1,5 @@
 //! End to end: the Rust agent binary against the real server binary
-//! (rust/server), each in its own process.
+//! (server-rs), each in its own process.
 //!
 //! Ignored by default because it needs the server built. CI and developers run it with
 //!

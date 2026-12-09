@@ -24,7 +24,7 @@ password file, service files nor the `PG*` environment.
 ## Decision
 
 - The PostgreSQL store calls libpq directly through the `pq-sys` bindings, with
-  small RAII wrappers in `rust/server/src/store/postgres*` (as the C++ had
+  small RAII wrappers in `server-rs/src/store/postgres*` (as the C++ had
   `postgres_raii.hpp`). The DSN reaches libpq unchanged.
 - It is behind the `thewatcher-server` Cargo feature `postgres`. Linux release
   builds enable it and link the distribution's libpq dynamically, as before;

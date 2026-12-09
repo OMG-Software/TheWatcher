@@ -10,7 +10,7 @@ where that would otherwise be easy to undo by accident, is in the
 
 ## Server
 
-Files (the crate `thewatcher-server`, in `rust/server/src/`):
+Files (the crate `thewatcher-server`, in `server-rs/src/`):
 
 ```text
 main.rs, app.rs, cli.rs          entry point, run modes, command line
@@ -194,11 +194,11 @@ both.
 Files:
 
 ```text
-agent/main.cpp                  rust/agent/src/{main,app,cli}.rs
-agent/config.cpp                rust/thewatcher/src/config.rs
-agent/enrollment.cpp            rust/agent/src/enrollment.rs
-agent/agent.cpp                 rust/agent/src/runtime.rs
-agent/collectors/*              rust/thewatcher/src/collectors/*
+agent/main.cpp                  agent-rs/src/{main,app,cli}.rs
+agent/config.cpp                common-rs/thewatcher/src/config.rs
+agent/enrollment.cpp            agent-rs/src/enrollment.rs
+agent/agent.cpp                 agent-rs/src/runtime.rs
+agent/collectors/*              common-rs/thewatcher/src/collectors/*
 ```
 
 Responsibilities:
@@ -263,8 +263,8 @@ common/log_settings.hpp
 ```
 
 `common/` is the C++ agent's. The Rust agent and the Rust server share the
-library `rust/thewatcher` (protocol, metrics, commands, crypto, logging) and
-`rust/host` (signals, Windows service, ZeroMQ settings); the
+library `common-rs/thewatcher` (protocol, metrics, commands, crypto, logging) and
+`common-rs/host` (signals, Windows service, ZeroMQ settings); the
 [Rust agent](rust-agent.md#where-each-c-piece-went) page maps one to the other.
 
 Protocol frames are CBOR-encoded `thewatcher::proto::Frame` values (libcbor
@@ -328,11 +328,11 @@ replaces invalid UTF-8 with U+FFFD ([Data-plane liveness](#data-plane-liveness-a
 Files:
 
 ```text
-rust/server/src/store/mod.rs               Store trait, records, make_store
-rust/server/src/store/sqlite.rs            SqliteStore (rusqlite, SQLite built in)
-rust/server/src/store/sqlite/              schema, row mapping
-rust/server/src/store/postgres.rs          PostgresStore (libpq)
-rust/server/src/store/postgres/            schema, RAII wrappers over libpq
+server-rs/src/store/mod.rs               Store trait, records, make_store
+server-rs/src/store/sqlite.rs            SqliteStore (rusqlite, SQLite built in)
+server-rs/src/store/sqlite/              schema, row mapping
+server-rs/src/store/postgres.rs          PostgresStore (libpq)
+server-rs/src/store/postgres/            schema, RAII wrappers over libpq
 ```
 
 `Store` is the server storage boundary. `SqliteStore` and `PostgresStore`
@@ -367,7 +367,7 @@ transaction pooling mode.
 ### SQLite and PostgreSQL behave the same
 
 Both backends sit behind the `Store` interface and the same scenario list
-(`rust/server/tests/store_*.rs`, run through `store_scenarios!`) runs against
+(`server-rs/tests/store_*.rs`, run through `store_scenarios!`) runs against
 each. Where they used to differ,
 the contract is now:
 
@@ -480,7 +480,7 @@ Files: `store/mod.rs` (`Synchronized`), `store/postgres/raii.rs`.
 
 ## REST API
 
-Implemented in `rust/server/src/api/` (hyper 1 on tokio; see [Server threading](#server-threading)). The complete route list with roles, request
+Implemented in `server-rs/src/api/` (hyper 1 on tokio; see [Server threading](#server-threading)). The complete route list with roles, request
 and response shapes, error codes and input limits is in [api.md](api.md); the
 table below is a summary of the main endpoints.
 

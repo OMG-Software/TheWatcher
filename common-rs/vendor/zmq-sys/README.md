@@ -15,5 +15,6 @@ source on Linux (needs a C compiler and `make`). On Windows (MSVC) it downloads
 libsodium's signed prebuilt static library during the build and checks the
 signature.
 
-`rust/Cargo.toml` patches crates.io's zmq-sys with this copy. Drop the copy
-once upstream offers a way to build libzmq with libsodium.
+The workspace's `Cargo.toml`, at the repository root, patches crates.io's
+zmq-sys with this copy. Drop the copy once upstream offers a way to build
+libzmq with libsodium.

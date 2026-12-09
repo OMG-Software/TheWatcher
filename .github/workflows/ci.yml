@@ -59,7 +59,7 @@ jobs:
 
   # -- Version consistency ----------------------------------------------------
   # meson.build is the source of truth; the dashboard, installer script,
-  # changelog and the Rust workspace (rust/Cargo.toml and Cargo.lock) must
+  # changelog and the Rust workspace (Cargo.toml and Cargo.lock) must
   # carry the same version (#127).
   version-consistency:
     name: Version consistency
@@ -74,8 +74,9 @@ jobs:
         run: python3 scripts/check_version_consistency.py
 
   # -- Rust: the server and the agent -----------------------------------------
-  # rust/ holds the server and the agent the Linux packages and the Windows
-  # installer ship (docs/releases.md). Formatting, lints (warnings are errors)
+  # The Cargo workspace (Cargo.toml at the root: server-rs/, agent-rs/ and what
+  # they share, common-rs/) holds the server and the agent the Linux packages
+  # and the Windows installer ship (docs/releases.md). Formatting, lints (warnings are errors)
   # and tests run with the current stable toolchain. Linux builds the server
   # with PostgreSQL support and runs the PostgreSQL store tests against a
   # PostgreSQL service (ADR-0011); service containers only run on Linux
@@ -96,9 +97,6 @@ jobs:
           --health-retries 5
         ports:
           - 5432:5432
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v4
 
@@ -137,11 +135,11 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            rust/target
+            target
           # Exact match on the lock file: a changed dependency starts a clean
           # build instead of growing a stale cache. A new stable compiler makes
           # cargo rebuild what it cannot reuse, so the key needs no version.
-          key: cargo-ci-linux-${{ hashFiles('rust/Cargo.lock') }}
+          key: cargo-ci-linux-${{ hashFiles('Cargo.lock') }}
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -159,7 +157,7 @@ jobs:
         run: cargo test --workspace --locked --features thewatcher-server/postgres
 
       - name: Rust agent against the Rust server
-        # rust/agent/tests/e2e_server.rs enrolls the agent, approves it
+        # agent-rs/tests/e2e_server.rs enrolls the agent, approves it
         # through the REST API and waits for its metrics. It is #[ignore]d in
         # a plain `cargo test` because it needs the server binary.
         run: |
@@ -172,9 +170,9 @@ jobs:
         # project version, and --init-config writes a first config and leaves
         # it alone on a rerun. Runs on the binary the step above built.
         run: |
-          version="$(python3 ../scripts/release/release_tool.py version --meson-build ../meson.build)"
-          python3 ../scripts/check_binary_version.py "$version" rust-server-debug
-          python3 ../scripts/check_init_config.py rust-server-debug
+          version="$(python3 scripts/release/release_tool.py version --meson-build meson.build)"
+          python3 scripts/check_binary_version.py "$version" rust-server-debug
+          python3 scripts/check_init_config.py rust-server-debug
 
   rust-windows:
     name: Rust (windows-latest)
@@ -183,7 +181,6 @@ jobs:
       run:
         # Git Bash, so the steps read like the Linux job's.
         shell: bash
-        working-directory: rust
     steps:
       - uses: actions/checkout@v4
 
@@ -204,8 +201,8 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            rust/target
-          key: cargo-ci-windows-${{ hashFiles('rust/Cargo.lock') }}
+            target
+          key: cargo-ci-windows-${{ hashFiles('Cargo.lock') }}
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -225,18 +222,15 @@ jobs:
       - name: Server version and --init-config
         # As on Linux. The hosted Windows image has `python`, not `python3`.
         run: |
-          version="$(python ../scripts/release/release_tool.py version --meson-build ../meson.build)"
-          python ../scripts/check_binary_version.py "$version" rust-server-debug
-          python ../scripts/check_init_config.py rust-server-debug
+          version="$(python scripts/release/release_tool.py version --meson-build meson.build)"
+          python scripts/check_binary_version.py "$version" rust-server-debug
+          python scripts/check_init_config.py rust-server-debug
 
   # The oldest compiler the workspace promises to build with: the rust-version
-  # in rust/Cargo.toml, read from there so there is one place to change it.
+  # in Cargo.toml, read from there so there is one place to change it.
   rust-msrv:
     name: Rust (minimum supported Rust version)
     runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v4
 
@@ -250,7 +244,7 @@ jobs:
         run: |
           msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
           if [ -z "$msrv" ]; then
-            echo "rust-version not found in rust/Cargo.toml" >&2
+            echo "rust-version not found in Cargo.toml" >&2
             exit 1
           fi
           echo "version=$msrv" >> "$GITHUB_OUTPUT"
@@ -263,7 +257,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-ci-msrv-${{ hashFiles('rust/Cargo.lock') }}
+          key: cargo-ci-msrv-${{ hashFiles('Cargo.lock') }}
 
       - name: Check the workspace builds with it
         env:
@@ -272,7 +266,7 @@ jobs:
 
   # The C++ agent (FreeBSD's agent, and every Meson source build) against the
   # Rust server: the agent is the Meson build the `linux` job archives, the
-  # server is built here, and rust/server/tests/e2e_cpp_agent.rs enrolls the
+  # server is built here, and server-rs/tests/e2e_cpp_agent.rs enrolls the
   # agent, approves it through the REST API and waits for its metrics. The
   # test is #[ignore]d in a plain `cargo test` because it needs the agent.
   cpp-agent-e2e:
@@ -281,9 +275,6 @@ jobs:
     # linked against.
     runs-on: ubuntu-22.04
     needs: linux
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v4
 
@@ -311,8 +302,8 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            rust/target
-          key: cargo-ci-e2e-${{ hashFiles('rust/Cargo.lock') }}
+            target
+          key: cargo-ci-e2e-${{ hashFiles('Cargo.lock') }}
 
       - name: Run the end-to-end test
         env:

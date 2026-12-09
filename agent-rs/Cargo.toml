@@ -23,8 +23,8 @@ path = "src/main.rs"
 anyhow = "1.0.105"
 log = "0.4.35"
 thiserror = "2.0.21"
-thewatcher = { path = "../thewatcher" }
-thewatcher-host = { path = "../host" }
+thewatcher = { path = "../common-rs/thewatcher" }
+thewatcher-host = { path = "../common-rs/host" }
 zmq = "0.10.0"
 
 [target.'cfg(unix)'.dependencies]

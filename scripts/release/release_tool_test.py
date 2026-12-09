@@ -1515,7 +1515,7 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
 
 class GivenTheRustServerAndAgentInTheRelease(unittest.TestCase):
     """The Linux packages and the Windows installers ship the Rust server and
-    agent (rust/); FreeBSD keeps the C++ agent and has no server. None of the
+    agent (agent-rs/, server-rs/); FreeBSD keeps the C++ agent and has no server. None of the
     builds can run here, so these pin how the workflow, the Linux build script
     and the installer script are wired together."""
 
@@ -1569,9 +1569,14 @@ class GivenTheRustServerAndAgentInTheRelease(unittest.TestCase):
         self.assertIn("cargo build --release --locked --features thewatcher-server/postgres", self.LINUX_BUILD)
         self.assertIn("cargo test --release --locked --features thewatcher-server/postgres", self.LINUX_BUILD)
 
+    def test_when_the_linux_build_runs_cargo_then_it_runs_at_the_repository_root_where_the_workspace_is(self):
+        # The workspace's Cargo.toml is at the root, so cargo is not run from a subdirectory.
+        self.assertNotRegex(self.LINUX_BUILD, r"cd [^&]*&& *cargo")
+        self.assertNotIn("rust/", self.LINUX_BUILD)
+
     def test_when_the_packages_are_staged_then_they_hold_the_rust_binaries_not_the_meson_ones(self):
-        self.assertIn('server_bin="rust/target/release/TheWatcherServer"', self.LINUX_BUILD)
-        self.assertIn('agent_bin="rust/target/release/TheWatcherAgent"', self.LINUX_BUILD)
+        self.assertIn('server_bin="target/release/TheWatcherServer"', self.LINUX_BUILD)
+        self.assertIn('agent_bin="target/release/TheWatcherAgent"', self.LINUX_BUILD)
         self.assertIn('install -m 0755 "${server_bin}" "${STAGE_DIR}/TheWatcherServer"', self.LINUX_BUILD)
         self.assertIn('install -m 0755 "${agent_bin}" "${STAGE_DIR}/TheWatcherAgent"', self.LINUX_BUILD)
         self.assertNotIn("${BUILD_DIR}/server", self.LINUX_BUILD)
@@ -1600,8 +1605,11 @@ class GivenTheRustServerAndAgentInTheRelease(unittest.TestCase):
                 with self.subTest(distro=distro["id"], dependency=dependency):
                     self.assertNotRegex(dependency, r"zmq|zeromq|sodium")
 
-    def test_when_the_release_machinery_changes_then_a_change_to_the_rust_agent_runs_the_release_build(self):
-        self.assertRegex(self.WORKFLOW, r"(?m)^      - rust/\*\*$")
+    def test_when_the_release_machinery_changes_then_a_change_to_the_rust_workspace_runs_the_release_build(self):
+        # The workspace: the agent, the server, what they share, and its manifest and lock file.
+        for path in ("agent-rs/**", "server-rs/**", "common-rs/**", "Cargo.toml", "Cargo.lock"):
+            with self.subTest(path=path):
+                self.assertRegex(self.WORKFLOW, rf"(?m)^      - {re.escape(path)}$")
 
     # -- Windows ---------------------------------------------------------------
 
@@ -1625,8 +1633,9 @@ class GivenTheRustServerAndAgentInTheRelease(unittest.TestCase):
 
     def test_when_the_windows_job_stages_the_executables_then_the_installers_find_the_rust_ones(self):
         windows = self.job_text("windows")
-        self.assertIn("rust/target/release/TheWatcherAgent.exe", windows)
-        self.assertIn("rust/target/release/TheWatcherServer.exe", windows)
+        self.assertIn("Copy-Item target/release/TheWatcherAgent.exe release-stage/agent/", windows)
+        self.assertIn("Copy-Item target/release/TheWatcherServer.exe release-stage/server/", windows)
+        self.assertNotIn("Push-Location rust", windows)
         self.assertIn("release-stage/agent/", windows)
         self.assertIn("release-stage/server/", windows)
 

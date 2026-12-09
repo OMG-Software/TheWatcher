@@ -6,11 +6,11 @@ dashboard.
 ## Start The Server In Foreground Mode
 
 ```powershell
-.\rust\target\release\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
+.\target\release\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
 ```
 
-(Built with `cargo build --release --locked` in `rust/`. An installed server is
-`C:\Program Files\TheWatcher\TheWatcherServer.exe` on Windows and
+(Built with `cargo build --release --locked` from the repository root. An
+installed server is `C:\Program Files\TheWatcher\TheWatcherServer.exe` on Windows and
 `/usr/bin/TheWatcherServer` from a Linux package. The server runs on Linux and
 Windows only.)
 
@@ -155,7 +155,6 @@ Get-Content C:\ProgramData\TheWatcher\TheWatcherAgent.log -Tail 50
 Run the end-to-end integration test:
 
 ```powershell
-cd rust
 cargo test -p thewatcher-server --test integration_server_agent --locked
 ```
 

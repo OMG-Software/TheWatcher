@@ -41,8 +41,8 @@ agent.
 | Windows (`x86_64`) | `thewatcher-{server,agent}-windows-x86_64.exe` (one installer each) |
 
 **Which program is in which package.** The Linux and Windows server packages
-carry the **Rust server** (`rust/server`). The Linux agent packages and the
-Windows agent installer carry the **Rust agent** (`rust/agent`). The FreeBSD
+carry the **Rust server** (`server-rs`). The Linux agent packages and the
+Windows agent installer carry the **Rust agent** (`agent-rs`). The FreeBSD
 agent package carries the **C++ agent** (`agent/`), and so does every agent
 built from source with Meson. Both agents are named `TheWatcherAgent` and have
 the same command line, config and service, so the install scripts and
@@ -166,12 +166,12 @@ and on pull requests that touch the release machinery. Only `main` publishes.
    build and tests, that script installs the Rust toolchain named by
    `RUST_VERSION` with `scripts/release/install-rustup.sh` (a pinned rustup
    whose `rustup-init` must match a sha256 in the script before it runs;
-   minimal profile, outside the workspace), builds and tests `rust/` with
+   minimal profile, outside the workspace), builds and tests the workspace with
    `cargo build --release --locked --features thewatcher-server/postgres` and
    `cargo test --release --locked --features thewatcher-server/postgres`
    (libpq's development files come from the setup script; the PostgreSQL tests
    skip, because no release container has a database), and stages
-   `rust/target/release/TheWatcherServer` and `TheWatcherAgent`. The script
+   `target/release/TheWatcherServer` and `TheWatcherAgent`. The script
    fails if the server does not link `libpq`, and if either binary lists libzmq
    or libsodium as a shared library: both are compiled into the Rust binaries,
    so the agent package's `depends` stay glibc, `libstdc++` and `libgcc`, and
@@ -277,7 +277,7 @@ To change the Rust toolchain the release builds the server and the agent with, e
 `RUST_VERSION` in the workflow's top-level `env:` in
 `.github/workflows/release.yml`. It is the only place: the Linux containers
 receive it from there and the Windows job uses it for its rustup install. Keep
-it at or above the `rust-version` in `rust/Cargo.toml`. CI tests the current
+it at or above the `rust-version` in `Cargo.toml`. CI tests the current
 stable toolchain and the `rust-version` itself (see
 [Build environment](build-environment.md#rust-server-and-agent)).
 

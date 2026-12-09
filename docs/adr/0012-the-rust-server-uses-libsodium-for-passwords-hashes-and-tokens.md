@@ -21,7 +21,7 @@ agent uses pure-Rust crates (`x25519-dalek`, `blake2`) for its own key handling.
 ## Decision
 
 The server calls libsodium for these operations, through one module,
-`rust/server/src/sodium.rs`, that wraps each call safely (`hash_password`,
+`server-rs/src/sodium.rs`, that wraps each call safely (`hash_password`,
 `verify_password`, `sha256`, `random_bytes`, `random_hex`, `constant_time_eq`).
 No other module calls libsodium directly.
 

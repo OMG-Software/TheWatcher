@@ -6,9 +6,9 @@ TheWatcher is a platform agnostic server/endpoint monitoring platform trying to 
 
 It consists of deployable user-space agents, a ZeroMQ/LibSodium data plane, a
 server that stores its data in SQLite or PostgreSQL, and a React dashboard.
-The server is written in Rust (`rust/server`, Linux and Windows;
+The server is written in Rust (`server-rs`, Linux and Windows;
 [Rust server](docs/rust-server.md)). The agent has a Rust implementation
-(`rust/agent`), which the Linux packages and the Windows installer ship, and a
+(`agent-rs`), which the Linux packages and the Windows installer ship, and a
 C++20 implementation (`agent/`), which stays for FreeBSD and other Unix systems
 ([Rust agent](docs/rust-agent.md)). FreeBSD has the agent only, no server.
 
@@ -25,7 +25,6 @@ from a Visual Studio developer PowerShell prompt:
 
 ```powershell
 .\scripts\setup-build-env.cmd -SkipWsl
-cd rust
 cargo build --release --locked
 ```
 
@@ -39,7 +38,7 @@ on Linux; on BSD run `./scripts/setup-build-env-bsd.sh` first.
 Start the server in foreground mode:
 
 ```powershell
-.\rust\target\release\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
+.\target\release\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
 ```
 
 Create or edit the agent config:
@@ -51,7 +50,7 @@ THEWATCHER_SERVER=127.0.0.1
 Start the agent in foreground mode:
 
 ```powershell
-.\rust\target\release\TheWatcherAgent.exe --config C:\ProgramData\TheWatcher\TheWatcherAgent.conf
+.\target\release\TheWatcherAgent.exe --config C:\ProgramData\TheWatcher\TheWatcherAgent.conf
 ```
 
 Run the dashboard during development:
@@ -121,7 +120,6 @@ the agent writes back to `TheWatcherAgent.conf`.
 The server and the Rust agent are built with Cargo:
 
 ```powershell
-cd rust
 cargo build --release --locked
 cargo test --workspace --locked
 ```

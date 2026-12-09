@@ -10,10 +10,10 @@ whole word on its first line.
 
   agent                the Meson-built C++ agent, relative to the Meson build
                        root (a `meson test` sets that through `workdir`)
-  rust-server-debug    rust/target/debug/TheWatcherServer
-  rust-server-release  rust/target/release/TheWatcherServer
-                       (the two Rust ones are relative to the rust/ directory,
-                       so run the script with rust/ as the working directory)
+  rust-server-debug    target/debug/TheWatcherServer
+  rust-server-release  target/release/TheWatcherServer
+                       (Cargo's output, relative to the repository root:
+                       run the script from there)
 """
 import pathlib
 import re
@@ -21,7 +21,7 @@ import subprocess
 import sys
 
 # Working-directory-relative locations of the binaries. The server is the Rust
-# one (rust/); the agent is still the one Meson builds.
+# one (server-rs/); the agent is still the one Meson builds.
 TARGETS = {
     "agent": pathlib.Path("agent") / "TheWatcherAgent",
     "rust-server-debug": pathlib.Path("target") / "debug" / "TheWatcherServer",

@@ -11,33 +11,37 @@ work required to extend TheWatcher end to end. The server is Rust
 agent/              C++ agent runtime, config, enrollment, collectors.
 agent/collectors/   CPU, memory, disk, process, network and log collectors.
 agent_tests/        Agent config and collector contract tests.
-rust/               Cargo workspace: the thewatcher library (protocol,
-                    crypto, config, collectors), thewatcher-host (signals,
-                    Windows service, ZeroMQ settings), the TheWatcherAgent
-                    binary (rust/agent), the TheWatcherServer binary
-                    (rust/server), their tests, and the patched zmq-sys
-                    (docs/rust-server.md, docs/rust-agent.md).
+agent-rs/           Rust agent: the TheWatcherAgent binary, its library and
+                    tests (docs/rust-agent.md).
 common/             The C++ agent's shared protocol, commands, metrics, crypto, logging, service helpers.
 common_tests/       Tests for shared helpers.
+common-rs/          What the Rust agent and server share: thewatcher (protocol,
+                    crypto, config, collectors, logging), host (signals,
+                    Windows service, ZeroMQ settings) and vendor/zmq-sys (the
+                    patched zmq-sys that builds libzmq with CURVE).
 dashboard/          React + TypeScript + Vite dashboard.
 docs/               Operator and developer documentation.
 plans/              dev-task-planner task plans.
 scripts/            Cross-platform build-environment setup scripts and the
                     RAII-lock checker (check_raii_locks.py).
+server-rs/          Rust server: the TheWatcherServer binary, its library and
+                    tests (docs/rust-server.md).
 test_support/       Header-only helpers shared by the C++ agent tests (temp
                     directories, free ports, timing, background calls).
 subprojects/        Meson wrap files and packagefile overlays for libsodium,
                     libzmq, libcbor, and WrapDB-tracked dependencies of the
                     C++ agent.
+Cargo.toml          The Cargo workspace of agent-rs/, server-rs/ and
+                    common-rs/; Cargo.lock beside it is committed.
 ```
 
 ## Core Build Targets
 
-The server and the Rust agent are built and tested with Cargo from `rust/`
+The server and the Rust agent are built and tested with Cargo from the
+repository root, where the workspace's `Cargo.toml` is
 ([Rust server](rust-server.md#building-and-testing)):
 
 ```powershell
-cd rust
 cargo build --release --locked      # target\release\TheWatcherServer.exe, TheWatcherAgent.exe
 cargo test --workspace --locked
 cargo fmt --all --check
@@ -70,7 +74,7 @@ Names after `meson test -C <dir>` are Meson test names, not executable target
 names. List them with `meson test -C builddir-release --list`.
 
 The C++ agent is also tested against the Rust server: the `cpp-agent-e2e` CI
-job runs `rust/server/tests/e2e_cpp_agent.rs`
+job runs `server-rs/tests/e2e_cpp_agent.rs`
 ([Rust server](rust-server.md#end-to-end-tests)). The Rust agent's end-to-end
 test runs the other way round.
 
@@ -85,12 +89,12 @@ npm.cmd test      # Vitest + jsdom + React Testing Library UI tests; see docs/da
 
 ## Coding Standards
 
-- Rust code is edition 2024, formatted with `cargo fmt` (`rust/rustfmt.toml`)
+- Rust code is edition 2024, formatted with `cargo fmt` (`rustfmt.toml`)
   and clean under `cargo clippy ... -D warnings`. The workspace lints deny
   `unsafe_op_in_unsafe_fn`, `unused_must_use`, `clippy::undocumented_unsafe_blocks`
   (every `unsafe` block carries a `// SAFETY:` comment) and
   `clippy::mem_forget`. The minimum Rust version is `rust-version` in
-  `rust/Cargo.toml`; CI builds with it.
+  `Cargo.toml`; CI builds with it.
 - C++ code (the agent and `common/`) is C++20.
 - Format C++ with the repository `.clang-format`. CI runs
   `clang-format --dry-run --Werror` (version 22.1.5, installable with
@@ -124,7 +128,7 @@ npm.cmd test      # Vitest + jsdom + React Testing Library UI tests; see docs/da
   comments and string literals, then matches the calls by name. It skips
   third-party and build directories: `subprojects/`, `node_modules/`, hidden
   directories, Meson build directories and directories tagged with a
-  `CACHEDIR.TAG` (Cargo's `rust/target/`, which holds libzmq's sources).
+  `CACHEDIR.TAG` (Cargo's `target/`, which holds libzmq's sources).
   The Rust code holds its locks through guards (`MutexGuard` and friends), which
   the language enforces, and `clippy::mem_forget` is denied so a guard cannot be
   leaked. The checker reads C++ only.
@@ -169,15 +173,15 @@ npm.cmd test      # Vitest + jsdom + React Testing Library UI tests; see docs/da
   not add vcpkg, pkg-config, or system package assumptions for these
   dependencies. The opt-in `-Dsystem_zeromq=true` option is for packagers only.
   The Rust build compiles libzmq (with CURVE) and libsodium from source too
-  (`rust/vendor/zmq-sys`, `libsodium-sys-stable`) and links them statically.
-- `meson.build` owns the version. Keep `dashboard/package.json`, `rust/Cargo.toml` (and the workspace entries of `rust/Cargo.lock`),
+  (`common-rs/vendor/zmq-sys`, `libsodium-sys-stable`) and links them statically.
+- `meson.build` owns the version. Keep `dashboard/package.json`, `Cargo.toml` (and the workspace entries of `Cargo.lock`),
   `dashboard/package-lock.json`, `packaging/windows/TheWatcher.iss` and
   `CHANGELOG.md` in step; the `version_consistency` test fails otherwise.
 - PostgreSQL support in the server is the cargo feature `postgres` (and
   `postgres-bundled` for a machine without libpq); see
   [Rust server](rust-server.md#postgresql).
 - Server tests that need the whole server start it with `ServerFixture` /
-  `ServerRunner` (`rust/server/tests/support/`), which gives the server
+  `ServerRunner` (`server-rs/tests/support/`), which gives the server
   `tcp://127.0.0.1:*` for both ZeroMQ endpoints and API port `0`, waits for
   startup and reads the actual endpoints back (`Server::router_endpoint()`,
   `enrollment_endpoint()`, `api_port()`; valid once startup has succeeded). Do
@@ -188,7 +192,7 @@ npm.cmd test      # Vitest + jsdom + React Testing Library UI tests; see docs/da
   port before the caller binds it and is unique within one process only, so new
   tests should not use it.
 - Keep the API's route handlers synchronous and self-contained: they run on a
-  blocking pool (`rust/server/src/api/server.rs`), and shared authorization,
+  blocking pool (`server-rs/src/api/server.rs`), and shared authorization,
   session and command helpers live on `Api`, not in closures built during route
   setup.
 
@@ -199,7 +203,7 @@ The PostgreSQL store is compiled with the cargo feature
 Debian/Ubuntu, `libpq-devel` on Fedora; `scripts/setup-build-env-linux.sh`
 installs them). With the feature, two test files exist besides the SQLite ones:
 
-- the store scenarios (`rust/server/tests/store_*.rs`, run through the
+- the store scenarios (`server-rs/tests/store_*.rs`, run through the
   `store_scenarios!` macro in `tests/support/store_backend.rs`) each run against
   a `SqliteStore` and a `PostgresStore`, the latter in its own throwaway
   schema, so the two backends are held to one contract;
@@ -230,7 +234,6 @@ psql -h 127.0.0.1 -p 55432 -U postgres \
   -c "CREATE DATABASE thewatcher_test OWNER thewatcher_test;"
 
 export THEWATCHER_POSTGRES_TEST_DSN="host=127.0.0.1 port=55432 dbname=thewatcher_test user=thewatcher_test password=thewatcher_test"
-cd rust
 cargo test -p thewatcher-server --locked --features postgres --test store_postgres
 ```
 
@@ -244,7 +247,7 @@ code can be built and type-checked; releases never use it.
 Use this checklist when adding a metric family such as GPU, filesystem inode
 usage, services, packages, or custom application health.
 
-1. Define the metric shape in `common/metrics.hpp`, `rust/thewatcher/src/metrics.rs` and `rust/server/src/json.rs`.
+1. Define the metric shape in `common/metrics.hpp`, `common-rs/thewatcher/src/metrics.rs` and `server-rs/src/json.rs`.
 
    In `common/metrics.hpp`, add a struct with stable field names, add it to
    `SystemMetrics`, and add `to_cbor` / `from_cbor` specialisations for the
@@ -252,9 +255,9 @@ usage, services, packages, or custom application health.
    in `common/protocol.hpp`), and `SystemMetrics` is encoded as a fixed-length
    positional array. Today `from_cbor<SystemMetrics>` accepts exactly 11
    elements and there is no protocol version negotiation. The server decodes
-   agent frames (`rust/server/src/server/data_plane.rs`) and also re-decodes
+   agent frames (`server-rs/src/server/data_plane.rs`) and also re-decodes
    stored `metrics_cbor` rows, which are never rewritten
-   (`rust/server/src/api/render.rs`, `status_engine.rs`). Changing the exact-length check therefore
+   (`server-rs/src/api/render.rs`, `status_engine.rs`). Changing the exact-length check therefore
    breaks every existing 11-element frame and stored row. A new
    `SystemMetrics` field must keep decoding the previous layouts: the decoder
    must reject arrays shorter than the oldest supported length, read the new
@@ -275,7 +278,7 @@ usage, services, packages, or custom application health.
    `cbor_array_size(item)` is large enough and leaving its default otherwise.
    The indices must match in both functions. The REST API serialises the same structs as JSON; add the
    `ToJson` mapping for the new struct, and the new `SystemMetrics` field, in
-   `rust/server/src/json.rs` (it reproduces what nlohmann's
+   `server-rs/src/json.rs` (it reproduces what nlohmann's
    `NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT` mapping produced, key for
    key).
 
@@ -283,9 +286,9 @@ usage, services, packages, or custom application health.
 
    Update or add tests that round-trip `SystemMetrics` through CBOR
    (`common_tests/protocol_test.cpp`, and the matching tests under
-   `rust/thewatcher/tests/`) and check its JSON form in the server's tests. If
+   `common-rs/thewatcher/tests/`) and check its JSON form in the server's tests. If
    the new metric affects integration behavior, extend
-   `rust/server/tests/integration_server_agent.rs`.
+   `server-rs/tests/integration_server_agent.rs`.
 
 3. Implement the collector.
 
@@ -301,9 +304,9 @@ usage, services, packages, or custom application health.
    still compile on Windows, Linux, and BSD.
 
    Implement it in the Rust agent as well: add the metric struct and its
-   `Wire` codec to `rust/thewatcher/src/metrics.rs`, with the same field
+   `Wire` codec to `common-rs/thewatcher/src/metrics.rs`, with the same field
    order and the same decoding of older layouts as the C++ codec, and add
-   `rust/thewatcher/src/collectors/<name>.rs` implementing
+   `common-rs/thewatcher/src/collectors/<name>.rs` implementing
    `thewatcher::collectors::Collector`:
 
    ```rust
@@ -322,10 +325,10 @@ usage, services, packages, or custom application health.
 5. Add the collector to the agent runtime.
 
    Register it in `Agent::Agent()` in `agent/agent.cpp`, and in the Rust
-   agent's `CollectorSet` (`rust/agent/src/collector_set.rs`). If it needs runtime
+   agent's `CollectorSet` (`agent-rs/src/collector_set.rs`). If it needs runtime
    settings, add those settings to `common/collector_config.hpp`,
    `common/commands.hpp`, the server's `Store` trait and both backends
-   (`rust/server/src/store/`), the API (`rust/server/src/api/`),
+   (`server-rs/src/store/`), the API (`server-rs/src/api/`),
    `dashboard/src/models.ts`, and the Agents Configure modal. `ConfigUpdate` is the agent-facing carrier for these settings.
 
 6. Update dashboard models and status mapping.
@@ -337,14 +340,14 @@ usage, services, packages, or custom application health.
    combined megabits per second for network interfaces; exact executable counts
    for process watches.
    If the new collector becomes an alerting indicator, also update
-   `rust/server/src/status_engine.rs` and `rust/server/tests/status_engine.rs`.
+   `server-rs/src/status_engine.rs` and `server-rs/tests/status_engine.rs`.
 
 7. Add tests.
 
    Add focused collector tests in `agent_tests/` or extend
    `collector_contract_test.cpp`, and the same GIVEN/WHEN/THEN scenarios under
-   `rust/thewatcher/tests/`. Add dashboard tests when health classification
-   changes. Extend `rust/server/tests/integration_server_*.rs` when the new
+   `common-rs/thewatcher/tests/`. Add dashboard tests when health classification
+   changes. Extend `server-rs/tests/integration_server_*.rs` when the new
    metric must be proven through the server API.
 
 8. Update docs.
@@ -357,11 +360,10 @@ usage, services, packages, or custom application health.
    ```powershell
    clang-format -i <changed-cpp-files>
    meson test -C builddir-release collector_contract --print-errorlogs
-   cd rust
    cargo fmt --all
    cargo clippy --workspace --all-targets --locked -- -D warnings
    cargo test --workspace --locked
-   cd ..\dashboard
+   cd dashboard
    npm.cmd run build
    npm.cmd test
    ```
@@ -369,24 +371,24 @@ usage, services, packages, or custom application health.
 ## Adding A New Server Command
 
 1. Add the command enum and payload struct in `common/commands.hpp`.
-2. Add an API route in `rust/server/src/api/` that validates input and queues a
-   `CommandMessage` (`rust/server/src/api/agent_commands.rs`, and the route table
+2. Add an API route in `server-rs/src/api/` that validates input and queues a
+   `CommandMessage` (`server-rs/src/api/agent_commands.rs`, and the route table
    in `router.rs`). Add a row to the authorization matrix test
-   (`rust/server/tests/api_authorization_matrix.rs`) and
+   (`server-rs/tests/api_authorization_matrix.rs`) and
    [Authorization](authorization.md).
 3. Handle the command in `Agent::handle_command()` in `agent/agent.cpp`, and
-   add it to `CommandType` in `rust/thewatcher/src/commands.rs` and to the
-   Rust runtime's command handling in `rust/agent/src/runtime.rs`.
+   add it to `CommandType` in `common-rs/thewatcher/src/commands.rs` and to the
+   Rust runtime's command handling in `agent-rs/src/runtime.rs`.
 4. If the command changes persistent state, update the `Store` trait
-   (`rust/server/src/store/mod.rs`), both backends (`sqlite.rs`, `postgres.rs`),
+   (`server-rs/src/store/mod.rs`), both backends (`sqlite.rs`, `postgres.rs`),
    the dashboard model, and API tests.
 5. Add BDD tests and update docs.
 
 ## Adding A New REST API Field
 
 1. Add the persistent or computed field in the server model.
-2. Serialize it in `agent_to_json()` (`rust/server/src/api/render.rs`) or the
-   metric JSON (`rust/server/src/json.rs`).
+2. Serialize it in `agent_to_json()` (`server-rs/src/api/render.rs`) or the
+   metric JSON (`server-rs/src/json.rs`).
 3. Update `dashboard/src/models.ts`.
 4. Update `dashboard/src/status.ts` or the matching file under
    `dashboard/src/pages/` or `dashboard/src/components/` if displayed.
@@ -395,13 +397,13 @@ usage, services, packages, or custom application health.
 ## Third-Party Dependencies
 
 The server and the Rust agent take their dependencies from crates.io, locked in
-`rust/Cargo.lock` (every build uses `--locked`; commit the lock file with a
-dependency change). The server's own are in `rust/server/Cargo.toml`: hyper and
+`Cargo.lock` (every build uses `--locked`; commit the lock file with a
+dependency change). The server's own are in `server-rs/Cargo.toml`: hyper and
 tokio (REST API), rusqlite with bundled SQLite, `pq-sys` for libpq (optional,
 the `postgres` feature), `libsodium-sys-stable`, `zmq`, `serde_json`. libzmq and
 libsodium are compiled from source and linked statically; libpq is linked
 dynamically ([ADR-0011](adr/0011-the-rust-server-reaches-postgresql-through-libpq.md)).
-`rust/vendor/zmq-sys` is a patched copy of `zmq-sys` that builds libzmq with
+`common-rs/vendor/zmq-sys` is a patched copy of `zmq-sys` that builds libzmq with
 CURVE ([ADR-0009](adr/0009-the-rust-agent-builds-libzmq-with-libsodium.md)).
 
 The C++ agent prefers WrapDB-tracked Meson wraps when they preserve behavior.
@@ -449,7 +451,7 @@ Write the failing test in `release_tool_test.py` first, then change
 4. Run relevant integration tests.
 5. Format code: `cargo fmt --all` for Rust, `clang-format` for C++.
 6. Update docs.
-7. Bump the `version` in `meson.build` (and in `rust/Cargo.toml`, `rust/Cargo.lock`;
+7. Bump the `version` in `meson.build` (and in `Cargo.toml`, `Cargo.lock`;
    `scripts/check_version_consistency.py` checks them).
 8. Add a `CHANGELOG.md` entry.
 9. Run final build/test commands for changed components.

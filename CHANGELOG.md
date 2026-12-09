@@ -9,7 +9,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
-- The server is rewritten in Rust (`rust/server`, docs/rust-server.md), a
+- The server is rewritten in Rust (`server-rs`, docs/rust-server.md), a
   direct replacement for the C++ server on Linux and Windows: the same
   `TheWatcherServer` binary name, `TheWatcherServer.conf` keys, command-line
   options, exit codes, Windows service, REST API (paths, JSON, status codes,
@@ -42,10 +42,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     cpp-httplib ever accepted, is answered 431 where the C++ server answered 400.
   - A log file that cannot be opened is reported on the console at startup;
     the C++ server carried on silently.
-- The Rust workspace moves from `agent-rs/` to `rust/`: the `thewatcher`
+- The Rust code is laid out like the C++ code: the agent in `agent-rs/`, the
+  server in `server-rs/`, and what both use in `common-rs/`: the `thewatcher`
   library, the new `thewatcher-host` crate (signals, Windows service, service
-  definitions, ZeroMQ settings shared by agent and server), `thewatcher-agent`
-  and `thewatcher-server`.
+  definitions, ZeroMQ settings) and the patched `zmq-sys`. `agent-rs/` is now
+  the agent crate itself; its library and `vendor/` moved to `common-rs/`. All
+  are one Cargo workspace whose `Cargo.toml` and `Cargo.lock` are at the
+  repository root, so Cargo runs from there and builds into `target/`.
 - CI: the Rust jobs are `rust-linux` (with a PostgreSQL 16 service; the
   PostgreSQL tests fail there instead of skipping), `rust-windows` and
   `rust-msrv`; both platform jobs run the Rust agent against the Rust server
@@ -64,7 +67,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The C++ server: `server/`, `server_tests/`, `integration_tests/`, the
   server-only test helpers, its Meson targets and the `postgres` Meson option,
   the `sqlite3` and `cpp-httplib` subprojects, and `common/text_safety.hpp`
-  (now `rust/thewatcher/src/text_safety.rs`). The C++ agent stays, built and
+  (now `common-rs/thewatcher/src/text_safety.rs`). The C++ agent stays, built and
   tested with Meson on Linux, Windows and FreeBSD.
 - `scripts/setup-build-env-bsd.sh --skip-postgres` and the PostgreSQL client it
   installed: the BSDs build only the C++ agent.

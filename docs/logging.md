@@ -3,7 +3,7 @@
 The C++ agent uses `common/SingleLog.hpp` directly. Do not add a wrapper
 around `SingleLog`; it is intended to be included and used as-is. The Rust
 server and the Rust agent log through the `log` crate macros into
-`thewatcher::logging` (`rust/thewatcher/src/logging.rs`), a port of
+`thewatcher::logging` (`common-rs/thewatcher/src/logging.rs`), a port of
 `SingleLog` that writes the same file format; there is no wrapper there
 either.
 
@@ -206,7 +206,7 @@ The server logs strings that agents and enrollment requests supply (agent
 ids, hostnames, mount points, interface and process names, log-match paths,
 indicator names and command ACK text). Each one passes through
 `thewatcher::text_safety::sanitize_log_text`
-(`rust/thewatcher/src/text_safety.rs`) first:
+(`common-rs/thewatcher/src/text_safety.rs`) first:
 control characters (including CR, LF and ESC), the Unicode line separators
 U+0085, U+2028 and U+2029, and invalid UTF-8 bytes become `?`, and the text is
 cut to 64 bytes without splitting a character. A host cannot start a fake log

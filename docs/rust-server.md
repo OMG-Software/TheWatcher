@@ -41,35 +41,36 @@ before upgrading; its agents keep working against the new server.
 
 ## Layout
 
-The server is the `thewatcher-server` package of the Cargo workspace in `rust/`
-(see also [Rust agent](rust-agent.md#layout)):
+The server is the `thewatcher-server` package in `server-rs/`, a member of the
+Cargo workspace whose `Cargo.toml` is at the repository root. What it shares
+with the agent is in `common-rs/` (see also [Rust agent](rust-agent.md#layout)):
 
 ```text
-rust/
-  thewatcher/       Library shared with the agent: protocol and CBOR (including
-                    the lossy decoder the server uses), crypto, text safety,
-                    metrics, collector config, limits, logging, secure files.
-  host/             thewatcher-host, shared with the agent: signals, the Windows
-                    service, service definitions, ZeroMQ socket settings.
-  server/           thewatcher-server: the library thewatcher_server and the
+server-rs/          thewatcher-server: the library thewatcher_server and the
                     binary TheWatcherServer (src/main.rs).
-    src/app.rs        entry point: run modes, logging, signals, service mode
-    src/cli.rs        command line, usage and version text
-    src/config.rs     TheWatcherServer.conf (src/config/private_directory.rs)
-    src/server/       the ZeroMQ loop: enrollment, data plane, command dispatch
-    src/zap.rs        the ZAP handler binding CURVE keys to agent ids
-    src/api/          the REST API: HTTP server, router, request and response,
+  src/app.rs          entry point: run modes, logging, signals, service mode
+  src/cli.rs          command line, usage and version text
+  src/config.rs       TheWatcherServer.conf (src/config/private_directory.rs)
+  src/server/         the ZeroMQ loop: enrollment, data plane, command dispatch
+  src/zap.rs          the ZAP handler binding CURVE keys to agent ids
+  src/api/            the REST API: HTTP server, router, request and response,
                       route groups
-    src/store/        the Store trait; sqlite.rs and postgres.rs backends
-    src/status_engine.rs, alert_pipeline.rs, offline_alerts.rs,
-    notification_worker.rs, webhook.rs, report_generator.rs, runbook.rs,
-    retention.rs, command_ack.rs
-    src/validation.rs, json.rs, view_config.rs, indicators.rs, agent_id.rs
-    src/sodium.rs     libsodium FFI: password hashes, SHA-256, random bytes,
+  src/store/          the Store trait; sqlite.rs and postgres.rs backends
+  src/status_engine.rs, alert_pipeline.rs, offline_alerts.rs,
+  notification_worker.rs, webhook.rs, report_generator.rs, runbook.rs,
+  retention.rs, command_ack.rs
+  src/validation.rs, json.rs, view_config.rs, indicators.rs, agent_id.rs
+  src/sodium.rs       libsodium FFI: password hashes, SHA-256, random bytes,
                       constant-time compare (ADR-0012)
-    src/session_token.rs
-    tests/            unit, integration and end-to-end tests
-  vendor/zmq-sys/   the patched zmq-sys that builds libzmq with CURVE
+  src/session_token.rs
+  tests/              unit, integration and end-to-end tests
+common-rs/          Shared with the agent:
+  thewatcher/         Library: protocol and CBOR (including the lossy decoder
+                      the server uses), crypto, text safety, metrics, collector
+                      config, limits, logging, secure files.
+  host/               thewatcher-host: signals, the Windows service, service
+                      definitions, ZeroMQ socket settings.
+  vendor/zmq-sys/     the patched zmq-sys that builds libzmq with CURVE
 ```
 
 How the threads and the runtime fit together is in
@@ -91,7 +92,7 @@ redirects, as the C++ client was.
 
 Toolchain setup, system packages and the CI jobs are in
 [Build Environment](build-environment.md#rust-server-and-agent). In short, from
-`rust/`:
+the repository root:
 
 ```powershell
 cargo build --release --locked      # target\release\TheWatcherServer.exe
@@ -145,11 +146,11 @@ Two end-to-end tests start real binaries. Both are `#[ignore]`d in a plain
 binary, so a skipped test never looks like a pass. CI runs both.
 
 - **Rust agent against the Rust server**
-  (`rust/agent/tests/e2e_server.rs`), run with `THEWATCHER_SERVER_BIN` set to
+  (`agent-rs/tests/e2e_server.rs`), run with `THEWATCHER_SERVER_BIN` set to
   the server binary ([Rust agent](rust-agent.md#testing)). `rust-linux` and
   `rust-windows` run it.
 - **C++ agent against the Rust server**
-  (`rust/server/tests/e2e_cpp_agent.rs`): the server runs in the test process
+  (`server-rs/tests/e2e_cpp_agent.rs`): the server runs in the test process
   and the Meson-built C++ agent is started from `THEWATCHER_CPP_AGENT_BIN`. It
   checks enrollment, approval through the REST API, metrics, the saved key pin
   and a disconnect. The `cpp-agent-e2e` CI job runs it on the agent the `Linux`

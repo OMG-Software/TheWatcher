@@ -9,7 +9,7 @@
 //!
 //! When it runs, an unset `THEWATCHER_CPP_AGENT_BIN` fails the test: a skipped
 //! end-to-end test must never look like a pass. Mirrors
-//! `rust/agent/tests/e2e_server.rs` with the roles swapped.
+//! `agent-rs/tests/e2e_server.rs` with the roles swapped.
 
 mod support;
 

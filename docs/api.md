@@ -1,7 +1,7 @@
 # REST API Reference
 
-The server's REST API is implemented in `rust/server/src/api/` and consumed by
-the dashboard. Input limits live in `rust/server/src/validation.rs`. This page lists
+The server's REST API is implemented in `server-rs/src/api/` and consumed by
+the dashboard. Input limits live in `server-rs/src/validation.rs`. This page lists
 every route, the role it needs, what it accepts and returns, and the errors it
 can answer with.
 

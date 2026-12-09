@@ -103,7 +103,7 @@ working document for audit, design review, and regression testing.
   storage, webhooks and reports (so JSON serialisation cannot throw and
   PostgreSQL cannot reject the row), and every such string is passed through
   one log sanitiser (`thewatcher::text_safety::sanitize_log_text`, in
-  `rust/thewatcher/src/text_safety.rs`) before it is logged. The sanitiser replaces
+  `common-rs/thewatcher/src/text_safety.rs`) before it is logged. The sanitiser replaces
   control characters, Unicode line separators and invalid bytes with `?` and
   truncates, so an agent cannot forge log lines or inject terminal escapes.
   retention pruning run on the server's receive clock.
@@ -322,7 +322,7 @@ working document for audit, design review, and regression testing.
   encryption. Unknown keys only warn, so a config from a newer release still
   loads after a downgrade; the residual risk is a typo in an optional key being
   noticed only in the log.
-- REST API inputs are bounded by one set of limits (`rust/server/src/validation.rs`,
+- REST API inputs are bounded by one set of limits (`server-rs/src/validation.rs`,
   listed in [api.md](api.md)): string lengths, list sizes, numeric ranges and
   timestamps, so oversized records cannot bloat the database or the dashboard
   poll. Ids are parsed strictly (400 for malformed, 404 for unknown; a group user gets

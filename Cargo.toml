@@ -1,0 +1,60 @@
+# TheWatcher in Rust: the server and the agent (Linux and Windows).
+#
+# The Rust server is the only server. The C++ agent in agent/ stays the agent
+# for FreeBSD and older or less common Unix systems; both agents speak the same
+# wire protocol to the same server and read the same TheWatcherAgent.conf. See
+# docs/rust-server.md and docs/rust-agent.md.
+#
+# One workspace for both programs, so they build against the same locked
+# dependencies and the zmq-sys patch below applies to both. Each Rust folder
+# sits beside its C++ counterpart (agent/, common/):
+#
+#   agent-rs/              the TheWatcherAgent binary: enrollment, the ZeroMQ
+#                          data plane, the runtime threads and the CLI.
+#   server-rs/             the TheWatcherServer binary: the data plane,
+#                          enrollment, the REST API, storage (SQLite,
+#                          PostgreSQL), alerts and reports.
+#   common-rs/             what both use:
+#     thewatcher/          library: protocol, crypto, config, collectors,
+#                          logging. No networking, so it type-checks for Linux
+#                          from a Windows host (cargo check -p thewatcher
+#                          --target x86_64-unknown-linux-gnu).
+#     host/                what hosts either process: stop signals, the
+#                          Windows service and the ZeroMQ socket settings.
+#     vendor/zmq-sys/      the patched zmq-sys both link (see its README.md).
+[workspace]
+resolver = "3"
+members = ["agent-rs", "server-rs", "common-rs/thewatcher", "common-rs/host"]
+# vendor/ holds patched copies of third-party crates, not workspace code.
+exclude = ["common-rs/vendor"]
+
+[workspace.package]
+# Must equal the project version in meson.build
+# (scripts/check_version_consistency.py enforces it).
+version = "0.12.0"
+edition = "2024"
+# The oldest Rust that builds the locked dependency tree (zip 9.9, a build
+# dependency of libsodium-sys-stable, and rusqlite 0.43 need 1.89). CI checks
+# it (rust-msrv).
+rust-version = "1.89"
+license = "GPL-3.0-only"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+# Every unsafe block states why it is sound, in a `// SAFETY:` comment.
+undocumented_unsafe_blocks = "deny"
+# A lock guard is RAII; dropping it by hand or leaking it defeats that.
+mem_forget = "deny"
+
+# libzmq with CURVE: see common-rs/vendor/zmq-sys/Cargo.toml.
+[patch.crates-io]
+zmq-sys = { path = "common-rs/vendor/zmq-sys" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

@@ -19,7 +19,7 @@ only when installing or running under Windows Service Control Manager.
 Install:
 
 ```powershell
-.\rust\target\release\TheWatcherServer.exe --install-service --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
+.\target\release\TheWatcherServer.exe --install-service --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
 ```
 
 Start and stop:
@@ -32,7 +32,7 @@ sc.exe stop TheWatcherServer
 Uninstall:
 
 ```powershell
-.\rust\target\release\TheWatcherServer.exe --uninstall-service
+.\target\release\TheWatcherServer.exe --uninstall-service
 ```
 
 The installed command line runs the same executable with `--service`. A `--log-level` given

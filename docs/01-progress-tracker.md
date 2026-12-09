@@ -23,7 +23,7 @@ Status: in progress.
   for the C++ agent.
 - ZeroMQ, libsodium, libcbor, nlohmann-json, cppzmq, and Catch2 are managed
   through Meson subprojects or package overlays (the C++ agent's
-  dependencies; the Rust build takes its own from `rust/Cargo.lock`).
+  dependencies; the Rust build takes its own from `Cargo.lock`).
 - Agent enrollment exists with generated agent identity, CURVE keys, server
   public-key pinning, and approved/rejected enrollment states.
 - Agent-to-server data flow exists for heartbeats, metrics, config requests,
@@ -51,12 +51,12 @@ Status: in progress.
   [Rolling Release](releases.md)).
 - An architecture decision record register (`docs/adr/`) holds the decisions
   that would otherwise be easy to undo by accident; see [the index](adr/index.md).
-- A Rust implementation of the agent (`rust/`) has full parity with the
+- A Rust implementation of the agent (`agent-rs/`) has full parity with the
   C++ agent (enrollment and key pinning, the CURVE data plane, commands and
   config updates, the outbox, all six collectors, `--init-config`, the Windows
   service) and is what the Linux packages and the Windows installer ship. The
   C++ agent stays for FreeBSD and other Unix systems (docs/rust-agent.md).
-- The server is rewritten in Rust (`rust/server`, docs/rust-server.md) as a
+- The server is rewritten in Rust (`server-rs`, docs/rust-server.md) as a
   direct replacement: the same binary `TheWatcherServer`, config
   `TheWatcherServer.conf`, command line and exit codes, REST API, SQLite and
   PostgreSQL schemas, wire protocol, CURVE/ZAP rules and Windows service. The
