@@ -322,7 +322,7 @@ store_scenarios! {
         let user = user.unwrap();
         assert_eq!(user.role, "global_admin");
         assert!(user.built_in);
-        assert_ne!(user.password_hash, "look_at_me");
+        assert_ne!(user.password_hash, thewatcher_server::store::DEFAULT_ADMIN_PASSWORD);
     }
 
     given_a_new_store_when_groups_are_listed_then_the_built_in_admins_group_exists(store) {

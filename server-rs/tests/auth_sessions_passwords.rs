@@ -8,7 +8,7 @@
 mod support;
 
 use serde_json::json;
-use support::api::{ApiFixture, now_ms};
+use support::api::{ADMIN_PASSWORD, ApiFixture, now_ms};
 use support::captured_log::CapturedLog;
 use thewatcher_server::sodium;
 use thewatcher_server::store::{SessionRecord, make_store};
@@ -38,7 +38,7 @@ fn given_an_admin_and_a_user_with_sessions_when_the_admin_resets_the_password_th
  {
     // GIVEN an admin and a second user, each with a live session
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     assert!(!admin.is_empty());
     let user_id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
     let carol_a = fx.login("carol", "carol-pass-1");
@@ -64,7 +64,7 @@ fn given_a_user_with_two_sessions_when_they_change_their_own_password_then_the_c
  {
     // GIVEN an admin and a second user, each with a live session
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     let user_id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
     let carol_a = fx.login("carol", "carol-pass-1");
     let carol_b = fx.login("carol", "carol-pass-1");
@@ -99,8 +99,8 @@ impl CurrentPasswordWorld {
     fn new() -> Self {
         let log = CapturedLog::new();
         let fx = ApiFixture::new();
-        let admin_a = fx.login("thewatcher", "look_at_me");
-        let admin_b = fx.login("thewatcher", "look_at_me");
+        let admin_a = fx.login_default_admin();
+        let admin_b = fx.login_default_admin();
         assert!(!admin_a.is_empty() && !admin_b.is_empty());
         let carol_id = fx.create_user(&admin_a, "carol", "carol-pass-1", "global_viewer");
         let carol_a = fx.login("carol", "carol-pass-1");
@@ -222,7 +222,7 @@ fn given_a_global_admin_when_they_change_their_own_password_without_the_current_
     // THEN the request is rejected with 400 as for any other role
     assert_eq!(status, 400);
     assert_eq!(w.fx.session_status(&w.admin_b), 200);
-    assert!(!w.fx.login("thewatcher", "look_at_me").is_empty());
+    assert!(!w.fx.login_default_admin().is_empty());
 }
 
 #[test]
@@ -238,7 +238,7 @@ fn given_a_global_admin_when_they_change_their_own_password_with_a_wrong_current
     // THEN the request is refused with 403 and nothing changes
     assert_eq!(status, 403);
     assert_eq!(w.fx.session_status(&w.admin_b), 200);
-    assert!(!w.fx.login("thewatcher", "look_at_me").is_empty());
+    assert!(!w.fx.login_default_admin().is_empty());
 }
 
 #[test]
@@ -251,7 +251,7 @@ fn given_a_global_admin_when_they_change_their_own_password_with_the_correct_cur
         w.fx.put(
             &w.admin_a,
             "/api/users/1/password",
-            r#"{"password":"admin-pass-new","current_password":"look_at_me"}"#
+            &json!({ "password": "admin-pass-new", "current_password": ADMIN_PASSWORD }).to_string()
         ),
         200
     );
@@ -279,7 +279,7 @@ fn given_a_global_admin_when_they_reset_another_users_password_with_a_wrong_curr
 /// A user with a live session, as the wrong-guess scenarios need.
 fn throttle_world() -> (ApiFixture, String, String, String) {
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     let carol_id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
     let carol = fx.login("carol", "carol-pass-1");
     assert!(!carol.is_empty());
@@ -356,7 +356,7 @@ fn given_four_wrong_guesses_when_the_correct_current_password_follows_then_it_su
 fn given_a_user_with_a_session_when_disabled_and_re_enabled_then_the_old_session_does_not_come_back() {
     // GIVEN a user with a live session
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     let user_id = fx.create_user(&admin, "dave", "dave-pass", "global_viewer");
     let dave = fx.login("dave", "dave-pass");
     assert!(!dave.is_empty());
@@ -374,7 +374,7 @@ fn given_a_user_with_a_session_when_disabled_and_re_enabled_then_the_old_session
 fn given_a_user_with_a_session_when_deleted_then_the_session_is_no_longer_valid() {
     // GIVEN a user with a live session
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     let user_id = fx.create_user(&admin, "dave", "dave-pass", "global_viewer");
     let dave = fx.login("dave", "dave-pass");
     assert!(!dave.is_empty());
@@ -400,7 +400,7 @@ fn given_an_expired_session_in_the_store_when_someone_logs_in_then_the_expired_r
         .create_session(&make_session("long-expired", admin_id, 1))
         .unwrap();
     // WHEN someone logs in
-    assert!(!fx.login("thewatcher", "look_at_me").is_empty());
+    assert!(!fx.login_default_admin().is_empty());
     // THEN the expired row has been removed from the store: nothing is left to purge
     assert_eq!(fx.store.delete_expired_sessions(now_ms()).unwrap(), 0);
 }
@@ -435,7 +435,7 @@ fn given_a_captured_log_when_a_login_fails_for_a_username_with_control_character
 /// The admin logs in, creates erin, erin is denied a privileged action and the
 /// admin logs out.
 fn audited_session(fx: &ApiFixture) {
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     fx.create_user(&admin, "erin", "erin-pass", "global_viewer");
     let erin = fx.login("erin", "erin-pass");
     assert_eq!(fx.put(&erin, "/api/users/1/disable", "{}"), 403);
@@ -469,7 +469,7 @@ fn given_a_captured_log_when_the_admin_logs_in_out_and_is_denied_then_no_passwor
     // THEN no password is ever logged (every Notice line is flushed on write,
     // so the file already holds every earlier line)
     let text = log.read();
-    assert!(!text.contains("look_at_me"));
+    assert!(!text.contains(ADMIN_PASSWORD));
     assert!(!text.contains("erin-pass"));
 }
 
@@ -614,7 +614,7 @@ fn given_an_unknown_user_when_disabled_with_revocation_then_zero_rows_are_affect
 fn given_an_admin_session_when_an_unknown_user_id_is_enabled_then_the_api_answers_404() {
     // GIVEN an admin session on an API server
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     assert!(!admin.is_empty());
     // WHEN an unknown user id is enabled
     let status = fx.put(&admin, "/api/users/987654/enable", "{}");

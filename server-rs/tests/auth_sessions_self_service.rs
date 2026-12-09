@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
-use support::api::{ApiFixture, now_ms};
+use support::api::{ADMIN_PASSWORD, ApiFixture, now_ms};
 use support::captured_log::CapturedLog;
 use thewatcher_server::sodium;
 use thewatcher_server::store::{PasswordChangeStatus, SessionRecord, Store, UserScope, make_store};
@@ -58,14 +58,14 @@ fn given_logins_naming_the_admin_with_a_nul_byte_when_sent_with_the_right_passwo
  {
     // GIVEN an API server whose admin account is thewatcher
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     assert!(!admin.is_empty());
 
     // WHEN logins name the admin with a NUL byte and a different suffix each time
     let mut statuses = Vec::new();
     for i in 0..12 {
         let name = format!("thewatcher\0{i}");
-        let body = json!({ "username": name, "password": "look_at_me" }).to_string();
+        let body = json!({ "username": name, "password": ADMIN_PASSWORD }).to_string();
         let reply = fx.client.post_json("/api/login", &[], &body).unwrap();
         statuses.push(reply.status);
         assert!(reply.header("Set-Cookie").is_empty());
@@ -73,14 +73,14 @@ fn given_logins_naming_the_admin_with_a_nul_byte_when_sent_with_the_right_passwo
 
     // THEN every one is refused as a bad request, never reaching the account or the throttle
     assert!(statuses.iter().all(|status| *status == 400));
-    assert!(!fx.login("thewatcher", "look_at_me").is_empty());
+    assert!(!fx.login_default_admin().is_empty());
 }
 
 #[test]
 fn given_an_admin_when_a_user_is_created_with_a_nul_byte_in_the_name_then_it_is_rejected_and_no_account_exists() {
     // GIVEN an API server whose admin account is thewatcher
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
 
     // WHEN a user is created with a NUL byte in the name
     let body = json!({ "username": "evil\0x", "password": "pw-123456", "role": "global_viewer" }).to_string();
@@ -302,7 +302,7 @@ fn given_an_admin_reset_landing_mid_request_when_the_change_is_submitted_then_it
             })));
         })
     };
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     let id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
     carol_id.store(id, Ordering::SeqCst);
     let carol_a = fx.login("carol", "carol-pass-1");
@@ -382,7 +382,7 @@ fn hank() -> Hank {
             })));
         })
     };
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     let id = fx.create_user(&admin, "hank", "hank-pass-1", "global_viewer");
     hank_id.store(id, Ordering::SeqCst);
     let cookie = fx.login("hank", "hank-pass-1");
@@ -584,7 +584,7 @@ fn given_a_disabled_user_the_admin_enables_when_the_enable_is_repeated_over_http
  {
     // GIVEN a disabled user the admin enables, who then signs in
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     let user_id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
     let path = format!("/api/users/{user_id}");
     assert_eq!(fx.put(&admin, &format!("{path}/disable"), ""), 200);
@@ -607,7 +607,7 @@ fn given_a_wrong_current_password_when_sent_then_only_the_password_change_failur
     // GIVEN a user and a captured audit log
     let log = CapturedLog::new();
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     let carol_id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
     let carol = fx.login("carol", "carol-pass-1");
 
@@ -631,7 +631,7 @@ fn given_a_user_when_they_change_the_admin_password_then_the_authorization_denia
     // GIVEN a user and a captured audit log
     let log = CapturedLog::new();
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
     let carol = fx.login("carol", "carol-pass-1");
 

@@ -1342,6 +1342,46 @@ impl Backend for PostgresStore {
         })
     }
 
+    fn update_user_password_if_current_and_create_session(
+        &mut self,
+        session: &SessionRecord,
+        expected_hash: &str,
+        new_hash: &str,
+    ) -> StoreResult<Option<i32>> {
+        let token_hash = hashed_token(&session.token)?;
+        let mut tx = Transaction::begin(&mut self.conn)?;
+        // Every condition is in the one statement. If a reset or a disable
+        // holds the row lock, this waits for it and re-evaluates the WHERE
+        // against the committed row (READ COMMITTED), so a changed hash or a
+        // disabled user updates nothing.
+        let upd = tx.exec_params(
+            "update_user_password_if_current_and_create_session update",
+            "UPDATE users SET password_hash=$1              WHERE user_id=$2::bigint AND password_hash=$3 AND disabled=FALSE;",
+            params![new_hash, session.user_id, expected_hash],
+        )?;
+        if upd.affected() == 0 {
+            return Ok(None); // the guard rolls back
+        }
+        // A separate statement, so its snapshot is taken after the UPDATE holds
+        // the row lock: it sees every session a concurrent sign-in committed
+        // first, and a later sign-in waits on the row lock (FOR SHARE) and then
+        // finds the new hash.
+        let revoked = tx
+            .exec_params(
+                "update_user_password_if_current_and_create_session delete",
+                "DELETE FROM sessions WHERE user_id=$1::bigint;",
+                params![session.user_id],
+            )?
+            .affected();
+        tx.exec_params(
+            "update_user_password_if_current_and_create_session insert",
+            "INSERT INTO sessions(token,user_id,created_at,expires_at)              VALUES($1,$2::bigint,$3::bigint,$4::bigint);",
+            params![token_hash, session.user_id, session.created_at, session.expires_at],
+        )?;
+        tx.commit()?;
+        Ok(Some(revoked))
+    }
+
     fn enable_user_and_revoke_sessions(&mut self, user_id: i64, scope: &UserScope) -> StoreResult<Option<i32>> {
         // Advisory lock and scope check first, as in enable_user; then the users row and the sessions rows, in the
         // order every other session-revoking change uses.

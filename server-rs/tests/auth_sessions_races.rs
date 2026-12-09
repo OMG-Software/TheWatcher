@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde_json::json;
-use support::api::{ApiFixture, now_ms};
+use support::api::{ADMIN_PASSWORD, ApiFixture, now_ms};
 use support::timing::eventually;
 use thewatcher_server::api::{ApiServer, DEFAULT_LOGIN_IP_WINDOW_MS, DEFAULT_LOGIN_LOCKOUT_MS};
 use thewatcher_server::sodium::hash_password;
@@ -600,13 +600,13 @@ fn given_logins_naming_the_admin_with_a_nul_byte_when_sent_with_the_right_passwo
  {
     // GIVEN an API server whose admin account is thewatcher
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     assert!(!admin.is_empty());
 
     // WHEN logins name the admin with a NUL byte and a different suffix each time, with the right password
     let mut replies = Vec::new();
     for i in 0..12 {
-        let body = json!({"username": format!("thewatcher\0{i}"), "password": "look_at_me"}).to_string();
+        let body = json!({"username": format!("thewatcher\0{i}"), "password": ADMIN_PASSWORD}).to_string();
         let reply = fx
             .client
             .post_json("/api/login", &[], &body)
@@ -619,14 +619,14 @@ fn given_logins_naming_the_admin_with_a_nul_byte_when_sent_with_the_right_passwo
         assert_eq!(status, 400);
         assert!(!has_cookie);
     }
-    assert!(!fx.login("thewatcher", "look_at_me").is_empty());
+    assert!(!fx.login_default_admin().is_empty());
 }
 
 #[test]
 fn given_an_admin_when_a_user_is_created_with_a_nul_byte_in_the_name_then_it_is_rejected_and_no_account_exists() {
     // GIVEN an API server whose admin account is thewatcher
     let fx = ApiFixture::new();
-    let admin = fx.login("thewatcher", "look_at_me");
+    let admin = fx.login_default_admin();
     assert!(!admin.is_empty());
 
     // WHEN a user is created with a NUL byte in the name

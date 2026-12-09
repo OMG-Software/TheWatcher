@@ -322,4 +322,60 @@ store_scenarios! {
         // AND a second purge removes nothing
         assert_eq!(store.delete_expired_sessions(NOW).unwrap(), 0);
     }
+
+    given_a_user_with_sessions_when_the_password_is_replaced_at_sign_in_with_the_verified_hash_then_every_old_session_is_revoked_and_the_new_one_is_live(store) {
+        // GIVEN a store with two users and several sessions
+        let (alice, _bob) = two_users_with_sessions(store);
+        // WHEN alice's password is replaced at sign-in, with the hash the sign-in verified
+        let revoked = store
+            .update_user_password_if_current_and_create_session(&session_of("alice-new", alice, NOW + HOUR_MS), "hash", "new-hash")
+            .unwrap();
+        // THEN every old session of alice is revoked (expired ones included), the new one is live
+        assert_eq!(revoked, Some(3));
+        assert!(store.get_session("alice-1", NOW).unwrap().is_none());
+        assert!(store.get_session("alice-2", NOW).unwrap().is_none());
+        assert!(store.get_session("alice-new", NOW).unwrap().is_some());
+        // AND the new hash is stored, and bob is untouched
+        assert_eq!(store.get_user_by_username("alice").unwrap().unwrap().password_hash, "new-hash");
+        assert!(store.get_session("bob-1", NOW).unwrap().is_some());
+    }
+
+    given_a_password_changed_after_the_sign_in_verified_it_when_it_is_replaced_at_sign_in_then_nothing_changes(store) {
+        // GIVEN a store with two users and several sessions
+        let (alice, _bob) = two_users_with_sessions(store);
+        // WHEN the sign-in verified a hash that is no longer alice's
+        let revoked = store
+            .update_user_password_if_current_and_create_session(&session_of("alice-new", alice, NOW + HOUR_MS), "stale-hash", "new-hash")
+            .unwrap();
+        // THEN nothing changes: no session is created or revoked and the hash stays
+        assert_eq!(revoked, None);
+        assert!(store.get_session("alice-new", NOW).unwrap().is_none());
+        assert!(store.get_session("alice-1", NOW).unwrap().is_some());
+        assert_eq!(store.get_user_by_username("alice").unwrap().unwrap().password_hash, "hash");
+    }
+
+    given_a_disabled_user_when_the_password_is_replaced_at_sign_in_then_nothing_changes(store) {
+        // GIVEN a disabled user
+        let (alice, _bob) = two_users_with_sessions(store);
+        assert_eq!(store.disable_user(alice, &thewatcher_server::store::UserScope::default()).unwrap(), 1);
+        // WHEN the password is replaced at sign-in
+        let revoked = store
+            .update_user_password_if_current_and_create_session(&session_of("alice-new", alice, NOW + HOUR_MS), "hash", "new-hash")
+            .unwrap();
+        // THEN nothing changes
+        assert_eq!(revoked, None);
+        assert!(store.get_session("alice-new", NOW).unwrap().is_none());
+        assert_eq!(store.get_user_by_username("alice").unwrap().unwrap().password_hash, "hash");
+    }
+
+    given_an_unknown_user_when_the_password_is_replaced_at_sign_in_then_nothing_is_created(store) {
+        // GIVEN a store without user 999
+        // WHEN a sign-in replaces the password of user 999
+        let revoked = store
+            .update_user_password_if_current_and_create_session(&session_of("ghost", 999, NOW + HOUR_MS), "hash", "new-hash")
+            .unwrap();
+        // THEN nothing is created
+        assert_eq!(revoked, None);
+        assert!(store.get_session("ghost", NOW).unwrap().is_none());
+    }
 }

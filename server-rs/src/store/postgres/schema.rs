@@ -10,7 +10,7 @@ use crate::session_token::SESSION_TOKENS_HASHED_SETTING;
 use crate::sodium;
 use crate::store::postgres::raii::Connection;
 use crate::store::postgres::{create_group, create_user};
-use crate::store::{StoreError, StoreResult};
+use crate::store::{DEFAULT_ADMIN_PASSWORD, StoreError, StoreResult};
 
 fn column_exists(conn: &mut Connection, table: &str, column: &str) -> StoreResult<bool> {
     let res = conn.exec_params(
@@ -483,5 +483,6 @@ pub(super) fn bootstrap_defaults(conn: &mut Connection) -> StoreResult<()> {
 }
 
 fn hash_default_password() -> StoreResult<String> {
-    sodium::hash_password("look_at_me").map_err(|_| StoreError::failed("Unable to hash default admin password"))
+    sodium::hash_password(DEFAULT_ADMIN_PASSWORD)
+        .map_err(|_| StoreError::failed("Unable to hash default admin password"))
 }

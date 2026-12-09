@@ -42,6 +42,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - A malformed stored `agents.operator_disconnected` value is read as empty,
     but a store error reading it stops the server from starting, where the C++
     server read that as empty too and alerted on agents disconnected on purpose.
+  - The default password (`look_at_me`) opens no session for any account: a
+    login with it is answered 403 with `password_change_required`, and the
+    dashboard then asks for a new password and signs in with it
+    (`new_password`, which replaces the password and ends the account's other
+    sessions in one transaction). Accounts that kept the default password are
+    asked at their next sign-in; the database schema is unchanged
+    ([ADR-0014](docs/adr/0014-the-default-password-opens-no-session.md)).
   - `POST /api/login` from another origin is refused with 403 (login CSRF);
     the session cookie is matched by its exact name, not as a suffix of
     another cookie's; two `Content-Type` headers are 415; stored text with a

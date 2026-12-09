@@ -208,6 +208,11 @@ bug.
   before, but a store error reading it stops the server from starting: the C++
   server treated that as empty too, and then raised offline alerts for agents
   an operator had disconnected on purpose.
+- **The default password.** A login with `look_at_me`, the password a new
+  database gives `thewatcher`, opens no session: it is answered `403` with
+  `password_change_required` until it is sent again with `new_password`, which
+  replaces it ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). The C++ server signed
+  in with it.
 - **Request checks.** `POST /api/login` from another origin is refused with
   `403`, as every other unsafe request was; the session cookie is found by its
   exact name, where the C++ server took any cookie whose name ended in

@@ -155,6 +155,11 @@ pub struct GroupRecord {
     pub built_in: bool,
 }
 
+/// The password a new database gives the built-in `thewatcher` account. It
+/// is published in the install guides, so it never opens a session: signing in
+/// with it must also set a new password (ADR-0014).
+pub const DEFAULT_ADMIN_PASSWORD: &str = "look_at_me";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UserRecord {
     pub user_id: i64,
@@ -678,6 +683,18 @@ store_interface! {
         caller_token: &str,
         clock: WallClock<'_>,
     ) -> StoreResult<PasswordChangeResult>;
+    /// Sign-in with a new password: replaces the hash, revokes every session
+    /// of the user and creates `session`, in one transaction. Applies only
+    /// while the user (`session.user_id`) is enabled and still has
+    /// `expected_hash`, the hash the sign-in verified. Returns the number of
+    /// sessions revoked, or `None` when nothing changed (no such user, a
+    /// disabled one, or a password changed since it was verified). Atomic.
+    fn update_user_password_if_current_and_create_session(
+        &self,
+        session: &SessionRecord,
+        expected_hash: &str,
+        new_hash: &str,
+    ) -> StoreResult<Option<i32>>;
     /// Enables the user and, only when that is a real disabled-to-enabled
     /// change, revokes every leftover session of the user, in one transaction.
     /// Returns the number of sessions revoked (0 for an already enabled user),

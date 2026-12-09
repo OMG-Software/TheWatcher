@@ -18,14 +18,20 @@ import type {
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '';
 
-/** A failed API call. Keeps the HTTP status and the server's own `{"error": "..."}` message. */
+/**
+ * A failed API call. Keeps the HTTP status and the server's own `{"error": "..."}` message.
+ * `passwordChangeRequired` is set when a sign-in used the default password, which opens no
+ * session: the sign-in must be sent again with a new password (see `login`).
+ */
 export class ApiError extends Error {
   readonly status: number;
+  readonly passwordChangeRequired: boolean;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, passwordChangeRequired = false) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.passwordChangeRequired = passwordChangeRequired;
   }
 }
 
@@ -59,6 +65,7 @@ const ERROR_BODY_WAIT_MS = 2000;
 
 async function readError(response: Response): Promise<ApiError> {
   let message = `${response.status} ${response.statusText}`;
+  let passwordChangeRequired = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     // A body that never arrives must not keep the caller (an open modal, say) waiting on the refusal.
@@ -69,12 +76,15 @@ async function readError(response: Response): Promise<ApiError> {
     if (body && typeof body === 'object' && 'error' in body && typeof body.error === 'string' && body.error) {
       message = body.error;
     }
+    if (body && typeof body === 'object' && 'password_change_required' in body) {
+      passwordChangeRequired = body.password_change_required === true;
+    }
   } catch {
     // No JSON body (proxy error page, empty response): the status line is all there is.
   } finally {
     clearTimeout(timer);
   }
-  return new ApiError(response.status, message);
+  return new ApiError(response.status, message, passwordChangeRequired);
 }
 
 async function request<T>(path: string, init: RequestInit, signedOutIsNormal = false, signal?: AbortSignal): Promise<T> {
@@ -112,8 +122,13 @@ export function fetchSession(): Promise<SessionInfo> {
   return fetchJson<SessionInfo>('/api/session', true);
 }
 
-export function login(username: string, password: string): Promise<SessionInfo> {
-  return jsonPost<SessionInfo>('/api/login', { username, password }, true);
+/**
+ * Signs in. `newPassword`, when given, replaces the password as part of the sign-in: the server
+ * requires it when `password` is the default one (an ApiError with `passwordChangeRequired`).
+ */
+export function login(username: string, password: string, newPassword?: string): Promise<SessionInfo> {
+  const body = newPassword === undefined ? { username, password } : { username, password, new_password: newPassword };
+  return jsonPost<SessionInfo>('/api/login', body, true);
 }
 
 export async function logout(): Promise<void> {

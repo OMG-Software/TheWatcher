@@ -8,7 +8,9 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
 
-use support::api::{ApiFixture, login_as_default_admin};
+use serde_json::json;
+
+use support::api::{ADMIN_PASSWORD, ApiFixture, login_as_default_admin};
 
 #[test]
 fn given_a_server_when_an_unknown_path_is_requested_then_it_is_404_with_no_body() {
@@ -437,21 +439,20 @@ fn given_the_default_admin_when_a_browser_on_another_origin_posts_their_credenti
 
 #[test]
 fn given_the_default_admin_when_the_dashboard_on_the_api_origin_logs_in_then_it_gets_a_session() {
-    // GIVEN a running server with the default admin
+    // GIVEN a running server with the default admin, whose password is no longer the default
     let fx = ApiFixture::new();
+    fx.use_admin_password();
     let origin = format!("http://127.0.0.1:{}", fx.api.port());
 
     // WHEN the dashboard served from the API's own origin logs in
+    let body = json!({ "username": "thewatcher", "password": ADMIN_PASSWORD }).to_string();
     let reply = fx
         .client
         .send(
             "POST",
             "/api/login",
             &[("Origin", origin.as_str())],
-            Some((
-                "application/json",
-                br#"{"username":"thewatcher","password":"look_at_me"}"#,
-            )),
+            Some(("application/json", body.as_bytes())),
         )
         .unwrap();
 

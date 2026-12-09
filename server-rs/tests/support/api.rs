@@ -15,8 +15,14 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use thewatcher_server::api::{ApiServer, DEFAULT_LOGIN_IP_WINDOW_MS, DEFAULT_LOGIN_LOCKOUT_MS};
+use thewatcher_server::sodium;
+pub use thewatcher_server::store::DEFAULT_ADMIN_PASSWORD;
 use thewatcher_server::store::{AgentRecord, SessionRecord, Store, make_store};
 use thewatcher_server::zap::ZapHandler;
+
+/// The password tests give the built-in `thewatcher` account: the default one
+/// opens no session (ADR-0014).
+pub const ADMIN_PASSWORD: &str = "admin-pass-test";
 
 /// What a test needs to know about a response.
 #[derive(Debug, Clone)]
@@ -168,8 +174,30 @@ pub fn login_as(client: &mut HttpClient, username: &str, password: &str) -> bool
     true
 }
 
+/// Signs in as `username` with `password`, setting `new_password` as part of
+/// the sign-in, and on success makes the session cookie a default header of
+/// `client`.
+pub fn login_changing_password(client: &mut HttpClient, username: &str, password: &str, new_password: &str) -> bool {
+    let body = json!({ "username": username, "password": password, "new_password": new_password }).to_string();
+    let Some(reply) = client.post_json("/api/login", &[], &body) else {
+        return false;
+    };
+    let cookie = reply.session_cookie();
+    if reply.status != 200 || cookie.is_empty() {
+        return false;
+    }
+    client.default_headers = vec![("Cookie".to_string(), cookie)];
+    true
+}
+
+/// Signs in as the built-in admin with [`ADMIN_PASSWORD`]. On a server where
+/// it still has the default password, which opens no session, the sign-in
+/// sets [`ADMIN_PASSWORD`] first, as the dashboard does. That costs one failed
+/// sign-in per server, the first time; a test that counts failures sets the
+/// password through [`ApiFixture::use_admin_password`] instead.
 pub fn login_as_default_admin(client: &mut HttpClient) -> bool {
-    login_as(client, "thewatcher", "look_at_me")
+    login_as(client, "thewatcher", ADMIN_PASSWORD)
+        || login_changing_password(client, "thewatcher", DEFAULT_ADMIN_PASSWORD, ADMIN_PASSWORD)
 }
 
 /// A status and a parsed body (`Value::Null` when the body is not JSON).
@@ -193,6 +221,8 @@ pub struct ApiFixture {
     /// Whether the API treats every agent as connected. Tests flip it to see the offline behaviour.
     pub agents_reachable: Arc<AtomicBool>,
     pub client: HttpClient,
+    /// Whether [`ApiFixture::use_admin_password`] has run.
+    admin_password_set: AtomicBool,
     _ctx: zmq::Context,
 }
 
@@ -260,8 +290,34 @@ impl ApiFixture {
             store,
             agents_reachable,
             client,
+            admin_password_set: AtomicBool::new(false),
             _ctx: ctx,
         }
+    }
+
+    /// Gives the built-in admin [`ADMIN_PASSWORD`] through the store, once, so
+    /// it can sign in without the change the default password needs and
+    /// without a failed sign-in counting against the throttle.
+    pub fn use_admin_password(&self) {
+        if self.admin_password_set.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let admin = self
+            .store
+            .get_user_by_username("thewatcher")
+            .expect("read the built-in admin")
+            .expect("the built-in admin exists");
+        let hash = sodium::hash_password(ADMIN_PASSWORD).expect("hash the test admin password");
+        self.store
+            .update_user_password(admin.user_id, &hash)
+            .expect("set the test admin password");
+    }
+
+    /// Signs in as the built-in admin (see [`ApiFixture::use_admin_password`])
+    /// and returns the `tw_session=<token>` cookie, or "" on failure.
+    pub fn login_default_admin(&self) -> String {
+        self.use_admin_password();
+        self.login("thewatcher", ADMIN_PASSWORD)
     }
 
     /// Creates group `name` and returns its id.

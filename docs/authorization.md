@@ -47,6 +47,14 @@ test. Do not change a single route to 404 without changing the rule.
 - **Passwords.** Permission is checked before the user is looked up: anyone but
   a global admin gets 403 for every id except their own, whether or not it
   exists. Only a global admin sees 404 for an unknown id.
+- **The default password.** A login with the default password (`look_at_me`)
+  opens no session for any account: it is answered 403 with
+  `password_change_required`, after the password and the account have been
+  checked as for any login, so a wrong password or a disabled account still
+  gets 401. The login succeeds only when it also carries `new_password`, which
+  replaces the password and ends the account's other sessions in the same
+  transaction, under the change lock
+  ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)).
 - **Reject** applies to pending agents only: unknown is 404, already approved
   or rejected is 409, and nothing changes in either case.
 - **Agent groups** are changed by global operators and admins only. The

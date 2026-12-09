@@ -1183,6 +1183,37 @@ impl Backend for SqliteStore {
         Ok(result(PasswordChangeStatus::Changed, revoked))
     }
 
+    fn update_user_password_if_current_and_create_session(
+        &mut self,
+        session: &SessionRecord,
+        expected_hash: &str,
+        new_hash: &str,
+    ) -> StoreResult<Option<i32>> {
+        let token_hash = hashed(&session.token)?;
+        // BEGIN IMMEDIATE makes this the only writer, so no reset, disable or
+        // other sign-in can commit between the check and the new session.
+        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
+        let changed = run(
+            &tx,
+            "UPDATE users SET password_hash=? WHERE user_id=? AND password_hash=? AND disabled=0;",
+            params![new_hash, session.user_id, expected_hash],
+            "step update_user_password_if_current",
+        )?;
+        if changed == 0 {
+            return Ok(None); // the guard rolls back
+        }
+        // Every session the old password opened ends, expired rows included.
+        let revoked = delete_sessions_for_user_in(&tx, session.user_id, "")?;
+        run(
+            &tx,
+            "INSERT INTO sessions(token,user_id,created_at,expires_at) VALUES(?,?,?,?);",
+            params![token_hash, session.user_id, session.created_at, session.expires_at],
+            "step create_session",
+        )?;
+        tx_commit(tx, "sqlite exec")?;
+        Ok(Some(revoked))
+    }
+
     fn enable_user_and_revoke_sessions(&mut self, user_id: i64, scope: &UserScope) -> StoreResult<Option<i32>> {
         // One transaction covers the scope check, the enable and the revocation.
         in_tx(&mut self.conn, true, |c| {

@@ -9,7 +9,7 @@ use super::{Ctx, SqliteStore, create_group_row, create_user_row, replace_user_gr
 use crate::json;
 use crate::session_token::SESSION_TOKENS_HASHED_SETTING;
 use crate::sodium;
-use crate::store::{StoreError, StoreResult};
+use crate::store::{DEFAULT_ADMIN_PASSWORD, StoreError, StoreResult};
 
 /// Columns added to `agents` after the first release: (name, definition). A
 /// database created by an older version gets each one it lacks.
@@ -444,7 +444,7 @@ impl SqliteStore {
             .exists([])
             .ctx("bootstrap_defaults")?;
         if !admin_exists {
-            let hash = sodium::hash_password("look_at_me")
+            let hash = sodium::hash_password(DEFAULT_ADMIN_PASSWORD)
                 .map_err(|_| StoreError::failed("Unable to hash default admin password"))?;
             let admin_id = create_user_row(&tx, "thewatcher", &hash, "global_admin")?;
             replace_user_groups(&tx, admin_id, &[admin_group])?;

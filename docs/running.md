@@ -103,6 +103,9 @@ username: thewatcher
 password: look_at_me
 ```
 
+The first sign-in asks for a new password: the default one opens no session
+([ADR-0014](adr/0014-the-default-password-opens-no-session.md)).
+
 Production dashboard bundle:
 
 ```powershell

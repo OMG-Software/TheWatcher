@@ -238,8 +238,10 @@ username: thewatcher
 password: look_at_me
 ```
 
-Change that password immediately. Browsers will not keep the `Secure` session
-cookie over plain HTTP, so sign-in only works through HTTPS (or `localhost`).
+The first sign-in asks you to choose a new password: the default one opens no
+session ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). Browsers will not keep the `Secure`
+session cookie over plain HTTP, so sign-in only works through HTTPS (or
+`localhost`).
 
 ## 3. Install the agent
 

@@ -268,6 +268,11 @@ role: global_admin
 group: Admins
 ```
 
+That password is published here, so it opens no session: the first sign-in
+asks for a new password and signs in with that
+([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). This holds for any account given the
+default password.
+
 Passwords are stored as libsodium password hashes, not plaintext. Sessions are
 stored in the database (SQLite or PostgreSQL) as the SHA-256 of the session
 token, never the token itself, and the token is returned to the browser as an

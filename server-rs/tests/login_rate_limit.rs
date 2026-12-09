@@ -16,7 +16,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
-use support::api::{ApiFixture, HttpClient};
+use support::api::{ADMIN_PASSWORD, ApiFixture, HttpClient};
 use thewatcher_server::api::{AfterReservationHook, ApiServer, Clock};
 use thewatcher_server::store::make_store;
 
@@ -24,7 +24,7 @@ use thewatcher_server::store::make_store;
 /// 15 min / 60 s) and the given trusted proxies. `configure` runs before start.
 fn fixture(window_ms: i64, trusted_proxies: &[&str], configure: impl FnOnce(&ApiServer)) -> ApiFixture {
     let proxies: Vec<String> = trusted_proxies.iter().map(|entry| (*entry).to_string()).collect();
-    ApiFixture::with_options(
+    let fx = ApiFixture::with_options(
         make_store("sqlite", ":memory:").expect("open store"),
         window_ms,
         window_ms,
@@ -32,7 +32,11 @@ fn fixture(window_ms: i64, trusted_proxies: &[&str], configure: impl FnOnce(&Api
             api.set_trusted_proxies(&proxies);
             configure(api);
         },
-    )
+    );
+    // The default password opens no session (ADR-0014), so the admin's right
+    // password here is one of its own, set without a sign-in the throttle counts.
+    fx.use_admin_password();
+    fx
 }
 
 /// As [`fixture`], with the login clock stopped (see [`frozen_clock`]).
@@ -160,7 +164,7 @@ fn given_ten_bad_logins_across_ten_usernames_when_the_next_one_arrives_then_it_i
     // THEN the next attempt is throttled regardless of username
     assert_eq!(attempt_login(&fx.client, "spray-user-11", "wrong-password", &[]), 429);
     // AND even the correct admin password is throttled from this address
-    assert_eq!(attempt_login(&fx.client, "thewatcher", "look_at_me", &[]), 429);
+    assert_eq!(attempt_login(&fx.client, "thewatcher", ADMIN_PASSWORD, &[]), 429);
 }
 
 #[test]
@@ -174,7 +178,7 @@ fn given_an_exhausted_ip_throttle_when_the_ip_window_expires_then_logins_work_ag
     clock_ms.fetch_add(3300, Ordering::SeqCst);
 
     // THEN logins work again
-    assert_eq!(attempt_login(&fx.client, "thewatcher", "look_at_me", &[]), 200);
+    assert_eq!(attempt_login(&fx.client, "thewatcher", ADMIN_PASSWORD, &[]), 200);
 }
 
 #[test]
@@ -221,7 +225,7 @@ fn given_a_locked_out_client_when_another_client_address_logs_in_then_it_succeed
     }
 
     // WHEN a different client address logs in as the same user
-    let status = attempt_login_via_proxy(&fx.client, "203.0.113.11", "thewatcher", "look_at_me");
+    let status = attempt_login_via_proxy(&fx.client, "203.0.113.11", "thewatcher", ADMIN_PASSWORD);
 
     // THEN it can
     assert_eq!(status, 200);
@@ -241,11 +245,11 @@ fn given_a_client_that_exhausted_the_ip_throttle_when_another_client_logs_in_the
     // WHEN both that client and another log in
     // THEN that client is throttled but another client is not
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "203.0.113.20", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "203.0.113.20", "thewatcher", ADMIN_PASSWORD),
         429
     );
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "203.0.113.21", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "203.0.113.21", "thewatcher", ADMIN_PASSWORD),
         200
     );
 }
@@ -259,7 +263,7 @@ fn given_failures_without_forwarding_headers_when_a_trusted_proxy_forwards_then_
     fail_logins_for_ten_users(&fx, |_| None);
 
     // THEN the proxy's own address is throttled
-    assert_eq!(attempt_login(&fx.client, "thewatcher", "look_at_me", &[]), 429);
+    assert_eq!(attempt_login(&fx.client, "thewatcher", ADMIN_PASSWORD, &[]), 429);
 }
 
 #[test]
@@ -272,7 +276,7 @@ fn given_no_trusted_proxies_when_logins_claim_different_client_addresses_then_th
 
     // THEN the per-IP throttle still applies to the real peer address
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "198.51.100.200", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "198.51.100.200", "thewatcher", ADMIN_PASSWORD),
         429
     );
 }
@@ -322,7 +326,7 @@ fn given_fifty_clients_failing_once_for_one_username_when_a_fifty_first_tries_th
     );
     // AND other usernames are unaffected
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "192.0.2.200", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "192.0.2.200", "thewatcher", ADMIN_PASSWORD),
         200
     );
 }
@@ -346,7 +350,7 @@ fn given_garbage_in_x_forwarded_for_when_the_bucket_is_exhausted_then_the_malfor
     // WHEN they try again
     // THEN the malformed requests themselves are throttled
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "zzz", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "zzz", "thewatcher", ADMIN_PASSWORD),
         429
     );
 }
@@ -359,7 +363,7 @@ fn given_a_throttled_garbage_bucket_when_a_legitimate_client_logs_in_then_it_suc
     // WHEN a legitimate client behind the same proxy logs in
     // THEN it can
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "203.0.113.30", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "203.0.113.30", "thewatcher", ADMIN_PASSWORD),
         200
     );
 }
@@ -371,7 +375,7 @@ fn given_a_throttled_garbage_bucket_when_the_proxy_forwards_without_a_client_hea
 
     // WHEN the proxy forwards a request without any client header
     // THEN it is not throttled
-    assert_eq!(attempt_login(&fx.client, "thewatcher", "look_at_me", &[]), 200);
+    assert_eq!(attempt_login(&fx.client, "thewatcher", ADMIN_PASSWORD, &[]), 200);
 }
 
 #[test]
@@ -399,7 +403,7 @@ fn given_a_trusted_proxy_when_x_real_ip_is_fixed_and_forwarded_for_rotates_then_
     let other = attempt_login(
         &fx.client,
         "thewatcher",
-        "look_at_me",
+        ADMIN_PASSWORD,
         &[("X-Real-IP", "203.0.113.41"), ("X-Forwarded-For", "198.51.100.77")],
     );
     assert_eq!(other, 200);
@@ -434,7 +438,7 @@ fn given_two_x_forwarded_for_lines_when_five_failures_arrive_then_the_address_on
     let other = attempt_login(
         &fx.client,
         "thewatcher",
-        "look_at_me",
+        ADMIN_PASSWORD,
         &[
             ("X-Forwarded-For", "198.51.100.99"),
             ("X-Forwarded-For", "203.0.113.51"),
@@ -462,7 +466,7 @@ fn given_a_trusted_cidr_range_when_five_failures_arrive_via_the_proxy_then_the_f
         429
     );
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "203.0.113.61", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "203.0.113.61", "thewatcher", ADMIN_PASSWORD),
         200
     );
 }
@@ -478,7 +482,7 @@ fn given_invalid_or_foreign_trusted_entries_when_failures_claim_other_clients_th
 
     // THEN the headers are ignored and the real peer is throttled
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "198.51.100.200", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "198.51.100.200", "thewatcher", ADMIN_PASSWORD),
         429
     );
 }
@@ -553,10 +557,10 @@ fn given_an_empty_address_list_in_x_forwarded_for_when_ten_failures_arrive_then_
 
     // THEN only the empty-header bucket is throttled, not the proxy address
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, ",,", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, ",,", "thewatcher", ADMIN_PASSWORD),
         429
     );
-    assert_eq!(attempt_login(&fx.client, "thewatcher", "look_at_me", &[]), 200);
+    assert_eq!(attempt_login(&fx.client, "thewatcher", ADMIN_PASSWORD, &[]), 200);
 }
 
 #[test]
@@ -568,7 +572,7 @@ fn given_a_forwarded_list_of_only_trusted_proxies_when_ten_failures_arrive_then_
     fail_logins_for_ten_users(&fx, |_| Some("127.0.0.1".to_string()));
 
     // THEN the request is attributed to the proxy address itself
-    assert_eq!(attempt_login(&fx.client, "thewatcher", "look_at_me", &[]), 429);
+    assert_eq!(attempt_login(&fx.client, "thewatcher", ADMIN_PASSWORD, &[]), 429);
 }
 
 #[test]
@@ -582,7 +586,7 @@ fn given_a_trusted_ipv6_range_when_an_ipv4_peer_forwards_clients_then_the_header
 
     // THEN the headers are ignored and the real peer is throttled
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "198.51.100.200", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "198.51.100.200", "thewatcher", ADMIN_PASSWORD),
         429
     );
 }
@@ -596,7 +600,7 @@ fn given_four_failures_when_a_correct_login_succeeds_and_one_more_fails_then_the
     }
 
     // WHEN a correct login succeeds and one more failure follows
-    assert_eq!(attempt_login(&fx.client, "thewatcher", "look_at_me", &[]), 200);
+    assert_eq!(attempt_login(&fx.client, "thewatcher", ADMIN_PASSWORD, &[]), 200);
     assert_eq!(attempt_login(&fx.client, "thewatcher", "wrong-password", &[]), 401);
 
     // THEN the earlier failures still count, so the account is now locked out
@@ -613,10 +617,10 @@ fn given_a_trusted_hop_followed_by_an_empty_entry_when_ten_failures_arrive_then_
 
     // THEN they are throttled on their own and the proxy address stays usable
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "127.0.0.1,", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "127.0.0.1,", "thewatcher", ADMIN_PASSWORD),
         429
     );
-    assert_eq!(attempt_login(&fx.client, "thewatcher", "look_at_me", &[]), 200);
+    assert_eq!(attempt_login(&fx.client, "thewatcher", ADMIN_PASSWORD, &[]), 200);
 }
 
 #[test]
@@ -629,10 +633,10 @@ fn given_an_empty_entry_followed_by_a_trusted_hop_when_ten_failures_arrive_then_
 
     // THEN they are throttled on their own and the proxy address stays usable
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, ",127.0.0.1", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, ",127.0.0.1", "thewatcher", ADMIN_PASSWORD),
         429
     );
-    assert_eq!(attempt_login(&fx.client, "thewatcher", "look_at_me", &[]), 200);
+    assert_eq!(attempt_login(&fx.client, "thewatcher", ADMIN_PASSWORD, &[]), 200);
 }
 
 #[test]
@@ -653,7 +657,7 @@ fn given_a_leading_empty_x_forwarded_for_line_when_ten_failures_arrive_then_they
         429
     );
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "203.0.113.7", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "203.0.113.7", "thewatcher", ADMIN_PASSWORD),
         200
     );
 }
@@ -682,7 +686,7 @@ fn given_a_login_that_outlives_its_window_when_a_newer_window_counts_a_failure_t
     // WHEN a correct login is still verifying while the window expires and a new failure arrives
     let port = fx.api.port();
     let slow = thread::spawn(move || {
-        let body = json!({ "username": "thewatcher", "password": "look_at_me" }).to_string();
+        let body = json!({ "username": "thewatcher", "password": ADMIN_PASSWORD }).to_string();
         HttpClient::new(port)
             .post_json("/api/login", &[], &body)
             .map_or(0, |reply| reply.status)
@@ -714,11 +718,11 @@ fn given_junk_left_of_the_client_address_when_ten_failures_arrive_then_they_are_
 
     // THEN they are throttled as unknown-client, not as the address after the junk
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "junk, 203.0.113.9", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "junk, 203.0.113.9", "thewatcher", ADMIN_PASSWORD),
         429
     );
     assert_eq!(
-        attempt_login_via_proxy(&fx.client, "203.0.113.9", "thewatcher", "look_at_me"),
+        attempt_login_via_proxy(&fx.client, "203.0.113.9", "thewatcher", ADMIN_PASSWORD),
         200
     );
 }

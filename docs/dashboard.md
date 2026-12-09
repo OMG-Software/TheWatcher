@@ -11,7 +11,9 @@ Current capabilities:
 
 - login/logout with database-backed sessions (the session cookie is `Secure`, so
   the dashboard must be served over HTTPS, or from `localhost`, for login to
-  persist);
+  persist). A login with the default password asks for a new password twice
+  and signs in with it; the server opens no session for the default one
+  ([ADR-0014](adr/0014-the-default-password-opens-no-session.md));
 - monitoring view of agent health and latest metrics;
 - approved-agent-only monitoring;
 - pending enrollment approval/rejection on the Agents page (each pending row

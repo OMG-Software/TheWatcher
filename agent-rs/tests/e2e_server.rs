@@ -25,9 +25,11 @@ use thewatcher::config::AgentConfig;
 use thewatcher::crypto::{generate_curve_keypair, generate_hex_token};
 
 const SERVER_BIN_VAR: &str = "THEWATCHER_SERVER_BIN";
-/// The server's built-in administrator.
+/// The server's built-in administrator. Its default password opens no session
+/// (ADR-0014): the first sign-in replaces it with [`ADMIN_PASSWORD`].
 const ADMIN_USER: &str = "thewatcher";
-const ADMIN_PASSWORD: &str = "look_at_me";
+const DEFAULT_ADMIN_PASSWORD: &str = "look_at_me";
+const ADMIN_PASSWORD: &str = "e2e-admin-pass";
 /// The agent asks again every 10 s while its enrollment is pending.
 const ENROLLMENT_WAIT: Duration = Duration::from_secs(60);
 const STEP: Duration = Duration::from_millis(250);
@@ -160,12 +162,24 @@ impl Api {
 
     /// Logs in and keeps the `tw_session` cookie. Unsafe requests carry no
     /// `Origin` header, so the server's cross-origin check does not apply.
+    /// The new password is tried first, so a retry still signs in when the
+    /// reply to the sign-in that replaced the default one was lost.
     fn login(base: &str) -> Result<Self, ureq::Error> {
         let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
-        let response = agent
-            .post(&format!("{base}/api/login"))
-            .set("Content-Type", "application/json")
-            .send_string(&json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD }).to_string())?;
+        let sign_in = |body: Value| {
+            agent
+                .post(&format!("{base}/api/login"))
+                .set("Content-Type", "application/json")
+                .send_string(&body.to_string())
+        };
+        let response = match sign_in(json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD })) {
+            Err(ureq::Error::Status(401, _)) => sign_in(json!({
+                "username": ADMIN_USER,
+                "password": DEFAULT_ADMIN_PASSWORD,
+                "new_password": ADMIN_PASSWORD,
+            }))?,
+            other => other?,
+        };
         let cookie = response
             .all("Set-Cookie")
             .iter()

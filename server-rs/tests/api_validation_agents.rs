@@ -9,7 +9,7 @@ mod support;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use support::api::{ApiFixture, now_ms};
+use support::api::{ADMIN_PASSWORD, ApiFixture, now_ms};
 use support::api_agents::{
     collector_body, delete, get, online_agent, post, post_raw, queued, sign_in_default_admin, stored_agent,
 };
@@ -705,6 +705,7 @@ fn given_a_file_database_whose_sessions_table_is_gone_when_a_correct_login_is_po
     let path = dir.path().join("fault3.db").to_string_lossy().into_owned();
     let store = make_store("sqlite", &path).unwrap();
     let fx = ApiFixture::with_store(store, |_| {});
+    fx.use_admin_password();
     rusqlite::Connection::open(&path)
         .unwrap()
         .execute_batch("DROP TABLE sessions;")
@@ -714,7 +715,7 @@ fn given_a_file_database_whose_sessions_table_is_gone_when_a_correct_login_is_po
     let login = post(
         &fx,
         "/api/login",
-        &json!({ "username": "thewatcher", "password": "look_at_me" }),
+        &json!({ "username": "thewatcher", "password": ADMIN_PASSWORD }),
     );
     let malformed = post_raw(&fx, "/api/login", "application/json", "{not json");
 

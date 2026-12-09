@@ -20,6 +20,14 @@ site from signing a visitor's browser in to an account of its choosing; a
 refused login sets no cookie. The cookie is found by its exact name, so a
 cookie such as `x_tw_session` is not taken for it.
 
+The default password (`look_at_me`, which a new database gives the built-in
+`thewatcher` account) opens no session, whichever account has it
+([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). A login with it is answered `403` with
+`"password_change_required": true` and sets no cookie. Sending the same login
+again with `new_password` replaces the password, ends the account's other
+sessions and signs in. Any login may carry `new_password` to change the
+password as it signs in.
+
 ### Roles
 
 | Role needed | Who passes |
@@ -141,7 +149,7 @@ dashboard pages with the cursor.
 
 | Route | Role | Request | Response and errors |
 | --- | --- | --- | --- |
-| `POST /api/login` | none | `{username, password}` | `200 {username, role}` and the session cookie. `400` bad body or over-long credentials, `401` invalid credentials, `429` throttled. |
+| `POST /api/login` | none | `{username, password, new_password?}` | `200 {username, role}` and the session cookie; with `new_password`, the password is replaced and the account's other sessions end, in the same transaction. `400` bad body, over-long credentials, or a `new_password` that is empty, over 256 bytes or the default password; `401` invalid credentials; `403 {error, password_change_required: true}` the password is the default one and `new_password` is missing; `429` throttled. |
 | `POST /api/logout` | none | none | `200 {ok}`; clears the cookie. |
 | `GET /api/session` | session | none | `200 {username, role}`. |
 
