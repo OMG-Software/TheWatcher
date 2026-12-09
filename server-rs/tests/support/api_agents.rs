@@ -112,7 +112,8 @@ impl PersistedConnectivityApi {
     pub fn new() -> Self {
         let ctx = zmq::Context::new();
         let zap = Arc::new(ZapHandler::new(&ctx).expect("bind the ZAP endpoint"));
-        let store = make_store("sqlite", ":memory:").expect("open an in-memory store");
+        let store =
+            make_store("sqlite", ":memory:", &crate::support::initial_admin_password).expect("open an in-memory store");
         let api = ApiServer::new(
             Arc::clone(&store),
             Arc::clone(&zap),

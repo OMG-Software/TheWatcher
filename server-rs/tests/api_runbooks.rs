@@ -241,7 +241,7 @@ fn fixture_with_dropped_runbooks_table() -> (ApiFixture, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let db_path: PathBuf = dir.path().join("fault.db");
     let db_text = db_path.to_string_lossy().into_owned();
-    let store = make_store("sqlite", &db_text).unwrap();
+    let store = make_store("sqlite", &db_text, &crate::support::initial_admin_password).unwrap();
     let fx = ApiFixture::with_store(store, |_| {});
     fx.add_user("admin", "global_admin", &[]);
     let raw = rusqlite::Connection::open(&db_path).unwrap();

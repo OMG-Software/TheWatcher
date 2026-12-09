@@ -1,13 +1,16 @@
 //! `POST /api/login`, `POST /api/logout` and `GET /api/session` (the session
 //! routes of `ApiServer::setup_routes` in `server/api.cpp`). Unlike the C++
-//! server, the default password opens no session (ADR-0014): the sign-in must
-//! also give `new_password`, which replaces it.
+//! server, a password meant only for the first sign-in opens no session: the
+//! published default (ADR-0014) and the built-in admin's generated first
+//! password (ADR-0016). The sign-in must also give `new_password`, which
+//! replaces it.
 
 use serde_json::{Value, json};
 
+use crate::initial_password;
 use crate::json;
 use crate::sodium;
-use crate::store::{DEFAULT_ADMIN_PASSWORD, SessionRecord};
+use crate::store::{DEFAULT_ADMIN_PASSWORD, INITIAL_ADMIN_PASSWORD_HASH_SETTING, SessionRecord};
 use crate::validation::{self, limits};
 
 use super::Api;
@@ -115,20 +118,35 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // attempts keep theirs.
     reservation.release();
 
-    // ADR-0014: the default password is published, so it opens no session,
-    // whichever account has it. Only now, once the password is verified, so a
-    // wrong guess and a disabled account still fail as above.
-    if new_password.is_none() && password == DEFAULT_ADMIN_PASSWORD {
+    // A password meant only for the first sign-in opens no session. Only now,
+    // once the password is verified, so a wrong guess and a disabled account
+    // still fail as above.
+    // - ADR-0014: the published default, whichever account has it (databases
+    //   made before ADR-0016).
+    // - ADR-0016: the first password of a new database's built-in admin, while
+    //   the account still has the hash it was created with. Any new password
+    //   gets a new salt, so this holds whichever route changed it.
+    let published = password == DEFAULT_ADMIN_PASSWORD;
+    let initial = api.store().get_setting(INITIAL_ADMIN_PASSWORD_HASH_SETTING, "")?;
+    let first_password = !initial.is_empty() && initial == user.password_hash;
+    if new_password.is_none() && (published || first_password) {
         api.audit("login", "password_change_required", &user.username, &remote, "");
         // Already audited; the post-routing step must not add a
         // permission_denied line for the same 403.
         res.mark_audited();
         res.status = 403;
+        let which = if published { "default" } else { "initial" };
         res.set_json(&json!({
-            "error": "the default password must be changed: sign in again with new_password",
+            "error": format!("the {which} password must be changed: sign in again with new_password"),
             "password_change_required": true,
         }));
         return Ok(());
+    }
+    // Setting the same password again would keep the shown copy working.
+    if first_password && new_password.as_deref() == Some(password.as_str()) {
+        return Err(ApiError::bad_request(
+            "new_password must differ from the initial password",
+        ));
     }
 
     let session = SessionRecord {
@@ -167,6 +185,10 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         api.audit("password_change", "success", &user.username, &remote, &user.username);
         if revoked > 0 {
             api.audit("session_revoke", "success", &user.username, &remote, &user.username);
+        }
+        // ADR-0016: the copy kept for the first sign-in has done its job.
+        if first_password && let Some(file) = api.initial_password_file() {
+            initial_password::delete_once_replaced(&file);
         }
     }
     api.audit("login", "success", &user.username, &remote, "");

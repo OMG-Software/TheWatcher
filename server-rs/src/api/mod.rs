@@ -73,6 +73,7 @@ mod views;
 mod write_timeout;
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::Duration;
@@ -155,6 +156,9 @@ pub struct Api {
     after_reservation_hook: RwLock<Option<AfterReservationHook>>,
     password_change_hook: RwLock<Option<PasswordChangeHook>>,
     change_window_hook: RwLock<Option<ChangeWindowHook>>,
+    /// Where the built-in admin's first password is kept (ADR-0016), deleted
+    /// once a sign-in replaces it. `None` when the server keeps no such file.
+    initial_password_file: RwLock<Option<PathBuf>>,
 }
 
 /// The default security headers on every response.
@@ -184,6 +188,11 @@ fn write_hook<T>(hook: &RwLock<Option<T>>, value: Option<T>) {
 }
 
 impl Api {
+    /// The file the built-in admin's first password is kept in, if any.
+    pub(crate) fn initial_password_file(&self) -> Option<PathBuf> {
+        read_hook(&self.initial_password_file)
+    }
+
     /// `login_lockout_ms` / `login_ip_window_ms` configure the login rate
     /// limiter windows; production uses the defaults, tests shrink them.
     pub fn new(
@@ -214,6 +223,7 @@ impl Api {
             after_reservation_hook: RwLock::new(None),
             password_change_hook: RwLock::new(None),
             change_window_hook: RwLock::new(None),
+            initial_password_file: RwLock::new(None),
         })
     }
 
@@ -503,6 +513,12 @@ impl ApiServer {
     /// for login throttling. Empty (the default) means the headers are ignored
     /// and the TCP peer address is always used. Invalid entries are skipped
     /// with a warning.
+    /// Names the file the built-in admin's first password is kept in
+    /// (ADR-0016): a sign-in that replaces that password deletes it.
+    pub fn set_initial_password_file(&self, path: PathBuf) {
+        write_hook(&self.api.initial_password_file, Some(path));
+    }
+
     pub fn set_trusted_proxies(&self, proxies: &[String]) {
         let mut ranges = Vec::new();
         for entry in proxies {

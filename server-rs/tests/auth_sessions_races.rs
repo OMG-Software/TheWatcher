@@ -93,7 +93,7 @@ fn given_logins_creating_sessions_while_the_password_is_reset_when_the_threads_f
     // GIVEN a file-backed store shared by many threads and a user whose password is about to change
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("race.db").to_string_lossy().into_owned();
-    let store = make_store("sqlite", &path).unwrap();
+    let store = make_store("sqlite", &path, &crate::support::initial_admin_password).unwrap();
     let old_hash = hash_for("old-password");
     let user_id = store.create_user("jack", &old_hash, "global_viewer").unwrap();
     let new_hash = hash_for("new-password");
@@ -193,7 +193,7 @@ fn given_a_failing_password_reset_holding_the_store_when_another_user_signs_in_t
     let seen = Arc::new(RollbackObservations::default());
     let observer_seen = Arc::clone(&seen);
     let synchronized = Synchronized::with_lock_observer(
-        SqliteStore::open(&path).unwrap(),
+        SqliteStore::open(&path, &crate::support::initial_admin_password).unwrap(),
         Box::new(move |method, event| {
             if !observer_seen.observing.load(Ordering::SeqCst) {
                 return; // setup calls before the barrier do not count
@@ -325,7 +325,7 @@ impl PurgeWorld {
         let purge_reached_store = Arc::new(AtomicBool::new(false));
         let observer_flag = Arc::clone(&purge_reached_store);
         let store: Arc<dyn Store> = Arc::new(Synchronized::with_lock_observer(
-            SqliteStore::open(&path).unwrap(),
+            SqliteStore::open(&path, &crate::support::initial_admin_password).unwrap(),
             Box::new(move |method, event| {
                 if event == LockEvent::Acquired && method == "delete_expired_sessions" {
                     observer_flag.store(true, Ordering::SeqCst);
@@ -457,7 +457,7 @@ fn given_a_request_whose_purge_waits_for_another_writer_when_the_session_expires
     let purge_reached_store = Arc::new(AtomicBool::new(false));
     let observer_flag = Arc::clone(&purge_reached_store);
     let synchronized = Synchronized::with_lock_observer(
-        SqliteStore::open(&path).unwrap(),
+        SqliteStore::open(&path, &crate::support::initial_admin_password).unwrap(),
         Box::new(move |method, event| {
             if event == LockEvent::Acquired && method == "delete_expired_sessions" {
                 observer_flag.store(true, Ordering::SeqCst);
@@ -508,7 +508,7 @@ fn given_a_self_service_change_waiting_for_another_writer_when_the_session_expir
     // GIVEN a file-backed store and a user whose session expires at 10'000 on the change's clock
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("cas.db").to_string_lossy().into_owned();
-    let store = Synchronized::new(SqliteStore::open(&path).unwrap());
+    let store = Synchronized::new(SqliteStore::open(&path, &crate::support::initial_admin_password).unwrap());
     let user_id = store.create_user("ivy", "old-hash", "global_viewer").unwrap();
     const EXPIRES_AT: i64 = 10_000;
     store
@@ -570,7 +570,7 @@ fn given_a_self_service_change_waiting_for_another_writer_when_the_session_expir
 fn given_a_user_with_no_sessions_when_the_password_is_replaced_then_the_change_is_reported_with_zero_sessions_revoked()
 {
     // GIVEN a store with a user who has no sessions
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let user_id = store.create_user("kate", &hash_for("pw"), "global_viewer").unwrap();
     // WHEN the password of an existing user is replaced
     let result = store
@@ -583,7 +583,7 @@ fn given_a_user_with_no_sessions_when_the_password_is_replaced_then_the_change_i
 #[test]
 fn given_a_store_when_the_password_of_a_missing_user_is_replaced_then_the_store_reports_that_no_user_was_updated() {
     // GIVEN a store with a user who has no sessions
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     store.create_user("kate", &hash_for("pw"), "global_viewer").unwrap();
     // WHEN the password of a user that does not exist is replaced
     let result = store

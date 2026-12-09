@@ -454,10 +454,19 @@ still worth doing when webhooks are enabled.
   last one wins). It is only parsed as an IPv4 or IPv6 literal before it is
   stored, logged or put in JSON (#65); it is a display aid, never used for
   authentication or access control.
-- The built-in first-run `thewatcher` account has a documented default password.
-  It opens no session: the first sign-in with it must set a new password
-  ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)), but until
-  then anyone who reaches the API first can choose that password.
+- The built-in first-run `thewatcher` account gets a generated password, never a
+  published one
+  ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+  It opens no session: the first sign-in with it must set a new password. Until
+  then it sits in `initial-admin-password.txt` beside the config, owner-only like
+  the CURVE secret key in the config itself, so whoever can read the config can
+  read it. The Linux packages print it to the terminal that ran the install, so
+  a captured install transcript (a CI log, `script`, a provisioning tool's
+  output) holds it until that first sign-in changes it; the Windows setup log
+  never does. A database from an older release whose admin still has the
+  published `look_at_me` is still exposed: that password opens no session
+  either ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)), but
+  until it is changed anyone who reaches the API first can choose a new one.
 - A webhook reaches any public address. A receiver at a public address that
   relays requests into an internal network is outside the server's checks;
   egress filtering at the network layer covers that.

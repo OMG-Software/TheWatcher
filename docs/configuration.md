@@ -259,19 +259,41 @@ Status colors:
 
 ## Authentication And RBAC
 
-The first SQLite database initialization creates:
+A new database (SQLite or PostgreSQL) gets one account:
 
 ```text
 username: thewatcher
-password: look_at_me
 role: global_admin
 group: Admins
 ```
 
-That password is published here, so it opens no session: the first sign-in
-asks for a new password and signs in with that
-([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). This holds for any account given the
-default password.
+Its password is generated for that database and never published
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)):
+24 characters in six groups of four, 120 random bits. It lives in
+`initial-admin-password.txt` beside the config, readable by the config's owner
+only, like the config itself:
+
+- **Who writes it.** `--init-config` writes a new one beside a new server config
+  whose database does not exist yet, for the installer to show
+  ([Creating the first config](#creating-the-first-config)). A server that
+  creates its database and finds no such file writes one itself. Either way the
+  log names the file, never the password.
+- **A file that is there is used as it is**, so a password can be chosen by
+  writing it there before the first start: one line, at most 256 bytes, and not
+  the published default `look_at_me`. A file that does not hold a usable
+  password stops a server that is creating its database, with an error that
+  names the file; delete it to have a new one generated.
+- **It opens no session.** The first sign-in with it is answered `403` with
+  `password_change_required` and asks for a new password, which then signs in.
+- **It is deleted once it has been changed**, by that sign-in. At startup the
+  server also deletes a file whose password is not the one the built-in admin
+  still has.
+
+A database from an older release whose admin still has the published default
+password `look_at_me` keeps it, and that password opens no session either: the
+first sign-in with it asks for a new one
+([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). This holds for any account given
+that password.
 
 Passwords are stored as libsodium password hashes, not plaintext. Sessions are
 stored in the database (SQLite or PostgreSQL) as the SHA-256 of the session
@@ -498,8 +520,9 @@ it and is refused without it.
 ### Creating the first config
 
 `--init-config` is what the packages and the Windows installers run to create
-the first config. It does only that: it needs no database and opens no
-sockets, writes no log file, and prints the path it created.
+the first config. It needs no database, opens no sockets and writes no log
+file. It prints the path it created and, for a new server config, the path of
+the file that holds the password for the first dashboard sign-in.
 
 ```bash
 TheWatcherServer --init-config --config /etc/thewatcher/TheWatcherServer.conf --db-path /var/lib/thewatcher/thewatcher.db
@@ -517,6 +540,14 @@ TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.con
   SQLite database somewhere other than beside the config, which the packages use
   so the config directory holds only config and keys. It must be an absolute
   path on one line.
+- **The first dashboard password (server).** When the database the new config
+  names does not exist yet, a new password for the built-in admin `thewatcher`
+  is written to `initial-admin-password.txt` beside the config, owner-only like
+  the config, replacing any file left there by a database that is gone. The
+  output names the file, never the password: the installers read it from there
+  and show it at the end of the install. When the database exists, its accounts
+  keep their passwords and nothing is written
+  ([Authentication And RBAC](#authentication-and-rbac)).
 - **Agent.** `--server-host` is required: a host name, an IPv4 address or a
   bracketed IPv6 address (`[2001:db8::10]`), without spaces. A port or a `tcp://`
   prefix is accepted and ignored, as for `THEWATCHER_SERVER`: the agent always

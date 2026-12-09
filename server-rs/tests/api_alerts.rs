@@ -72,7 +72,7 @@ fn given_an_alert_with_an_invalid_utf8_note_in_the_database_when_listed_then_the
     // because the store API only takes valid text)
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("alerts.db").to_string_lossy().into_owned();
-    let store = make_store("sqlite", &db_path).unwrap();
+    let store = make_store("sqlite", &db_path, &crate::support::initial_admin_password).unwrap();
     let fx = ApiFixture::with_store(store, |_| {});
     fx.add_user("admin", "global_admin", &[]);
     fx.store.upsert_agent(&approved_agent("utf8-agent")).unwrap();

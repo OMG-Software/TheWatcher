@@ -15,6 +15,7 @@
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -28,6 +29,7 @@ use thewatcher_host::signals::SignalGuard;
 
 use crate::cli::{self, CliError, EXIT_FAILURE, Invocation, Options};
 use crate::config::ServerConfig;
+use crate::initial_password;
 use crate::server::Server;
 use crate::server::startup_signal::StartupSignal;
 
@@ -190,10 +192,12 @@ fn run_options(options: &Options, stop: &StopSource, signals: Option<SignalGuard
         config.offline_after_seconds
     );
 
+    // The built-in admin's first password is kept beside the config (ADR-0016).
+    let initial_password_file = initial_password::path_beside_config(&config_path);
     let result = if options.service {
-        run_service(options, config, stop, signals)
+        run_service(options, config, initial_password_file, stop, signals)
     } else {
-        run_console(config, stop, signals)
+        run_console(config, &initial_password_file, stop, signals)
     };
     match result {
         Ok(status) => ExitCode::from(status),
@@ -226,8 +230,13 @@ impl WorkerOutcome {
 /// stop signal without blocking, as `main.cpp` does. Returns the exit status.
 /// `_signals` is held until the server has stopped: its handlers are what
 /// turn Ctrl-C or SIGTERM into `stop`.
-fn run_console(config: ServerConfig, stop: &StopSource, _signals: Option<SignalGuard>) -> anyhow::Result<u8> {
-    let server = Server::new(config)?;
+fn run_console(
+    config: ServerConfig,
+    initial_password_file: &Path,
+    stop: &StopSource,
+    _signals: Option<SignalGuard>,
+) -> anyhow::Result<u8> {
+    let server = Server::new(config, initial_password_file)?;
     let startup = StartupSignal::new();
     let outcome = WorkerOutcome::default();
 
@@ -285,9 +294,9 @@ fn run_console(config: ServerConfig, stop: &StopSource, _signals: Option<SignalG
 /// Runs the server until `stop` is requested, then returns. Used by the
 /// Windows service worker, which has no startup handshake to report.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn run_until_stopped(config: ServerConfig, stop: &StopSource) -> anyhow::Result<()> {
+fn run_until_stopped(config: ServerConfig, initial_password_file: &Path, stop: &StopSource) -> anyhow::Result<()> {
     log::debug!("Service worker constructing server");
-    let server = Server::new(config)?;
+    let server = Server::new(config, initial_password_file)?;
     let finished = AtomicBool::new(false);
     std::thread::scope(|scope| {
         // The SCM requests the stop on its own thread, possibly before the
@@ -313,6 +322,7 @@ fn run_until_stopped(config: ServerConfig, stop: &StopSource) -> anyhow::Result<
 fn run_service(
     options: &Options,
     config: ServerConfig,
+    initial_password_file: PathBuf,
     stop: &StopSource,
     signals: Option<SignalGuard>,
 ) -> anyhow::Result<u8> {
@@ -321,7 +331,7 @@ fn run_service(
     drop(signals);
     let worker_stop = stop.clone();
     thewatcher_host::service::run(&options.service_name, stop.clone(), move || {
-        run_until_stopped(config, &worker_stop)
+        run_until_stopped(config, &initial_password_file, &worker_stop)
     })
 }
 
@@ -329,6 +339,7 @@ fn run_service(
 fn run_service(
     options: &Options,
     _config: ServerConfig,
+    _initial_password_file: PathBuf,
     _stop: &StopSource,
     _signals: Option<SignalGuard>,
 ) -> anyhow::Result<u8> {

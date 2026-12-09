@@ -496,7 +496,7 @@ fn observed_store() -> (Synchronized<SqliteStore>, Arc<Events>, Arc<AtomicBool>)
     let observer_events = Arc::clone(&events);
     let observer_hold = Arc::clone(&hold_first_call);
     let store = Synchronized::with_lock_observer(
-        SqliteStore::open(":memory:").unwrap(),
+        SqliteStore::open(":memory:", &crate::support::initial_admin_password).unwrap(),
         Box::new(move |method, event| {
             let mut list = observer_events.list.lock().unwrap();
             list.push((method, event));
@@ -565,7 +565,7 @@ fn given_a_call_holding_the_lock_when_a_second_call_arrives_then_it_is_reported_
 #[test]
 fn given_make_store_when_asked_for_sqlite_then_it_is_a_working_shared_store() {
     // GIVEN a store made the way the server makes it
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     // WHEN it is used
     store.upsert_agent(&make_agent("a1")).unwrap();
     // THEN the agent is stored
@@ -577,7 +577,7 @@ fn given_make_store_when_asked_for_sqlite_then_it_is_a_working_shared_store() {
 #[test]
 fn given_a_store_opened_through_make_store_when_it_is_sqlite_then_it_is_synchronized_so_its_calls_run_one_at_a_time() {
     // GIVEN a store opened through make_store
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
 
     // WHEN it is asked whether it serializes calls
     // THEN it is a Synchronized store
@@ -592,7 +592,7 @@ fn given_a_store_opened_through_make_store_when_it_is_postgres_then_it_is_synchr
     let Some(schema) = support::postgres::TestSchema::create() else {
         return;
     };
-    let store = make_store("postgres", &schema.dsn()).unwrap();
+    let store = make_store("postgres", &schema.dsn(), &crate::support::initial_admin_password).unwrap();
 
     // WHEN it is asked whether it serializes calls
     // THEN it is a Synchronized store

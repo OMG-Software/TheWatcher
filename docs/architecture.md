@@ -510,7 +510,7 @@ table below is a summary of the main endpoints.
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /api/login` | Create an authenticated session (the store keeps only the SHA-256 of its token). The default password opens none until `new_password` replaces it ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). |
+| `POST /api/login` | Create an authenticated session (the store keeps only the SHA-256 of its token). The password generated for the built-in admin, and an older release's published default, open none until `new_password` replaces them ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md), [ADR-0014](adr/0014-the-default-password-opens-no-session.md)). |
 | `POST /api/logout` | Delete the current session. |
 | `GET /api/session` | Return the current session. |
 | `GET /api/agents` | List approved agents and runtime state, including `ip_address`. |

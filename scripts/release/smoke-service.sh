@@ -61,6 +61,9 @@ expect_owner_and_mode() {
 }
 expect_owner_and_mode /etc/thewatcher "thewatcher 700"
 expect_owner_and_mode "${server_conf}" "thewatcher 600"
+# The built-in admin's first password (ADR-0016): a first install writes it beside the
+# config, and the server reads it as its own user when it creates the database.
+expect_owner_and_mode /etc/thewatcher/initial-admin-password.txt "thewatcher 600"
 expect_owner_and_mode /var/lib/thewatcher "thewatcher 750"
 expect_owner_and_mode /etc/thewatcher-agent "thewatcher-agent 700"
 expect_owner_and_mode "${agent_conf}" "thewatcher-agent 600"

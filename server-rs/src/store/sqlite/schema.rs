@@ -8,8 +8,9 @@ use rusqlite::{Connection, params};
 use super::{Ctx, SqliteStore, create_group_row, create_user_row, replace_user_groups, text, tx_begin, tx_commit};
 use crate::json;
 use crate::session_token::SESSION_TOKENS_HASHED_SETTING;
-use crate::sodium;
-use crate::store::{DEFAULT_ADMIN_PASSWORD, StoreError, StoreResult};
+use crate::store::{
+    INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, StoreError, StoreResult, hash_initial_admin_password,
+};
 
 /// Columns added to `agents` after the first release: (name, definition). A
 /// database created by an older version gets each one it lacks.
@@ -433,8 +434,10 @@ impl SqliteStore {
     /// transaction, as PostgreSQL does: a failure (or a crash) part way leaves
     /// no admin behind, so the next start creates it whole, built in and in
     /// Admins. A half-created one would be an ordinary user, and the next
-    /// start would see it and never finish it.
-    pub(super) fn bootstrap_defaults(&mut self) -> StoreResult<()> {
+    /// start would see it and never finish it. The admin's first password
+    /// comes from `initial_admin_password`, and its hash is recorded in the
+    /// same transaction (ADR-0016).
+    pub(super) fn bootstrap_defaults(&mut self, initial_admin_password: InitialAdminPassword<'_>) -> StoreResult<()> {
         self.backfill_view_groups()?;
         let tx = tx_begin(&mut self.conn, "sqlite exec")?;
         let admin_group = create_group_row(&tx, "Admins")?;
@@ -444,11 +447,16 @@ impl SqliteStore {
             .exists([])
             .ctx("bootstrap_defaults")?;
         if !admin_exists {
-            let hash = sodium::hash_password(DEFAULT_ADMIN_PASSWORD)
-                .map_err(|_| StoreError::failed("Unable to hash default admin password"))?;
+            let hash = hash_initial_admin_password(initial_admin_password)?;
             let admin_id = create_user_row(&tx, "thewatcher", &hash, "global_admin")?;
             replace_user_groups(&tx, admin_id, &[admin_group])?;
             exec(&tx, "UPDATE users SET built_in=1 WHERE username='thewatcher';")?;
+            tx.prepare_cached(
+                "INSERT INTO server_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value;",
+            )
+            .ctx("prepare initial admin password record")?
+            .execute(params![INITIAL_ADMIN_PASSWORD_HASH_SETTING, hash])
+            .ctx("step initial admin password record")?;
         }
         exec(&tx, "UPDATE groups SET built_in=1 WHERE name='Admins';")?;
         tx_commit(tx, "sqlite exec")?;

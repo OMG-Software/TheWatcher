@@ -24,6 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use thewatcher::collector_config::CollectorConfig;
 
 use crate::dsn_redaction::redact_dsn;
+use crate::sodium;
 
 #[cfg(feature = "postgres")]
 pub mod postgres;
@@ -159,6 +160,34 @@ pub struct GroupRecord {
 /// is published in the install guides, so it never opens a session: signing in
 /// with it must also set a new password (ADR-0014).
 pub const DEFAULT_ADMIN_PASSWORD: &str = "look_at_me";
+
+/// `server_settings` key: the hash the built-in admin was created with
+/// (ADR-0016). While the account still has exactly this hash, its password is
+/// the first one, and a sign-in must replace it. Any new password gets a new
+/// salt, so the two stop matching whichever route changes it.
+pub const INITIAL_ADMIN_PASSWORD_HASH_SETTING: &str = "initial_admin_password_hash";
+
+/// Where a new database's built-in admin gets its first password (ADR-0016).
+/// Asked only when the store creates the account, inside the bootstrap
+/// transaction: an error stops the store from opening and creates nothing.
+pub type InitialAdminPassword<'a> = &'a dyn Fn() -> anyhow::Result<String>;
+
+/// The hash a new database's built-in admin is created with, of the password
+/// `initial_admin_password` gives. The published default is refused: no new
+/// database gets it.
+pub(crate) fn hash_initial_admin_password(initial_admin_password: InitialAdminPassword<'_>) -> StoreResult<String> {
+    let password = initial_admin_password().map_err(|error| {
+        StoreError::failed(format!(
+            "Cannot get the first password of the built-in admin thewatcher: {error:#}"
+        ))
+    })?;
+    if password == DEFAULT_ADMIN_PASSWORD {
+        return Err(StoreError::failed(
+            "The first password of the built-in admin thewatcher cannot be the published default one",
+        ));
+    }
+    sodium::hash_password(&password).map_err(|_| StoreError::failed("Unable to hash the first admin password"))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UserRecord {
@@ -866,8 +895,13 @@ impl<B: Backend> Synchronized<B> {
 
 /// Opens the store named by `db_type` ("sqlite" or "postgres") on
 /// `db_path_or_dsn`, runs its schema migration and default-admin bootstrap,
-/// and wraps it in [`Synchronized`].
-pub fn make_store(db_type: &str, db_path_or_dsn: &str) -> anyhow::Result<Arc<dyn Store>> {
+/// and wraps it in [`Synchronized`]. A new database's built-in admin gets the
+/// password `initial_admin_password` gives (ADR-0016).
+pub fn make_store(
+    db_type: &str,
+    db_path_or_dsn: &str,
+    initial_admin_password: InitialAdminPassword<'_>,
+) -> anyhow::Result<Arc<dyn Store>> {
     // The PostgreSQL target is a DSN that may carry a password: never log it raw.
     let logged_target = if db_type == "postgres" {
         redact_dsn(db_path_or_dsn)
@@ -876,10 +910,14 @@ pub fn make_store(db_type: &str, db_path_or_dsn: &str) -> anyhow::Result<Arc<dyn
     };
     log::debug!("Creating store db_type={db_type} target={logged_target}");
     match db_type {
-        "sqlite" => Ok(Arc::new(Synchronized::new(sqlite::SqliteStore::open(db_path_or_dsn)?))),
+        "sqlite" => Ok(Arc::new(Synchronized::new(sqlite::SqliteStore::open(
+            db_path_or_dsn,
+            initial_admin_password,
+        )?))),
         #[cfg(feature = "postgres")]
         "postgres" => Ok(Arc::new(Synchronized::new(postgres::PostgresStore::connect(
             db_path_or_dsn,
+            initial_admin_password,
         )?))),
         other => anyhow::bail!("Unsupported db_type: {other}"),
     }

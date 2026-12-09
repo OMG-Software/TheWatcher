@@ -33,6 +33,28 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('GIVEN a new server whose admin still has the password generated at installation', () => {
+  it('WHEN it signs in THEN the form asks for a new password without calling it the default one', async () => {
+    new FakeApi()
+      .on('POST /api/login', () => ({
+        status: 403,
+        body: { error: 'the initial password must be changed: sign in again with new_password', password_change_required: true },
+      }))
+      .install();
+    const onLogin = vi.fn();
+    render(<LoginPage onLogin={onLogin} />);
+
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'thewatcher' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'k7mx-q2pa-9fhr-bt3e-wn6c-ydz4' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    expect(await screen.findByLabelText('New password')).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(/only for the first sign-in/i);
+    expect(screen.getByRole('status')).not.toHaveTextContent(/default/i);
+    expect(onLogin).not.toHaveBeenCalled();
+  });
+});
+
 describe('GIVEN an account that still has the default password', () => {
   it('WHEN it signs in THEN the form asks for a new password and nobody is signed in', async () => {
     defaultPasswordServer();
@@ -43,7 +65,7 @@ describe('GIVEN an account that still has the default password', () => {
 
     expect(await screen.findByLabelText('New password')).toBeInTheDocument();
     expect(screen.getByLabelText('Confirm new password')).toBeInTheDocument();
-    expect(screen.getByRole('status')).toHaveTextContent(/default password/i);
+    expect(screen.getByRole('status')).toHaveTextContent(/only for the first sign-in/i);
     expect(screen.queryByRole('alert')).toBeNull();
     expect(onLogin).not.toHaveBeenCalled();
   });

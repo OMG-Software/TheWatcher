@@ -42,12 +42,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - A malformed stored `agents.operator_disconnected` value is read as empty,
     but a store error reading it stops the server from starting, where the C++
     server read that as empty too and alerted on agents disconnected on purpose.
-  - The default password (`look_at_me`) opens no session for any account: a
-    login with it is answered 403 with `password_change_required`, and the
-    dashboard then asks for a new password and signs in with it
-    (`new_password`, which replaces the password and ends the account's other
-    sessions in one transaction). Accounts that kept the default password are
-    asked at their next sign-in; the database schema is unchanged
+  - A new database gives the built-in admin `thewatcher` a generated password
+    (120 random bits) instead of the published `look_at_me`. `--init-config`
+    writes it to `initial-admin-password.txt` beside a new server config, and a
+    server that creates its database with no such file writes one there itself;
+    the output and the log name the file, never the password. The Linux server
+    packages print it in a banner after all of their setup's other messages,
+    even when a later step failed, and the Windows server installer shows it, selected
+    for copying, on a page of its own after installing. The file is owner-only
+    and is deleted once the password has been changed
+    ([ADR-0016](docs/adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+  - That generated password, while the admin still has it, and the published
+    `look_at_me`, for any account an older database left with it, open no
+    session: a login with either is answered 403 with
+    `password_change_required`, and the dashboard then asks for a new password
+    and signs in with it (`new_password`, which replaces the password and ends
+    the account's other sessions in one transaction). Accounts that kept the
+    default password are asked at their next sign-in; the database schema is
+    unchanged
     ([ADR-0014](docs/adr/0014-the-default-password-opens-no-session.md)).
   - A webhook whose host name resolves only to restricted addresses
     (loopback, private, link-local such as `169.254.169.254`, and the other

@@ -486,7 +486,12 @@ impl FaultyStore {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("faults.db");
-        let store = thewatcher_server::store::make_store("sqlite", &path.to_string_lossy()).unwrap();
+        let store = thewatcher_server::store::make_store(
+            "sqlite",
+            &path.to_string_lossy(),
+            &crate::support::initial_admin_password,
+        )
+        .unwrap();
         let raw = rusqlite::Connection::open(&path).unwrap();
         Self { store, raw, _dir: dir }
     }

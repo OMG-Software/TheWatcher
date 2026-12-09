@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use thewatcher_server::config::ServerConfig;
+use thewatcher_server::initial_password;
 use thewatcher_server::server::Server;
 use thewatcher_server::server::startup_signal::StartupSignal;
 
@@ -37,6 +38,8 @@ pub struct ServerRunner {
     pub startup: Arc<StartupSignal>,
     error: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
+    /// Holds the admin's first password; removed after the server has stopped.
+    _config_dir: tempfile::TempDir,
 }
 
 impl ServerRunner {
@@ -48,7 +51,16 @@ impl ServerRunner {
     /// through it. When startup failed, `config` is unchanged and `error()` is
     /// set.
     pub fn new(config: ServerConfig) -> Self {
-        let server = Arc::new(Server::new(config.clone()).expect("construct the server"));
+        // Where a real server's config is: the server keeps its admin's first
+        // password beside it (ADR-0016). It is the tests' known one, written
+        // there the way an installer's --init-config writes one: a new store
+        // gives the admin the password it finds in the file, so
+        // `login_as_default_admin` can sign in as it.
+        let config_dir = tempfile::tempdir().expect("a config directory");
+        let initial_password_file = config_dir.path().join(initial_password::FILE_NAME);
+        std::fs::write(&initial_password_file, format!("{}\n", super::INITIAL_ADMIN_PASSWORD))
+            .expect("write the admin's first password");
+        let server = Arc::new(Server::new(config.clone(), &initial_password_file).expect("construct the server"));
         let startup = Arc::new(StartupSignal::new());
         let error = Arc::new(Mutex::new(None));
         let thread = {
@@ -68,6 +80,7 @@ impl ServerRunner {
             startup,
             error,
             thread: Some(thread),
+            _config_dir: config_dir,
         };
         if runner.startup.wait().started {
             // Written by the server thread before it signalled startup, which

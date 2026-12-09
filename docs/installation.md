@@ -116,15 +116,15 @@ The server exposes the REST API. It does not serve the dashboard
 production bundle itself, so run the Vite dev server during development or host
 `dashboard\dist` behind a reverse proxy ([Reverse Proxy](reverse-proxy.md)).
 
-Default dashboard login after first database initialization:
-
-```text
-username: thewatcher
-password: look_at_me
-```
-
-The first sign-in asks for a new password: the default one opens no session
-([ADR-0014](adr/0014-the-default-password-opens-no-session.md)).
+The first dashboard sign-in is as the built-in account `thewatcher`, with a
+password generated when its database is created
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+The Windows server installer and the Linux server packages show it at the end
+of a first install, where it is not lost in the other messages. Until that
+sign-in replaces it, it is also kept in `initial-admin-password.txt` beside the
+server config, which only administrators and the service can read; a server you
+start yourself writes it there and logs where. The first sign-in asks for a new
+password, and the server deletes the file once it has been changed.
 
 ## Prebuilt Packages
 
@@ -474,6 +474,17 @@ loopback: publish the dashboard through a TLS reverse proxy,
 or change `API_HOST` if you must. Read the `ENROLLMENT_TOKEN` line from the
 server config as an administrator and give it to every agent.
 
+**The server shows the dashboard password.** A first install of the server
+shows a page after installing with the password for the first sign-in to the
+dashboard as `thewatcher`, selected so that Ctrl+C copies it. Until that
+sign-in replaces it, it is also in
+`C:\ProgramData\TheWatcher\initial-admin-password.txt`, which only SYSTEM and
+Administrators can read; the server deletes the file once the password has been
+changed. A silent install shows no pages, so read it from the file. An upgrade,
+or an install over a database that already exists, makes no new password and
+shows no page. The setup log names the file but never holds the password
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+
 **The agent asks where the server is.** The agent installer shows a page for the
 server host name or IP address and the enrollment token. For a silent install
 pass the address as `/SERVER=` and the token in the `ENROLLMENT_TOKEN`
@@ -558,6 +569,20 @@ script leaves running, so the package enables the service in `rc.conf` but
 cannot leave it running; start it once the install has finished with
 `service thewatcher_agent start` (`service thewatcher_agent onestart` if
 `rc.conf` has it set to `NO` or empty, which rc.subr otherwise refuses).
+
+**The server shows the dashboard password.** On a first install the server
+package's setup ends with a banner, printed after all of its other messages,
+that holds the password for the first sign-in to the dashboard as `thewatcher`
+(in bold on a terminal). The package manager may still print lines of its own
+after it, such as trigger processing; the banner's rules of `=` make it easy to
+find above them. It is printed even when a later step of the install
+failed, because the password exists either way. Until that sign-in replaces it,
+it is also in `/etc/thewatcher/initial-admin-password.txt`, mode 0600 and owned
+by the service user, so only root and the service can read it; the server
+deletes it once the password has been changed. An upgrade, an install over an
+existing config, or a config whose database already exists makes no new
+password and prints no banner
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
 
 **Tell the agent where the server is.** An installer cannot know the server's
 address, so the agent package takes it from the environment, or from a config you

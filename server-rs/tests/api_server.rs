@@ -14,7 +14,7 @@ use thewatcher_server::zap::ZapHandler;
 fn given_an_api_server_on_port_0_when_started_then_it_reports_a_non_zero_port_and_answers_http() {
     // GIVEN an API server configured with port 0
     let ctx = zmq::Context::new();
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let zap = Arc::new(ZapHandler::new(&ctx).unwrap());
     let api = ApiServer::new(
         store,
@@ -42,7 +42,7 @@ fn given_an_api_server_for_an_address_this_host_does_not_own_when_started_then_s
     // (192.0.2.1 is TEST-NET-1, RFC 5737: never a local address, so bind() fails with
     // EADDRNOTAVAIL; a busy port is not a reliable failure on every platform)
     let ctx = zmq::Context::new();
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let zap = Arc::new(ZapHandler::new(&ctx).unwrap());
     let api = ApiServer::new(
         store,
@@ -72,7 +72,7 @@ fn given_a_port_that_is_taken_when_a_second_server_starts_on_it_then_start_fails
 
     // WHEN a second server is started on the same port
     let ctx = zmq::Context::new();
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let zap = Arc::new(ZapHandler::new(&ctx).unwrap());
     let second = ApiServer::new(
         store,
@@ -132,7 +132,7 @@ fn given_an_admin_when_a_loopback_dashboard_on_another_port_posts_then_it_is_all
 fn given_a_server_just_started_when_stop_is_called_then_it_returns_promptly() {
     // GIVEN an API server that has just been started
     let ctx = zmq::Context::new();
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let zap = Arc::new(ZapHandler::new(&ctx).unwrap());
     let api = Arc::new(
         ApiServer::new(
@@ -164,7 +164,7 @@ fn given_a_server_just_started_when_stop_is_called_then_it_returns_promptly() {
 fn given_a_server_that_was_never_started_when_stop_is_called_then_it_returns_without_error() {
     // GIVEN an API server that was never started
     let ctx = zmq::Context::new();
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let zap = Arc::new(ZapHandler::new(&ctx).unwrap());
     let api = ApiServer::new(
         store,

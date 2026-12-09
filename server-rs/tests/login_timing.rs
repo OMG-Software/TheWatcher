@@ -53,7 +53,7 @@ fn median_ms(client: &HttpClient, user: &str, pass: &str, prefix: &str) -> f64 {
 fn fixture_with_disabled_user() -> (ApiFixture, HttpClient) {
     let proxies = vec!["127.0.0.1".to_string()];
     let fx = ApiFixture::with_options(
-        make_store("sqlite", ":memory:").expect("open store"),
+        make_store("sqlite", ":memory:", &crate::support::initial_admin_password).expect("open store"),
         60_000,
         60_000,
         move |api| {

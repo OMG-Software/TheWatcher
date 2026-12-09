@@ -94,7 +94,7 @@ fn given_an_agent_hostname_with_invalid_utf8_when_the_agent_list_is_requested_th
     // GIVEN an approved agent whose stored hostname ends in a lone UTF-8 lead byte
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("bad-host.db").to_string_lossy().into_owned();
-    let store = make_store("sqlite", &path).unwrap();
+    let store = make_store("sqlite", &path, &crate::support::initial_admin_password).unwrap();
     store.upsert_agent(&stored_agent("bad-host-agent", "", true)).unwrap();
     rusqlite::Connection::open(&path)
         .unwrap()

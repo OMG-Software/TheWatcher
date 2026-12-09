@@ -26,7 +26,7 @@ use thewatcher_server::store::{
 /// store, because the built-in admin otherwise always counts as one.
 fn clear_built_in_flag(db_path: &str) {
     // Create the schema and bootstrap admin, then close the store again.
-    drop(make_store("sqlite", db_path).unwrap());
+    drop(make_store("sqlite", db_path, &crate::support::initial_admin_password).unwrap());
     let db = rusqlite::Connection::open(db_path).unwrap();
     db.execute("UPDATE users SET built_in=0;", []).unwrap();
 }
@@ -40,7 +40,7 @@ fn groups_of(store: &dyn Store, user_id: i64) -> Vec<i64> {
 }
 
 fn memory_store() -> Arc<dyn Store> {
-    make_store("sqlite", ":memory:").unwrap()
+    make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap()
 }
 
 fn unrestricted() -> UserScope {
@@ -250,7 +250,7 @@ fn sole_admin() -> Sole {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("users.db").to_string_lossy().into_owned();
     clear_built_in_flag(&db_path);
-    let store = make_store("sqlite", &db_path).unwrap();
+    let store = make_store("sqlite", &db_path, &crate::support::initial_admin_password).unwrap();
     let sole = find_user(store.as_ref(), "thewatcher").unwrap();
     assert!(!sole.built_in);
     Sole {
@@ -367,8 +367,8 @@ fn given_two_enabled_global_admins_when_two_threads_delete_one_each_then_exactly
 
     // WHEN two threads, each with its own connection, delete one admin each at the same moment
     // Open both connections before the race: opening runs the bootstrap writes.
-    let store_1 = make_store("sqlite", &s.db_path).unwrap();
-    let store_2 = make_store("sqlite", &s.db_path).unwrap();
+    let store_1 = make_store("sqlite", &s.db_path, &crate::support::initial_admin_password).unwrap();
+    let store_2 = make_store("sqlite", &s.db_path, &crate::support::initial_admin_password).unwrap();
     let go = Arc::new(AtomicBool::new(false));
     let removed = Arc::new(AtomicI32::new(0));
     let refused = Arc::new(AtomicI32::new(0));
@@ -706,7 +706,10 @@ fn sole_api() -> SoleApi {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("users.db").to_string_lossy().into_owned();
     clear_built_in_flag(&db_path);
-    let fx = ApiFixture::with_store(make_store("sqlite", &db_path).unwrap(), |_| {});
+    let fx = ApiFixture::with_store(
+        make_store("sqlite", &db_path, &crate::support::initial_admin_password).unwrap(),
+        |_| {},
+    );
     let admin = admin_client(&fx);
     let sole_id = find_user(fx.store.as_ref(), "thewatcher").unwrap().user_id;
     SoleApi {
@@ -961,7 +964,12 @@ fn given_a_membership_table_that_fails_when_a_user_is_created_in_a_group_then_it
     // GIVEN an admin, a group, and a file database whose membership table is dropped behind the API's back
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("fault.db");
-    let store = make_store("sqlite", &db_path.to_string_lossy()).unwrap();
+    let store = make_store(
+        "sqlite",
+        &db_path.to_string_lossy(),
+        &crate::support::initial_admin_password,
+    )
+    .unwrap();
     let fx = ApiFixture::with_store(store, |_| {});
     fx.add_user("admin", "global_admin", &[]);
     let group = fx.add_group("ops");

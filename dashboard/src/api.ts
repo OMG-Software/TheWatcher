@@ -20,7 +20,8 @@ const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '';
 
 /**
  * A failed API call. Keeps the HTTP status and the server's own `{"error": "..."}` message.
- * `passwordChangeRequired` is set when a sign-in used the default password, which opens no
+ * `passwordChangeRequired` is set when a sign-in used a password meant only for the first sign-in
+ * (the one generated at installation, or an older release's published default), which opens no
  * session: the sign-in must be sent again with a new password (see `login`).
  */
 export class ApiError extends Error {

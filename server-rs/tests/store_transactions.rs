@@ -277,7 +277,7 @@ fn given_a_membership_write_that_fails_when_the_default_admin_is_bootstrapped_th
 
     // WHEN a server opens it (bootstrapping the admin), and opens it again
     // once the database has recovered
-    let failed = make_store("sqlite", &path).map(|_| ());
+    let failed = make_store("sqlite", &path, &crate::support::initial_admin_password).map(|_| ());
     let admins_after_failure: i64 = faulty
         .raw()
         .query_row("SELECT COUNT(*) FROM users WHERE username='thewatcher';", [], |row| {
@@ -285,7 +285,7 @@ fn given_a_membership_write_that_fails_when_the_default_admin_is_bootstrapped_th
         })
         .expect("count");
     faulty.repair();
-    let reopened = make_store("sqlite", &path).expect("open the store");
+    let reopened = make_store("sqlite", &path, &crate::support::initial_admin_password).expect("open the store");
 
     // THEN the failed bootstrap left no admin behind, and the next one creates
     // it built in and in Admins

@@ -19,7 +19,12 @@ impl FaultySqlite {
     pub fn new() -> Self {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let path = dir.path().join("faulty.db");
-        let store = make_store("sqlite", &path.to_string_lossy()).expect("open the store");
+        let store = make_store(
+            "sqlite",
+            &path.to_string_lossy(),
+            &crate::support::initial_admin_password,
+        )
+        .expect("open the store");
         let raw = rusqlite::Connection::open(&path).expect("open a second connection");
         Self {
             store,

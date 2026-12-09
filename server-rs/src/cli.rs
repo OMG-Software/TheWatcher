@@ -15,7 +15,7 @@
 //! belongs to `app.rs`.
 
 use std::ffi::OsString;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use thewatcher::crypto::CurveKeyPair;
@@ -24,6 +24,7 @@ use thewatcher::version::VERSION;
 use thewatcher_host::service_definition::{ServiceDefinition, StartType};
 
 use crate::config::{ServerConfig, ensure_private_directory};
+use crate::initial_password;
 
 /// The service name used when `--service-name` is not given.
 pub const DEFAULT_SERVICE_NAME: &str = "TheWatcherServer";
@@ -107,6 +108,9 @@ pub enum CliError {
     ConfigDirectory(String),
     /// `--init-config` could not create the config.
     CannotCreateConfig(String),
+    /// `--init-config` created the config but could not write the built-in
+    /// admin's first password beside it; the text names the file.
+    CannotWriteInitialPassword(String),
     /// `--log-level` is not a level.
     InvalidLogLevel(String),
     /// An argument that is not valid Unicode, shown with its invalid code
@@ -122,7 +126,9 @@ impl CliError {
             // Ignoring it would leave an administrator believing the database was moved.
             Self::DbPathWithoutInitConfig => "--db-path can only be used with --init-config".to_string(),
             Self::CannotChooseConfigPath(reason) => format!("Cannot choose a config path: {reason}"),
-            Self::ConfigDirectory(reason) | Self::InvalidLogLevel(reason) => reason.clone(),
+            Self::ConfigDirectory(reason)
+            | Self::InvalidLogLevel(reason)
+            | Self::CannotWriteInitialPassword(reason) => reason.clone(),
             Self::CannotCreateConfig(reason) => format!("Cannot create the config: {reason}"),
             Self::NotUnicode(argument) => format!("Argument is not valid Unicode: {argument}"),
         }
@@ -246,7 +252,9 @@ Options:\n\
 \x20 --genkey          Print a new CURVE keypair and exit\n\
 \x20 --init-config     Create the config if it does not exist, then exit. The new\n\
 \x20                   config has a CURVE keypair, API_HOST=127.0.0.1 and a random\n\
-\x20                   ENROLLMENT_TOKEN. An existing config is never changed.\n\
+\x20                   ENROLLMENT_TOKEN. Unless its database exists, the password\n\
+\x20                   for the first sign-in as thewatcher is written beside it.\n\
+\x20                   An existing config is never changed.\n\
 \x20 --db-path <path>  With --init-config: absolute path of the SQLite database\n\
 \x20                   (default: thewatcher.db beside the config)\n\
 \x20 --service         Run under Windows Service Control Manager\n\
@@ -310,19 +318,50 @@ pub fn prepare_config_directory(config_path: &Path) -> Result<(), CliError> {
 }
 
 /// `--init-config`: creates the config when it does not exist and returns the
-/// line to print on standard output (with its newline). Package scripts and
-/// installers run this on every install and upgrade, so an existing config is
-/// never changed. It comes before the log file is opened so that a script
+/// lines to print on standard output (each with its newline). Package scripts
+/// and installers run this on every install and upgrade, so an existing config
+/// is never changed. It comes before the log file is opened so that a script
 /// running as root leaves nothing behind that the service user cannot write.
+///
+/// A new config whose database does not exist yet also gets a new password
+/// for the built-in admin's first sign-in, written beside it (ADR-0016), for
+/// the installer to show. Any file left there from before is replaced: it
+/// belonged to a database that is gone. The output names the file, never the
+/// password. When the database exists, its accounts keep their passwords and
+/// nothing is written.
 pub fn init_config(config_path: &Path, database_path: Option<&str>) -> Result<String, CliError> {
     let created = ServerConfig::create_installed_default(config_path, database_path.unwrap_or_default())
         .map_err(|error| CliError::CannotCreateConfig(error.to_string()))?;
-    let what = if created {
-        "Created "
+    if !created {
+        return Ok(format!(
+            "Config already exists, left unchanged: {}\n",
+            config_path.display()
+        ));
+    }
+    let mut output = format!("Created {}\n", config_path.display());
+    // The database as the server will open it: read back from the new config.
+    let config =
+        ServerConfig::load_or_create(config_path).map_err(|error| CliError::CannotCreateConfig(error.to_string()))?;
+    let database = Path::new(&config.db_path);
+    let database_exists = database.try_exists().map_err(|error| {
+        CliError::CannotWriteInitialPassword(format!("Cannot inspect {}: {error}", database.display()))
+    })?;
+    if database_exists {
+        let _ = writeln!(
+            output,
+            "The database {} already exists: its accounts keep their passwords",
+            database.display()
+        );
     } else {
-        "Config already exists, left unchanged: "
-    };
-    Ok(format!("{what}{}\n", config_path.display()))
+        let file = initial_password::path_beside_config(config_path);
+        initial_password::write_new(&file).map_err(|error| CliError::CannotWriteInitialPassword(error.to_string()))?;
+        let _ = writeln!(
+            output,
+            "Wrote the password for the first sign-in as thewatcher to {}",
+            file.display()
+        );
+    }
+    Ok(output)
 }
 
 /// The log settings in force: `base` (the defaults, then the config's) with
@@ -733,7 +772,9 @@ critical or off (overrides LOG_LEVEL in the config)\n  \
 --genkey          Print a new CURVE keypair and exit\n  \
 --init-config     Create the config if it does not exist, then exit. The new\n                    \
 config has a CURVE keypair, API_HOST=127.0.0.1 and a random\n                    \
-ENROLLMENT_TOKEN. An existing config is never changed.\n  \
+ENROLLMENT_TOKEN. Unless its database exists, the password\n                    \
+for the first sign-in as thewatcher is written beside it.\n                    \
+An existing config is never changed.\n  \
 --db-path <path>  With --init-config: absolute path of the SQLite database\n                    \
 (default: thewatcher.db beside the config)\n  \
 --service         Run under Windows Service Control Manager\n  \
@@ -929,8 +970,17 @@ ENROLLMENT_TOKEN. An existing config is never changed.\n  \
         // WHEN --init-config runs
         let output = init_config(&path, None).expect("created");
 
-        // THEN the config exists with the packaging defaults
-        assert_eq!(output, format!("Created {}\n", path.display()));
+        // THEN the config exists with the packaging defaults, and the output names it and the
+        // file holding the admin's first password (ADR-0016)
+        let password_file = dir.path().join(initial_password::FILE_NAME);
+        assert_eq!(
+            output,
+            format!(
+                "Created {}\nWrote the password for the first sign-in as thewatcher to {}\n",
+                path.display(),
+                password_file.display()
+            )
+        );
         let cfg = ServerConfig::load_or_create(&path).expect("loads");
         assert_eq!(cfg.api_host, "127.0.0.1");
         assert_eq!(cfg.enrollment_token.len(), 48);
@@ -938,12 +988,13 @@ ENROLLMENT_TOKEN. An existing config is never changed.\n  \
         assert_eq!(cfg.server_secret_key.len(), 40);
         // AND the token is not in the output: package managers log it
         assert!(!output.contains(&cfg.enrollment_token));
-        // AND nothing but the config was written (no log file)
-        let names: Vec<_> = std::fs::read_dir(dir.path())
+        // AND nothing but the config and the password file was written (no log file)
+        let mut names: Vec<_> = std::fs::read_dir(dir.path())
             .expect("list")
             .map(|entry| entry.expect("entry").file_name())
             .collect();
-        assert_eq!(names, ["TheWatcherServer.conf"]);
+        names.sort();
+        assert_eq!(names, ["TheWatcherServer.conf", initial_password::FILE_NAME]);
     }
 
     #[test]

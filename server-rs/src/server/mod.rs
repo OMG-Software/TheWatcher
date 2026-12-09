@@ -21,6 +21,7 @@ pub mod router_send;
 pub mod startup_signal;
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -35,6 +36,7 @@ use thewatcher_host::zmq_settings::{
 use crate::alert_pipeline::AlertPipeline;
 use crate::api::{ApiServer, DEFAULT_LOGIN_IP_WINDOW_MS, DEFAULT_LOGIN_LOCKOUT_MS};
 use crate::config::ServerConfig;
+use crate::initial_password;
 use crate::notification_worker::{NotificationKind, NotificationWorker};
 use crate::offline_alerts::OfflineAlerts;
 use crate::report_generator::{
@@ -168,7 +170,13 @@ impl Server {
     /// creates the ZAP handler and API server, and preloads the keys of
     /// approved agents into ZAP, bound to their agent ids (SEC-04). Store
     /// errors are returned.
-    pub fn new(config: ServerConfig) -> anyhow::Result<Self> {
+    ///
+    /// `initial_password_file` is where the built-in admin's first password is
+    /// kept, beside the config (ADR-0016). A new database's admin gets the
+    /// password in it, written there first when there is none. The file is
+    /// then checked against the account, and deleted once it holds no
+    /// password anyone can use.
+    pub fn new(config: ServerConfig, initial_password_file: &Path) -> anyhow::Result<Self> {
         log::debug!(
             "Creating server bind={} enrollment={} api={}:{} db_type={} db_path={} offline_after_seconds={}",
             config.bind_address,
@@ -184,7 +192,11 @@ impl Server {
         } else {
             &config.db_path
         };
-        let store = make_store(&config.db_type, db_target)?;
+        let store = make_store(&config.db_type, db_target, &|| {
+            initial_password::read_or_write_new(initial_password_file).map_err(anyhow::Error::from)
+        })?;
+        initial_password::reconcile(&*store, initial_password_file)
+            .context("Cannot check the built-in admin's first password")?;
         // 2 IO threads.
         let ctx = zmq::Context::new();
         ctx.set_io_threads(2).context("Cannot configure the ZeroMQ context")?;
@@ -201,6 +213,7 @@ impl Server {
         )?;
         // SEC-12: login throttling honours X-Forwarded-For / X-Real-IP only from these peers.
         api.set_trusted_proxies(&config.trusted_proxies);
+        api.set_initial_password_file(initial_password_file.to_path_buf());
         // #54: the API refuses commands for an agent with no live route, not
         // just one stored as disconnected (the stored flag survives a restart).
         let reachable_agents = Arc::new(Mutex::new(HashSet::new()));

@@ -9,7 +9,7 @@ use thewatcher_server::store::{AgentRecord, MetricsRow, RunbookRecord, Store, ma
 
 /// A private in-memory SQLite store, shareable with the engine types.
 pub fn memory_store() -> Arc<dyn Store> {
-    make_store("sqlite", ":memory:").expect("open an in-memory SQLite store")
+    make_store("sqlite", ":memory:", &crate::support::initial_admin_password).expect("open an in-memory SQLite store")
 }
 
 /// An approved agent that has never reported.

@@ -249,7 +249,7 @@ fn given_a_file_backed_store_when_the_catalogue_is_read_then_the_hot_path_indexe
     // GIVEN a file-backed store
     let dir = tempfile::tempdir().unwrap();
     let path = db_path(dir.path(), "indexes.db");
-    drop(SqliteStore::open(&path).unwrap());
+    drop(SqliteStore::open(&path, &crate::support::initial_admin_password).unwrap());
 
     // WHEN the database catalogue is read
     let conn = rusqlite::Connection::open(&path).unwrap();

@@ -476,7 +476,7 @@ fn given_a_captured_log_when_the_admin_logs_in_out_and_is_denied_then_no_passwor
 #[test]
 fn given_a_user_whose_hash_was_read_when_it_is_still_current_then_the_session_is_created() {
     // GIVEN a store with a user whose password hash was read by a login
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let old_hash = hash_for("old-password");
     let user_id = store.create_user("frank", &old_hash, "global_viewer").unwrap();
     let now = 1_000_000;
@@ -492,7 +492,7 @@ fn given_a_user_whose_hash_was_read_when_it_is_still_current_then_the_session_is
 #[test]
 fn given_a_user_whose_hash_was_read_when_the_password_changed_then_no_session_is_created() {
     // GIVEN a store with a user whose password hash was read by a login
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let old_hash = hash_for("old-password");
     let user_id = store.create_user("frank", &old_hash, "global_viewer").unwrap();
     let now = 1_000_000;
@@ -509,7 +509,7 @@ fn given_a_user_whose_hash_was_read_when_the_password_changed_then_no_session_is
 #[test]
 fn given_a_user_whose_hash_was_read_when_the_user_was_disabled_then_no_session_is_created() {
     // GIVEN a store with a user whose password hash was read by a login
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let old_hash = hash_for("old-password");
     let user_id = store.create_user("frank", &old_hash, "global_viewer").unwrap();
     let now = 1_000_000;
@@ -525,7 +525,7 @@ fn given_a_user_whose_hash_was_read_when_the_user_was_disabled_then_no_session_i
 #[test]
 fn given_a_user_with_two_sessions_when_the_password_is_replaced_keeping_one_then_only_the_other_is_revoked() {
     // GIVEN a user with two sessions
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let user_id = store
         .create_user("gina", &hash_for("old-password"), "global_viewer")
         .unwrap();
@@ -553,7 +553,7 @@ fn given_a_user_with_two_sessions_when_the_password_is_replaced_keeping_one_then
 
 fn disable_world() -> (std::sync::Arc<dyn thewatcher_server::store::Store>, i64, i64, i64) {
     // GIVEN a user with two sessions and the built-in admin with one
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let user_id = store.create_user("hank", &hash_for("pw"), "global_viewer").unwrap();
     let admin_id = store.get_user_by_username("thewatcher").unwrap().unwrap().user_id;
     let now = 1_000_000;
@@ -625,7 +625,7 @@ fn given_an_admin_session_when_an_unknown_user_id_is_enabled_then_the_api_answer
 #[test]
 fn given_a_disabled_user_when_an_unknown_id_is_enabled_then_no_row_changes() {
     // GIVEN a store with one disabled user
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let user_id = store.create_user("ivy", &hash_for("pw"), "global_viewer").unwrap();
     store.disable_user(user_id, &Default::default()).unwrap();
     // WHEN an unknown id is enabled
@@ -636,7 +636,7 @@ fn given_a_disabled_user_when_an_unknown_id_is_enabled_then_no_row_changes() {
 #[test]
 fn given_a_disabled_user_when_enabled_then_one_row_changes_and_the_user_is_enabled() {
     // GIVEN a store with one disabled user
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let user_id = store.create_user("ivy", &hash_for("pw"), "global_viewer").unwrap();
     store.disable_user(user_id, &Default::default()).unwrap();
     // WHEN the disabled user is enabled

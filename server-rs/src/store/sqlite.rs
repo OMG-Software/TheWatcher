@@ -26,10 +26,10 @@ use self::rows::{
 use self::rows::{int, text};
 use super::{
     AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, Backend, GroupRecord, IndicatorStatusRow,
-    LAST_GLOBAL_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, OUT_OF_SCOPE, PRUNE_BATCH_ROWS,
-    PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, ScopeKind, SessionRecord,
-    SilenceRecord, StatusHistoryRow, StoreError, StoreResult, UserRecord, UserScope, ViewRecord, WallClock,
-    keeps_admin_role, plan_access_update, within_scope,
+    InitialAdminPassword, LAST_GLOBAL_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, OUT_OF_SCOPE,
+    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, ScopeKind,
+    SessionRecord, SilenceRecord, StatusHistoryRow, StoreError, StoreResult, UserRecord, UserScope, ViewRecord,
+    WallClock, keeps_admin_role, plan_access_update, within_scope,
 };
 use crate::indicators;
 use crate::session_token::{hash_kept_session_token, hash_session_token};
@@ -460,8 +460,9 @@ pub struct SqliteStore {
 impl SqliteStore {
     /// Opens (creating when absent) the database at `path` (`":memory:"` for a
     /// private in-memory one), runs the schema migration and the default-admin
-    /// bootstrap.
-    pub fn open(path: &str) -> anyhow::Result<SqliteStore> {
+    /// bootstrap. A new database's admin gets the password
+    /// `initial_admin_password` gives (ADR-0016).
+    pub fn open(path: &str, initial_admin_password: InitialAdminPassword<'_>) -> anyhow::Result<SqliteStore> {
         let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn =
             Connection::open_with_flags(path, flags).map_err(|error| anyhow::anyhow!("sqlite3_open: {error}"))?;
@@ -472,7 +473,7 @@ impl SqliteStore {
         let mut store = SqliteStore { conn };
         store.init_schema()?;
         store.migrate_session_tokens()?;
-        store.bootstrap_defaults()?;
+        store.bootstrap_defaults(initial_admin_password)?;
         Ok(store)
     }
 }

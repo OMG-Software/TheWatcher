@@ -26,5 +26,6 @@ records disagree.
 | [0011](0011-the-rust-server-reaches-postgresql-through-libpq.md) | The Rust server reaches PostgreSQL through libpq | Accepted | 2026-12-08 |
 | [0012](0012-the-rust-server-uses-libsodium-for-passwords-hashes-and-tokens.md) | The Rust server uses libsodium for passwords, hashes and tokens | Accepted | 2026-12-08 |
 | [0013](0013-the-rust-servers-rest-api-runs-on-hyper-with-cpp-httplibs-limits.md) | The Rust server's REST API runs on hyper with cpp-httplib's limits | Accepted | 2026-12-08 |
-| [0014](0014-the-default-password-opens-no-session.md) | The default password opens no session | Accepted | 2026-12-09 |
+| [0014](0014-the-default-password-opens-no-session.md) | The default password opens no session | Superseded by ADR-0016 | 2026-12-09 |
 | [0015](0015-webhooks-never-reach-restricted-addresses-by-name.md) | Webhooks never reach restricted addresses by name | Accepted | 2026-12-09 |
+| [0016](0016-the-first-admin-password-is-generated-and-shown-at-install.md) | The first admin password is generated and shown at install | Accepted | 2026-12-09 |

@@ -96,15 +96,11 @@ http://127.0.0.1:5173
 
 Vite proxies `/api` to `http://127.0.0.1:8080`.
 
-Initial login after the server creates its SQLite database:
-
-```text
-username: thewatcher
-password: look_at_me
-```
-
-The first sign-in asks for a new password: the default one opens no session
-([ADR-0014](adr/0014-the-default-password-opens-no-session.md)).
+The first login is as `thewatcher`, with the password the server generates when
+it creates its database. It writes it to `initial-admin-password.txt` beside its
+config and logs that file's path, never the password. The first sign-in asks
+for a new password, and the server deletes the file once it has been changed
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
 
 Production dashboard bundle:
 

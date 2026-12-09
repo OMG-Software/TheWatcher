@@ -6,9 +6,10 @@ import { isInsecureOrigin } from '../uiLogic';
 /**
  * `notice` explains why the user is back here, for example an expired session.
  *
- * The default password opens no session: when the server asks for a new one, the form keeps the
- * username and password it was given and asks for the new password twice, then signs in again with
- * it (`login(username, password, newPassword)`).
+ * A password meant only for the first sign-in opens no session: the one generated at installation
+ * (ADR-0016), or the published default one an older release's database may still have (ADR-0014).
+ * When the server asks for a new one, the form keeps the username and password it was given and asks
+ * for the new password twice, then signs in again with it (`login(username, password, newPassword)`).
  */
 export function LoginPage({ notice = null, onLogin }: { notice?: string | null; onLogin: (session: SessionInfo) => void }) {
   const [username, setUsername] = React.useState('');
@@ -73,7 +74,7 @@ export function LoginPage({ notice = null, onLogin }: { notice?: string | null; 
         {notice && !changingPassword ? <div className="banner" role="status">{notice}</div> : null}
         {changingPassword ? (
           <div className="banner" role="status">
-            This account still has the default password, which anyone can look up. Choose a new password to sign in.
+            This account still has a password meant only for the first sign-in. Choose a new password to sign in.
           </div>
         ) : null}
         {error ? <div className="banner error" role="alert">Login failed: {error}</div> : null}

@@ -677,7 +677,7 @@ fn given_a_file_database_whose_silences_table_is_gone_when_an_agent_is_deleted_t
     // GIVEN an API on a file database with an enrolled agent whose key is registered
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("fault2.db").to_string_lossy().into_owned();
-    let store = make_store("sqlite", &path).unwrap();
+    let store = make_store("sqlite", &path, &crate::support::initial_admin_password).unwrap();
     let key = "a".repeat(40);
     store.upsert_agent(&stored_agent("keyed", &key, true)).unwrap();
     let mut fx = ApiFixture::with_store(store, |_| {});
@@ -703,7 +703,7 @@ fn given_a_file_database_whose_sessions_table_is_gone_when_a_correct_login_is_po
     // GIVEN an API on a file database whose sessions table is gone
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("fault3.db").to_string_lossy().into_owned();
-    let store = make_store("sqlite", &path).unwrap();
+    let store = make_store("sqlite", &path, &crate::support::initial_admin_password).unwrap();
     let fx = ApiFixture::with_store(store, |_| {});
     fx.use_admin_password();
     rusqlite::Connection::open(&path)

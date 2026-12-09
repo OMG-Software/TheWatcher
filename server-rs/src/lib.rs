@@ -16,6 +16,7 @@ pub mod command_ack;
 pub mod config;
 pub mod dsn_redaction;
 pub mod indicators;
+pub mod initial_password;
 pub mod json;
 pub mod json_syntax;
 pub mod notification_worker;

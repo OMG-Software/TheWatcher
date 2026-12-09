@@ -1,6 +1,6 @@
 # ADR-0014: The default password opens no session
 
-Status: Accepted
+Status: Superseded by ADR-0016
 Date: 2026-12-09
 
 ## Context

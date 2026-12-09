@@ -26,10 +26,10 @@ use crate::session_token::{hash_kept_session_token, hash_session_token};
 use crate::sodium;
 use crate::store::{
     AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, Backend, GroupRecord, IndicatorStatusRow,
-    LAST_GLOBAL_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, OUT_OF_SCOPE, PRUNE_BATCH_ROWS,
-    PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, ScopeKind, SessionRecord,
-    SilenceRecord, StatusHistoryRow, StoreError, StoreResult, UserRecord, UserScope, ViewRecord, WallClock,
-    plan_access_update, within_scope,
+    InitialAdminPassword, LAST_GLOBAL_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, OUT_OF_SCOPE,
+    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, ScopeKind,
+    SessionRecord, SilenceRecord, StatusHistoryRow, StoreError, StoreResult, UserRecord, UserScope, ViewRecord,
+    WallClock, plan_access_update, within_scope,
 };
 use crate::view_config::remove_agent_from_view_config;
 use raii::{Connection, PgResult, StatementHook, Transaction};
@@ -452,7 +452,7 @@ pub struct PostgresStore {
 
 impl PostgresStore {
     /// Connects, then migrates the schema and bootstraps the default admin.
-    pub fn connect(dsn: &str) -> anyhow::Result<Self> {
+    pub fn connect(dsn: &str, initial_admin_password: InitialAdminPassword<'_>) -> anyhow::Result<Self> {
         let mut conn = Connection::open(dsn)?;
         log::debug!("Opened PostgreSQL store dsn={}", redact_dsn(dsn));
         sodium::init().map_err(|_| anyhow::anyhow!("libsodium initialization failed"))?;
@@ -470,7 +470,7 @@ impl PostgresStore {
         )?;
         schema::init_schema(&mut tx)?;
         schema::migrate_session_tokens(&mut tx)?;
-        schema::bootstrap_defaults(&mut tx)?;
+        schema::bootstrap_defaults(&mut tx, initial_admin_password)?;
         tx.commit()?;
         Ok(Self { conn })
     }

@@ -43,7 +43,8 @@ macro_rules! schema_or_skip {
 const FAR_FUTURE_MS: i64 = 4_000_000_000_000;
 
 fn open(schema: &TestSchema) -> PostgresStore {
-    PostgresStore::connect(&schema.dsn()).unwrap_or_else(|error| panic!("opening the store failed: {error}"))
+    PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password)
+        .unwrap_or_else(|error| panic!("opening the store failed: {error}"))
 }
 
 /// A store shared between threads, with the pid of its backend (read before
@@ -304,7 +305,7 @@ fn given_a_dsn_pointing_at_a_closed_port_when_a_store_is_opened_then_it_fails_in
     let dsn = "host=127.0.0.1 port=1 dbname=none user=none connect_timeout=2";
 
     // WHEN a PostgresStore is constructed
-    let store = PostgresStore::connect(dsn);
+    let store = PostgresStore::connect(dsn, &crate::support::initial_admin_password);
 
     // THEN it fails instead of returning a half-usable store
     assert!(store.is_err());
@@ -390,7 +391,7 @@ fn given_a_migrated_legacy_schema_when_the_database_is_opened_again_then_the_mig
     let _first = open(&schema);
 
     // WHEN the migrated database is opened again
-    let second = PostgresStore::connect(&schema.dsn());
+    let second = PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password);
 
     // THEN the migration is idempotent
     let mut again = second.expect("the second open succeeds");
@@ -406,7 +407,7 @@ fn given_a_private_search_path_when_the_store_is_opened_twice_then_the_second_op
     first.upsert_agent(&make_agent("schema-agent")).unwrap();
 
     // THEN the second open does not fail trying to re-add existing columns
-    assert!(PostgresStore::connect(&schema.dsn()).is_ok());
+    assert!(PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password).is_ok());
 }
 
 #[test]
@@ -471,7 +472,7 @@ fn given_an_empty_schema_when_four_nodes_start_at_once_then_none_fails_and_there
         for _ in 0..4 {
             scope.spawn(|| {
                 go.wait();
-                if let Err(error) = PostgresStore::connect(&dsn) {
+                if let Err(error) = PostgresStore::connect(&dsn, &crate::support::initial_admin_password) {
                     errors
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -540,7 +541,11 @@ fn given_a_connection_cut_while_a_write_is_in_flight_when_the_write_is_made_then
     let schema = schema_or_skip!();
     // GIVEN a store whose connection is cut while a write is in flight
     let application = format!("tw_write_{}", schema.name());
-    let mut store = PostgresStore::connect(&schema.dsn_for_application(&application)).unwrap();
+    let mut store = PostgresStore::connect(
+        &schema.dsn_for_application(&application),
+        &crate::support::initial_admin_password,
+    )
+    .unwrap();
     let fired = cut_connection_at(&mut store, &application, "INSERT INTO server_settings");
 
     // WHEN the write is made
@@ -561,7 +566,11 @@ fn given_a_connection_cut_while_a_read_is_in_flight_when_the_setting_is_read_the
     let schema = schema_or_skip!();
     // GIVEN a store with a setting, whose connection is cut while a read is in flight
     let application = format!("tw_read_{}", schema.name());
-    let mut store = PostgresStore::connect(&schema.dsn_for_application(&application)).unwrap();
+    let mut store = PostgresStore::connect(
+        &schema.dsn_for_application(&application),
+        &crate::support::initial_admin_password,
+    )
+    .unwrap();
     store.set_setting("reconnect", "kept").unwrap();
     let fired = cut_connection_at(&mut store, &application, "SELECT value FROM server_settings");
 
@@ -578,7 +587,11 @@ fn given_a_store_idle_when_its_connection_is_cut_when_a_read_is_issued_then_it_s
     let schema = schema_or_skip!();
     // GIVEN a store whose connection is terminated between two calls
     let application = format!("tw_idle_{}", schema.name());
-    let mut store = PostgresStore::connect(&schema.dsn_for_application(&application)).unwrap();
+    let mut store = PostgresStore::connect(
+        &schema.dsn_for_application(&application),
+        &crate::support::initial_admin_password,
+    )
+    .unwrap();
     store.upsert_agent(&make_agent("idle-agent")).unwrap();
     kill_connections(&application);
 
@@ -596,7 +609,11 @@ fn given_a_connection_cut_inside_a_transaction_when_the_group_list_is_replaced_t
     let schema = schema_or_skip!();
     // GIVEN an agent in one group and a transaction that moves it to another
     let application = format!("tw_txn_{}", schema.name());
-    let mut store = PostgresStore::connect(&schema.dsn_for_application(&application)).unwrap();
+    let mut store = PostgresStore::connect(
+        &schema.dsn_for_application(&application),
+        &crate::support::initial_admin_password,
+    )
+    .unwrap();
     store.upsert_agent(&make_agent("txn-agent")).unwrap();
     let old_group = store.create_group("txn-old").unwrap();
     let new_group = store.create_group("txn-new").unwrap();

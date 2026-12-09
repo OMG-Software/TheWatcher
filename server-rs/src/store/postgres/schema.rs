@@ -7,10 +7,11 @@
 
 use crate::json;
 use crate::session_token::SESSION_TOKENS_HASHED_SETTING;
-use crate::sodium;
 use crate::store::postgres::raii::Connection;
 use crate::store::postgres::{create_group, create_user};
-use crate::store::{DEFAULT_ADMIN_PASSWORD, StoreError, StoreResult};
+use crate::store::{
+    INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, StoreResult, hash_initial_admin_password,
+};
 
 fn column_exists(conn: &mut Connection, table: &str, column: &str) -> StoreResult<bool> {
     let res = conn.exec_params(
@@ -458,7 +459,12 @@ fn backfill_view_groups(conn: &mut Connection) -> StoreResult<()> {
     Ok(())
 }
 
-pub(super) fn bootstrap_defaults(conn: &mut Connection) -> StoreResult<()> {
+/// The admin's first password comes from `initial_admin_password`, and its
+/// hash is recorded in the same transaction (ADR-0016).
+pub(super) fn bootstrap_defaults(
+    conn: &mut Connection,
+    initial_admin_password: InitialAdminPassword<'_>,
+) -> StoreResult<()> {
     backfill_view_groups(conn)?;
     // Runs inside the constructor's migration transaction, so no other node can
     // bootstrap at the same time and a failure leaves no half-created admin.
@@ -469,20 +475,21 @@ pub(super) fn bootstrap_defaults(conn: &mut Connection) -> StoreResult<()> {
         "SELECT user_id FROM users WHERE username='thewatcher';",
     )?;
     if res.rows() == 0 {
-        let admin_id = create_user(conn, "thewatcher", &hash_default_password()?, "global_admin")?;
+        let hash = hash_initial_admin_password(initial_admin_password)?;
+        let admin_id = create_user(conn, "thewatcher", &hash, "global_admin")?;
         conn.exec_params(
             "bootstrap admin group",
             "INSERT INTO user_groups(user_id,group_id) VALUES($1,$2);",
             params![admin_id, admin_group],
         )?;
         conn.exec("exec", "UPDATE users SET built_in=TRUE WHERE username='thewatcher';")?;
+        conn.exec_params(
+            "bootstrap initial admin password record",
+            "INSERT INTO server_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2;",
+            params![INITIAL_ADMIN_PASSWORD_HASH_SETTING, hash.as_str()],
+        )?;
         log::info!("Bootstrapped default admin user thewatcher");
     }
     conn.exec("exec", "UPDATE groups SET built_in=TRUE WHERE name='Admins';")?;
     Ok(())
-}
-
-fn hash_default_password() -> StoreResult<String> {
-    sodium::hash_password(DEFAULT_ADMIN_PASSWORD)
-        .map_err(|_| StoreError::failed("Unable to hash default admin password"))
 }

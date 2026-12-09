@@ -223,11 +223,18 @@ bug.
   before, but a store error reading it stops the server from starting: the C++
   server treated that as empty too, and then raised offline alerts for agents
   an operator had disconnected on purpose.
-- **The default password.** A login with `look_at_me`, the password a new
-  database gives `thewatcher`, opens no session: it is answered `403` with
-  `password_change_required` until it is sent again with `new_password`, which
-  replaces it ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). The C++ server signed
-  in with it.
+- **The first admin password.** A new database gives `thewatcher` a generated
+  password instead of the published `look_at_me`. The installers show it at the
+  end of a first install, and it stays in `initial-admin-password.txt` beside
+  the config until it is changed
+  ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+  Neither it nor `look_at_me` opens a session: a login with either is answered
+  `403` with `password_change_required` until it is sent again with
+  `new_password`, which replaces it
+  ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). The C++ server
+  signed in with `look_at_me`. The record of the generated password is a server
+  setting, so the schema is unchanged and the C++ server can still open the
+  database.
 - **Request checks.** `POST /api/login` from another origin is refused with
   `403`, as every other unsafe request was; the session cookie is found by its
   exact name, where the C++ server took any cookie whose name ended in

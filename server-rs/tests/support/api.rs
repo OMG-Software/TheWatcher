@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+pub use super::INITIAL_ADMIN_PASSWORD;
 use serde_json::{Value, json};
 use thewatcher_server::api::{ApiServer, DEFAULT_LOGIN_IP_WINDOW_MS, DEFAULT_LOGIN_LOCKOUT_MS};
 use thewatcher_server::sodium;
-pub use thewatcher_server::store::DEFAULT_ADMIN_PASSWORD;
 use thewatcher_server::store::{AgentRecord, SessionRecord, Store, make_store};
 use thewatcher_server::zap::ZapHandler;
 
@@ -191,13 +191,13 @@ pub fn login_changing_password(client: &mut HttpClient, username: &str, password
 }
 
 /// Signs in as the built-in admin with [`ADMIN_PASSWORD`]. On a server where
-/// it still has the default password, which opens no session, the sign-in
-/// sets [`ADMIN_PASSWORD`] first, as the dashboard does. That costs one failed
-/// sign-in per server, the first time; a test that counts failures sets the
-/// password through [`ApiFixture::use_admin_password`] instead.
+/// it still has its first password ([`INITIAL_ADMIN_PASSWORD`]), which opens no
+/// session, the sign-in sets [`ADMIN_PASSWORD`] first, as the dashboard does.
+/// That costs one failed sign-in per server, the first time; a test that counts
+/// failures sets the password through [`ApiFixture::use_admin_password`] instead.
 pub fn login_as_default_admin(client: &mut HttpClient) -> bool {
     login_as(client, "thewatcher", ADMIN_PASSWORD)
-        || login_changing_password(client, "thewatcher", DEFAULT_ADMIN_PASSWORD, ADMIN_PASSWORD)
+        || login_changing_password(client, "thewatcher", INITIAL_ADMIN_PASSWORD, ADMIN_PASSWORD)
 }
 
 /// A status and a parsed body (`Value::Null` when the body is not JSON).
@@ -441,7 +441,7 @@ impl ApiFixture {
 }
 
 fn make_memory_store() -> Arc<dyn Store> {
-    make_store("sqlite", ":memory:").expect("open an in-memory store")
+    make_store("sqlite", ":memory:", &crate::support::initial_admin_password).expect("open an in-memory store")
 }
 
 impl Drop for ApiFixture {

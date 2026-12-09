@@ -102,7 +102,7 @@ struct Gina {
 
 fn gina() -> Gina {
     // GIVEN a store with a user who has two sessions
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let old_hash = hash_for("old-password");
     let user_id = store.create_user("gina", &old_hash, "global_viewer").unwrap();
     let expires = now_ms() + HOUR_MS;
@@ -280,7 +280,7 @@ fn given_no_such_user_when_the_change_runs_then_the_store_reports_user_not_found
 fn given_an_admin_reset_landing_mid_request_when_the_change_is_submitted_then_it_is_a_409_and_the_reset_stands() {
     // GIVEN a user who sends the correct current password while an admin reset lands mid-request
     let log = CapturedLog::new();
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let armed = Arc::new(AtomicBool::new(false));
     let reset_hash = Arc::new(Mutex::new(String::new()));
     let carol_id = Arc::new(AtomicI64::new(0));
@@ -351,7 +351,7 @@ struct Hank {
 
 fn hank() -> Hank {
     let log = CapturedLog::new();
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let interference = Arc::new(AtomicU8::new(0));
     let hank_id = Arc::new(AtomicI64::new(0));
     let hank_token = Arc::new(Mutex::new(String::new()));
@@ -502,7 +502,7 @@ struct Dora {
 
 fn dora() -> Dora {
     // GIVEN a store with a disabled user holding a leftover session and an enabled user holding a session
-    let store = make_store("sqlite", ":memory:").unwrap();
+    let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let disabled = store.create_user("dora", &hash_for("pw"), "global_viewer").unwrap();
     let enabled = store.create_user("eli", &hash_for("pw"), "global_viewer").unwrap();
     let expires = now_ms() + HOUR_MS;

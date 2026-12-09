@@ -25,7 +25,7 @@ use thewatcher_server::store::make_store;
 fn fixture(window_ms: i64, trusted_proxies: &[&str], configure: impl FnOnce(&ApiServer)) -> ApiFixture {
     let proxies: Vec<String> = trusted_proxies.iter().map(|entry| (*entry).to_string()).collect();
     let fx = ApiFixture::with_options(
-        make_store("sqlite", ":memory:").expect("open store"),
+        make_store("sqlite", ":memory:", &crate::support::initial_admin_password).expect("open store"),
         window_ms,
         window_ms,
         move |api| {

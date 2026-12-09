@@ -6,6 +6,8 @@ first config, and call it again on every upgrade. This runs the real binaries
 in a temporary directory and checks, in GIVEN / WHEN / THEN form:
 
   * a missing config is created with the packaging defaults;
+  * a new server config gets the built-in admin's first password beside it,
+    unless its database exists, and the password is never printed (ADR-0016);
   * an existing config is left byte for byte unchanged;
   * bad input is refused and nothing is written.
 
@@ -40,6 +42,10 @@ SERVER_TARGETS = ("rust-server-debug", "rust-server-release")
 SUFFIX = ".exe" if sys.platform == "win32" else ""
 SERVER_CONF = "TheWatcherServer.conf"
 AGENT_CONF = "TheWatcherAgent.conf"
+# The built-in admin's first password (ADR-0016): six groups of four from an
+# alphabet without the look-alike l and o, written beside a new server config.
+INITIAL_PASSWORD_FILE = "initial-admin-password.txt"
+INITIAL_PASSWORD_FORM = re.compile(r"[a-km-np-z2-9]{4}(?:-[a-km-np-z2-9]{4}){5}")
 
 failures = []
 server_target = None
@@ -84,17 +90,48 @@ def server_scenarios(root):
               "server: a 48 character hex ENROLLMENT_TOKEN was generated")
         check(len(found.get("SERVER_PUBLIC_KEY", "")) == 40 and len(found.get("SERVER_SECRET_KEY", "")) == 40,
               "server: a CURVE key pair was generated")
-        check([p.name for p in config.parent.iterdir()] == [SERVER_CONF],
-              "server: nothing but the config was written (no log file)")
+        check(sorted(p.name for p in config.parent.iterdir()) == sorted([SERVER_CONF, INITIAL_PASSWORD_FILE]),
+              "server: nothing but the config and the first password was written (no log file)")
         # The token must not appear on stdout/stderr: package managers log both.
         check(found.get("ENROLLMENT_TOKEN", "x") not in result.stdout + result.stderr,
               "server: the token is not printed")
 
-        # GIVEN that config WHEN --init-config runs again THEN it is untouched.
+    # AND the built-in admin's first password is beside it, in its generated form, named
+    # on stdout but never printed: the installers show it themselves.
+    password_file = config.parent / INITIAL_PASSWORD_FILE
+    check(password_file.is_file(), "server: the first admin password was written beside the config")
+    if password_file.is_file():
+        password = password_file.read_text(encoding="utf-8").strip()
+        check(INITIAL_PASSWORD_FORM.fullmatch(password) is not None,
+              "server: the first admin password has the generated form")
+        check(password not in result.stdout + result.stderr, "server: the first admin password is not printed")
+        check(INITIAL_PASSWORD_FILE in result.stdout, "server: the output names the first admin password's file")
+        if os.name == "posix":
+            check(password_file.stat().st_mode & 0o077 == 0, "server: only the owner can read the first admin password")
+
+    if config.is_file():
+        # GIVEN that config WHEN --init-config runs again THEN it is untouched, and so is
+        # the first password: only a new config gets one.
         before = config.read_bytes()
+        password_before = password_file.read_bytes() if password_file.is_file() else None
         again = run("server", "--init-config", "--config", str(config))
         check(again.returncode == 0, "server: --init-config on an existing config exits 0")
         check(config.read_bytes() == before, "server: an existing config is byte for byte unchanged")
+        check((password_file.read_bytes() if password_file.is_file() else None) == password_before,
+              "server: the first admin password is left alone when the config exists")
+
+    # GIVEN a database that already exists WHEN --init-config creates a config for it
+    # THEN no password is written: its accounts keep theirs.
+    existing = root / "server-existing-db" / SERVER_CONF
+    existing_db = root / "server-existing-db-data" / "thewatcher.db"
+    existing_db.parent.mkdir(parents=True)
+    existing_db.write_bytes(b"")
+    result = run("server", "--init-config", "--config", str(existing), "--db-path", str(existing_db))
+    check(result.returncode == 0 and existing.is_file(),
+          f"server: --init-config creates a config for an existing database (rc={result.returncode}, "
+          f"stderr={result.stderr.strip()!r})")
+    check(not (existing.parent / INITIAL_PASSWORD_FILE).exists(),
+          "server: no first admin password is written when the database exists")
 
     # GIVEN a database path WHEN --init-config THEN the config points at it, so
     # the database is not left in the config directory.

@@ -93,6 +93,12 @@ conf="${conf_dir}/${config_name}"
 # and the next upgrade (running as root) would then truncate whatever the link names.
 state_dir="${root}/var/lib/thewatcher-setup"
 marker="${state_dir}/${component}.incomplete"
+# The built-in admin's first password (ADR-0016). --init-config writes a new one beside a
+# new server config, unless the database exists. When this run wrote one, it is shown last
+# (see show_initial_password).
+initial_password_name=initial-admin-password.txt
+initial_password_file="${conf_dir}/${initial_password_name}"
+new_initial_password=""
 
 say() { echo "${service}: $*"; }
 warn() { echo "${service}: warning: $*" >&2; }
@@ -220,11 +226,18 @@ ensure_user() {
 # THEWATCHER_SERVER (and without a config already in place) it gets none.
 create_config() {
     if [ "${component}" = server ]; then
+        # A password file left from an earlier install is replaced only when --init-config
+        # writes a new one, so compare before and after rather than trust that it exists.
+        previous_password=$(read_initial_password)
         # The database goes in the data directory, not beside the config: the
         # config directory is for config and keys. The real path, not the
         # THEWATCHER_ROOT-prefixed one, because it is written into the config.
         "${binary}" --init-config --config "${conf}" --db-path "${data_dir}/thewatcher.db" ||
             die "could not create ${config_dir}/${config_name}"
+        current_password=$(read_initial_password)
+        if [ -n "${current_password}" ] && [ "${current_password}" != "${previous_password}" ]; then
+            new_initial_password=${current_password}
+        fi
         return 0
     fi
     if [ -z "${THEWATCHER_SERVER:-}" ]; then
@@ -759,6 +772,38 @@ close_firewall() {
     fi
 }
 
+# The password in the first-password file, or nothing. Read as root while the config
+# directory is root's (prepare_files takes it back before create_config runs), so the
+# service user cannot have swapped the file for a link.
+read_initial_password() {
+    if [ -f "${initial_password_file}" ] && [ ! -L "${initial_password_file}" ]; then
+        tr -d '\r' <"${initial_password_file}" | head -n 1
+    fi
+}
+
+# The first sign-in's password, when this run had --init-config write one. Run on exit,
+# so it is the last thing this script prints, after every other message of the setup
+# (the package manager may print its own lines after it), and is printed even when a
+# later step failed: the password exists either way. Bold on a terminal; plain in a log.
+show_initial_password() {
+    [ -n "${new_initial_password}" ] || return 0
+    bold=''
+    plain=''
+    if [ -t 1 ]; then
+        bold=$(printf '\033[1m')
+        plain=$(printf '\033[0m')
+    fi
+    rule='=============================================================================='
+    printf '\n%s\n' "${rule}"
+    printf '  TheWatcher: sign in to the dashboard for the first time as\n\n'
+    printf '      user:      thewatcher\n'
+    printf '      password:  %s%s%s\n\n' "${bold}" "${new_initial_password}" "${plain}"
+    printf '  Copy the password now: the first sign-in asks you to choose a new one.\n'
+    printf '  Until then it is kept in %s/%s,\n' "${config_dir}" "${initial_password_name}"
+    printf '  which only root and the service can read. It is deleted once changed.\n'
+    printf '%s\n' "${rule}"
+}
+
 tell_agent_how_to_finish() {
     say "enabled, but not started: no server address is set."
     echo "  To finish, run this with your server's address (and its enrollment token, if it has one):"
@@ -856,6 +901,10 @@ if [ "${action}" = upgrade ]; then
         say "the service has not been fully set up yet; setting it up"
         action=install
     fi
+fi
+
+if [ "${component}" = server ]; then
+    trap show_initial_password EXIT
 fi
 
 case "${action}" in

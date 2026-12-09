@@ -1,15 +1,15 @@
-//! Signing in with the default password (ADR-0014): the password every fresh
-//! database gives the built-in `thewatcher` account is published, so it never
-//! opens a session. A sign-in that also gives `new_password` replaces it and
-//! signs in with the new one.
+//! Signing in with the default password (ADR-0014): the password databases
+//! made before ADR-0016 gave the built-in `thewatcher` account is published, so
+//! it never opens a session. A sign-in that also gives `new_password` replaces
+//! it and signs in with the new one.
 
 mod support;
 
 use serde_json::{Value, json};
-use support::api::{ApiFixture, DEFAULT_ADMIN_PASSWORD, HttpReply, now_ms};
+use support::api::{ApiFixture, HttpReply, now_ms};
 use support::captured_log::CapturedLog;
 use thewatcher_server::sodium;
-use thewatcher_server::store::{SessionRecord, UserScope};
+use thewatcher_server::store::{DEFAULT_ADMIN_PASSWORD, SessionRecord, UserScope};
 
 const NEW_PASSWORD: &str = "chosen-at-first-sign-in";
 
@@ -35,6 +35,15 @@ fn admin_id(fx: &ApiFixture) -> i64 {
         .user_id
 }
 
+/// A server over a database made before ADR-0016, whose built-in admin still
+/// has the published default password. A new database never gives it.
+fn server_from_an_older_release() -> ApiFixture {
+    let fx = ApiFixture::new();
+    let hash = sodium::hash_password(DEFAULT_ADMIN_PASSWORD).unwrap();
+    fx.store.update_user_password(admin_id(&fx), &hash).unwrap();
+    fx
+}
+
 fn status_with(fx: &ApiFixture, cookie: &str, path: &str) -> u16 {
     fx.client
         .get(path, &[("Cookie", cookie)])
@@ -46,10 +55,10 @@ fn requires_a_change(reply: &HttpReply) -> bool {
 }
 
 #[test]
-fn given_a_fresh_server_when_the_admin_signs_in_with_the_default_password_then_no_session_is_opened_and_a_new_password_is_required()
+fn given_an_older_database_when_the_admin_signs_in_with_the_default_password_then_no_session_is_opened_and_a_new_password_is_required()
  {
-    // GIVEN a fresh server, whose built-in admin still has the default password
-    let fx = ApiFixture::new();
+    // GIVEN a server whose built-in admin still has the default password, from an older release
+    let fx = server_from_an_older_release();
 
     // WHEN the admin signs in with it
     let reply = default_admin_sign_in(&fx, None);
@@ -62,8 +71,8 @@ fn given_a_fresh_server_when_the_admin_signs_in_with_the_default_password_then_n
 #[test]
 fn given_the_default_password_when_the_admin_signs_in_with_a_new_one_then_it_replaces_the_default_and_the_session_works()
  {
-    // GIVEN a fresh server
-    let fx = ApiFixture::new();
+    // GIVEN a server whose built-in admin still has the default password, from an older release
+    let fx = server_from_an_older_release();
 
     // WHEN the admin signs in with the default password and a new one
     let reply = default_admin_sign_in(&fx, Some(NEW_PASSWORD));
@@ -81,8 +90,8 @@ fn given_the_default_password_when_the_admin_signs_in_with_a_new_one_then_it_rep
 
 #[test]
 fn given_the_default_password_when_the_new_one_is_the_default_again_then_it_is_refused_and_nothing_changes() {
-    // GIVEN a fresh server
-    let fx = ApiFixture::new();
+    // GIVEN a server whose built-in admin still has the default password, from an older release
+    let fx = server_from_an_older_release();
 
     // WHEN the admin signs in giving the default password as the new one
     let reply = default_admin_sign_in(&fx, Some(DEFAULT_ADMIN_PASSWORD));
@@ -95,8 +104,8 @@ fn given_the_default_password_when_the_new_one_is_the_default_again_then_it_is_r
 
 #[test]
 fn given_the_default_password_when_the_new_one_is_empty_or_too_long_then_it_is_refused_and_nothing_changes() {
-    // GIVEN a fresh server
-    let fx = ApiFixture::new();
+    // GIVEN a server whose built-in admin still has the default password, from an older release
+    let fx = server_from_an_older_release();
 
     // WHEN the admin signs in with an empty new password, then with one over the limit
     let empty = default_admin_sign_in(&fx, Some(""));
@@ -110,8 +119,8 @@ fn given_the_default_password_when_the_new_one_is_empty_or_too_long_then_it_is_r
 
 #[test]
 fn given_a_wrong_password_when_a_new_one_is_given_then_the_sign_in_fails_and_nothing_changes() {
-    // GIVEN a fresh server
-    let fx = ApiFixture::new();
+    // GIVEN a server whose built-in admin still has the default password, from an older release
+    let fx = server_from_an_older_release();
 
     // WHEN someone signs in as the admin with a wrong password and a new one
     let reply = sign_in(
@@ -127,7 +136,7 @@ fn given_a_wrong_password_when_a_new_one_is_given_then_the_sign_in_fails_and_not
 #[test]
 fn given_sessions_of_the_admin_when_its_password_is_replaced_at_sign_in_then_they_are_revoked() {
     // GIVEN an admin session that predates the change (an upgrade keeps old sessions)
-    let fx = ApiFixture::new();
+    let fx = server_from_an_older_release();
     let now = now_ms();
     fx.store
         .create_session(&SessionRecord {
@@ -200,9 +209,9 @@ fn given_an_account_with_its_own_password_when_it_signs_in_with_a_new_one_then_t
 #[test]
 fn given_a_captured_log_when_the_default_password_is_refused_and_then_replaced_then_both_are_audited_and_no_password_is_logged()
  {
-    // GIVEN an API server and a captured log
+    // GIVEN a server whose admin still has the default password, and a captured log
     let log = CapturedLog::new();
-    let fx = ApiFixture::new();
+    let fx = server_from_an_older_release();
 
     // WHEN the admin signs in with the default password, then replaces it at sign-in
     assert_eq!(default_admin_sign_in(&fx, None).status, 403);

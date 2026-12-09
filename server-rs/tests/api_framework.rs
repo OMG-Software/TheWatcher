@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use support::api::{ADMIN_PASSWORD, ApiFixture, login_as_default_admin};
+use support::api::{ADMIN_PASSWORD, ApiFixture, INITIAL_ADMIN_PASSWORD, login_as_default_admin};
 
 #[test]
 fn given_a_server_when_an_unknown_path_is_requested_then_it_is_404_with_no_body() {
@@ -425,7 +425,7 @@ fn given_the_default_admin_when_a_browser_on_another_origin_posts_their_credenti
             &[("Origin", "http://evil.example")],
             Some((
                 "application/json",
-                br#"{"username":"thewatcher","password":"look_at_me"}"#,
+                format!(r#"{{"username":"thewatcher","password":"{INITIAL_ADMIN_PASSWORD}"}}"#).as_bytes(),
             )),
         )
         .unwrap();

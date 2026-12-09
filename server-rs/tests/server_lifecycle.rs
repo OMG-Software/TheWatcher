@@ -12,6 +12,7 @@ use support::enrollment_client::{PLACEHOLDER_KEY, enroll, make_enroll_request};
 use support::server_runner::{ServerRunner, make_in_memory_server_config};
 use support::timing::eventually;
 use thewatcher_server::config::ServerConfig;
+use thewatcher_server::initial_password;
 use thewatcher_server::server::Server;
 use thewatcher_server::server::startup_signal::StartupSignal;
 use thewatcher_server::setting_parse::parse_int_setting;
@@ -126,7 +127,7 @@ fn given_a_database_holding_an_expired_session_when_the_server_runs_with_no_requ
     let dir = tempfile::tempdir().expect("scratch directory");
     let db_path = dir.path().join("idle.db").to_string_lossy().into_owned();
     {
-        let store = make_store("sqlite", &db_path).expect("open the store");
+        let store = make_store("sqlite", &db_path, &crate::support::initial_admin_password).expect("open the store");
         store
             .create_session(&SessionRecord {
                 token: "long-expired".to_string(),
@@ -162,7 +163,10 @@ fn given_a_database_holding_an_expired_session_when_the_server_runs_with_no_requ
 fn given_a_server_told_to_stop_before_run_is_entered_when_run_is_started_afterwards_then_run_returns_on_its_own_instead_of_serving_until_killed()
  {
     // GIVEN a server that is told to stop before run() is entered (issue #84)
-    let server = Arc::new(Server::new(make_in_memory_server_config()).expect("construct the server"));
+    let config_dir = tempfile::tempdir().expect("a config directory");
+    let initial_password_file = config_dir.path().join(initial_password::FILE_NAME);
+    let server =
+        Arc::new(Server::new(make_in_memory_server_config(), &initial_password_file).expect("construct the server"));
     server.stop();
 
     // WHEN run() is started afterwards
@@ -189,7 +193,7 @@ fn server_with_corrupt_settings() -> (tempfile::TempDir, ServerRunner) {
     let dir = tempfile::tempdir().expect("scratch directory");
     let db_path = dir.path().join("bad-settings.db").to_string_lossy().into_owned();
     {
-        let store = make_store("sqlite", &db_path).expect("open the store");
+        let store = make_store("sqlite", &db_path, &crate::support::initial_admin_password).expect("open the store");
         store
             .set_setting("escalation_timeout_seconds", "not-a-number")
             .expect("store the setting");
@@ -260,17 +264,22 @@ struct OsAssignedServer {
     server: Arc<Server>,
     startup: Arc<StartupSignal>,
     worker: Option<std::thread::JoinHandle<()>>,
+    /// Holds the admin's first password (ADR-0016).
+    _config_dir: tempfile::TempDir,
 }
 
 impl OsAssignedServer {
     fn start() -> Self {
-        let server = Arc::new(Server::new(os_assigned_config()).expect("construct the server"));
+        let config_dir = tempfile::tempdir().expect("a config directory");
+        let initial_password_file = config_dir.path().join(initial_password::FILE_NAME);
+        let server = Arc::new(Server::new(os_assigned_config(), &initial_password_file).expect("construct the server"));
         let startup = Arc::new(StartupSignal::new());
         let worker = Some(run_on_thread(&server, &startup));
         Self {
             server,
             startup,
             worker,
+            _config_dir: config_dir,
         }
     }
 }

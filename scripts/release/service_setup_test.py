@@ -117,18 +117,28 @@ esac
 }
 
 # Stand-in for the installed binaries. Like the real --init-config it writes
-# the config only when none exists, and never touches an existing one.
+# the config only when none exists, and never touches an existing one. Like the
+# real server's, a new config gets the built-in admin's first password beside
+# it, a new one each time, unless the database it names exists (ADR-0016). The
+# database path is the real one, so it is looked up under THEWATCHER_ROOT.
 FAKE_BINARY = """#!/bin/sh
 echo "$(basename "$0") $*" >> "$CALL_LOG"
 [ -z "${FAIL_INIT:-}" ] || { echo "cannot create the config" >&2; exit 1; }
 [ "$1" = "--init-config" ] || exit 0
 shift
 conf=""
+db=""
 while [ $# -gt 0 ]; do
   [ "$1" = "--config" ] && conf="$2"
+  [ "$1" = "--db-path" ] && db="$2"
   shift
 done
-[ -e "$conf" ] || { mkdir -p "$(dirname "$conf")"; echo "created by --init-config" > "$conf"; }
+[ ! -e "$conf" ] || exit 0
+mkdir -p "$(dirname "$conf")"
+echo "created by --init-config" > "$conf"
+[ "$(basename "$0")" = TheWatcherServer ] || exit 0
+[ -n "$db" ] && [ -e "$THEWATCHER_ROOT$db" ] && exit 0
+echo "first-$$-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')" > "$(dirname "$conf")/initial-admin-password.txt"
 """
 
 
@@ -286,6 +296,68 @@ class GivenAServerPackageJustInstalledOnASystemdHost(HostCase):
         self.assertEqual(len(self.host.calls_to("useradd")), 1)
         self.assertEqual(len([c for c in self.host.calls() if "--init-config" in c]), 1)
         self.assertEqual((self.host.root / "etc/thewatcher/TheWatcherServer.conf").read_text(encoding="utf-8"), before)
+
+
+@needs_posix_shell
+class GivenAServerPackageInstalledForTheFirstTime(HostCase):
+    """The built-in admin's first password (ADR-0016): --init-config writes it
+    beside a new config, and the install shows it last, in a banner, where the
+    package manager's other output cannot scroll it away."""
+
+    def password_file(self):
+        return self.host.root / "etc/thewatcher/initial-admin-password.txt"
+
+    def test_when_it_is_installed_then_the_new_password_is_the_last_thing_shown_in_a_banner(self):
+        result = self.host.run("server", "install", UFW_STATE="active")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        password = self.password_file().read_text(encoding="utf-8").strip()
+        lines = result.stdout.rstrip("\n").splitlines()
+        rule = "=" * 78
+        self.assertEqual(lines[-1], rule, result.stdout)
+        start = len(lines) - 1 - lines[::-1].index(rule, 1)
+        banner = "\n".join(lines[start:])
+        self.assertIn("user:      thewatcher", banner)
+        self.assertIn(f"password:  {password}", banner)
+        self.assertIn("/etc/thewatcher/initial-admin-password.txt", banner)
+        # Every other message comes before the banner.
+        self.assertNotIn("ufw", banner)
+        self.assertNotIn(password, "\n".join(lines[:start]) + result.stderr)
+
+    def test_when_the_config_already_exists_then_no_password_is_shown(self):
+        self.host.add_config("etc/thewatcher", "TheWatcherServer.conf")
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.password_file().exists())
+        self.assertNotIn("password:", result.stdout)
+
+    def test_when_the_database_exists_then_no_password_is_written_or_shown(self):
+        database = self.host.root / "var/lib/thewatcher/thewatcher.db"
+        database.parent.mkdir(parents=True)
+        database.write_bytes(b"SQLite format 3\x00")
+        result = self.host.run("server", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.password_file().exists())
+        self.assertNotIn("password:", result.stdout)
+
+    def test_when_the_install_runs_twice_then_the_password_is_shown_only_the_first_time(self):
+        first = self.host.run("server", "install")
+        password = self.password_file().read_text(encoding="utf-8").strip()
+        second = self.host.run("server", "install")
+        self.assertIn(password, first.stdout)
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertNotIn(password, second.stdout)
+        self.assertNotIn("password:", second.stdout)
+
+    def test_when_a_step_after_the_config_fails_then_the_new_password_is_still_shown(self):
+        result = self.host.run("server", "install", FAIL_HANDOVER="1")
+        self.assertNotEqual(result.returncode, 0)
+        password = self.password_file().read_text(encoding="utf-8").strip()
+        self.assertIn(f"password:  {password}", result.stdout)
+
+    def test_when_the_agent_is_installed_then_no_password_is_shown(self):
+        result = self.host.run("agent", "install", THEWATCHER_SERVER="watcher.example")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("password:", result.stdout)
 
 
 @needs_posix_shell

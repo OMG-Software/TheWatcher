@@ -62,6 +62,10 @@ service could not be registered or started; the log and the finished page give
 the exact command to run. Details are in
 [Installation](installation.md#windows-exe-installers).
 
+A first install of the server shows the password for the first dashboard
+sign-in on a page after installing. Copy it from there; a silent install shows
+no pages, so read it from the file named in step 2.5.
+
 | Item | Location |
 | --- | --- |
 | Server binary | `C:\Program Files\TheWatcher\server\TheWatcherServer.exe` |
@@ -167,15 +171,18 @@ curl.exe -i http://127.0.0.1:8080/api/agents
 
 `401 Unauthorized` means the API is up and wants a session. Serve the dashboard
 through a reverse proxy with HTTPS ([Reverse proxy](reverse-proxy.md)) and sign
-in with the default account:
+in as `thewatcher`, with the password the server installer showed on the page
+after installing. A silent install or a manual one (step 2.1) shows no page; the
+password is also in a file beside the config that only SYSTEM and Administrators
+can read. In an elevated PowerShell:
 
-```text
-username: thewatcher
-password: look_at_me
+```powershell
+Get-Content C:\ProgramData\TheWatcher\initial-admin-password.txt
 ```
 
-The first sign-in asks you to choose a new password: the default one opens no
-session ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). Browsers will not keep the `Secure`
+The first sign-in asks you to choose a new password, and the server deletes that
+file once you have
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)). Browsers will not keep the `Secure`
 session cookie over plain HTTP, so sign-in only works through HTTPS (or
 `localhost`).
 

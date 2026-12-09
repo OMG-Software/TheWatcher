@@ -45,8 +45,11 @@ impl TestStore {
     #[cfg(feature = "postgres")]
     pub fn postgres() -> Option<TestStore> {
         let schema = super::postgres::TestSchema::create()?;
-        let backend = thewatcher_server::store::postgres::PostgresStore::connect(&schema.dsn())
-            .expect("connect to the test schema");
+        let backend = thewatcher_server::store::postgres::PostgresStore::connect(
+            &schema.dsn(),
+            &crate::support::initial_admin_password,
+        )
+        .expect("connect to the test schema");
         Some(TestStore {
             store: Box::new(Synchronized::new(backend)),
             _schema: Some(Box::new(schema)),
@@ -60,7 +63,7 @@ impl TestStore {
 
 /// A SQLite store (as `make_store("sqlite", path)` builds it) on `path`.
 pub fn sqlite_store(path: &str) -> Box<dyn Store> {
-    let backend = SqliteStore::open(path).expect("open the SQLite store");
+    let backend = SqliteStore::open(path, &crate::support::initial_admin_password).expect("open the SQLite store");
     Box::new(Synchronized::new(backend))
 }
 
