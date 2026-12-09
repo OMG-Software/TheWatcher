@@ -10,9 +10,6 @@
 //! When it runs, an unset `THEWATCHER_SERVER_BIN` fails the test: a skipped
 //! end-to-end test must never look like a pass.
 
-// ureq::Error is large; this test code returns it unboxed for simplicity.
-#![allow(clippy::result_large_err)]
-
 use std::fs::{self, File};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -137,29 +134,32 @@ struct Api {
     cookie: String,
 }
 
+/// The reply's body as JSON, or `Null` when it is empty or not JSON.
+fn json_body(response: ureq::http::Response<ureq::Body>) -> Value {
+    let text = response.into_body().read_to_string().unwrap_or_default();
+    serde_json::from_str(&text).unwrap_or(Value::Null)
+}
+
 impl Api {
-    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, ureq::Error> {
-        let mut request = self.agent.request(method, &format!("{}{path}", self.base));
-        if !self.cookie.is_empty() {
-            request = request.set("Cookie", &self.cookie);
-        }
-        let response = match body {
-            Some(body) => request
-                .set("Content-Type", "application/json")
-                .send_string(&body.to_string())?,
-            None if method == "POST" => request.set("Content-Type", "application/json").send_string("{}")?,
-            None => request.call()?,
-        };
-        let text = response.into_string().unwrap_or_default();
-        Ok(serde_json::from_str(&text).unwrap_or(Value::Null))
-    }
-
     fn get(&self, path: &str) -> Result<Value, ureq::Error> {
-        self.request("GET", path, None)
+        let response = self
+            .agent
+            .get(format!("{}{path}", self.base))
+            .header("Cookie", &self.cookie)
+            .call()?;
+        Ok(json_body(response))
     }
 
+    /// Sends `body`, or `{}` when there is none: the server reads every POST as JSON.
     fn post(&self, path: &str, body: Option<&Value>) -> Result<Value, ureq::Error> {
-        self.request("POST", path, body)
+        let body = body.map_or_else(|| "{}".to_string(), Value::to_string);
+        let response = self
+            .agent
+            .post(format!("{}{path}", self.base))
+            .header("Cookie", &self.cookie)
+            .header("Content-Type", "application/json")
+            .send(body)?;
+        Ok(json_body(response))
     }
 
     /// Logs in and keeps the `tw_session` cookie. Unsafe requests carry no
@@ -167,15 +167,20 @@ impl Api {
     /// The new password is tried first, so a retry still signs in when the
     /// reply to the sign-in that replaced `initial_password` was lost.
     fn login(base: &str, initial_password: &str) -> Result<Self, ureq::Error> {
-        let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(10)).build();
+        // ureq 3 reports 4xx and 5xx replies as Error::StatusCode by default
+        // (http_status_as_error), which the 401 retry below relies on.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(10)))
+            .build()
+            .into();
         let sign_in = |body: Value| {
             agent
-                .post(&format!("{base}/api/login"))
-                .set("Content-Type", "application/json")
-                .send_string(&body.to_string())
+                .post(format!("{base}/api/login"))
+                .header("Content-Type", "application/json")
+                .send(body.to_string())
         };
         let response = match sign_in(json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD })) {
-            Err(ureq::Error::Status(401, _)) => sign_in(json!({
+            Err(ureq::Error::StatusCode(401)) => sign_in(json!({
                 "username": ADMIN_USER,
                 "password": initial_password,
                 "new_password": ADMIN_PASSWORD,
@@ -183,8 +188,10 @@ impl Api {
             other => other?,
         };
         let cookie = response
-            .all("Set-Cookie")
+            .headers()
+            .get_all("Set-Cookie")
             .iter()
+            .filter_map(|value| value.to_str().ok())
             .find_map(|value| value.split(';').next().filter(|pair| pair.starts_with("tw_session=")))
             .expect("the login sets a tw_session cookie")
             .to_string();
