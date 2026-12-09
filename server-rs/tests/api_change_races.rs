@@ -388,9 +388,10 @@ fn send_behind_the_lock(
     body: Value,
 ) -> BackgroundCall<u16> {
     let port = race.fx.api.port();
-    let shown = format!("{method} {path}");
     let call = BackgroundCall::new(move || send(port, method, &path, as_user, &body));
-    assert!(!call.wait_for(WINDOW), "{shown} waits for the change lock");
+    // The test's name says which request this is; the path is left out of the
+    // message, as some paths hold a user id.
+    assert!(!call.wait_for(WINDOW), "the {method} request waits for the change lock");
     call
 }
 
