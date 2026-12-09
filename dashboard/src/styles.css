@@ -969,6 +969,7 @@ td {
   padding: 16px;
 }
 
+.form-section,
 .config-grid section {
   min-width: 0;
   padding: 12px;
@@ -981,6 +982,7 @@ td {
   grid-column: 1 / -1;
 }
 
+.form-section h2,
 .config-grid h2 {
   margin: 0 0 10px;
   color: var(--muted);
@@ -991,94 +993,10 @@ td {
   text-transform: uppercase;
 }
 
-.form-grid,
-.threshold-inputs,
-.config-row,
-.process-row {
-  display: grid;
-  gap: 8px;
-}
-
 .form-grid {
+  display: grid;
   grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-}
-
-.config-list {
-  display: grid;
   gap: 8px;
-}
-
-.config-row {
-  grid-template-columns: minmax(0, 1fr);
-  align-items: stretch;
-  padding: 8px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-}
-
-.process-row {
-  grid-template-columns: 100px minmax(180px, 1fr) 110px auto;
-  align-items: end;
-  padding: 8px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-}
-
-.threshold-row {
-  display: grid;
-  grid-template-columns: 92px minmax(0, 1fr);
-  gap: 8px;
-  align-items: end;
-  margin-bottom: 8px;
-}
-
-.threshold-row > span {
-  color: var(--muted);
-  font-size: 11px;
-}
-
-.threshold-inputs {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-/* Unlike a small dialog's fields, these labels sit in grids and take no panel padding. */
-.modal-panel.config-modal label {
-  display: grid;
-  gap: 4px;
-  min-width: 0;
-  padding: 0;
-  color: var(--muted);
-  font-size: 10px;
-}
-
-.config-modal input {
-  min-width: 0;
-  height: 28px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg2);
-  color: var(--text);
-  font: inherit;
-  padding: 0 8px;
-}
-
-.config-modal input[type='checkbox'] {
-  width: 14px;
-  height: 14px;
-  padding: 0;
-}
-
-.toggle-line {
-  display: flex !important;
-  align-items: center;
-  gap: 8px;
-}
-
-.toggle-line span {
-  overflow: hidden;
-  color: var(--text);
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .empty-config {
@@ -1465,8 +1383,14 @@ td {
 
 .app-footer { padding: 1rem; text-align: center; color: var(--muted); font-size: 0.75rem; }
 
-/* A fieldset only to disable its controls together (settings save in flight). */
+.settings-form {
+  max-width: 1040px;
+}
+
+/* A fieldset to disable every control together while a save is in flight; it also stacks the sections. */
 .settings-fieldset {
+  display: grid;
+  gap: 14px;
   border: 0;
   margin: 0;
   padding: 0;
@@ -1519,20 +1443,6 @@ select:focus-visible {
 
 .nav-tabs button[aria-current='page'] {
   color: var(--text);
-}
-
-.field-with-tip {
-  position: relative;
-}
-
-.field-with-tip > label {
-  width: 100%;
-}
-
-.field-with-tip > .info-tip {
-  position: absolute;
-  top: 0;
-  right: 0;
 }
 
 .info-tip {
@@ -1600,4 +1510,207 @@ select:focus-visible {
   color: var(--muted, #8b95a5);
   font-size: 0.85rem;
   margin: 0.5rem 0;
+}
+
+/* ── Form layout (Settings page, Configure dialog) ──────────────────────── */
+
+/* These come after the small-dialog label rule (.modal-panel label), which they share a
+   specificity with, so in the Configure dialog they win by source order. */
+
+/* Fields in columns. A row lines up on its controls, so a caption that wraps moves only itself. */
+.field-grid {
+  display: grid;
+  grid-template-columns: repeat(var(--field-columns, 4), minmax(0, 1fr));
+  gap: 12px;
+  align-items: end;
+}
+
+.field-grid.two-columns {
+  --field-columns: 2;
+}
+
+.field {
+  position: relative; /* the help text opens under the field */
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+.field.span-2 {
+  grid-column-end: span 2;
+}
+
+.field.row-start {
+  grid-column-start: 1;
+}
+
+.field-label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 16px;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.field-label label {
+  display: block;
+  padding: 0;
+  color: inherit;
+  font-size: inherit;
+}
+
+.field input:not([type='checkbox']),
+.field select,
+.config-table input:not([type='checkbox']),
+.config-table select {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+}
+
+/* A checkbox with its name beside it, as tall as an input so it sits level with one. */
+label.check-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 28px;
+  padding: 0;
+  color: var(--text);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+label.check-control span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.form-section > label.check-control {
+  margin: -4px 0 8px;
+}
+
+.section-title-row {
+  margin-bottom: 10px;
+}
+
+.section-title-row h2 {
+  margin: 0;
+}
+
+/* Only to name and disable the group boxes together: no box of its own. */
+.group-checks {
+  display: grid;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.group-checks legend {
+  margin-bottom: 4px;
+  padding: 0;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.group-checks label.check-control {
+  min-height: 24px;
+}
+
+/* Rows of settings under one set of column headings. Every row and the heading use the same
+   columns (--table-columns), so the inputs line up in columns down the table. */
+.config-table {
+  display: grid;
+  gap: 6px;
+}
+
+.config-table-head,
+.config-table-row {
+  display: grid;
+  grid-template-columns: var(--table-columns);
+  gap: 8px;
+  align-items: center;
+}
+
+.config-table-head {
+  align-items: end;
+  padding: 0 9px; /* the rows' padding plus their border, so headings sit over their inputs */
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.config-table-heading {
+  position: relative; /* the help text opens under the heading */
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.config-table-row {
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+
+.config-table-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.config-table-row.is-off label.check-control {
+  color: var(--muted);
+}
+
+.config-table-check {
+  display: flex;
+  align-items: center;
+  height: 28px;
+}
+
+.config-table-row > .text-button {
+  width: 100%;
+}
+
+/* Name, three thresholds, two anomaly settings: shared by the CPU, disk and network tables. */
+.metric-columns {
+  --table-columns: minmax(0, 2fr) repeat(5, minmax(0, 1fr));
+}
+
+/* Process and log watches share the first and last columns, so their boxes and buttons line up. */
+.process-columns {
+  --table-columns: 72px minmax(0, 1fr) 140px 96px;
+}
+
+.log-columns {
+  --table-columns: 72px minmax(0, 1.3fr) minmax(0, 1.3fr) minmax(0, 1fr) 110px 96px;
+}
+
+@media (max-width: 760px) {
+  .field-grid {
+    --field-columns: 2;
+  }
+
+  .config-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 480px) {
+  .field-grid,
+  .field-grid.two-columns {
+    --field-columns: 1;
+  }
+
+  .field.span-2 {
+    grid-column-end: span 1;
+  }
 }

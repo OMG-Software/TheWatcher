@@ -257,6 +257,29 @@ describe('GIVEN the retention settings (issue: settings fields)', () => {
   });
 });
 
+describe('GIVEN the threshold tables in the Configure dialog (settings alignment)', () => {
+  const disk = { mount_point: '/data', device: '/dev/sdb1', enabled: true, thresholds: { warning_percent: 80, degraded_percent: 90, critical_percent: 95 }, anomaly: { multiplier: 0, baseline_window_hours: 24 } };
+
+  it('WHEN a cell is edited THEN it is named by its row and column and the save changes only that item', async () => {
+    const api = new FakeApi('global_admin').on('GET /api/agents', ok([{ ...agentRecord('agent-1', 'web-01'), collector_config: { disks: [disk], processes: [{ name: 'nginx', expected_count: 2, enabled: true }] } }]));
+    await openDashboard(api);
+    goTo('Agents');
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
+
+    fireEvent.change(within(dialog()).getByLabelText('/data Critical %'), { target: { value: '97' } });
+    fireEvent.change(within(dialog()).getByLabelText('CPU Anomaly multiplier'), { target: { value: '2.5' } });
+    fireEvent.change(within(dialog()).getByLabelText('Expected count'), { target: { value: '4' } });
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/collector_config')).toBe(1));
+    const sent = api.calls.find((call) => call.path === '/api/agents/agent-1/collector_config')?.body as { collector_config: { cpu_anomaly: { multiplier: number }; memory_anomaly: { multiplier: number }; disks: (typeof disk)[]; processes: { expected_count: number }[] } };
+    expect(sent.collector_config.disks[0].thresholds).toEqual({ warning_percent: 80, degraded_percent: 90, critical_percent: 97 });
+    expect(sent.collector_config.cpu_anomaly.multiplier).toBe(2.5);
+    expect(sent.collector_config.memory_anomaly.multiplier).toBe(0);
+    expect(sent.collector_config.processes[0].expected_count).toBe(4);
+  });
+});
+
 describe('GIVEN an expanded row (issue #111)', () => {
   it('WHEN the poll interval passes THEN its history is fetched again', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
