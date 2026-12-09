@@ -176,7 +176,7 @@ export function AlertsPage({
                   {allSelected ? <CheckSquare size={14} /> : <Square size={14} />}
                 </button>
               </th>
-              <th>Agent</th><th>Indicator</th><th>State</th><th>Created</th><th>Message</th><th>Acknowledged</th><th>Actions</th>
+              <th className="col-agent">Agent</th><th>Indicator</th><th>State</th><th>Created</th><th className="fill">Message</th><th>Acknowledged</th><th>Actions</th>
             </tr>
           </thead>
           <tbody>{displayed.map((alert) => {
@@ -193,10 +193,10 @@ export function AlertsPage({
                   </button>
                 </td>
                 <td><AgentIdentity id={alert.agentId} name={alert.agentName} /></td>
-                <td>{alert.indicator}</td>
+                <td className="wrap">{alert.indicator}</td>
                 <td><StatusDot color={alert.new_status} label={colorLabel(alert.new_status)} acknowledged={isAcknowledged} /></td>
                 <td className="uptime">{new Date(alert.created_at).toLocaleString()}</td>
-                <td>
+                <td className="wrap">
                   {alert.message}
                   {runbookUrl ? (
                     <a className="runbook-link" href={runbookUrl} rel="noopener noreferrer" target="_blank">
@@ -213,7 +213,7 @@ export function AlertsPage({
                     </button>
                   ) : null}
                 </td>
-                <td className="uptime">
+                <td className="uptime wrap">
                   {isAcknowledged ? (
                     <span>
                       {alert.acknowledged_by} &mdash; {new Date(alert.acknowledged_at).toLocaleString()}
@@ -225,7 +225,7 @@ export function AlertsPage({
                 </td>
                 <td>
                   {!isArchived ? (
-                    <div className="button-row">
+                    <div className="button-stack">
                       {!isAcknowledged ? (
                         <>
                           <ActionButton busy={isBusy(`alert:${alert.alert_id}:ack`)} disabled={!operator} icon={<Check size={14} />} label="Acknowledge" onClick={() => setAckTarget(alert.alert_id)} />

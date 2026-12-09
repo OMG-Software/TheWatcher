@@ -4,6 +4,7 @@ import { createView, deleteView, updateView } from '../api';
 import { ActionError } from '../components/ActionError';
 import { ActionButton } from '../components/ActionButton';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { CheckField, Field } from '../components/Field';
 import { ActionFailureContext, type RunAction } from '../hooks/useRunAction';
 import type { DashboardAgent, GroupRecord, SessionInfo, ViewRecord } from '../models';
 import { isGlobal } from '../permissions';
@@ -66,7 +67,7 @@ export function ViewsPage({
     (isGlobal(session.role) || v.owner_username === session.username || (v.group_id > 0 && groups.some((group) => group.group_id === v.group_id)));
 
   return (
-    <main className="table-wrap">
+    <main className="table-wrap management-wrap">
       {deleting ? (
         <ConfirmDialog
           busy={isBusy(`view:delete:${deleting.view_id}`)}
@@ -79,63 +80,105 @@ export function ViewsPage({
           title="Delete view"
         />
       ) : null}
+      <div className="management-header"><h1>Views</h1></div>
+
+      {operator ? (
+        <form
+          className="form-section page-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            void runAction('view:create', () => createView(newName, newAgentIds, newPublic, newGroupId).then(() => {}), { inline: true }).then((saved) => {
+              if (!saved) return;
+              setNewName('');
+              setNewPublic(false);
+              setNewAgentIds([]);
+            });
+          }}
+        >
+          <h2>New View</h2>
+          <ViewFields
+            agentIds={newAgentIds}
+            agents={agents}
+            groupId={newGroupId}
+            groupOptions={
+              <>
+                {globalAccount ? <option value={0}>No group</option> : null}
+                {groups.map((group) => <option key={group.group_id} value={group.group_id}>{group.name}</option>)}
+              </>
+            }
+            isPublic={newPublic}
+            name={newName}
+            nameRequired
+            onAgentIds={setNewAgentIds}
+            onGroupId={setNewGroupId}
+            onName={setNewName}
+            onPublic={setNewPublic}
+          >
+            <button className="text-button" type="submit" disabled={isBusy('view:create') || !newName}>
+              {isBusy('view:create') ? '...' : 'Create View'}
+            </button>
+          </ViewFields>
+          <ActionError actionKey="view:create" />
+        </form>
+      ) : null}
+
       <div className="table-container">
-        <table>
+        <table className="management-table">
           <thead>
             <tr>
-              <th>Name</th>
+              <th className="fill">Name</th>
               <th>Owner</th>
               <th>Agents</th>
               <th>Visibility</th>
               <th>Group</th>
               <th>Created</th>
-              <th />
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody>
-            {views.map((v) => (
-              <tr key={v.view_id}>
-                {editId === v.view_id ? (
-                  <>
-                    <td colSpan={5}>
-                      <div className="view-form view-form-inline">
-                        <input aria-label="View name" value={editName} placeholder="View name" onChange={(e) => setEditName(e.target.value)} />
-                        <label className="view-form-check">
-                          <input type="checkbox" checked={editPublic} onChange={(e) => setEditPublic(e.target.checked)} />
-                          Public
-                        </label>
-                        <select multiple aria-label="Agents in view" size={Math.min(agents.length, 6)} className="view-agent-select"
-                          value={editAgentIds}
-                          onChange={(e) => setEditAgentIds(Array.from(e.target.selectedOptions, (o) => o.value))}>
-                          {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-                        </select>
-                        <select aria-label="Group" value={editGroupId} onChange={(e) => setEditGroupId(Number(e.target.value))}>
+            {views.map((v) =>
+              editId === v.view_id ? (
+                // The editor spans the row and lays out like the New View form above.
+                <tr className="editing-row" key={v.view_id}>
+                  <td className="wrap" colSpan={7}>
+                    <ViewFields
+                      agentIds={editAgentIds}
+                      agents={agents}
+                      groupId={editGroupId}
+                      groupOptions={
+                        <>
                           {/* A group user may keep a legacy ungrouped view ungrouped, but cannot move a view out of its group. */}
                           {globalAccount || editGroupId === 0 ? <option value={0}>{globalAccount ? 'No group' : 'Keep ungrouped'}</option> : null}
                           {groups.map((group) => <option key={group.group_id} value={group.group_id}>{group.name}</option>)}
-                        </select>
-                        <ActionError actionKey={`view:save:${v.view_id}`} />
-                      </div>
-                    </td>
-                    <td>{new Date(v.created_at).toLocaleDateString()}</td>
-                    <td>
+                        </>
+                      }
+                      isPublic={editPublic}
+                      name={editName}
+                      onAgentIds={setEditAgentIds}
+                      onGroupId={setEditGroupId}
+                      onName={setEditName}
+                      onPublic={setEditPublic}
+                    >
                       <ActionButton busy={isBusy(`view:save:${v.view_id}`)} label="Save" icon={<Check size={14} />}
                         onClick={() => void runAction(`view:save:${v.view_id}`, () => updateView(v.view_id, editName, editAgentIds, editPublic, editGroupId).then(() => {}), { inline: true }).then((saved) => {
                           // Stay in the editor with the changes when the save failed.
                           if (saved) setEditId(null);
                         })} />
                       <ActionButton busy={false} disabled={isBusy(`view:save:${v.view_id}`)} label="Cancel" icon={<X size={14} />} onClick={() => { clear(`view:save:${v.view_id}`); setEditId(null); }} />
-                    </td>
-                  </>
-                ) : (
-                  <>
-                    <td><strong>{v.name}</strong></td>
-                    <td>{v.owner_username}</td>
-                    <td>{v.agent_ids.length} agent{v.agent_ids.length !== 1 ? 's' : ''}</td>
-                    <td>{v.is_public ? 'Public' : 'Private'}</td>
-                    <td>{groups.find((group) => group.group_id === v.group_id)?.name ?? 'No group'}</td>
-                    <td>{new Date(v.created_at).toLocaleDateString()}</td>
-                    <td>
+                    </ViewFields>
+                    <ActionError actionKey={`view:save:${v.view_id}`} />
+                  </td>
+                </tr>
+              ) : (
+                <tr key={v.view_id}>
+                  <td className="wrap"><strong>{v.name}</strong></td>
+                  <td>{v.owner_username}</td>
+                  <td>{v.agent_ids.length} agent{v.agent_ids.length !== 1 ? 's' : ''}</td>
+                  <td>{v.is_public ? 'Public' : 'Private'}</td>
+                  <td>{groups.find((group) => group.group_id === v.group_id)?.name ?? 'No group'}</td>
+                  <td className="uptime">{new Date(v.created_at).toLocaleDateString()}</td>
+                  <td>
+                    <div className="button-row">
                       <ActionButton busy={false} label="Open" icon={<Search size={14} />} onClick={() => onOpenView(v.view_id)} />
                       {canEdit(v) ? <ActionButton busy={false} label="Edit" icon={<SlidersHorizontal size={14} />} onClick={() => startEdit(v)} /> : null}
                       {canEdit(v) ? (
@@ -143,53 +186,70 @@ export function ViewsPage({
                           icon={<Trash2 size={14} />}
                           onClick={() => setDeleting(v)} />
                       ) : null}
-                    </td>
-                  </>
-                )}
-              </tr>
-            ))}
+                    </div>
+                  </td>
+                </tr>
+              ),
+            )}
             {views.length === 0 && !loadFailed ? (
-              <tr><td colSpan={7} className="empty-row">No views yet. Create one below.</td></tr>
+              <tr><td colSpan={7} className="empty-row">{operator ? 'No views yet. Create one above.' : 'No views yet.'}</td></tr>
             ) : null}
           </tbody>
         </table>
       </div>
-
-      {operator ? (
-        <div className="table-container view-create">
-          <form className="view-form view-form-create"
-            onSubmit={(e) => {
-              e.preventDefault();
-              void runAction('view:create', () => createView(newName, newAgentIds, newPublic, newGroupId).then(() => {}), { inline: true }).then((saved) => {
-                if (!saved) return;
-                setNewName('');
-                setNewPublic(false);
-                setNewAgentIds([]);
-              });
-            }}
-          >
-            <input required aria-label="New view name" value={newName} placeholder="New view name" onChange={(e) => setNewName(e.target.value)} className="view-name-input" />
-            <label className="view-form-check">
-              <input type="checkbox" checked={newPublic} onChange={(e) => setNewPublic(e.target.checked)} />
-              Public
-            </label>
-            <select multiple aria-label="Agents in new view" size={Math.min(agents.length, 6)} className="view-agent-select"
-              value={newAgentIds}
-              onChange={(e) => setNewAgentIds(Array.from(e.target.selectedOptions, (o) => o.value))}>
-              {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
-            </select>
-            <select aria-label="Group" value={newGroupId} onChange={(e) => setNewGroupId(Number(e.target.value))}>
-              {globalAccount ? <option value={0}>No group</option> : null}
-              {groups.map((group) => <option key={group.group_id} value={group.group_id}>{group.name}</option>)}
-            </select>
-            <button className="text-button" type="submit" disabled={isBusy('view:create') || !newName}>
-              {isBusy('view:create') ? '...' : 'Create View'}
-            </button>
-            <ActionError actionKey="view:create" />
-          </form>
-        </div>
-      ) : null}
     </main>
+  );
+}
+
+/** The fields of a view, shared by the New View form and the in-row editor so the two line up alike. */
+function ViewFields({
+  agentIds,
+  agents,
+  children,
+  groupId,
+  groupOptions,
+  isPublic,
+  name,
+  nameRequired = false,
+  onAgentIds,
+  onGroupId,
+  onName,
+  onPublic,
+}: {
+  agentIds: string[];
+  agents: DashboardAgent[];
+  /** The form's buttons, level with the agent list. */
+  children: React.ReactNode;
+  groupId: number;
+  groupOptions: React.ReactNode;
+  isPublic: boolean;
+  name: string;
+  nameRequired?: boolean;
+  onAgentIds: (ids: string[]) => void;
+  onGroupId: (id: number) => void;
+  onName: (name: string) => void;
+  onPublic: (isPublic: boolean) => void;
+}) {
+  return (
+    <div className="field-grid">
+      <Field label="Name">{(id) => <input id={id} placeholder="View name" required={nameRequired} value={name} onChange={(e) => onName(e.target.value)} />}</Field>
+      <Field label="Group">
+        {(id) => (
+          <select id={id} value={groupId} onChange={(e) => onGroupId(Number(e.target.value))}>
+            {groupOptions}
+          </select>
+        )}
+      </Field>
+      <CheckField caption="Visibility" checked={isPublic} label="Public" onChange={onPublic} />
+      <Field className="span-2 row-start" label="Agents">
+        {(id) => (
+          <select id={id} multiple size={Math.max(2, Math.min(agents.length, 6))} value={agentIds} onChange={(e) => onAgentIds(Array.from(e.target.selectedOptions, (o) => o.value))}>
+            {agents.map((a) => <option key={a.id} value={a.id}>{a.name}</option>)}
+          </select>
+        )}
+      </Field>
+      <div className="form-action">{children}</div>
+    </div>
   );
 }
 

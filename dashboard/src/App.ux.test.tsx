@@ -257,6 +257,78 @@ describe('GIVEN the retention settings (issue: settings fields)', () => {
   });
 });
 
+describe('GIVEN the threshold tables in the Configure dialog (settings alignment)', () => {
+  const disk = { mount_point: '/data', device: '/dev/sdb1', enabled: true, thresholds: { warning_percent: 80, degraded_percent: 90, critical_percent: 95 }, anomaly: { multiplier: 0, baseline_window_hours: 24 } };
+
+  it('WHEN a cell is edited THEN it is named by its row and column and the save changes only that item', async () => {
+    const api = new FakeApi('global_admin').on('GET /api/agents', ok([{ ...agentRecord('agent-1', 'web-01'), collector_config: { disks: [disk], processes: [{ name: 'nginx', expected_count: 2, enabled: true }] } }]));
+    await openDashboard(api);
+    goTo('Agents');
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
+
+    fireEvent.change(within(dialog()).getByLabelText('/data Critical %'), { target: { value: '97' } });
+    fireEvent.change(within(dialog()).getByLabelText('CPU Anomaly multiplier'), { target: { value: '2.5' } });
+    fireEvent.change(within(dialog()).getByLabelText('Expected count'), { target: { value: '4' } });
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/collector_config')).toBe(1));
+    const sent = api.calls.find((call) => call.path === '/api/agents/agent-1/collector_config')?.body as { collector_config: { cpu_anomaly: { multiplier: number }; memory_anomaly: { multiplier: number }; disks: (typeof disk)[]; processes: { expected_count: number }[] } };
+    expect(sent.collector_config.disks[0].thresholds).toEqual({ warning_percent: 80, degraded_percent: 90, critical_percent: 97 });
+    expect(sent.collector_config.cpu_anomaly.multiplier).toBe(2.5);
+    expect(sent.collector_config.memory_anomaly.multiplier).toBe(0);
+    expect(sent.collector_config.processes[0].expected_count).toBe(4);
+  });
+});
+
+describe('GIVEN the forms above the lists (page alignment)', () => {
+  it('WHEN a maintenance window is filled in by its captions THEN it is scheduled with those values', async () => {
+    const api = new FakeApi('global_admin').on('POST /api/maintenance-windows', ok({ window_id: 1 }));
+    await openDashboard(api);
+    goTo('Maintenance');
+
+    fireEvent.change(await screen.findByLabelText('Agent'), { target: { value: 'agent-1' } });
+    fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2030-01-02' } });
+    fireEvent.change(screen.getByLabelText('Start time'), { target: { value: '03:00' } });
+    fireEvent.change(screen.getByLabelText('Duration (hours)'), { target: { value: '2' } });
+    fireEvent.change(screen.getByLabelText('Reason'), { target: { value: 'Disk swap' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Schedule' }));
+
+    await waitFor(() => expect(api.count('POST /api/maintenance-windows')).toBe(1));
+    const body = api.calls.find((call) => call.method === 'POST' && call.path === '/api/maintenance-windows')?.body as { agent_id: string; start_ms: number; end_ms: number; reason: string };
+    expect(body).toMatchObject({ agent_id: 'agent-1', reason: 'Disk swap', start_ms: new Date('2030-01-02T03:00').getTime() });
+    expect(body.end_ms - body.start_ms).toBe(2 * 3_600_000);
+  });
+
+  it('WHEN a user is filled in by its captions THEN it is created with those values', async () => {
+    const api = new FakeApi('global_admin')
+      .on('GET /api/groups', ok([{ group_id: 3, name: 'Ops', built_in: false }]))
+      .on('POST /api/users', ok({ user_id: 9 }));
+    await openDashboard(api);
+    goTo('Users');
+
+    fireEvent.change(await screen.findByLabelText('Username'), { target: { value: 'carol' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'a-long-enough-password' } });
+    fireEvent.change(screen.getByLabelText('Account type'), { target: { value: 'group_operator' } });
+    fireEvent.change(screen.getByLabelText('Group'), { target: { value: '3' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Add User' }));
+
+    await waitFor(() => expect(api.count('POST /api/users')).toBe(1));
+    expect(api.calls.find((call) => call.method === 'POST' && call.path === '/api/users')?.body).toEqual({ username: 'carol', password: 'a-long-enough-password', role: 'group_operator', group_ids: [3] });
+  });
+
+  it('WHEN an agent description is set THEN its box is named for the agent and the description is sent', async () => {
+    const api = new FakeApi('global_admin').on('POST /api/agents/agent-1/description', ok({ ok: true }));
+    await openDashboard(api);
+    goTo('Agents');
+
+    fireEvent.change(await screen.findByLabelText(/^Description of /), { target: { value: 'Front end' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/description')).toBe(1));
+    expect(api.calls.find((call) => call.method === 'POST' && call.path === '/api/agents/agent-1/description')?.body).toEqual({ description: 'Front end' });
+  });
+});
+
 describe('GIVEN an expanded row (issue #111)', () => {
   it('WHEN the poll interval passes THEN its history is fetched again', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });

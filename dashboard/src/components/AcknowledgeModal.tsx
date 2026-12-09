@@ -19,7 +19,7 @@ export function AcknowledgeModal({ busy, bulk, errorKey, onClose, onSubmit }: { 
   return (
     <Modal dismissible={!busy} onClose={dismiss} title={bulk ? 'Acknowledge selected alerts' : 'Acknowledge alert'}>
       <label>
-        Note <span className="field-hint">(optional)</span>
+        <span className="field-caption-line">Note <span className="field-hint">(optional)</span></span>
         <textarea
           className="note-input"
           rows={3}

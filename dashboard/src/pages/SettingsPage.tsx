@@ -1,7 +1,7 @@
 import React from 'react';
 import { fetchSettings, sendReport, updateSettings } from '../api';
 import { ActionError } from '../components/ActionError';
-import { InfoTip } from '../components/InfoTip';
+import { Field, NumberField } from '../components/Field';
 import { LoadFailed } from '../components/LoadFailed';
 import { usePolling } from '../hooks/usePolling';
 import type { RunAction } from '../hooks/useRunAction';
@@ -67,120 +67,111 @@ export function SettingsPage({
               .finally(() => setSaving(false));
           }}
         >
+          {/* Every section uses the same four columns, and both webhook URLs take the first two,
+              so fields line up down the page as well as across it. */}
           <fieldset className="settings-fieldset" disabled={saving}>
-            <div className="form-grid">
-              <label>
-                Webhook URL
-                <input
-                  placeholder="https://hooks.example.com/…"
-                  readOnly={!webhooksEditable}
-                  type={webhooksEditable ? 'url' : 'text'}
-                  value={draft.webhook_url}
-                  onChange={(e) => setField('webhook_url', e.target.value)}
-                />
-              </label>
-              <label>
-                Offline after (seconds)
-                <input
-                  min={10}
-                  step={1}
-                  type="number"
-                  value={draft.offline_after_seconds}
-                  onChange={(e) => setField('offline_after_seconds', Number(e.target.value))}
-                />
-              </label>
-              <label>
-                Escalation timeout (seconds)
-                <input
-                  min={60}
-                  step={1}
-                  type="number"
-                  value={draft.escalation_timeout_seconds}
-                  onChange={(e) => setField('escalation_timeout_seconds', Number(e.target.value))}
-                />
-              </label>
-              {RETENTION_FIELDS.map((field) => {
-                const value = draft[field.key];
-                // A server without the retention lifecycle neither reports nor stores the newer keys.
-                const supported = value !== undefined;
-                return (
-                  <div className="field-with-tip" key={field.key}>
-                    <label>
-                      {field.label}
-                      <input
-                        disabled={!supported}
-                        max={field.max}
-                        min={field.min}
-                        step={1}
-                        type="number"
-                        value={value ?? ''}
-                        onChange={(e) => setField(field.key, Number(e.target.value))}
-                      />
-                    </label>
-                    <InfoTip label={field.label} text={supported ? `${field.help} Allowed: ${field.min} to ${field.max}.` : `${field.help} This server version does not report this setting.`} />
-                  </div>
-                );
-              })}
-            </div>
-            <h2>Scheduled Reports</h2>
-            <div className="form-grid">
-              <label>
-                Enable digest reports
+            <section className="form-section">
+              <h2>Alerting</h2>
+              <div className="field-grid">
+                <Field className="span-2" label="Webhook URL">
+                  {(id) => (
+                    <input
+                      id={id}
+                      placeholder="https://hooks.example.com/…"
+                      readOnly={!webhooksEditable}
+                      type={webhooksEditable ? 'url' : 'text'}
+                      value={draft.webhook_url}
+                      onChange={(e) => setField('webhook_url', e.target.value)}
+                    />
+                  )}
+                </Field>
+                <NumberField label="Offline after (seconds)" min={10} value={draft.offline_after_seconds} onChange={(value) => setField('offline_after_seconds', value)} />
+                <NumberField label="Escalation timeout (seconds)" min={60} value={draft.escalation_timeout_seconds} onChange={(value) => setField('escalation_timeout_seconds', value)} />
+              </div>
+            </section>
+
+            <section className="form-section">
+              <h2>Data Retention</h2>
+              <div className="field-grid">
+                {RETENTION_FIELDS.map((field) => {
+                  const value = draft[field.key];
+                  // A server without the retention lifecycle neither reports nor stores the newer keys.
+                  const supported = value !== undefined;
+                  return (
+                    <NumberField
+                      disabled={!supported}
+                      help={supported ? `${field.help} Allowed: ${field.min} to ${field.max}.` : `${field.help} This server version does not report this setting.`}
+                      key={field.key}
+                      label={field.label}
+                      max={field.max}
+                      min={field.min}
+                      value={value}
+                      onChange={(next) => setField(field.key, next)}
+                    />
+                  );
+                })}
+              </div>
+            </section>
+
+            <section className="form-section">
+              <h2>Scheduled Reports</h2>
+              <label className="check-control">
                 <input
                   type="checkbox"
                   checked={draft.reports_enabled}
                   onChange={(e) => setField('reports_enabled', e.target.checked)}
                 />
+                <span>Enable digest reports</span>
               </label>
-              <label>
-                Schedule
-                <select
-                  value={draft.reports_schedule}
-                  onChange={(e) => setField('reports_schedule', e.target.value as 'daily' | 'weekly')}
-                >
-                  <option value="daily">Daily</option>
-                  <option value="weekly">Weekly</option>
-                </select>
-              </label>
-              <label>
-                Hour (UTC, 0–23)
-                <input
-                  min={0}
-                  max={23}
-                  step={1}
-                  type="number"
-                  value={draft.reports_hour}
-                  onChange={(e) => setField('reports_hour', Number(e.target.value))}
-                />
-              </label>
-              {draft.reports_schedule === 'weekly' ? (
-                <label>
-                  Day of week
-                  <select
-                    value={draft.reports_day_of_week}
-                    onChange={(e) => setField('reports_day_of_week', Number(e.target.value))}
-                  >
-                    <option value={0}>Sunday</option>
-                    <option value={1}>Monday</option>
-                    <option value={2}>Tuesday</option>
-                    <option value={3}>Wednesday</option>
-                    <option value={4}>Thursday</option>
-                    <option value={5}>Friday</option>
-                    <option value={6}>Saturday</option>
-                  </select>
-                </label>
-              ) : null}
-              <label>
-                Report webhook URL
-                <input
-                  placeholder="https://hooks.example.com/…"
-                  readOnly={!webhooksEditable}
-                  type={webhooksEditable ? 'url' : 'text'}
-                  value={draft.reports_webhook_url}
-                  onChange={(e) => setField('reports_webhook_url', e.target.value)}
-                />
-              </label>
-            </div>
+              <div className="field-grid">
+                <Field label="Schedule">
+                  {(id) => (
+                    <select
+                      id={id}
+                      value={draft.reports_schedule}
+                      onChange={(e) => setField('reports_schedule', e.target.value as 'daily' | 'weekly')}
+                    >
+                      <option value="daily">Daily</option>
+                      <option value="weekly">Weekly</option>
+                    </select>
+                  )}
+                </Field>
+                <NumberField label="Hour (UTC, 0–23)" max={23} min={0} value={draft.reports_hour} onChange={(value) => setField('reports_hour', value)} />
+                {draft.reports_schedule === 'weekly' ? (
+                  <Field label="Day of week">
+                    {(id) => (
+                      <select
+                        id={id}
+                        value={draft.reports_day_of_week}
+                        onChange={(e) => setField('reports_day_of_week', Number(e.target.value))}
+                      >
+                        <option value={0}>Sunday</option>
+                        <option value={1}>Monday</option>
+                        <option value={2}>Tuesday</option>
+                        <option value={3}>Wednesday</option>
+                        <option value={4}>Thursday</option>
+                        <option value={5}>Friday</option>
+                        <option value={6}>Saturday</option>
+                      </select>
+                    )}
+                  </Field>
+                ) : null}
+                {/* On a row of its own, so it stays put when Day of week comes and goes. */}
+                <Field className="span-2 row-start" label="Report webhook URL">
+                  {(id) => (
+                    <input
+                      id={id}
+                      placeholder="https://hooks.example.com/…"
+                      readOnly={!webhooksEditable}
+                      type={webhooksEditable ? 'url' : 'text'}
+                      value={draft.reports_webhook_url}
+                      onChange={(e) => setField('reports_webhook_url', e.target.value)}
+                    />
+                  )}
+                </Field>
+              </div>
+            </section>
+
             {!webhooksEditable ? <p className="form-note">Webhook URLs are masked and can only be changed by a global admin.</p> : null}
             <ActionError actionKey="settings:save" />
             <ActionError actionKey="reports:send" />

@@ -5,8 +5,9 @@ import { buildCollectorDraft } from '../collectorDraft';
 import { ActionError } from './ActionError';
 import { ActionButton } from './ActionButton';
 import { AgentIdentity } from './AgentIdentity';
+import { ColumnHeading, MBPS_COLUMNS, MetricRow, MetricTable, PERCENT_COLUMNS } from './ConfigTable';
+import { NumberField } from './Field';
 import { Modal } from './Modal';
-import { AnomalyInputs, NetworkThresholdInputs, NumberField, ThresholdInputs, ThresholdRow } from './ThresholdInputs';
 import { ActionFailureContext, type RunAction } from '../hooks/useRunAction';
 import type { AgentCollectorConfigUpdate, CollectorConfig, DashboardAgent, DiskMonitorConfig, GroupRecord, LogMonitorConfig, NetworkInterfaceConfig, ProcessWatchConfig } from '../models';
 import { DEFAULT_ANOMALY_CONFIG, DEFAULT_PERCENT_THRESHOLDS } from '../status';
@@ -106,46 +107,44 @@ export function AgentConfigModal({
         <div className="config-grid">
           <section>
             <h2>Access</h2>
-            <div className="form-grid">
-              {/* An agent can belong to several groups: one checkbox per group keeps every membership. */}
-              <fieldset
-                className="group-checks"
-                disabled={!global}
-                title="Controls which group-scoped users can see alerts, metrics, maintenance, and views for this agent. Only global users can change it."
-              >
-                <legend>Groups</legend>
-                {groups.map((group) => (
-                  <label className="toggle-line" key={group.group_id}>
-                    <input
-                      type="checkbox"
-                      checked={(draft.group_ids ?? []).includes(group.group_id)}
-                      onChange={(event) =>
-                        setDraft((current) => {
-                          const others = (current.group_ids ?? []).filter((id) => id !== group.group_id);
-                          return { ...current, group_ids: event.target.checked ? [...others, group.group_id] : others };
-                        })
-                      }
-                    />
-                    <span>{group.name}</span>
-                  </label>
-                ))}
-                {groups.length === 0 ? <div className="empty-config">No groups defined.</div> : null}
-              </fieldset>
-            </div>
+            {/* An agent can belong to several groups: one checkbox per group keeps every membership. */}
+            <fieldset
+              className="group-checks"
+              disabled={!global}
+              title="Controls which group-scoped users can see alerts, metrics, maintenance, and views for this agent. Only global users can change it."
+            >
+              <legend>Groups</legend>
+              {groups.map((group) => (
+                <label className="check-control" key={group.group_id}>
+                  <input
+                    type="checkbox"
+                    checked={(draft.group_ids ?? []).includes(group.group_id)}
+                    onChange={(event) =>
+                      setDraft((current) => {
+                        const others = (current.group_ids ?? []).filter((id) => id !== group.group_id);
+                        return { ...current, group_ids: event.target.checked ? [...others, group.group_id] : others };
+                      })
+                    }
+                  />
+                  <span>{group.name}</span>
+                </label>
+              ))}
+              {groups.length === 0 ? <div className="empty-config">No groups defined.</div> : null}
+            </fieldset>
           </section>
 
           <section>
             <h2>Collection</h2>
-            <div className="form-grid">
-              <NumberField help="How often collectors such as disk, CPU, memory, network, process, and logs run." label="Collection interval seconds" min={1} value={draft.collection_interval} onChange={(value) => setDraft((current) => ({ ...current, collection_interval: value }))} />
-              <NumberField help="How often the agent sends an online heartbeat independent of collector sampling." label="Heartbeat seconds" min={1} max={60} value={draft.heartbeat_interval} onChange={(value) => setDraft((current) => ({ ...current, heartbeat_interval: value }))} />
+            <div className="field-grid two-columns">
+              <NumberField help="How often collectors such as disk, CPU, memory, network, process, and logs run." label="Collection interval (seconds)" min={1} value={draft.collection_interval} onChange={(value) => setDraft((current) => ({ ...current, collection_interval: value }))} />
+              <NumberField help="How often the agent sends an online heartbeat independent of collector sampling." label="Heartbeat (seconds)" min={1} max={60} value={draft.heartbeat_interval} onChange={(value) => setDraft((current) => ({ ...current, heartbeat_interval: value }))} />
               <NumberField help="Maximum number of top processes to include in each metric snapshot." label="Process sample limit" min={1} value={draft.process_limit} onChange={(value) => setDraft((current) => ({ ...current, process_limit: value }))} />
+              <NumberField help="Raises stale-data status when a metric value does not change for this many seconds. Zero turns it off." label="Stale metric after (seconds)" min={0} value={draft.collector_config.stale_after_seconds ?? 0} onChange={(value) => updateConfig((config) => ({ ...config, stale_after_seconds: value }))} />
               <NumberField help="Consecutive CPU samples required before status changes." label="CPU readings" min={1} value={draft.collector_config.cpu_readings} onChange={(value) => updateReading('cpu_readings', value)} />
               <NumberField help="Consecutive memory samples required before status changes." label="Memory readings" min={1} value={draft.collector_config.memory_readings} onChange={(value) => updateReading('memory_readings', value)} />
               <NumberField help="Consecutive disk samples required before status changes." label="Disk readings" min={1} value={draft.collector_config.disk_readings} onChange={(value) => updateReading('disk_readings', value)} />
               <NumberField help="Consecutive network samples required before status changes." label="Network readings" min={1} value={draft.collector_config.network_readings} onChange={(value) => updateReading('network_readings', value)} />
               <NumberField help="Consecutive process-watch samples required before status changes." label="Process readings" min={1} value={draft.collector_config.process_readings} onChange={(value) => updateReading('process_readings', value)} />
-              <NumberField help="Raises stale-data status when a metric value does not change for this many seconds. Zero disables it." label="Stale metric after (seconds, 0=off)" min={0} value={draft.collector_config.stale_after_seconds ?? 0} onChange={(value) => updateConfig((config) => ({ ...config, stale_after_seconds: value }))} />
             </div>
           </section>
 
@@ -162,64 +161,86 @@ export function AgentConfigModal({
             />
           </section>
 
-          <section>
+          {/* The CPU, disk and network tables share their columns, so their numbers line up down the dialog. */}
+          <section className="wide-section">
             <h2>CPU & Memory</h2>
-            <ThresholdRow label="CPU %" thresholds={draft.collector_config.cpu} onChange={(field, value) => updatePercent('cpu', field, value)} />
-            <AnomalyInputs
-              anomaly={draft.collector_config.cpu_anomaly ?? DEFAULT_ANOMALY_CONFIG}
-              onChange={(field, value) => updateConfig((config) => ({ ...config, cpu_anomaly: { ...(config.cpu_anomaly ?? DEFAULT_ANOMALY_CONFIG), [field]: value } }))}
-            />
-            <ThresholdRow label="Memory %" thresholds={draft.collector_config.memory} onChange={(field, value) => updatePercent('memory', field, value)} />
-            <AnomalyInputs
-              anomaly={draft.collector_config.memory_anomaly ?? DEFAULT_ANOMALY_CONFIG}
-              onChange={(field, value) => updateConfig((config) => ({ ...config, memory_anomaly: { ...(config.memory_anomaly ?? DEFAULT_ANOMALY_CONFIG), [field]: value } }))}
-            />
+            <MetricTable columns={PERCENT_COLUMNS} nameHeading="Metric">
+              <MetricRow
+                anomaly={draft.collector_config.cpu_anomaly ?? DEFAULT_ANOMALY_CONFIG}
+                columns={PERCENT_COLUMNS}
+                label="CPU"
+                name="CPU"
+                thresholds={draft.collector_config.cpu}
+                onAnomaly={(field, value) => updateConfig((config) => ({ ...config, cpu_anomaly: { ...(config.cpu_anomaly ?? DEFAULT_ANOMALY_CONFIG), [field]: value } }))}
+                onThreshold={(field, value) => updatePercent('cpu', field, value)}
+              />
+              <MetricRow
+                anomaly={draft.collector_config.memory_anomaly ?? DEFAULT_ANOMALY_CONFIG}
+                columns={PERCENT_COLUMNS}
+                label="Memory"
+                name="Memory"
+                thresholds={draft.collector_config.memory}
+                onAnomaly={(field, value) => updateConfig((config) => ({ ...config, memory_anomaly: { ...(config.memory_anomaly ?? DEFAULT_ANOMALY_CONFIG), [field]: value } }))}
+                onThreshold={(field, value) => updatePercent('memory', field, value)}
+              />
+            </MetricTable>
           </section>
 
           <section className="wide-section">
             <h2>Fixed Disks</h2>
-            <div className="config-list">
-              {draft.collector_config.disks.map((disk, index) => (
-                <div className="config-row" key={disk.mount_point}>
-                  <label className="toggle-line" title="Enables or disables monitoring for this disk without removing its saved thresholds.">
-                    <input type="checkbox" checked={disk.enabled} onChange={(event) => updateDisk(index, (current) => ({ ...current, enabled: event.target.checked }))} />
-                    <span>{disk.device ? `${disk.mount_point} (${disk.device})` : disk.mount_point}</span>
-                  </label>
-                  <ThresholdInputs
-                    thresholds={disk.thresholds}
-                    onChange={(field, value) => updateDisk(index, (current) => ({ ...current, thresholds: { ...current.thresholds, [field]: value } }))}
-                  />
-                  <AnomalyInputs
+            {draft.collector_config.disks.length > 0 ? (
+              <MetricTable columns={PERCENT_COLUMNS} nameHeading="Mount point" nameHelp="Untick a disk to stop monitoring it without removing its saved thresholds.">
+                {draft.collector_config.disks.map((disk, index) => (
+                  <MetricRow
                     anomaly={disk.anomaly ?? DEFAULT_ANOMALY_CONFIG}
-                    onChange={(field, value) => updateDisk(index, (current) => ({ ...current, anomaly: { ...(current.anomaly ?? DEFAULT_ANOMALY_CONFIG), [field]: value } }))}
+                    columns={PERCENT_COLUMNS}
+                    key={disk.mount_point}
+                    label={disk.mount_point}
+                    name={
+                      <label className="check-control">
+                        <input type="checkbox" checked={disk.enabled} onChange={(event) => updateDisk(index, (current) => ({ ...current, enabled: event.target.checked }))} />
+                        {/* A long mount point is cut short to fit the column; hovering shows it whole. */}
+                        <span title={disk.device ? `${disk.mount_point} (${disk.device})` : disk.mount_point}>{disk.device ? `${disk.mount_point} (${disk.device})` : disk.mount_point}</span>
+                      </label>
+                    }
+                    off={!disk.enabled}
+                    thresholds={disk.thresholds}
+                    onAnomaly={(field, value) => updateDisk(index, (current) => ({ ...current, anomaly: { ...(current.anomaly ?? DEFAULT_ANOMALY_CONFIG), [field]: value } }))}
+                    onThreshold={(field, value) => updateDisk(index, (current) => ({ ...current, thresholds: { ...current.thresholds, [field]: value } }))}
                   />
-                </div>
-              ))}
-              {draft.collector_config.disks.length === 0 ? <div className="empty-config">No fixed disks reported yet.</div> : null}
-            </div>
+                ))}
+              </MetricTable>
+            ) : (
+              <div className="empty-config">No fixed disks reported yet.</div>
+            )}
           </section>
 
           <section className="wide-section">
             <h2>Network Interfaces</h2>
-            <div className="config-list">
-              {draft.collector_config.networks.map((network, index) => (
-                <div className="config-row" key={network.interface_name}>
-                  <label className="toggle-line" title="Enables or disables monitoring for this network interface without removing its saved thresholds.">
-                    <input type="checkbox" checked={network.enabled} onChange={(event) => updateNetwork(index, (current) => ({ ...current, enabled: event.target.checked }))} />
-                    <span>{network.interface_name}</span>
-                  </label>
-                  <NetworkThresholdInputs
-                    thresholds={network.thresholds}
-                    onChange={(field, value) => updateNetwork(index, (current) => ({ ...current, thresholds: { ...current.thresholds, [field]: value } }))}
-                  />
-                  <AnomalyInputs
+            {draft.collector_config.networks.length > 0 ? (
+              <MetricTable columns={MBPS_COLUMNS} nameHeading="Interface" nameHelp="Untick an interface to stop monitoring it without removing its saved thresholds.">
+                {draft.collector_config.networks.map((network, index) => (
+                  <MetricRow
                     anomaly={network.anomaly ?? DEFAULT_ANOMALY_CONFIG}
-                    onChange={(field, value) => updateNetwork(index, (current) => ({ ...current, anomaly: { ...(current.anomaly ?? DEFAULT_ANOMALY_CONFIG), [field]: value } }))}
+                    columns={MBPS_COLUMNS}
+                    key={network.interface_name}
+                    label={network.interface_name}
+                    name={
+                      <label className="check-control">
+                        <input type="checkbox" checked={network.enabled} onChange={(event) => updateNetwork(index, (current) => ({ ...current, enabled: event.target.checked }))} />
+                        <span title={network.interface_name}>{network.interface_name}</span>
+                      </label>
+                    }
+                    off={!network.enabled}
+                    thresholds={network.thresholds}
+                    onAnomaly={(field, value) => updateNetwork(index, (current) => ({ ...current, anomaly: { ...(current.anomaly ?? DEFAULT_ANOMALY_CONFIG), [field]: value } }))}
+                    onThreshold={(field, value) => updateNetwork(index, (current) => ({ ...current, thresholds: { ...current.thresholds, [field]: value } }))}
                   />
-                </div>
-              ))}
-              {draft.collector_config.networks.length === 0 ? <div className="empty-config">No network interfaces reported yet.</div> : null}
-            </div>
+                ))}
+              </MetricTable>
+            ) : (
+              <div className="empty-config">No network interfaces reported yet.</div>
+            )}
           </section>
 
           <section className="wide-section">
@@ -237,24 +258,32 @@ export function AgentConfigModal({
                 }
               />
             </div>
-            <div className="config-list">
-              {draft.collector_config.processes.map((process, index) => (
-                // NOTE: do not include `process.name` in the key — the name
-                // is being edited via the input below, so changing it would
-                // change the key, forcing React to unmount/remount the row
-                // and dropping the input's focus on every keystroke.
-                <div className="process-row" key={`process:${index}`}>
-                  <label className="toggle-line" title="Enables or disables this process watch without deleting it.">
-                    <input type="checkbox" checked={process.enabled} onChange={(event) => updateProcess(index, (current) => ({ ...current, enabled: event.target.checked }))} />
-                    <span>Enabled</span>
-                  </label>
-                  <input aria-label="Process name" title="Exact executable or process name expected to be running on this agent." value={process.name} placeholder="exact executable name" onChange={(event) => updateProcess(index, (current) => ({ ...current, name: event.target.value }))} />
-                  <NumberField help="Expected number of matching processes. Alerts are raised when fewer are running." label="Expected" min={1} value={process.expected_count} onChange={(value) => updateProcess(index, (current) => ({ ...current, expected_count: value }))} />
-                  <ActionButton busy={false} danger icon={<Trash2 size={14} />} label="Remove" onClick={() => updateConfig((config) => ({ ...config, processes: config.processes.filter((_, currentIndex) => currentIndex !== index) }))} />
+            {draft.collector_config.processes.length > 0 ? (
+              <div className="config-table process-columns">
+                <div className="config-table-head">
+                  <ColumnHeading help="Untick to turn this watch off without deleting it." label="Enabled" />
+                  <ColumnHeading help="Exact executable or process name expected to be running on this agent." label="Process name" />
+                  <ColumnHeading help="Expected number of matching processes. Alerts are raised when fewer are running." label="Expected count" />
+                  <span />
                 </div>
-              ))}
-              {draft.collector_config.processes.length === 0 ? <div className="empty-config">No process watches configured.</div> : null}
-            </div>
+                {draft.collector_config.processes.map((process, index) => (
+                  // NOTE: do not include `process.name` in the key — the name
+                  // is being edited via the input below, so changing it would
+                  // change the key, forcing React to unmount/remount the row
+                  // and dropping the input's focus on every keystroke.
+                  <div className="config-table-row" key={`process:${index}`}>
+                    <span className="config-table-check">
+                      <input aria-label="Enabled" type="checkbox" checked={process.enabled} onChange={(event) => updateProcess(index, (current) => ({ ...current, enabled: event.target.checked }))} />
+                    </span>
+                    <input aria-label="Process name" value={process.name} placeholder="exact executable name" onChange={(event) => updateProcess(index, (current) => ({ ...current, name: event.target.value }))} />
+                    <input aria-label="Expected count" min={1} step={1} type="number" value={process.expected_count} onChange={(event) => updateProcess(index, (current) => ({ ...current, expected_count: Number(event.target.value) }))} />
+                    <ActionButton busy={false} danger icon={<Trash2 size={14} />} label="Remove" onClick={() => updateConfig((config) => ({ ...config, processes: config.processes.filter((_, currentIndex) => currentIndex !== index) }))} />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="empty-config">No process watches configured.</div>
+            )}
           </section>
 
           <section className="wide-section">
@@ -272,26 +301,36 @@ export function AgentConfigModal({
                 }
               />
             </div>
-            <div className="config-list">
-              {(draft.collector_config.logs ?? []).map((log, index) => (
-                <div className="process-row" key={`log:${index}`}>
-                  <label className="toggle-line" title="Enables or disables this log watch without deleting it.">
-                    <input type="checkbox" checked={log.enabled} onChange={(event) => updateLog(index, (current) => ({ ...current, enabled: event.target.checked }))} />
-                    <span>Enabled</span>
-                  </label>
-                  <input aria-label="Log file path" title="Absolute path to the log file the agent should scan." value={log.path} placeholder="/var/log/syslog" onChange={(event) => updateLog(index, (current) => ({ ...current, path: event.target.value }))} />
-                  <input aria-label="Log match pattern" title="Regular expression pattern that identifies matching log lines." value={log.pattern} placeholder="regex pattern" onChange={(event) => updateLog(index, (current) => ({ ...current, pattern: event.target.value }))} />
-                  <input aria-label="Log indicator name" title="Dashboard indicator name to use when this log pattern matches." value={log.indicator_name} placeholder="indicator name" onChange={(event) => updateLog(index, (current) => ({ ...current, indicator_name: event.target.value }))} />
-                  <select aria-label="Log severity" title="Alert severity raised when this log pattern matches." value={log.severity} onChange={(event) => updateLog(index, (current) => ({ ...current, severity: event.target.value as LogMonitorConfig['severity'] }))}>
-                    <option value="yellow">Warning</option>
-                    <option value="amber">Degraded</option>
-                    <option value="red">Critical</option>
-                  </select>
-                  <ActionButton busy={false} danger icon={<Trash2 size={14} />} label="Remove" onClick={() => updateConfig((config) => ({ ...config, logs: (config.logs ?? []).filter((_, currentIndex) => currentIndex !== index) }))} />
+            {(draft.collector_config.logs ?? []).length > 0 ? (
+              <div className="config-table log-columns">
+                <div className="config-table-head">
+                  <ColumnHeading help="Untick to turn this watch off without deleting it." label="Enabled" />
+                  <ColumnHeading help="Absolute path to the log file the agent should scan." label="Log file path" />
+                  <ColumnHeading help="Regular expression pattern that identifies matching log lines." label="Match pattern" />
+                  <ColumnHeading help="Dashboard indicator name to use when this log pattern matches." label="Indicator name" />
+                  <ColumnHeading help="Alert severity raised when this log pattern matches." label="Severity" />
+                  <span />
                 </div>
-              ))}
-              {(draft.collector_config.logs ?? []).length === 0 ? <div className="empty-config">No log watches configured.</div> : null}
-            </div>
+                {(draft.collector_config.logs ?? []).map((log, index) => (
+                  <div className="config-table-row" key={`log:${index}`}>
+                    <span className="config-table-check">
+                      <input aria-label="Enabled" type="checkbox" checked={log.enabled} onChange={(event) => updateLog(index, (current) => ({ ...current, enabled: event.target.checked }))} />
+                    </span>
+                    <input aria-label="Log file path" value={log.path} placeholder="/var/log/syslog" onChange={(event) => updateLog(index, (current) => ({ ...current, path: event.target.value }))} />
+                    <input aria-label="Log match pattern" value={log.pattern} placeholder="regex pattern" onChange={(event) => updateLog(index, (current) => ({ ...current, pattern: event.target.value }))} />
+                    <input aria-label="Log indicator name" value={log.indicator_name} placeholder="indicator name" onChange={(event) => updateLog(index, (current) => ({ ...current, indicator_name: event.target.value }))} />
+                    <select aria-label="Log severity" value={log.severity} onChange={(event) => updateLog(index, (current) => ({ ...current, severity: event.target.value as LogMonitorConfig['severity'] }))}>
+                      <option value="yellow">Warning</option>
+                      <option value="amber">Degraded</option>
+                      <option value="red">Critical</option>
+                    </select>
+                    <ActionButton busy={false} danger icon={<Trash2 size={14} />} label="Remove" onClick={() => updateConfig((config) => ({ ...config, logs: (config.logs ?? []).filter((_, currentIndex) => currentIndex !== index) }))} />
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="empty-config">No log watches configured.</div>
+            )}
           </section>
         </div>
 

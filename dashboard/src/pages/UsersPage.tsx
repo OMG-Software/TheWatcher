@@ -3,6 +3,7 @@ import { Pause, Pencil, Play, Plus, SlidersHorizontal, Trash2 } from 'lucide-rea
 import { changeUserPassword, createGroup, createUser, deleteUser, disableUser, enableUser, updateUserAccess } from '../api';
 import { ActionError } from '../components/ActionError';
 import { ActionButton } from '../components/ActionButton';
+import { Field } from '../components/Field';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Modal } from '../components/Modal';
 import { ActionFailureContext, type RunAction } from '../hooks/useRunAction';
@@ -208,11 +209,9 @@ export function UsersPage({
       })() : null}
       <div className="management-header"><h1>Users & Groups</h1></div>
 
-      <ActionError actionKey="group:create" />
-      <ActionError actionKey="user:create" />
       <div className="management-grid">
         {canManageGroups(session.role) ? <form
-          className="inline-form"
+          className="form-section"
           onSubmit={(event) => {
             event.preventDefault();
             if (!groupName.trim()) return;
@@ -221,11 +220,17 @@ export function UsersPage({
             });
           }}
         >
-          <input aria-label="Group name" placeholder="Group name" value={groupName} onChange={(event) => setGroupName(event.target.value)} />
-          <ActionButton busy={isBusy('group:create')} icon={<Plus size={14} />} label="Group" onClick={() => undefined} type="submit" />
+          <h2>New Group</h2>
+          <div className="field-grid one-column with-action">
+            <Field label="Group name">{(id) => <input id={id} value={groupName} onChange={(event) => setGroupName(event.target.value)} />}</Field>
+            <div className="form-action">
+              <ActionButton busy={isBusy('group:create')} icon={<Plus size={14} />} label="Add Group" onClick={() => undefined} type="submit" />
+            </div>
+          </div>
+          <ActionError actionKey="group:create" />
         </form> : null}
         {admin ? <form
-          className="inline-form user-form"
+          className="form-section"
           onSubmit={(event) => {
             event.preventDefault();
             if (!username.trim() || !password) return;
@@ -236,28 +241,42 @@ export function UsersPage({
             });
           }}
         >
-          <input aria-label="Username" placeholder="Username" value={username} onChange={(event) => setUsername(event.target.value)} />
-          <input aria-label="Password" autoComplete="new-password" placeholder="Password (15+ characters)" type="password" value={password} onChange={(event) => setPassword(event.target.value)} />
-          <select aria-label="Account type" value={role} onChange={(event) => setRole(event.target.value as UserRecord['role'])}>
-            {globalAccount ? <option value="global_admin">{accountTypeLabel('global_admin')}</option> : null}
-            {globalAccount ? <option value="global_operator">{accountTypeLabel('global_operator')}</option> : null}
-            {globalAccount ? <option value="global_viewer">{accountTypeLabel('global_viewer')}</option> : null}
-            <option value="group_admin">{accountTypeLabel('group_admin')}</option>
-            <option value="group_operator">{accountTypeLabel('group_operator')}</option>
-            <option value="group_viewer">{accountTypeLabel('group_viewer')}</option>
-          </select>
-          <select aria-label="Group" value={groupId} onChange={(event) => setGroupId(Number(event.target.value))}>
-            {globalAccount ? <option value={0}>No group</option> : null}
-            {groups.map((group) => (
-              <option key={group.group_id} value={group.group_id}>{group.name}</option>
-            ))}
-          </select>
-          <ActionButton busy={isBusy('user:create')} icon={<Plus size={14} />} label="User" onClick={() => undefined} type="submit" />
+          <h2>New User</h2>
+          <div className="field-grid with-action">
+            <Field label="Username">{(id) => <input id={id} autoComplete="off" value={username} onChange={(event) => setUsername(event.target.value)} />}</Field>
+            <Field label="Password">{(id) => <input id={id} autoComplete="new-password" placeholder="15+ characters" type="password" value={password} onChange={(event) => setPassword(event.target.value)} />}</Field>
+            <Field label="Account type">
+              {(id) => (
+                <select id={id} value={role} onChange={(event) => setRole(event.target.value as UserRecord['role'])}>
+                  {globalAccount ? <option value="global_admin">{accountTypeLabel('global_admin')}</option> : null}
+                  {globalAccount ? <option value="global_operator">{accountTypeLabel('global_operator')}</option> : null}
+                  {globalAccount ? <option value="global_viewer">{accountTypeLabel('global_viewer')}</option> : null}
+                  <option value="group_admin">{accountTypeLabel('group_admin')}</option>
+                  <option value="group_operator">{accountTypeLabel('group_operator')}</option>
+                  <option value="group_viewer">{accountTypeLabel('group_viewer')}</option>
+                </select>
+              )}
+            </Field>
+            <Field label="Group">
+              {(id) => (
+                <select id={id} value={groupId} onChange={(event) => setGroupId(Number(event.target.value))}>
+                  {globalAccount ? <option value={0}>No group</option> : null}
+                  {groups.map((group) => (
+                    <option key={group.group_id} value={group.group_id}>{group.name}</option>
+                  ))}
+                </select>
+              )}
+            </Field>
+            <div className="form-action">
+              <ActionButton busy={isBusy('user:create')} icon={<Plus size={14} />} label="Add User" onClick={() => undefined} type="submit" />
+            </div>
+          </div>
+          <ActionError actionKey="user:create" />
         </form> : null}
       </div>
       <div className="table-container">
         <table className="management-table">
-          <thead><tr><th>User</th><th>Type</th><th>Groups</th><th>State</th><th>Actions</th></tr></thead>
+          <thead><tr><th>User</th><th>Type</th><th className="fill">Groups</th><th>State</th><th>Actions</th></tr></thead>
           <tbody>{users.map((user) => {
             const canChangePw = canChangePassword(session.role, currentUser?.user_id, user.user_id);
             const canEdit = canEditMembership(session.role, ownGroupIds, user);
@@ -267,7 +286,7 @@ export function UsersPage({
               <tr key={user.user_id} className={user.disabled ? 'row-archived' : ''}>
                 <td>{user.username}</td>
                 <td>{accountTypeLabel(user.role)}</td>
-                <td>{user.group_ids.map((id) => groups.find((group) => group.group_id === id)?.name ?? id).join(', ')}</td>
+                <td className="wrap">{user.group_ids.map((id) => groups.find((group) => group.group_id === id)?.name ?? id).join(', ')}</td>
                 <td>{user.disabled ? 'Disabled' : 'Active'}</td>
                 <td>
                   <div className="button-row">
