@@ -27,7 +27,7 @@ jobs:
     name: clang-format
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install clang-format 22.1.5
         # --only-binary: install the published wheel only, never run a
@@ -49,7 +49,7 @@ jobs:
     name: RAII locks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Test the checker
         run: python3 scripts/check_raii_locks_test.py
@@ -65,7 +65,7 @@ jobs:
     name: Version consistency
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Test the checker
         run: python3 scripts/check_version_consistency_test.py
@@ -98,7 +98,7 @@ jobs:
         ports:
           - 5432:5432
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system packages
         # libzmq (zeromq-src), libsodium (libsodium-sys-stable, which runs
@@ -187,7 +187,7 @@ jobs:
         # Git Bash, so the steps read like the Linux job's.
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install the stable Rust toolchain
         # libzmq, libsodium and SQLite are compiled with the MSVC that the
@@ -237,7 +237,7 @@ jobs:
     name: Rust (minimum supported Rust version)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install system packages
         run: |
@@ -276,7 +276,7 @@ jobs:
     name: Rust dependencies (cargo-deny)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The action's image has an older Rust; cargo reads the workspace's
       # manifests, so it gets the version the workspace is built with.
@@ -309,7 +309,7 @@ jobs:
     runs-on: ubuntu-22.04
     needs: linux
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Download the Meson-built agent
         uses: actions/download-artifact@v4
@@ -355,7 +355,7 @@ jobs:
     runs-on: ubuntu-24.04
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -401,7 +401,7 @@ jobs:
       run:
         working-directory: dashboard
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: actions/setup-node@v4
         with:
@@ -433,7 +433,7 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install build dependencies
         run: |
@@ -479,7 +479,7 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Puts cl.exe, link.exe, and Windows SDK headers on PATH.
       - name: Set up MSVC environment
@@ -533,7 +533,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # The zeromq/libsodium pkg names on the vmactions FreeBSD 14.2 snapshot
       # are unreliable, and the VM's outbound network is restricted. Pre-fetch
