@@ -34,13 +34,13 @@ dashboard/src/**/*.d.ts
 build/
 # Except the vendored zmq-sys's build script, which is source (Cargo's
 # `build = "build/main.rs"`).
-!agent-rs/vendor/zmq-sys/build/
+!common-rs/vendor/zmq-sys/build/
 build-*/
-# Cargo build output of the Rust agent.
-agent-rs/target/
+# Cargo build output of the Rust workspace.
+/target/
 # A feature probe in the libzmq build leaves this object file in the crate
 # directory on Windows; it is rewritten by every build.
-agent-rs/vendor/zmq-sys/windows_ipc.obj
+common-rs/vendor/zmq-sys/windows_ipc.obj
 builddir/
 builddir-*/
 meson-*/

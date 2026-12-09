@@ -5,6 +5,203 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-08
+
+### Changed
+
+- The server is rewritten in Rust (`server-rs`, docs/rust-server.md), a
+  direct replacement for the C++ server on Linux and Windows: the same
+  `TheWatcherServer` binary name, `TheWatcherServer.conf` keys, command-line
+  options, exit codes, Windows service, REST API (paths, JSON, status codes,
+  messages, roles and group scopes), wire protocol, CURVE/ZAP rules and database
+  schema, so a SQLite or PostgreSQL database written by the C++ server opens
+  unchanged and existing password hashes stay valid. Sessions stay valid for a
+  database a 0.9.0 or later server used; an older one has them cleared once,
+  as upgrading the C++ server to 0.9.0 did. The Linux
+  packages and the Windows installers ship it
+  ([ADR-0010](docs/adr/0010-the-server-is-written-in-rust-for-linux-and-windows.md)).
+  PostgreSQL support is the Cargo feature `postgres`, which links the system
+  libpq so a `POSTGRES_DSN` means what it meant before
+  ([ADR-0011](docs/adr/0011-the-rust-server-reaches-postgresql-through-libpq.md));
+  Linux builds enable it and Windows builds do not, as before. Passwords,
+  hashes and tokens use libsodium as before
+  ([ADR-0012](docs/adr/0012-the-rust-server-uses-libsodium-for-passwords-hashes-and-tokens.md)).
+  The REST API runs on hyper with cpp-httplib's timeouts and limits, tighter
+  in a few places listed below
+  ([ADR-0013](docs/adr/0013-the-rust-servers-rest-api-runs-on-hyper-with-cpp-httplibs-limits.md)).
+  The C++ server's tests are ported scenario by scenario (GIVEN/WHEN/THEN),
+  including the role-by-route authorization matrix (#71); end-to-end tests run
+  the Rust agent and the C++ agent against it.
+- Where the Rust server behaves differently from the C++ one:
+  - Enrollment checks the hostname and platform lengths after invalid UTF-8 has
+    been replaced (#56), so a name with invalid bytes that fits only before
+    replacement is refused instead of being stored over the limit.
+  - A store read that fails is reported as an error where the C++ took it for
+    "no rows", and a value with an interior NUL is refused instead of being
+    cut short. Text an agent sends (a log line, a path, a status message) keeps
+    a NUL as U+FFFD instead, so a binary log line still raises its alert.
+  - The scheduled report orders agents that tie in a top-5 list by agent id.
+  - A malformed stored `agents.operator_disconnected` value is read as empty,
+    but a store error reading it stops the server from starting, where the C++
+    server read that as empty too and alerted on agents disconnected on purpose.
+  - A new database gives the built-in admin `thewatcher` a generated password
+    (120 random bits) instead of the published `look_at_me`. `--init-config`
+    writes it to `initial-admin-password.txt` beside a new server config whose
+    database does not exist yet (a `--db-path` naming a directory is refused),
+    and a server that creates its database with no such file writes one there
+    itself, created only if absent so that servers sharing the file agree on
+    it; the output and the log name the file, never the password.
+    `--init-config` writes the password before the config, so a failure leaves
+    neither and a rerun writes both, and the server deletes the temporary files
+    of a password write that was stopped part way. The Linux server
+    packages print it in a banner after all of their setup's other messages,
+    even when a later step failed, and the Windows server installer shows it, selected
+    for copying, on a page of its own after installing. The file is owner-only
+    and is deleted once the password has been changed
+    ([ADR-0016](docs/adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+  - That generated password, while the admin still has it, and the published
+    `look_at_me`, for any account an older database left with it, open no
+    session: a login with either is answered 403 with
+    `password_change_required`, and the dashboard then asks for a new password
+    and signs in with it (`new_password`, which replaces the password and ends
+    the account's other sessions in one transaction). Accounts that kept the
+    default password are asked at their next sign-in; the database schema is
+    unchanged
+    ([ADR-0014](docs/adr/0014-the-default-password-opens-no-session.md)).
+  - A webhook whose host name resolves only to restricted addresses
+    (loopback, private, link-local such as `169.254.169.254`, and the other
+    ranges refused as literals) is not sent, and a warning names the host; a
+    name with public addresses too is reached through those only. The C++
+    server checked how the host was written and connected to whatever the name
+    resolved to. An internal webhook receiver reached by name needs a public
+    address after the upgrade
+    ([ADR-0015](docs/adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)).
+  - `POST /api/login` from another origin is refused with 403 (login CSRF);
+    the session cookie is matched by its exact name, not as a suffix of
+    another cookie's; two `Content-Type` headers are 415; stored text with a
+    NUL character is 400, as is a runbook `agent_id` with one; a path segment
+    with an encoded NUL (`%00`) matches no route (404) instead of reaching the
+    store; silence and runbook indicators may be 256 bytes
+    (was 64); a runbook URL with an invalid bracketed IPv6 host is refused.
+  - `PUT /api/settings` validates every field before storing any, in one
+    transaction, and a user is created with its groups in one transaction.
+    Approving, deleting and configuring agents (their thresholds included)
+    and changing views hold one lock across their check and write, so
+    concurrent requests cannot bind one CURVE key to two agents or overwrite
+    each other's changes. Every change of access (creating a user, a user's
+    role, groups, account or password, an agent's groups) takes that lock,
+    and so does every route that checks the caller's access and then writes
+    (agents, commands and maintenance, alerts, silences, maintenance windows,
+    runbooks, settings, groups, views and users): each checks the caller's
+    access again under it, so nothing is written on access revoked while a
+    request waited for the lock. Interval and process limit changes also
+    admit their command again under it, and command routes expire only under
+    it, so an admitted command is sent before its agent's route can expire.
+  - With offline detection off, an agent's command route still expires after
+    three heartbeat intervals without a frame, so commands for a silent agent
+    are refused with 409 instead of being sent to a dead route. Routes also
+    expire when the offline scan fails or the settings cannot be read (with
+    the setting last read), follow a heartbeat interval changed while the
+    agent is silent, and never time out in under three seconds.
+  - Entering maintenance sets the flag and clears active alerts in one
+    transaction, a status transition is stored with its alert in one
+    transaction (a failed alert is raised by the next reading instead of being
+    lost), Blue marking for maintenance is retried, and SQLite creates the
+    default admin in one transaction. A stored alert whose webhook cannot be
+    prepared is still reported as raised; only the webhook is lost.
+  - Interface rates are added without wrapping, confirmation counts saturate
+    and the process Amber threshold is worked out in 64 bits, so out-of-range
+    readings or settings cannot turn red into green or panic.
+  - PostgreSQL BYTEA values are decoded with libpq's `PQunescapeBytea`, so
+    metrics read correctly under `bytea_output=escape` too.
+  - One deadline covers a whole webhook delivery, from name resolution to the
+    status line; the C++ server waited for the resolver without a limit and
+    gave each address, and each read, the whole timeout, so a receiver
+    answering a byte at a time held the delivery thread. Webhooks also refuse
+    `192.0.0.0/24`, Teredo (`2001::/32`) and the `3fff::/20` documentation
+    range, as literals and as resolved addresses. At most 4 webhook name
+    lookups run at once, so a resolver that never answers cannot pile up
+    threads: while 4 are waiting, a webhook to a host name fails at once.
+  - Webhook URLs are masked in log lines, and `PASSWORD=` in a PostgreSQL
+    connection string is redacted whatever its case, as is the password of a
+    URI whose scheme is in capitals.
+  - The server does not start when its notification worker thread cannot be
+    started, instead of accepting webhooks that would never be sent.
+  - A request with more than 200 headers, or a header block larger than
+    cpp-httplib ever accepted, is answered 431 where the C++ server answered 400.
+  - A request body is at most 1 MiB (413; cpp-httplib allowed 100 MiB) and must
+    arrive within 30 seconds (408), and the API serves as many connections at
+    once as it has worker threads, as httplib's pool did; the rest wait.
+  - A password being chosen (at sign-in with `new_password`, for a new user, or
+    as a change, one's own or another user's) must have at least 15
+    characters, must not be `look_at_me` and must not be the password it
+    replaces, or it is refused with 400; the C++ server took any password of 1
+    to 256 bytes. Existing passwords still sign in, and the dashboard says what
+    a new password needs
+    ([ADR-0016](docs/adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+  - The login throttle counts an IPv6 client by its /64 network, since one host
+    can use any address in it; the audit log still names the full address.
+  - Retention days and the group ids of a new user or of an agent's groups must
+    be whole numbers: a fraction is 400, and a value beyond 32 bits is out of
+    range, where nlohmann's conversion turned `4294967297` days into 1.
+  - Each connection to the enrollment port may have 4 messages waiting instead
+    of libzmq's default of 1000, so a host that reaches the port cannot queue
+    about 64 MB; libzmq stops reading such a connection and loses nothing.
+  - A config file that is not valid UTF-8 is refused with an error naming the
+    file, by the server and the agent, rather than read with the byte replaced,
+    which could have pointed `DB_PATH` at a new, empty database.
+  - A malformed JSON body gets nlohmann/json's error message word for word,
+    and a NUL byte after a document ends it, as in the C++ server; a document
+    nested 128 levels deep or more is refused (nlohmann had no limit), so no
+    request can overflow a server thread's stack.
+  - A command-line argument that is not valid Unicode is refused with an error
+    by the server and the agent, rather than changed into a different path; the
+    C++ programs took its bytes as they were. `--help` and `--version` still
+    act when such an argument comes after them.
+  - A log file that cannot be opened is reported on the console at startup;
+    the C++ server carried on silently.
+  - Every log entry is one line: control characters in a message are escaped
+    (`\n`, `\u{1b}`) and usernames, silence indicators and request paths are
+    quoted, so text a client chose cannot forge an entry such as an `AUDIT`
+    line. The agent's log does the same.
+- The Rust code is laid out like the C++ code: the agent in `agent-rs/`, the
+  server in `server-rs/`, and what both use in `common-rs/`: the `thewatcher`
+  library, the new `thewatcher-host` crate (signals, Windows service, service
+  definitions, ZeroMQ settings) and the patched `zmq-sys`. `agent-rs/` is now
+  the agent crate itself; its library and `vendor/` moved to `common-rs/`. All
+  are one Cargo workspace whose `Cargo.toml` and `Cargo.lock` are at the
+  repository root, so Cargo runs from there and builds into `target/`.
+- CI: the Rust jobs are `rust-linux` (with a PostgreSQL 16 service; the
+  PostgreSQL tests fail there instead of skipping), `rust-windows` and
+  `rust-msrv`; both platform jobs run the Rust agent against the Rust server
+  and check the server's `--version` and `--init-config`. `cpp-agent-e2e` runs
+  the Meson-built C++ agent against the Rust server. The Meson jobs build and
+  test only the C++ agent. `rust-dependencies` runs cargo-deny (`deny.toml`) on
+  every change and weekly, failing on a RustSec advisory, a yanked crate, a
+  licence outside the allowlist or a source other than crates.io, and
+  Dependabot proposes Cargo and GitHub Action updates weekly. Every third-party
+  action in every workflow is pinned to a commit, and Meson and Ninja to a
+  version. A pull request that changes what the packages are built from runs
+  the release build. The Windows installer job checks that a first install
+  leaves the first admin password in a file only SYSTEM, Administrators and its
+  owner can open, and that an upgrade and an uninstall keep it.
+- The PostgreSQL tests have no default local database: they run when
+  `THEWATCHER_POSTGRES_TEST_DSN` is set and skip otherwise (docs/development.md).
+
+### Removed
+
+- The server on FreeBSD. The Rust server supports Linux and Windows only, so
+  the FreeBSD release packages only the C++ agent;
+  `packaging/freebsd/thewatcher_server` and the server parts of the FreeBSD
+  package scripts are gone.
+- The C++ server: `server/`, `server_tests/`, `integration_tests/`, the
+  server-only test helpers, its Meson targets and the `postgres` Meson option,
+  the `sqlite3` and `cpp-httplib` subprojects, and `common/text_safety.hpp`
+  (now `common-rs/thewatcher/src/text_safety.rs`). The C++ agent stays, built and
+  tested with Meson on Linux, Windows and FreeBSD.
+- `scripts/setup-build-env-bsd.sh --skip-postgres` and the PostgreSQL client it
+  installed: the BSDs build only the C++ agent.
+
 ## [0.11.1] - 2026-12-08
 
 ### Fixed

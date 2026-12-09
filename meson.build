@@ -1,7 +1,7 @@
 project(
   'thewatcher',
   ['c', 'cpp'],
-  version: '0.11.1',
+  version: '0.12.0',
   default_options: [
     'cpp_std=c++20',
     'default_library=static',
@@ -10,12 +10,8 @@ project(
     'werror=true',
     'libcbor:warning_level=0',
     'libcbor:werror=false',
-    'sqlite3:warning_level=0',
-    'sqlite3:werror=false',
     'nlohmann_json:warning_level=0',
     'nlohmann_json:werror=false',
-    'cpp-httplib:warning_level=0',
-    'cpp-httplib:werror=false',
     'catch2:warning_level=0',
     'catch2:werror=false',
     'cppzmq:warning_level=0',
@@ -27,7 +23,7 @@ project(
     # Third-party test suites must not run under `meson test` (#126).
     'catch2:tests=false',
     'cppzmq:tests=disabled',
-    'force_fallback_for=libcbor,sqlite3,nlohmann_json,cpp-httplib,catch2-with-main,cppzmq',
+    'force_fallback_for=libcbor,nlohmann_json,catch2-with-main,cppzmq',
   ],
 )
 
@@ -90,19 +86,8 @@ endif
 # opt-in exception is -Dsystem_zeromq=true below).
 cbor_dep   = dependency('libcbor',          fallback: ['libcbor',       'libcbor_dep'],
                         default_options: third_party_default_options)
-sqlite_dep = dependency('sqlite3',          fallback: ['sqlite3',       'sqlite3_dep'],
-                        default_options: third_party_default_options)
 json_dep   = dependency('nlohmann_json',    fallback: ['nlohmann_json', 'nlohmann_json_dep'],
                         default_options: third_party_default_options)
-# cpp-httplib's meson_options.txt defaults `tls`, `zstd`, and `brotli` to
-# `auto`, so on a host with libssl-dev / libzstd-dev / libbrotli-dev it
-# silently links those libraries into our server. We use plain HTTP only
-# (REST API is internal, HTTPS termination is a deployment concern), and
-# the auto-discovered OpenSSL is what drags libjitterentropy.a in on
-# Ubuntu 24.04+ where libcrypto.a gained that transitive dep.
-http_dep   = dependency('cpp-httplib',      fallback: ['cpp-httplib',   'cpp_httplib_dep'],
-                        default_options: third_party_default_options +
-                          ['tls=disabled', 'zstd=disabled', 'brotli=disabled'])
 catch2_dep = dependency('catch2-with-main', fallback: ['catch2',        'catch2_with_main_dep'],
                         default_options: third_party_default_options)
 
@@ -148,9 +133,7 @@ else
     'WITH_LIBSODIUM': 'ON',
     'WITH_LIBSODIUM_STATIC': 'ON',
     # WSS transport is unused -- TheWatcher's wire crypto is CURVE over
-    # libsodium. (libzmq's TLS uses GnuTLS, not OpenSSL; this is not
-    # what stops OpenSSL being linked. See the cpp-httplib block above
-    # for the actual control point.)
+    # libsodium. (libzmq's TLS uses GnuTLS, not OpenSSL.)
     'WITH_TLS': 'OFF',
     'CMAKE_POSITION_INDEPENDENT_CODE': 'ON',
     'CMAKE_POLICY_VERSION_MINIMUM': '3.5',
@@ -178,12 +161,9 @@ cppzmq_dep = dependency('cppzmq', fallback: ['cppzmq', 'cppzmq_dep'],
 subdir('common')
 subdir('agent/collectors')
 subdir('agent')
-subdir('server')
 
 subdir('common_tests')
 subdir('agent_tests')
-subdir('server_tests')
-subdir('integration_tests')
 
 # Lock rule (docs/development.md): every lock is held through an RAII wrapper,
 # so a bare lock()/unlock() call outside a justified raii-lock-exception fails
@@ -228,10 +208,11 @@ if python_exe.found()
   test(
     'cli_version',
     python_exe,
-    args: [files('scripts/check_binary_version.py'), meson.project_version(), 'server', 'agent'],
+    # The C++ agent; the Rust server is checked by the Rust CI jobs.
+    args: [files('scripts/check_binary_version.py'), meson.project_version(), 'agent'],
     # The script resolves fixed names relative to the build root.
     workdir: meson.project_build_root(),
-    depends: [server_exe, agent_exe],
+    depends: [agent_exe],
   )
   # The checker itself, run against scratch trees: each file it reads (including
   # the Rust workspace's Cargo.toml and Cargo.lock) is rejected when it differs.
@@ -259,8 +240,9 @@ if python_exe.found()
   test(
     'cli_init_config',
     python_exe,
+    # With no target the script checks the C++ agent.
     args: [files('scripts/check_init_config.py')],
     workdir: meson.project_build_root(),
-    depends: [server_exe, agent_exe],
+    depends: [agent_exe],
   )
 endif

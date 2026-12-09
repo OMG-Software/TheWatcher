@@ -62,6 +62,10 @@ service could not be registered or started; the log and the finished page give
 the exact command to run. Details are in
 [Installation](installation.md#windows-exe-installers).
 
+A first install of the server shows the password for the first dashboard
+sign-in on a page after installing. Copy it from there; a silent install shows
+no pages, so read it from the file named in step 2.5.
+
 | Item | Location |
 | --- | --- |
 | Server binary | `C:\Program Files\TheWatcher\server\TheWatcherServer.exe` |
@@ -128,7 +132,8 @@ TRUSTED_PROXIES=127.0.0.1,::1
 (`C:\ProgramData\TheWatcher\thewatcher.db`), which is already inside the
 protected directory. For PostgreSQL see `DB_TYPE` and `POSTGRES_DSN` in
 [Configuration](configuration.md); the Windows server build is SQLite-only
-unless you build from source with PostgreSQL support.
+unless you build from source with the `postgres` cargo feature
+([Build Environment](build-environment.md#postgresql-support-in-the-server)).
 
 ### 2.3 Open the firewall and start
 
@@ -166,15 +171,20 @@ curl.exe -i http://127.0.0.1:8080/api/agents
 
 `401 Unauthorized` means the API is up and wants a session. Serve the dashboard
 through a reverse proxy with HTTPS ([Reverse proxy](reverse-proxy.md)) and sign
-in with the default account:
+in as `thewatcher`, with the password the server installer showed on the page
+after installing. A silent install or a manual one (step 2.1) shows no page; the
+password is also in a file beside the config that only SYSTEM and Administrators
+can read. In an elevated PowerShell:
 
-```text
-username: thewatcher
-password: look_at_me
+```powershell
+Get-Content C:\ProgramData\TheWatcher\initial-admin-password.txt
 ```
 
-Change that password immediately. Browsers will not keep the `Secure` session
-cookie over plain HTTP, so sign-in only works through HTTPS (or `localhost`).
+The first sign-in asks you to choose a new password, and the server deletes that
+file once you have changed it
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)). Browsers will not keep the `Secure`
+session cookie over plain HTTP, so sign-in only works through HTTPS (or
+`localhost`).
 
 ## 3. Configure and start the agent
 

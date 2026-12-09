@@ -4,9 +4,11 @@
 meson.build is the single source of truth. Checked against it:
   dashboard/package.json, dashboard/package-lock.json (both occurrences),
   packaging/windows/TheWatcher.iss (default AppVersion), the newest released
-  section of CHANGELOG.md, and the Rust agent: [workspace.package] version in
-  agent-rs/Cargo.toml and the `thewatcher` and `thewatcher-agent` entries of
-  agent-rs/Cargo.lock.
+  section of CHANGELOG.md, and the Rust workspace (agent and server):
+  [workspace.package] version in Cargo.toml and the `thewatcher`,
+  `thewatcher-host`, `thewatcher-agent` and `thewatcher-server` entries of
+  Cargo.lock. The workspace crates inherit that one version, so a lock
+  file that was not regenerated after a version bump is caught here.
 
 Usage: check_version_consistency.py
 
@@ -78,10 +80,10 @@ def main(root=None):
     changelog = re.search(r"^## \[(\d+\.\d+\.\d+)\]", read(root, "CHANGELOG.md"), re.M)
     found["CHANGELOG.md (newest section)"] = changelog.group(1) if changelog else None
 
-    found["agent-rs/Cargo.toml"] = workspace_package_version(read_or_empty(root, "agent-rs/Cargo.toml"))
-    lock_text = read_or_empty(root, "agent-rs/Cargo.lock")
-    for package in ("thewatcher", "thewatcher-agent"):
-        found[f"agent-rs/Cargo.lock ({package})"] = locked_version(lock_text, package)
+    found["Cargo.toml"] = workspace_package_version(read_or_empty(root, "Cargo.toml"))
+    lock_text = read_or_empty(root, "Cargo.lock")
+    for package in ("thewatcher", "thewatcher-host", "thewatcher-agent", "thewatcher-server"):
+        found[f"Cargo.lock ({package})"] = locked_version(lock_text, package)
 
     bad = {name: value for name, value in found.items() if value != expected}
     for name, value in found.items():

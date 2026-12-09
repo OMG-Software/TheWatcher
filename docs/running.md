@@ -6,8 +6,13 @@ dashboard.
 ## Start The Server In Foreground Mode
 
 ```powershell
-.\builddir-release\server\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
+.\target\release\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
 ```
+
+(Built with `cargo build --release --locked` from the repository root. An
+installed server is `C:\Program Files\TheWatcher\TheWatcherServer.exe` on Windows and
+`/usr/bin/TheWatcherServer` from a Linux package. The server runs on Linux and
+Windows only.)
 
 Expected log lines include:
 
@@ -41,17 +46,19 @@ Stop foreground mode with `Ctrl+C`.
 
 ## Signals And Exit Status
 
-On Linux and the BSDs, the server and the C++ agent block `SIGINT` and
-`SIGTERM` in every thread and pick them up in one watcher thread
-(`common/signal_guard.hpp`), so a signal can never interrupt a ZeroMQ call on a
-worker thread. Interrupted ZeroMQ calls caused by anything else (for example
-`SIGSTOP`/`SIGCONT`) are retried (`common/zmq_retry.hpp`). The Rust agent
-(Linux packages and the Windows installer) leaves thread signal masks alone and
-retries every interrupted ZeroMQ call instead, so `Ctrl+C` and `SIGTERM` always
-reach it ([Rust agent](rust-agent.md#signals)). Both binaries exit `0` after a signal and `1` on a
+The Rust server and the Rust agent (Linux packages and the Windows installer)
+install ordinary `SIGINT` and `SIGTERM` handlers and leave thread signal masks
+alone, so `Ctrl+C` and `SIGTERM` always reach them, and retry every interrupted
+ZeroMQ call (`thewatcher_host::signals`, `thewatcher_host::zmq_settings`;
+[Rust agent](rust-agent.md#signals)). The C++ agent (FreeBSD and source builds
+on other Unix systems) blocks `SIGINT` and `SIGTERM` in every thread and picks
+them up in one watcher thread (`common/signal_guard.hpp`), so a signal can never
+interrupt a ZeroMQ call on a worker thread; interrupted ZeroMQ calls caused by
+anything else (for example `SIGSTOP`/`SIGCONT`) are retried
+(`common/zmq_retry.hpp`). Every binary exits `0` after a signal and `1` on a
 startup or fatal runtime failure. A Windows service stop that arrives while the
 server or agent is still starting is remembered and applied as soon as it is
-ready (`common/stop_relay.hpp`).
+ready.
 
 The server keeps running when one loop iteration fails, for example a database
 error or a corrupt stored setting: the error is logged and the iteration is
@@ -89,12 +96,11 @@ http://127.0.0.1:5173
 
 Vite proxies `/api` to `http://127.0.0.1:8080`.
 
-Initial login after the server creates its SQLite database:
-
-```text
-username: thewatcher
-password: look_at_me
-```
+The first login is as `thewatcher`, with the password the server generates when
+it creates its database. It writes it to `initial-admin-password.txt` beside its
+config and logs that file's path, never the password. The first sign-in asks
+for a new password, and the server deletes the file once it has been changed
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
 
 Production dashboard bundle:
 
@@ -103,7 +109,7 @@ cd dashboard
 npm.cmd run build
 ```
 
-The production files are written to `dashboard\dist`. The C++ server does not
+The production files are written to `dashboard\dist`. The server does not
 serve these static files yet; publish them through a reverse proxy over HTTPS
 ([Reverse Proxy](reverse-proxy.md)) if you need a deployed dashboard.
 
@@ -148,12 +154,14 @@ Get-Content C:\ProgramData\TheWatcher\TheWatcherAgent.log -Tail 50
 Run the end-to-end integration test:
 
 ```powershell
-meson test -C builddir-release server_agent_integration --print-errorlogs
+cargo test -p thewatcher-server --test integration_server_agent --locked
 ```
 
 That test starts an isolated server, enrolls and approves an agent, verifies
 CPU, memory, disk, process, network, OS, host, platform, and uptime data reach
-the server, disconnects the agent, and shuts down.
+the server, disconnects the agent, and shuts down. The tests that run the real
+agent binaries against the server binary are described in
+[Rust server](rust-server.md#end-to-end-tests).
 
 ## Offline Behavior
 

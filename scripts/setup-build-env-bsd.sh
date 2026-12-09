@@ -1,7 +1,8 @@
 #!/bin/sh
 # Set up the TheWatcher build environment on BSD systems.
 #
-# Installs the Meson + Ninja toolchain and the C++20 compiler stack. Detects
+# Installs the Meson + Ninja toolchain and the C++20 compiler stack that build
+# the C++ agent (the server is Linux and Windows only, docs/adr/0010). Detects
 # the host BSD from `uname -s` and uses the matching package manager.
 #
 # Supported systems:
@@ -17,8 +18,6 @@
 #   --skip-packages   Do not install packages.
 #   --skip-meson      Do not pip-install Meson/Ninja.
 #   --skip-node       Do not install Node.js/npm (dashboard build).
-#   --skip-postgres   Do not install the libpq client library (the server is
-#                     then built without PostgreSQL support).
 #   --no-verify       Skip the post-install verification step.
 #   -h | --help       Show this help and exit.
 
@@ -34,7 +33,6 @@ SKIP_MESON=0
 # PyPI has no BSD wheels for it.
 MESON_VERSION=1.11.1
 SKIP_NODE=0
-SKIP_POSTGRES=0
 NO_VERIFY=0
 
 usage() {
@@ -46,7 +44,6 @@ for arg in "$@"; do
         --skip-packages) SKIP_PACKAGES=1 ;;
         --skip-meson)    SKIP_MESON=1 ;;
         --skip-node)     SKIP_NODE=1 ;;
-        --skip-postgres) SKIP_POSTGRES=1 ;;
         --no-verify)     NO_VERIFY=1 ;;
         -h|--help)       usage; exit 0 ;;
         *) echo "Unknown option: $arg" >&2; usage >&2; exit 2 ;;
@@ -114,18 +111,6 @@ install_packages_freebsd() {
     if [ "$SKIP_NODE" -eq 0 ]; then
         $SUDO pkg install -y node npm
     fi
-    if [ "$SKIP_POSTGRES" -eq 0 ]; then
-        # FreeBSD only ships versioned PostgreSQL packages (postgresql16-client
-        # and so on), so pick the newest one the repository offers instead of
-        # pinning a number that goes stale.
-        pg_pkg=$(pkg search -q '^postgresql[0-9]+-client-[0-9]' 2>/dev/null \
-            | sed 's/-[0-9][^-]*$//' | sort -u -V | tail -n 1)
-        if [ -n "$pg_pkg" ]; then
-            $SUDO pkg install -y "$pg_pkg" || log_warn "Could not install $pg_pkg; the server will build without PostgreSQL."
-        else
-            log_warn "No postgresql*-client package found; the server will build without PostgreSQL."
-        fi
-    fi
 }
 
 install_packages_openbsd() {
@@ -146,9 +131,6 @@ install_packages_openbsd() {
     done
     if [ "$SKIP_NODE" -eq 0 ]; then
         $SUDO pkg_add -I node
-    fi
-    if [ "$SKIP_POSTGRES" -eq 0 ]; then
-        $SUDO pkg_add -I postgresql-client || log_warn "postgresql-client not installed; the server will build without PostgreSQL."
     fi
 }
 
@@ -172,14 +154,6 @@ install_packages_netbsd() {
     done
     if [ "$SKIP_NODE" -eq 0 ]; then
         $SUDO pkgin -y install nodejs npm
-    fi
-    if [ "$SKIP_POSTGRES" -eq 0 ]; then
-        for ver in 17 16 15 14; do
-            if $SUDO pkgin -y install "postgresql${ver}-client"; then
-                break
-            fi
-        done
-        has_cmd pg_config || log_warn "No postgresql*-client package installed; the server will build without PostgreSQL."
     fi
 }
 

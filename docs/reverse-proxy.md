@@ -57,7 +57,6 @@ TRUSTED_PROXIES=127.0.0.1,::1
 | Install | Dashboard directory |
 | --- | --- |
 | Linux package (server) | `/usr/share/thewatcher/dashboard` |
-| FreeBSD package (server) | `/usr/local/share/thewatcher/dashboard` |
 | Windows server installer | `C:\Program Files\TheWatcher\dashboard` |
 | Built from source | `dashboard/dist` after `npm run build` |
 

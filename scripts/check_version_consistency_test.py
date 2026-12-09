@@ -24,7 +24,7 @@ VERSION = "1.2.3"
 
 CARGO_TOML = """\
 [workspace]
-members = ["thewatcher", "agent"]
+members = ["thewatcher", "host", "agent", "server"]
 
 [workspace.package]
 # Must equal the project version in ../meson.build
@@ -35,7 +35,7 @@ edition = "2024"
 lto = "thin"
 """
 
-# Third-party packages come first and carry versions of their own: only the two
+# Third-party packages come first and carry versions of their own: only the four
 # workspace packages may be compared with the project version.
 CARGO_LOCK = """\
 version = 4
@@ -59,9 +59,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "thewatcher-host"
+version = "{host}"
+dependencies = [
+ "thewatcher",
+]
+
+[[package]]
+name = "thewatcher-server"
+version = "{server}"
+dependencies = [
+ "thewatcher",
+ "thewatcher-host",
+]
+
+[[package]]
 name = "thiserror"
 version = "2.0.21"
 """
+
+
+def lock(library=VERSION, agent=VERSION, host=VERSION, server=VERSION):
+    """A Cargo.lock with the given version for each workspace package."""
+    return CARGO_LOCK.format(library=library, agent=agent, host=host, server=server)
 
 
 class Tree:
@@ -77,8 +97,8 @@ class Tree:
         )
         self.write("packaging/windows/TheWatcher.iss", f'#define AppVersion "{VERSION}"\n')
         self.write("CHANGELOG.md", f"# Changelog\n\n## [Unreleased]\n\n## [{VERSION}] - 2026-01-01\n")
-        self.write("agent-rs/Cargo.toml", CARGO_TOML.format(version=VERSION))
-        self.write("agent-rs/Cargo.lock", CARGO_LOCK.format(library=VERSION, agent=VERSION))
+        self.write("Cargo.toml", CARGO_TOML.format(version=VERSION))
+        self.write("Cargo.lock", lock())
 
     def write(self, rel, text):
         path = self.root / rel
@@ -110,47 +130,77 @@ class GivenAVersionedTree(unittest.TestCase):
         self.assertIn(f"all versions match meson.build ({VERSION})", out)
 
     def test_when_the_rust_workspace_version_differs_then_the_check_fails_and_names_it(self):
-        self.tree.write("agent-rs/Cargo.toml", CARGO_TOML.format(version="1.2.4"))
+        self.tree.write("Cargo.toml", CARGO_TOML.format(version="1.2.4"))
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.toml", out)
+        self.assertIn("FAIL Cargo.toml", out)
 
     def test_when_the_rust_library_lock_entry_differs_then_the_check_fails_and_names_it(self):
-        self.tree.write("agent-rs/Cargo.lock", CARGO_LOCK.format(library="1.2.4", agent=VERSION))
+        self.tree.write("Cargo.lock", lock(library="1.2.4"))
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.lock (thewatcher)", out)
-        self.assertIn("ok   agent-rs/Cargo.lock (thewatcher-agent)", out)
+        self.assertIn("FAIL Cargo.lock (thewatcher)", out)
+        self.assertIn("ok   Cargo.lock (thewatcher-agent)", out)
 
     def test_when_the_rust_agent_lock_entry_differs_then_the_check_fails_and_names_it(self):
-        self.tree.write("agent-rs/Cargo.lock", CARGO_LOCK.format(library=VERSION, agent="1.2.4"))
+        self.tree.write("Cargo.lock", lock(agent="1.2.4"))
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.lock (thewatcher-agent)", out)
-        self.assertIn("ok   agent-rs/Cargo.lock (thewatcher)", out)
+        self.assertIn("FAIL Cargo.lock (thewatcher-agent)", out)
+        self.assertIn("ok   Cargo.lock (thewatcher)", out)
+
+    def test_when_the_rust_host_lock_entry_differs_then_the_check_fails_and_names_it(self):
+        # GIVEN a lock file whose thewatcher-host entry is stale
+        self.tree.write("Cargo.lock", lock(host="1.2.4"))
+        # WHEN the checker runs
+        code, out, _ = self.tree.run_checker()
+        # THEN it fails on that entry only
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL Cargo.lock (thewatcher-host): 1.2.4", out)
+        self.assertIn("ok   Cargo.lock (thewatcher-server)", out)
+
+    def test_when_the_rust_server_lock_entry_differs_then_the_check_fails_and_names_it(self):
+        # GIVEN a lock file whose thewatcher-server entry is stale
+        self.tree.write("Cargo.lock", lock(server="1.2.4"))
+        # WHEN the checker runs
+        code, out, _ = self.tree.run_checker()
+        # THEN it fails on that entry only
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL Cargo.lock (thewatcher-server): 1.2.4", out)
+        self.assertIn("ok   Cargo.lock (thewatcher-host)", out)
+
+    def test_when_the_lock_file_lacks_the_server_package_then_the_check_fails(self):
+        # GIVEN a lock file in which the server package is not recorded under its name
+        text = self.tree.read("Cargo.lock").replace('name = "thewatcher-server"', 'name = "renamed"')
+        self.tree.write("Cargo.lock", text)
+        # WHEN the checker runs
+        code, out, _ = self.tree.run_checker()
+        # THEN it fails instead of skipping the entry
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL Cargo.lock (thewatcher-server): None", out)
 
     def test_when_the_lock_file_lacks_a_workspace_package_then_the_check_fails(self):
-        text = self.tree.read("agent-rs/Cargo.lock").replace('name = "thewatcher-agent"', 'name = "renamed"')
-        self.tree.write("agent-rs/Cargo.lock", text)
+        text = self.tree.read("Cargo.lock").replace('name = "thewatcher-agent"', 'name = "renamed"')
+        self.tree.write("Cargo.lock", text)
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.lock (thewatcher-agent): None", out)
+        self.assertIn("FAIL Cargo.lock (thewatcher-agent): None", out)
 
     def test_when_another_table_follows_the_workspace_package_then_its_version_is_not_read(self):
         # A `version` key in a later table must not stand in for the missing one.
-        text = self.tree.read("agent-rs/Cargo.toml").replace(f'version = "{VERSION}"\n', "")
-        self.tree.write("agent-rs/Cargo.toml", text + '\n[other]\nversion = "1.2.3"\n')
+        text = self.tree.read("Cargo.toml").replace(f'version = "{VERSION}"\n', "")
+        self.tree.write("Cargo.toml", text + '\n[other]\nversion = "1.2.3"\n')
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.toml: None", out)
+        self.assertIn("FAIL Cargo.toml: None", out)
 
     def test_when_the_rust_workspace_is_absent_then_the_check_fails_instead_of_crashing(self):
-        (self.tree.root / "agent-rs" / "Cargo.toml").unlink()
-        (self.tree.root / "agent-rs" / "Cargo.lock").unlink()
+        (self.tree.root / "Cargo.toml").unlink()
+        (self.tree.root / "Cargo.lock").unlink()
         code, out, _ = self.tree.run_checker()
         self.assertEqual(code, 1)
-        self.assertIn("FAIL agent-rs/Cargo.toml: None", out)
-        self.assertIn("FAIL agent-rs/Cargo.lock (thewatcher): None", out)
+        self.assertIn("FAIL Cargo.toml: None", out)
+        self.assertIn("FAIL Cargo.lock (thewatcher): None", out)
 
     def test_when_the_changelog_is_behind_then_the_check_fails_and_names_it(self):
         self.tree.write("CHANGELOG.md", "## [Unreleased]\n\n## [1.2.2] - 2026-01-01\n")

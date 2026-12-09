@@ -11,7 +11,11 @@ Current capabilities:
 
 - login/logout with database-backed sessions (the session cookie is `Secure`, so
   the dashboard must be served over HTTPS, or from `localhost`, for login to
-  persist);
+  persist). A login with a password meant only for the first sign-in (the one
+  generated at installation, or an older release's published default) asks for
+  a new password twice and signs in with it; the server opens no session for
+  the first one
+  ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md));
 - monitoring view of agent health and latest metrics;
 - approved-agent-only monitoring;
 - pending enrollment approval/rejection on the Agents page (each pending row
@@ -99,7 +103,7 @@ cd dashboard
 npm.cmd run build
 ```
 
-The production bundle is written to `dashboard/dist/`. The C++ server does not
+The production bundle is written to `dashboard/dist/`. The server does not
 serve this bundle: it only exposes the `/api` REST endpoints. Host `dist/`
 separately (for example behind a reverse proxy that also forwards `/api` to the
 server; see [Reverse Proxy](reverse-proxy.md)) over HTTPS, because the session

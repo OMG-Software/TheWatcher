@@ -200,7 +200,7 @@ describe('GIVEN a form whose save fails', () => {
   it('WHEN changing a password fails THEN the dialog stays open with the typed password', async () => {
     const api = new FakeApi('global_admin')
       .on('GET /api/users', ok([{ user_id: 2, username: 'bob', role: 'group_viewer', group_ids: [], disabled: false, built_in: false }]))
-      .on('PUT /api/users/2/password', fail(400, 'password too short'));
+      .on('PUT /api/users/2/password', fail(400, 'password must be at least 15 characters'));
     await openDashboard(api);
     goTo('Users');
 
@@ -208,8 +208,19 @@ describe('GIVEN a form whose save fails', () => {
     fireEvent.change(screen.getByLabelText('New password'), { target: { value: 'abc' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
-    expect(await screen.findByRole('alert')).toHaveTextContent('password too short');
+    expect(await screen.findByRole('alert')).toHaveTextContent('password must be at least 15 characters');
     expect(screen.getByLabelText('New password')).toHaveValue('abc');
+  });
+
+  it('WHEN the password dialog opens THEN it says what a new password needs', async () => {
+    const api = new FakeApi('global_admin')
+      .on('GET /api/users', ok([{ user_id: 2, username: 'bob', role: 'group_viewer', group_ids: [], disabled: false, built_in: false }]));
+    await openDashboard(api);
+    goTo('Users');
+
+    fireEvent.click(await screen.findAllByRole('button', { name: 'Password' }).then((buttons) => buttons[0]));
+
+    expect(screen.getByText('At least 15 characters, and not the current password.')).toBeInTheDocument();
   });
 
   it('WHEN a global admin edits a user THEN only the changed role is sent and the dialog closes', async () => {

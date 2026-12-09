@@ -19,7 +19,7 @@ only when installing or running under Windows Service Control Manager.
 Install:
 
 ```powershell
-.\builddir-release\server\TheWatcherServer.exe --install-service --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
+.\target\release\TheWatcherServer.exe --install-service --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
 ```
 
 Start and stop:
@@ -32,7 +32,7 @@ sc.exe stop TheWatcherServer
 Uninstall:
 
 ```powershell
-.\builddir-release\server\TheWatcherServer.exe --uninstall-service
+.\target\release\TheWatcherServer.exe --uninstall-service
 ```
 
 The installed command line runs the same executable with `--service`. A `--log-level` given
@@ -104,7 +104,8 @@ C:\ProgramData\TheWatcher\TheWatcherAgent.log
 The service flags return an explanatory error outside Windows. Linux and BSD
 service management should be handled by the host init system, such as systemd,
 rc.d, or another supervisor, using normal foreground mode and explicit
-`--config` paths.
+`--config` paths. The server runs on Linux and Windows only; on FreeBSD and the
+other BSDs only the C++ agent exists, so there is no server to supervise there.
 
 The [rolling-release packages](releases.md) do this for you: they install a
 systemd unit, OpenRC script or rc.d script, create the service user and the
@@ -112,8 +113,9 @@ config, and enable and start the service; see
 [Installation](installation.md#installing-a-package). For a build from source,
 create the first config with `--init-config`
 ([Creating the first config](configuration.md#creating-the-first-config)) and
-use the files under `packaging/linux/systemd`, `packaging/linux/openrc` and
-`packaging/freebsd` as the service definitions.
+use the files under `packaging/linux/systemd` and `packaging/linux/openrc` as
+the service definitions for the server and the agent, and `packaging/freebsd`
+for the FreeBSD agent.
 The [Linux Installation Guide](linux-installation.md) walks through doing the same
 by hand.
 

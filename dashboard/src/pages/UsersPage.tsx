@@ -109,6 +109,7 @@ export function UsersPage({
                 onChange={(e) => setPwForm({ ...pwForm, value: e.target.value })}
               />
             </label>
+            <p className="field-hint">At least 15 characters, and not the current password.</p>
             <ActionError actionKey={pwKey} />
             <div className="button-row modal-actions">
               <button className="text-button secondary" disabled={pwBusy} onClick={closePw}>Cancel</button>
@@ -236,7 +237,7 @@ export function UsersPage({
           }}
         >
           <input aria-label="Username" placeholder="Username" value={username} onChange={(event) => setUsername(event.target.value)} />
-          <input aria-label="Password" autoComplete="new-password" placeholder="Password" type="password" value={password} onChange={(event) => setPassword(event.target.value)} />
+          <input aria-label="Password" autoComplete="new-password" placeholder="Password (15+ characters)" type="password" value={password} onChange={(event) => setPassword(event.target.value)} />
           <select aria-label="Account type" value={role} onChange={(event) => setRole(event.target.value as UserRecord['role'])}>
             {globalAccount ? <option value="global_admin">{accountTypeLabel('global_admin')}</option> : null}
             {globalAccount ? <option value="global_operator">{accountTypeLabel('global_operator')}</option> : null}

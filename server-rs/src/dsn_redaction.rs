@@ -1,0 +1,223 @@
+//! Passwords out of PostgreSQL connection strings (port of
+//! `server/dsn_redaction.hpp`).
+
+const MASK: &str = "***";
+
+/// Returns `dsn` with every password value replaced by "***", so the result is
+/// safe to write to a log. Handles libpq keyword/value strings (plain, quoted
+/// with backslash escapes, optional spaces around '=') and URIs (user info and
+/// the "password" query parameter). The keyword is matched in any case: libpq
+/// itself only accepts "password", but a mistyped `PASSWORD=` still holds a
+/// secret and is logged as the connection string is.
+pub fn redact_dsn(dsn: &str) -> String {
+    // A URI scheme is case-insensitive (RFC 3986). libpq itself only takes
+    // the lowercase spellings, but `POSTGRESQL://user:secret@db` still holds a
+    // secret and is logged as the connection string is.
+    let is_uri = ["postgresql://", "postgres://"].iter().any(|scheme| {
+        dsn.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
+    if is_uri {
+        return redact_uri(dsn);
+    }
+    redact_keyword_value(dsn)
+}
+
+fn redact_uri(dsn: &str) -> String {
+    let mut out = dsn.to_string();
+    let authority_start = out.find("://").map_or(0, |at| at + 3);
+    let authority_end = out[authority_start..].find(['/', '?']).map(|end| authority_start + end);
+    let search_end = authority_end.unwrap_or(out.len());
+    if let Some(at) = out[..search_end].rfind('@')
+        && at >= authority_start
+        && let Some(colon) = out[authority_start..].find(':').map(|c| authority_start + c)
+        && colon < at
+    {
+        out.replace_range(colon + 1..at, MASK);
+    }
+    // "?password=..." or "&password=..." query parameters.
+    let mut pos = out.find('?');
+    while let Some(separator) = pos {
+        let key = separator + 1;
+        if out[key..]
+            .get(.."password=".len())
+            .is_some_and(|name| name.eq_ignore_ascii_case("password="))
+        {
+            let value_start = key + "password=".len();
+            let value_end = out[value_start..].find('&').map_or(out.len(), |end| value_start + end);
+            out.replace_range(value_start..value_end, MASK);
+        }
+        pos = out[key..].find('&').map(|next| key + next);
+    }
+    out
+}
+
+fn redact_keyword_value(dsn: &str) -> String {
+    let bytes = dsn.as_bytes();
+    let is_space = |b: u8| b.is_ascii_whitespace() || b == b'\x0b';
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // A keyword starts the string or follows whitespace.
+        let token_start = i == 0 || is_space(bytes[i - 1]);
+        let keyword = i + "password".len();
+        if token_start
+            && bytes
+                .get(i..keyword)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"password"))
+        {
+            let mut j = keyword;
+            while j < bytes.len() && is_space(bytes[j]) {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && is_space(bytes[j]) {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'\'' {
+                    j += 1; // skip to the closing quote, honouring backslash escapes
+                    while j < bytes.len() && bytes[j] != b'\'' {
+                        j += if bytes[j] == b'\\' { 2 } else { 1 };
+                    }
+                    j = (j + 1).min(bytes.len());
+                } else {
+                    while j < bytes.len() && !is_space(bytes[j]) {
+                        j += 1;
+                    }
+                }
+                out.extend_from_slice(&bytes[i..keyword]); // the keyword as spelled
+                out.push(b'=');
+                out.extend_from_slice(MASK.as_bytes());
+                i = j;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    // Only ASCII bytes were inserted and whole UTF-8 sequences copied or skipped
+    // between ASCII delimiters, but a lossy conversion keeps this total.
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_a_uri_dsn_with_its_scheme_in_capitals_when_redacted_then_the_password_is_replaced() {
+        // GIVEN URI DSNs whose scheme is not lowercase (a scheme is case-insensitive)
+        // WHEN redacted
+        // THEN the user-info password is hidden and the scheme keeps its spelling
+        assert_eq!(redact_dsn("POSTGRESQL://tw:pw@db/tw"), "POSTGRESQL://tw:***@db/tw");
+        assert_eq!(redact_dsn("Postgres://tw:pw@db/tw"), "Postgres://tw:***@db/tw");
+    }
+
+    #[test]
+    fn given_a_keyword_value_dsn_with_a_plain_password_when_redacted_then_only_the_password_is_replaced() {
+        // GIVEN a keyword/value DSN with a plain password
+        let dsn = "host=db port=5432 dbname=tw user=tw password=secret sslmode=require";
+
+        // WHEN it is redacted
+        let out = redact_dsn(dsn);
+
+        // THEN the password value is replaced and the other settings are kept
+        assert_eq!(out, "host=db port=5432 dbname=tw user=tw password=*** sslmode=require");
+        assert!(!out.contains("secret"));
+    }
+
+    #[test]
+    fn given_a_quoted_password_with_a_space_and_an_escaped_quote_when_redacted_then_the_whole_value_is_hidden() {
+        // GIVEN a keyword/value DSN with a quoted password containing a space and an escaped quote
+        let dsn = "host=db password='a b\\'c' dbname=tw";
+
+        // WHEN it is redacted
+        // THEN the whole quoted value is hidden, not just its first word
+        assert_eq!(redact_dsn(dsn), "host=db password=*** dbname=tw");
+    }
+
+    #[test]
+    fn given_the_password_last_or_spaces_around_the_equals_sign_when_redacted_then_it_is_still_hidden() {
+        // GIVEN a DSN that puts the password last and spaces around the equals sign
+        // WHEN it is redacted
+        // THEN the password is still hidden
+        assert_eq!(redact_dsn("host=db password = 'x y'"), "host=db password=***");
+        assert_eq!(redact_dsn("password=tail"), "password=***");
+    }
+
+    #[test]
+    fn given_a_uri_dsn_with_a_password_in_the_user_info_when_redacted_then_only_the_password_is_replaced() {
+        // GIVEN URI-style DSNs with a password in the user info
+        // WHEN redacted
+        // THEN only the password is replaced
+        assert_eq!(
+            redact_dsn("postgresql://tw:pw@db:5432/tw?sslmode=require"),
+            "postgresql://tw:***@db:5432/tw?sslmode=require"
+        );
+        assert_eq!(redact_dsn("postgres://tw:p%40ss@db/tw"), "postgres://tw:***@db/tw");
+    }
+
+    #[test]
+    fn given_a_uri_dsn_with_the_password_in_the_query_string_when_redacted_then_the_parameter_value_is_replaced() {
+        // GIVEN a URI-style DSN with the password in the query string
+        // WHEN redacted
+        // THEN the query parameter value is replaced
+        assert_eq!(
+            redact_dsn("postgresql://db/tw?user=tw&password=pw&sslmode=require"),
+            "postgresql://db/tw?user=tw&password=***&sslmode=require"
+        );
+    }
+
+    #[test]
+    fn given_a_dsn_without_a_password_when_redacted_then_it_is_returned_unchanged() {
+        // GIVEN DSNs without a password
+        // WHEN redacted
+        // THEN they are returned unchanged
+        assert_eq!(redact_dsn("host=db dbname=tw"), "host=db dbname=tw");
+        assert_eq!(redact_dsn("postgresql://db/tw"), "postgresql://db/tw");
+        assert_eq!(redact_dsn(""), "");
+    }
+
+    #[test]
+    fn given_a_keyword_that_only_ends_in_password_when_redacted_then_it_is_left_alone() {
+        // GIVEN a keyword that merely ends in "password" and a query ending in a bare '?'
+        // WHEN redacted
+        // THEN neither is treated as a password
+        assert_eq!(redact_dsn("host=db sslpassword=keep"), "host=db sslpassword=keep");
+        assert_eq!(redact_dsn("postgresql://db/tw?"), "postgresql://db/tw?");
+    }
+
+    #[test]
+    fn given_an_unterminated_quoted_password_when_redacted_then_the_rest_of_the_string_is_hidden() {
+        // GIVEN a quoted password with no closing quote
+        // WHEN redacted
+        // THEN everything after the opening quote is hidden
+        assert_eq!(redact_dsn("host=db password='abc def"), "host=db password=***");
+    }
+
+    #[test]
+    fn given_a_password_keyword_in_upper_or_mixed_case_when_redacted_then_its_value_is_hidden_too() {
+        // GIVEN keyword/value DSNs spelling the password keyword in other cases, plain and quoted
+        for dsn in [
+            "host=db user=tw PASSWORD=secret",
+            "host=db user=tw Password = 'sec ret'",
+            "PassWord=secret host=db",
+        ] {
+            // WHEN redacted
+            let out = redact_dsn(dsn);
+            // THEN no part of the secret is left, and the keyword is still there to read
+            assert!(!out.contains("secret") && !out.contains("sec ret"), "{dsn} -> {out}");
+            assert!(out.to_ascii_lowercase().contains("password=***"), "{dsn} -> {out}");
+        }
+    }
+
+    #[test]
+    fn given_a_uri_with_an_upper_case_password_parameter_when_redacted_then_its_value_is_hidden() {
+        // GIVEN a URI whose query names the password in upper case
+        // WHEN redacted
+        let out = redact_dsn("postgresql://db/tw?sslmode=require&PASSWORD=secret");
+        // THEN the value is hidden
+        assert!(!out.contains("secret"), "{out}");
+    }
+}

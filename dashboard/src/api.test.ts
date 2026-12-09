@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  ApiError,
   acknowledgeAlert,
   archiveAlert,
   approveAgent,
@@ -510,6 +511,18 @@ describe('GIVEN read-only fetch endpoints', () => {
     expect(fetchMock).toHaveBeenCalledWith('/api/logout', { credentials: 'include', method: 'POST' });
   });
 
+  it('WHEN login is called with a new password THEN it is posted as new_password with the credentials', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ username: 'admin', role: 'global_admin' }) });
+    vi.stubGlobal('fetch', fetchMock);
+    await login('admin', 'secret', 'next-secret');
+    expect(fetchMock).toHaveBeenCalledWith('/api/login', {
+      body: JSON.stringify({ username: 'admin', password: 'secret', new_password: 'next-secret' }),
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      method: 'POST',
+    });
+  });
+
   it('WHEN login is called THEN credentials are posted to /api/login', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ username: 'admin', role: 'global_admin' }) });
     vi.stubGlobal('fetch', fetchMock);
@@ -559,6 +572,21 @@ describe('GIVEN API error handling', () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: false, status: 500, statusText: 'Internal Server Error' });
     vi.stubGlobal('fetch', fetchMock);
     await expect(fetchSession()).rejects.toThrow('500 Internal Server Error');
+  });
+
+  it('WHEN a sign-in is refused because the default password must be changed THEN the error says so', async () => {
+    const body = { error: 'the default password must be changed', password_change_required: true };
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify(body), { status: 403 })));
+    const error = await login('thewatcher', 'look_at_me').catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(ApiError);
+    expect((error as ApiError).passwordChangeRequired).toBe(true);
+    expect((error as ApiError).message).toBe('the default password must be changed');
+  });
+
+  it('WHEN any other request is refused THEN the error does not ask for a password change', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 })));
+    const error = await fetchAgents().catch((err: unknown) => err);
+    expect((error as ApiError).passwordChangeRequired).toBe(false);
   });
 
   it('WHEN a mutating endpoint returns a 401 THEN the function throws', async () => {

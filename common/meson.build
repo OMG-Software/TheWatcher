@@ -2,7 +2,7 @@ common_sources = [
   'secure_file.cpp',
   # Stays cross-platform: windows_service.cpp has #ifdef _WIN32 stubs
   # that return "only available on Windows" on Linux/BSD so the
-  # server/agent main.cpp call sites still link.
+  # agent's main.cpp call sites still link.
   'windows_service.cpp',
   'signal_guard.cpp',
 ]

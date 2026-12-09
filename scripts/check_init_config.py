@@ -1,19 +1,29 @@
 #!/usr/bin/env python3
-"""Behavioural test of `--init-config` on the built server and agent.
+"""Behavioural test of `--init-config` on the built agent and server.
 
 Package scripts and the Windows installers call `--init-config` to create the
 first config, and call it again on every upgrade. This runs the real binaries
 in a temporary directory and checks, in GIVEN / WHEN / THEN form:
 
   * a missing config is created with the packaging defaults;
+  * a new server config gets the built-in admin's first password beside it,
+    unless its database exists, and the password is never printed (ADR-0016);
   * an existing config is left byte for byte unchanged;
   * bad input is refused and nothing is written.
 
-Usage: check_init_config.py          (run from the build root, as a `meson test`)
+Usage: check_init_config.py [<target> ...]
 
-Binaries are resolved from a fixed table relative to the current directory,
-which Meson sets to the build root through `workdir`. Nothing from the command
-line is used as a program path.
+A target is a fixed name; with none, the Meson-built C++ agent is checked:
+
+  agent                relative to the Meson build root (a `meson test` sets
+                       that through `workdir`)
+  rust-server-debug    target/debug/TheWatcherServer
+  rust-server-release  target/release/TheWatcherServer
+                       (Cargo's output, relative to the repository root:
+                       run the script from there)
+
+Binaries are resolved from a fixed table relative to the current directory.
+Nothing from the command line is used as a program path.
 """
 import os
 import pathlib
@@ -23,14 +33,22 @@ import sys
 import tempfile
 
 TARGETS = {
-    "server": pathlib.Path("server") / "TheWatcherServer",
     "agent": pathlib.Path("agent") / "TheWatcherAgent",
+    "rust-server-debug": pathlib.Path("target") / "debug" / "TheWatcherServer",
+    "rust-server-release": pathlib.Path("target") / "release" / "TheWatcherServer",
 }
+# The server scenarios run against whichever Rust server target is named.
+SERVER_TARGETS = ("rust-server-debug", "rust-server-release")
 SUFFIX = ".exe" if sys.platform == "win32" else ""
 SERVER_CONF = "TheWatcherServer.conf"
 AGENT_CONF = "TheWatcherAgent.conf"
+# The built-in admin's first password (ADR-0016): six groups of four from an
+# alphabet without the look-alike l and o, written beside a new server config.
+INITIAL_PASSWORD_FILE = "initial-admin-password.txt"
+INITIAL_PASSWORD_FORM = re.compile(r"[a-km-np-z2-9]{4}(?:-[a-km-np-z2-9]{4}){5}")
 
 failures = []
+server_target = None
 
 
 def check(condition, message):
@@ -41,6 +59,8 @@ def check(condition, message):
 
 
 def run(name, *args):
+    # The server scenarios say "server"; it is the Rust target that was named.
+    name = server_target if name == "server" else name
     binary = pathlib.Path.cwd() / (str(TARGETS[name]) + SUFFIX)
     # List form, no shell; the program path comes from the constant table.
     return subprocess.run([str(binary), *args], capture_output=True, text=True, timeout=60, check=False)
@@ -70,17 +90,68 @@ def server_scenarios(root):
               "server: a 48 character hex ENROLLMENT_TOKEN was generated")
         check(len(found.get("SERVER_PUBLIC_KEY", "")) == 40 and len(found.get("SERVER_SECRET_KEY", "")) == 40,
               "server: a CURVE key pair was generated")
-        check([p.name for p in config.parent.iterdir()] == [SERVER_CONF],
-              "server: nothing but the config was written (no log file)")
+        check(sorted(p.name for p in config.parent.iterdir()) == sorted([SERVER_CONF, INITIAL_PASSWORD_FILE]),
+              "server: nothing but the config and the first password was written (no log file)")
         # The token must not appear on stdout/stderr: package managers log both.
         check(found.get("ENROLLMENT_TOKEN", "x") not in result.stdout + result.stderr,
               "server: the token is not printed")
 
-        # GIVEN that config WHEN --init-config runs again THEN it is untouched.
+    # AND the built-in admin's first password is beside it, in its generated form, named
+    # on stdout but never printed: the installers show it themselves.
+    password_file = config.parent / INITIAL_PASSWORD_FILE
+    check(password_file.is_file(), "server: the first admin password was written beside the config")
+    if password_file.is_file():
+        password = password_file.read_text(encoding="utf-8").strip()
+        check(INITIAL_PASSWORD_FORM.fullmatch(password) is not None,
+              "server: the first admin password has the generated form")
+        check(password not in result.stdout + result.stderr, "server: the first admin password is not printed")
+        check(INITIAL_PASSWORD_FILE in result.stdout, "server: the output names the first admin password's file")
+        if os.name == "posix":
+            check(password_file.stat().st_mode & 0o077 == 0, "server: only the owner can read the first admin password")
+
+    if config.is_file():
+        # GIVEN that config WHEN --init-config runs again THEN it is untouched, and so is
+        # the first password: only a new config gets one.
         before = config.read_bytes()
+        password_before = password_file.read_bytes() if password_file.is_file() else None
         again = run("server", "--init-config", "--config", str(config))
         check(again.returncode == 0, "server: --init-config on an existing config exits 0")
         check(config.read_bytes() == before, "server: an existing config is byte for byte unchanged")
+        check((password_file.read_bytes() if password_file.is_file() else None) == password_before,
+              "server: the first admin password is left alone when the config exists")
+
+    # GIVEN a database that already exists WHEN --init-config creates a config for it
+    # THEN no password is written: its accounts keep theirs.
+    existing = root / "server-existing-db" / SERVER_CONF
+    existing_db = root / "server-existing-db-data" / "thewatcher.db"
+    existing_db.parent.mkdir(parents=True)
+    existing_db.write_bytes(b"SQLite format 3\x00")
+    result = run("server", "--init-config", "--config", str(existing), "--db-path", str(existing_db))
+    check(result.returncode == 0 and existing.is_file(),
+          f"server: --init-config creates a config for an existing database (rc={result.returncode}, "
+          f"stderr={result.stderr.strip()!r})")
+    check(not (existing.parent / INITIAL_PASSWORD_FILE).exists(),
+          "server: no first admin password is written when the database exists")
+
+    # GIVEN an empty file at the database path THEN it is a new database (SQLite makes one in
+    # it), so a first password is written.
+    empty = root / "server-empty-db" / SERVER_CONF
+    empty_db = root / "server-empty-db-data" / "thewatcher.db"
+    empty_db.parent.mkdir(parents=True)
+    empty_db.write_bytes(b"")
+    result = run("server", "--init-config", "--config", str(empty), "--db-path", str(empty_db))
+    check(result.returncode == 0 and (empty.parent / INITIAL_PASSWORD_FILE).is_file(),
+          "server: an empty database file gets a first admin password")
+
+    # GIVEN a directory at the database path THEN it is refused and nothing is written: no
+    # database can be there.
+    directory = root / "server-directory-db" / SERVER_CONF
+    directory_db = root / "server-directory-db-data" / "thewatcher.db"
+    directory_db.mkdir(parents=True)
+    result = run("server", "--init-config", "--config", str(directory), "--db-path", str(directory_db))
+    check(result.returncode != 0 and not directory.exists()
+          and not (directory.parent / INITIAL_PASSWORD_FILE).exists(),
+          "server: a --db-path that is a directory is refused and nothing is written")
 
     # GIVEN a database path WHEN --init-config THEN the config points at it, so
     # the database is not left in the config directory.
@@ -150,18 +221,31 @@ def scratch_base():
     (ensure_private_directory), and a user's %TEMP% often grants that to other
     accounts. C:\\ProgramData passes on Windows; on POSIX the system temp
     directory is a root-owned sticky directory and the child is created 0700,
-    as in common_tests/private_directory_test.cpp.
+    as in the C++ common_tests/private_directory_test.cpp.
     """
     if sys.platform == "win32":
         return os.environ.get("PROGRAMDATA")
     return None
 
 
-def main():
+def main(argv):
+    global server_target
+    names = argv[1:] or ["agent"]
+    unknown = [name for name in names if name not in TARGETS]
+    if unknown:
+        print(f"unknown target(s) {unknown}; choose from {sorted(TARGETS)}", file=sys.stderr)
+        return 2
+    servers = [name for name in names if name in SERVER_TARGETS]
+    if len(servers) > 1:
+        print("name at most one Rust server target", file=sys.stderr)
+        return 2
+    server_target = servers[0] if servers else None
     with tempfile.TemporaryDirectory(prefix="thewatcher-init-", dir=scratch_base()) as tmp:
         root = pathlib.Path(tmp)
-        server_scenarios(root)
-        agent_scenarios(root)
+        if server_target:
+            server_scenarios(root)
+        if "agent" in names:
+            agent_scenarios(root)
     if failures:
         print(f"\n{len(failures)} expectation(s) failed", file=sys.stderr)
         return 1
@@ -170,4 +254,4 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv))

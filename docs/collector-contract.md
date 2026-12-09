@@ -18,7 +18,7 @@ mutates the provided snapshot in place.
 
 The Rust agent ([Rust agent](rust-agent.md)) has the same contract in the
 `thewatcher::collectors::Collector` trait
-(`agent-rs/thewatcher/src/collectors/mod.rs`), with one module per collector
+(`common-rs/thewatcher/src/collectors/mod.rs`), with one module per collector
 in the same directory:
 
 ```rust
@@ -191,18 +191,18 @@ name and CPU, and `memory_rss_bytes` and `memory_vms_bytes` are 0.
    specialisations (the CBOR wire format), and add the field to
    `SystemMetrics`.
 2. Add the JSON mapping for the struct and the new `SystemMetrics` field to
-   `server/api_json.hpp` (the REST API form).
+   `server-rs/src/json.rs` (the REST API form, a `ToJson` implementation).
 3. Add collector source/header files under `agent/collectors/`.
 4. Add the files to `agent/collectors/meson.build`.
 5. Register the collector in `Agent::Agent()` in `agent/agent.cpp`.
 6. Add or update `agent_tests/collector_contract_test.cpp`.
 7. Do steps 1, 3, 5 and 6 for the Rust agent as well: the struct and its
-   `Wire` codec in `agent-rs/thewatcher/src/metrics.rs`, the collector in
-   `agent-rs/thewatcher/src/collectors/`, its registration in
-   `agent-rs/agent/src/collector_set.rs`, and tests in
-   `agent-rs/thewatcher/tests/`.
-8. Update `integration_tests/server_agent_integration_test.cpp` if the metric
-   must be proven through the server API.
+   `Wire` codec in `common-rs/thewatcher/src/metrics.rs`, the collector in
+   `common-rs/thewatcher/src/collectors/`, its registration in
+   `agent-rs/src/collector_set.rs`, and tests in
+   `common-rs/thewatcher/tests/`.
+8. Update `server-rs/tests/integration_server_agent.rs` if the metric must
+   be proven through the server API.
 9. Update `dashboard/src/models.ts`, `dashboard/src/status.ts`, and
    the matching file under `dashboard/src/pages/` or `dashboard/src/components/` if the metric is displayed.
 10. Update docs and changelog.
@@ -214,8 +214,7 @@ More end-to-end extension guidance is in [Development](development.md).
 Run collector and integration tests:
 
 ```powershell
-meson test -C builddir-release collector_contract server_agent_integration --print-errorlogs
-cd agent-rs
+meson test -C builddir-release collector_contract --print-errorlogs
 cargo test --workspace --locked
 ```
 

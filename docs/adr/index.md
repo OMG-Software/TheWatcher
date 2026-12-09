@@ -22,3 +22,10 @@ records disagree.
 | [0007](0007-a-freebsd-package-stops-its-service-only-when-it-is-removed.md) | A FreeBSD package stops its service only when it is removed | Accepted | 2026-12-01 |
 | [0008](0008-linux-and-windows-packages-ship-the-rust-agent.md) | Linux and Windows packages ship the Rust agent | Accepted | 2026-12-08 |
 | [0009](0009-the-rust-agent-builds-libzmq-with-libsodium.md) | The Rust agent builds libzmq with libsodium | Accepted | 2026-12-08 |
+| [0010](0010-the-server-is-written-in-rust-for-linux-and-windows.md) | The server is written in Rust, for Linux and Windows only | Accepted | 2026-12-08 |
+| [0011](0011-the-rust-server-reaches-postgresql-through-libpq.md) | The Rust server reaches PostgreSQL through libpq | Accepted | 2026-12-08 |
+| [0012](0012-the-rust-server-uses-libsodium-for-passwords-hashes-and-tokens.md) | The Rust server uses libsodium for passwords, hashes and tokens | Accepted | 2026-12-08 |
+| [0013](0013-the-rust-servers-rest-api-runs-on-hyper-with-cpp-httplibs-limits.md) | The Rust server's REST API runs on hyper with cpp-httplib's limits | Accepted | 2026-12-08 |
+| [0014](0014-the-default-password-opens-no-session.md) | The default password opens no session | Superseded by ADR-0016 | 2026-12-09 |
+| [0015](0015-webhooks-never-reach-restricted-addresses-by-name.md) | Webhooks never reach restricted addresses by name | Accepted | 2026-12-09 |
+| [0016](0016-the-first-admin-password-is-generated-and-shown-at-install.md) | The first admin password is generated and shown at install | Accepted | 2026-12-09 |

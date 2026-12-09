@@ -8,15 +8,19 @@
 # Environment:
 #   HOST_UID, HOST_GID   owner for every file this script leaves behind, so the
 #                        runner (not root) can cache and upload them.
-#   RUST_VERSION         the Rust toolchain that builds the agent (required;
-#                        release.yml sets it once for the whole workflow).
+#   RUST_VERSION         the Rust toolchain that builds the server and the agent
+#                        (required; release.yml sets it once for the whole
+#                        workflow).
 #
 # Output: release-stage/TheWatcherServer and release-stage/TheWatcherAgent,
-# stripped and ready for nfpm. The server is the Meson build. The agent is the
-# Rust one (agent-rs/); the Meson-built C++ agent is still built and tested
-# here, but it is not packaged on Linux. The build fails if the server does not
-# link libpq: Linux releases are meant to include PostgreSQL support, and the
-# setup script only warns when libpq's headers are missing.
+# stripped and ready for nfpm. Both are the Rust builds (agent-rs/ and
+# server-rs/), built and tested as one workspace. The server is built with its `postgres` feature, which
+# links the system libpq dynamically: Linux releases include PostgreSQL support.
+# Without libpq's development files the server does not link, and a check below
+# makes sure the binary really depends on libpq. libzmq and libsodium are
+# compiled from source and linked statically into both.
+# Meson still builds and tests the C++ agent here, but it is not packaged on
+# Linux.
 
 set -eu
 
@@ -68,14 +72,16 @@ meson compile -C "${BUILD_DIR}"
 log "Testing"
 meson test -C "${BUILD_DIR}" --print-errorlogs
 
-server_bin="${BUILD_DIR}/server/TheWatcherServer"
-agent_bin="agent-rs/target/release/TheWatcherAgent"
+server_bin="target/release/TheWatcherServer"
+agent_bin="target/release/TheWatcherAgent"
 
-# The Rust agent. The toolchain lives outside the workspace, so the ownership
-# fix-up above never touches it. The setup script has already installed what the
-# build needs besides Rust: a C/C++ compiler and make (libzmq and libsodium are
-# compiled from source by agent-rs/vendor/zmq-sys and libsodium-sys-stable) and
-# curl. install-rustup.sh only runs a rustup-init whose sha256 it has pinned.
+# The Rust server and agent. The toolchain lives outside the workspace, so the
+# ownership fix-up above never touches it. The setup script has already
+# installed what the build needs besides Rust: a C/C++ compiler and make
+# (libzmq and libsodium are compiled from source by common-rs/vendor/zmq-sys and
+# libsodium-sys-stable), curl, and libpq's development files (pq-sys asks
+# pg_config where libpq is; the link fails without them). install-rustup.sh
+# only runs a rustup-init whose sha256 it has pinned.
 export RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo
 log "Installing Rust ${RUST_VERSION}"
 sh scripts/release/install-rustup.sh "${RUST_VERSION}"
@@ -83,9 +89,10 @@ PATH="${CARGO_HOME}/bin:${PATH}"
 export PATH
 
 # Alpine (musl): Rust's musl targets link statically by default, which would
-# also need a static libstdc++ for libzmq. Link dynamically instead, so the
-# agent depends on the distro's libstdc++ package like the C++ agent does (the
-# catalogue's `depends` for Alpine already lists it).
+# also need a static libstdc++ for libzmq, and a static libpq. Link
+# dynamically instead, so the server and the agent depend on the distro's
+# libstdc++ and libpq packages (the catalogue's `depends` for Alpine already
+# lists them).
 case "$(rustc -vV)" in
     *"host: "*-musl*)
         RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=-crt-static"
@@ -93,12 +100,14 @@ case "$(rustc -vV)" in
         ;;
 esac
 
-# --locked: build exactly what agent-rs/Cargo.lock records.
-log "Building the Rust agent"
-(cd agent-rs && cargo build --release --locked)
+# --locked: build exactly what Cargo.lock records. The postgres feature is
+# the server's; the agent has none. The PostgreSQL tests skip themselves without
+# THEWATCHER_POSTGRES_TEST_DSN, which no release container provides.
+log "Building the Rust server and agent"
+cargo build --release --locked --features thewatcher-server/postgres
 
-log "Testing the Rust agent"
-(cd agent-rs && cargo test --release --locked)
+log "Testing the Rust server and agent"
+cargo test --release --locked --features thewatcher-server/postgres
 
 # libpq is linked dynamically, so its soname is in the binary's dependency list.
 if ! grep -aq 'libpq\.so' "${server_bin}"; then
@@ -106,12 +115,14 @@ if ! grep -aq 'libpq\.so' "${server_bin}"; then
     exit 1
 fi
 
-# libzmq and libsodium are linked statically. A shared one in the binary's
+# libzmq and libsodium are linked statically. A shared one in a binary's
 # NEEDED list would be a runtime dependency that no package declares.
-if readelf -d "${agent_bin}" | grep -E 'NEEDED.*(libzmq|libsodium)'; then
-    log "ERROR: ${agent_bin} links libzmq or libsodium dynamically; it must be static." >&2
-    exit 1
-fi
+for binary in "${server_bin}" "${agent_bin}"; do
+    if readelf -d "${binary}" | grep -E 'NEEDED.*(libzmq|libsodium)'; then
+        log "ERROR: ${binary} links libzmq or libsodium dynamically; they must be static." >&2
+        exit 1
+    fi
+done
 
 log "Staging"
 rm -rf "${STAGE_DIR}"

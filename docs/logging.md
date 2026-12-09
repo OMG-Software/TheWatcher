@@ -1,7 +1,11 @@
 # Logging
 
-The server and agent use `common/SingleLog.hpp` directly. Do not add a wrapper
-around `SingleLog`; it is intended to be included and used as-is.
+The C++ agent uses `common/SingleLog.hpp` directly. Do not add a wrapper
+around `SingleLog`; it is intended to be included and used as-is. The Rust
+server and the Rust agent log through the `log` crate macros into
+`thewatcher::logging` (`common-rs/thewatcher/src/logging.rs`), a port of
+`SingleLog` that writes the same file format; there is no wrapper there
+either.
 
 ## Log Locations
 
@@ -42,10 +46,11 @@ Until the config file is read, the file level is `INFO` (or the
 `--log-level` value). The config's `LOG_*` values apply as soon as it loads.
 
 `TheWatcherServer` and `TheWatcherAgent` build a
-`thewatcher::logging::LogSettings` (`common/log_settings.hpp`) from the config
-and call `SetFileLogLevel(...)`, `SetLogRotation(...)` and
-`SetLogFilePath(...)` on `SingleLog::GetInstance()` from their `main.cpp`
-files.
+`thewatcher::logging::LogSettings` (`common/log_settings.hpp` in C++,
+`thewatcher::log_settings` in Rust) from the config and apply it to the
+logger before runtime work begins. The C++ agent calls `SetFileLogLevel(...)`,
+`SetLogRotation(...)` and `SetLogFilePath(...)` on `SingleLog::GetInstance()`
+from its `main.cpp`; the Rust server does the equivalent in `app.rs`.
 
 ## Append And Rotation
 
@@ -72,7 +77,8 @@ LOG_MAX_FILES=5
 
 ## Macros
 
-Runtime log writes should use the macros provided by `SingleLog.hpp`:
+In C++ (the agent), runtime log writes should use the macros provided by
+`SingleLog.hpp`:
 
 ```cpp
 LOG_INFO("Agent started");
@@ -81,7 +87,9 @@ LOG_WARNING("Enrollment stopped before approval");
 ```
 
 Use `LOG_` macros for literal or already-built strings. Use `LOGF_` macros
-when formatting values.
+when formatting values. In Rust, use `log::trace!`, `debug!`, `info!`, `warn!`
+and `error!` (`NOTICE` and `CRITICAL` entries are written through
+`Logger::write`, which the audit log and fatal startup failures use).
 
 `LOG_FUNCTION_TRACE` creates a scope logger that emits entry and exit trace
 messages. Use it on lifecycle, setup, config, and infrequent control-flow
@@ -155,7 +163,7 @@ directory.
 
 The `--help`, `--genkey`, `--install-service`, and `--uninstall-service`
 commands keep concise console output for scripting and operator feedback.
-Runtime diagnostics go through `SingleLog`.
+Runtime diagnostics go through the logger.
 
 ## Audit Log
 
@@ -187,20 +195,27 @@ The audit trail shares the server log file (and its rotation and retention)
 rather than a separate file or database table. Ship the log to a remote
 collector if you need tamper resistance.
 
-The server opens its log file in truncate mode at every start, so a restart
-discards the local audit trail. Ship the log to a remote collector, or copy it
-before restarting, if you need to keep it. Appending to the log across
-restarts is a logging change outside this feature and is tracked as a
-follow-up.
+The log file is opened for appending, so a restart keeps the earlier audit
+entries, but rotation deletes the oldest file once `LOG_MAX_FILES` is reached.
+Ship the log to a remote collector, or copy it, if you need to keep the trail
+longer.
 
 ## Untrusted Text In Logs
 
 The server logs strings that agents and enrollment requests supply (agent
 ids, hostnames, mount points, interface and process names, log-match paths,
 indicator names and command ACK text). Each one passes through
-`thewatcher::text::sanitize_log_text` (`common/text_safety.hpp`) first:
+`thewatcher::text_safety::sanitize_log_text`
+(`common-rs/thewatcher/src/text_safety.rs`) first:
 control characters (including CR, LF and ESC), the Unicode line separators
 U+0085, U+2028 and U+2029, and invalid UTF-8 bytes become `?`, and the text is
 cut to 64 bytes without splitting a character. A host cannot start a fake log
 line or inject terminal escapes. New code that logs peer-supplied text must
 use the same function.
+
+The log writer is a second line of defence: every entry is written as one
+line, with any control character or Unicode line separator left in its module
+or message written as an escape (`\n`, `\r`, `\u{1b}`, `\u{2028}`). Text that
+a client chose and that is logged without the sanitiser, such as a request
+path or a silence's indicator, is also quoted in the message, so it cannot
+pass for a field of its own. The agent's log is written the same way.

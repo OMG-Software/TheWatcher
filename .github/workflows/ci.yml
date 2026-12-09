@@ -59,7 +59,7 @@ jobs:
 
   # -- Version consistency ----------------------------------------------------
   # meson.build is the source of truth; the dashboard, installer script,
-  # changelog and the Rust workspace (agent-rs/Cargo.toml and Cargo.lock) must
+  # changelog and the Rust workspace (Cargo.toml and Cargo.lock) must
   # carry the same version (#127).
   version-consistency:
     name: Version consistency
@@ -73,35 +73,52 @@ jobs:
       - name: Check versions against meson.build
         run: python3 scripts/check_version_consistency.py
 
-  # -- Rust agent -------------------------------------------------------------
-  # agent-rs/ is the agent the Linux packages and the Windows installer ship
-  # (docs/releases.md). Formatting, lints (warnings are errors) and tests run
-  # with the current stable toolchain on both platforms. The end-to-end test
-  # against the C++ server is not part of this job.
-  rust-agent:
-    name: Rust agent (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-latest]
-    defaults:
-      run:
-        # bash on both runners (Git Bash on Windows) so one script serves both.
-        shell: bash
-        working-directory: agent-rs
+  # -- Rust: the server and the agent -----------------------------------------
+  # The Cargo workspace (Cargo.toml at the root: server-rs/, agent-rs/ and what
+  # they share, common-rs/) holds the server and the agent the Linux packages
+  # and the Windows installer ship (docs/releases.md). Formatting, lints (warnings are errors)
+  # and tests run with the current stable toolchain. Linux builds the server
+  # with PostgreSQL support and runs the PostgreSQL store tests against a
+  # PostgreSQL service (ADR-0011); service containers only run on Linux
+  # runners, so Windows is a job of its own. Both jobs also run the Rust
+  # agent's end-to-end test against the server they just built.
+  rust-linux:
+    name: Rust (ubuntu-24.04, PostgreSQL)
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+        ports:
+          - 5432:5432
     steps:
       - uses: actions/checkout@v4
 
       - name: Install system packages
-        if: runner.os == 'Linux'
-        # libzmq (zeromq-src) and libsodium (libsodium-sys-stable, which runs
-        # ./configure && make) are compiled from source during the build: they
-        # need a C and C++ compiler and make. Windows builds with the MSVC that
-        # the runner image ships.
+        # libzmq (zeromq-src), libsodium (libsodium-sys-stable, which runs
+        # ./configure && make) and SQLite (rusqlite) are compiled from source
+        # during the build: they need a C and C++ compiler and make. libpq-dev
+        # is the server's PostgreSQL client library (the `postgres` feature);
+        # postgresql-client creates the test database.
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential g++ make
+          sudo apt-get install -y --no-install-recommends \
+            build-essential g++ make pkg-config libpq-dev postgresql-client
+
+      - name: Create PostgreSQL test database
+        env:
+          PGPASSWORD: postgres
+        run: |
+          psql -h 127.0.0.1 -U postgres \
+            -c "CREATE USER thewatcher_test WITH PASSWORD 'thewatcher_test';"
+          psql -h 127.0.0.1 -U postgres \
+            -c "CREATE DATABASE thewatcher_test OWNER thewatcher_test;"
 
       - name: Install the stable Rust toolchain
         run: |
@@ -118,11 +135,79 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            agent-rs/target
+            target
           # Exact match on the lock file: a changed dependency starts a clean
           # build instead of growing a stale cache. A new stable compiler makes
           # cargo rebuild what it cannot reuse, so the key needs no version.
-          key: cargo-ci-${{ matrix.os }}-${{ hashFiles('agent-rs/Cargo.lock') }}
+          key: cargo-ci-linux-${{ hashFiles('Cargo.lock') }}
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked --features thewatcher-server/postgres -- -D warnings
+
+      - name: Lint the server without PostgreSQL
+        # The default-feature build (docs/build-environment.md): code behind
+        # the `postgres` feature must not be needed to build or lint the rest.
+        run: cargo clippy -p thewatcher-server --all-targets --locked -- -D warnings
+
+      - name: Test
+        env:
+          # A missing PostgreSQL service must fail the job, not skip the tests.
+          THEWATCHER_REQUIRE_POSTGRES: "1"
+          THEWATCHER_POSTGRES_TEST_DSN: >-
+            host=127.0.0.1 dbname=thewatcher_test
+            user=thewatcher_test password=thewatcher_test
+        run: cargo test --workspace --locked --features thewatcher-server/postgres
+
+      - name: Rust agent against the Rust server
+        # agent-rs/tests/e2e_server.rs enrolls the agent, approves it
+        # through the REST API and waits for its metrics. It is #[ignore]d in
+        # a plain `cargo test` because it needs the server binary.
+        run: |
+          cargo build -p thewatcher-server --locked --features thewatcher-server/postgres
+          THEWATCHER_SERVER_BIN="$PWD/target/debug/TheWatcherServer" \
+            cargo test -p thewatcher-agent --test e2e_server --locked -- --ignored --nocapture
+
+      - name: Server version and --init-config
+        # What the packages rely on (docs/releases.md): the binary reports the
+        # project version, and --init-config writes a first config and leaves
+        # it alone on a rerun. Runs on the binary the step above built.
+        run: |
+          version="$(python3 scripts/release/release_tool.py version --meson-build meson.build)"
+          python3 scripts/check_binary_version.py "$version" rust-server-debug
+          python3 scripts/check_init_config.py rust-server-debug
+
+  rust-windows:
+    name: Rust (windows-latest)
+    runs-on: windows-latest
+    defaults:
+      run:
+        # Git Bash, so the steps read like the Linux job's.
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the stable Rust toolchain
+        # libzmq, libsodium and SQLite are compiled with the MSVC that the
+        # runner image ships. Windows builds have no PostgreSQL support.
+        run: |
+          rustup toolchain install stable --profile minimal \
+            --component rustfmt --component clippy --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo downloads and build output
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-ci-windows-${{ hashFiles('Cargo.lock') }}
 
       - name: Check formatting
         run: cargo fmt --all --check
@@ -133,28 +218,38 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      - name: Rust agent against the Rust server
+        run: |
+          cargo build -p thewatcher-server --locked
+          THEWATCHER_SERVER_BIN="$PWD/target/debug/TheWatcherServer.exe" \
+            cargo test -p thewatcher-agent --test e2e_server --locked -- --ignored --nocapture
+
+      - name: Server version and --init-config
+        # As on Linux. The hosted Windows image has `python`, not `python3`.
+        run: |
+          version="$(python scripts/release/release_tool.py version --meson-build meson.build)"
+          python scripts/check_binary_version.py "$version" rust-server-debug
+          python scripts/check_init_config.py rust-server-debug
+
   # The oldest compiler the workspace promises to build with: the rust-version
-  # in agent-rs/Cargo.toml, read from there so there is one place to change it.
-  rust-agent-msrv:
-    name: Rust agent (minimum supported Rust version)
+  # in Cargo.toml, read from there so there is one place to change it.
+  rust-msrv:
+    name: Rust (minimum supported Rust version)
     runs-on: ubuntu-24.04
-    defaults:
-      run:
-        working-directory: agent-rs
     steps:
       - uses: actions/checkout@v4
 
       - name: Install system packages
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential g++ make
+          sudo apt-get install -y --no-install-recommends build-essential g++ make pkg-config libpq-dev
 
       - name: Install the minimum supported Rust version
         id: msrv
         run: |
           msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
           if [ -z "$msrv" ]; then
-            echo "rust-version not found in agent-rs/Cargo.toml" >&2
+            echo "rust-version not found in Cargo.toml" >&2
             exit 1
           fi
           echo "version=$msrv" >> "$GITHUB_OUTPUT"
@@ -167,42 +262,65 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-          key: cargo-ci-msrv-${{ hashFiles('agent-rs/Cargo.lock') }}
+          key: cargo-ci-msrv-${{ hashFiles('Cargo.lock') }}
 
       - name: Check the workspace builds with it
         env:
           MSRV: ${{ steps.msrv.outputs.version }}
-        run: cargo "+$MSRV" check --workspace --locked
+        run: cargo "+$MSRV" check --workspace --locked --features thewatcher-server/postgres
 
-  # The Rust agent against the C++ server it ships with: the server is the
-  # Meson build the `linux` job archives, the agent is built here, and
-  # agent-rs/agent/tests/e2e_server.rs enrolls the agent, approves it through
-  # the REST API and waits for its metrics. The test is #[ignore]d in a plain
-  # `cargo test` because it needs the server binary.
-  rust-agent-e2e:
-    name: Rust agent against the C++ server
-    # The same image as `linux`, so the server finds the libraries it was
-    # linked against.
-    runs-on: ubuntu-22.04
-    needs: linux
-    defaults:
-      run:
-        working-directory: agent-rs
+  # The locked Rust crates against deny.toml: RustSec advisories and yanked
+  # versions, licences, and sources (crates.io only). The weekly scheduled run
+  # finds an advisory published since the last change.
+  rust-dependencies:
+    name: Rust dependencies (cargo-deny)
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download the Meson-built server
+      # The action's image has an older Rust; cargo reads the workspace's
+      # manifests, so it gets the version the workspace is built with.
+      - name: Read the minimum supported Rust version
+        id: msrv
+        run: |
+          msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          if [ -z "$msrv" ]; then
+            echo "rust-version not found in Cargo.toml" >&2
+            exit 1
+          fi
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
+
+      - name: Check advisories, licences, bans and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          rust-version: ${{ steps.msrv.outputs.version }}
+          command: check
+          arguments: --all-features
+
+  # The C++ agent (FreeBSD's agent, and every Meson source build) against the
+  # Rust server: the agent is the Meson build the `linux` job archives, the
+  # server is built here, and server-rs/tests/e2e_cpp_agent.rs enrolls the
+  # agent, approves it through the REST API and waits for its metrics. The
+  # test is #[ignore]d in a plain `cargo test` because it needs the agent.
+  cpp-agent-e2e:
+    name: C++ agent against the Rust server
+    # The same image as `linux`, so the agent finds the libraries it was
+    # linked against.
+    runs-on: ubuntu-22.04
+    needs: linux
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download the Meson-built agent
         uses: actions/download-artifact@v4
         with:
           name: build-linux
           path: builddir-release
 
       - name: Install system packages
-        # build-essential and make build libzmq and libsodium for the agent;
-        # libpq5 is the server's one shared dependency (PostgreSQL support).
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends build-essential g++ make libpq5
+          sudo apt-get install -y --no-install-recommends build-essential g++ make
 
       - name: Install the stable Rust toolchain
         run: |
@@ -217,37 +335,24 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            agent-rs/target
-          key: cargo-ci-e2e-${{ hashFiles('agent-rs/Cargo.lock') }}
+            target
+          key: cargo-ci-e2e-${{ hashFiles('Cargo.lock') }}
 
       - name: Run the end-to-end test
         env:
-          THEWATCHER_SERVER_BIN: ${{ github.workspace }}/builddir-release/server/TheWatcherServer
+          THEWATCHER_CPP_AGENT_BIN: ${{ github.workspace }}/builddir-release/agent/TheWatcherAgent
         # Artifacts do not keep the executable bit.
         run: |
-          chmod +x "$THEWATCHER_SERVER_BIN"
-          "$THEWATCHER_SERVER_BIN" --version
-          cargo test -p thewatcher-agent --test e2e_server --locked -- --ignored --nocapture
+          chmod +x "$THEWATCHER_CPP_AGENT_BIN"
+          "$THEWATCHER_CPP_AGENT_BIN" --version
+          cargo test -p thewatcher-server --test e2e_cpp_agent --locked -- --ignored --nocapture
 
   # -- Linux sanitizers -------------------------------------------------------
   # Debug build (assertions on) with AddressSanitizer + UBSan over the whole
-  # `thewatcher` suite, including the PostgreSQL tests (#122).
+  # `thewatcher` suite: the C++ agent and the code it shares (common/).
   linux-sanitizers:
     name: Linux (ASan + UBSan, debug)
     runs-on: ubuntu-24.04
-
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 5432:5432
 
     steps:
       - uses: actions/checkout@v4
@@ -256,21 +361,12 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build python3-pip python3-venv libpq-dev postgresql-client
+            cmake ninja-build python3-pip python3-venv
           # Ubuntu 24.04's system Python is externally managed (PEP 668):
           # install into a venv instead and put it first on PATH.
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet --only-binary :all: meson==1.11.1
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
-
-      - name: Create PostgreSQL test database
-        env:
-          PGPASSWORD: postgres
-        run: |
-          psql -h 127.0.0.1 -U postgres \
-            -c "CREATE USER thewatcher_test WITH PASSWORD 'thewatcher_test';"
-          psql -h 127.0.0.1 -U postgres \
-            -c "CREATE DATABASE thewatcher_test OWNER thewatcher_test;"
 
       - name: Cache Meson subproject downloads
         uses: actions/cache@v4
@@ -284,7 +380,6 @@ jobs:
         run: >-
           meson setup builddir-asan --buildtype=debug
           -Db_sanitize=address,undefined -Db_lundef=false
-          -Dpostgres=enabled
 
       - name: Compile
         run: meson compile -C builddir-asan
@@ -293,28 +388,10 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
           UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-          THEWATCHER_POSTGRES_TEST_DSN: >-
-            host=127.0.0.1 dbname=thewatcher_test
-            user=thewatcher_test password=thewatcher_test
         # Sanitized binaries run several times slower; scale Meson's timeouts.
-        # Tests in the 'timing' suite (login_rate_limit) assert wall-clock
-        # rate-limit windows that slow sanitized password hashing outruns; they
-        # run in their own step below. Select by suite, not by parsing
-        # `meson test --list`, whose name format changes between Meson versions.
         run: >-
           meson test -C builddir-asan --no-rebuild --timeout-multiplier 5
-          --suite thewatcher --no-suite timing --print-errorlogs
-
-      - name: Test (timing-sensitive, informational)
-        # TODO: remove continue-on-error once login_rate_limit is robust under
-        # sanitizer slowdown (owned by the API auth branch, #153/#154).
-        continue-on-error: true
-        env:
-          ASAN_OPTIONS: detect_leaks=1:strict_string_checks=1
-          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
-        run: >-
-          meson test -C builddir-asan --no-rebuild --timeout-multiplier 5
-          --suite timing --print-errorlogs
+          --suite thewatcher --print-errorlogs
 
   # ── Dashboard ──────────────────────────────────────────────────────────────
   dashboard:
@@ -355,19 +432,6 @@ jobs:
     name: Linux (ubuntu-22.04, gcc)
     runs-on: ubuntu-22.04
 
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_PASSWORD: postgres
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-        ports:
-          - 5432:5432
-
     steps:
       - uses: actions/checkout@v4
 
@@ -375,17 +439,8 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build python3-pip libpq-dev
+            cmake ninja-build python3-pip
           pip3 install --quiet --only-binary :all: meson==1.11.1
-
-      - name: Create PostgreSQL test database
-        env:
-          PGPASSWORD: postgres
-        run: |
-          psql -h 127.0.0.1 -U postgres \
-            -c "CREATE USER thewatcher_test WITH PASSWORD 'thewatcher_test';"
-          psql -h 127.0.0.1 -U postgres \
-            -c "CREATE DATABASE thewatcher_test OWNER thewatcher_test;"
 
       - name: Cache Meson subproject downloads
         uses: actions/cache@v4
@@ -394,15 +449,7 @@ jobs:
           key: meson-wrap-linux-${{ hashFiles('subprojects/*.wrap') }}
 
       - name: Build and test (meson-build-linux.sh)
-        env:
-          # A missing PostgreSQL service must fail the job, not skip the tests.
-          THEWATCHER_REQUIRE_POSTGRES: "1"
-          THEWATCHER_POSTGRES_TEST_DSN: >-
-            host=127.0.0.1 dbname=thewatcher_test
-            user=thewatcher_test password=thewatcher_test
-        # -Dpostgres=enabled fails the build if libpq is missing instead of
-        # silently dropping PostgreSQL support.
-        run: ./meson-build-linux.sh -Dpostgres=enabled
+        run: ./meson-build-linux.sh
 
       - name: Archive build output
         id: upload-linux-build
@@ -436,7 +483,8 @@ jobs:
 
       # Puts cl.exe, link.exe, and Windows SDK headers on PATH.
       - name: Set up MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
+        # Third-party actions are pinned to a commit (the one release.yml uses).
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: amd64
 
@@ -548,7 +596,7 @@ jobs:
           ls -la subprojects/packagecache/
 
       - name: Build and test on FreeBSD 14 (meson-build-bsd.sh)
-        uses: vmactions/freebsd-vm@v1
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: '14.2'
           usesh: true

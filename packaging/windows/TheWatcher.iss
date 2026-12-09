@@ -24,7 +24,7 @@
 #define FirewallRuleName "TheWatcher server (agents)"
 #define AppVersion GetEnv("THEWATCHER_VERSION")
 #if AppVersion == ""
-#define AppVersion "0.11.1"
+#define AppVersion "0.12.0"
 #endif
 #define Component GetEnv("THEWATCHER_COMPONENT")
 #if (Component != "server") && (Component != "agent")
@@ -56,12 +56,12 @@ WizardStyle=modern
 ; they are installed beside the executable (app-local deployment). Absent in a
 ; local build, hence skipifsourcedoesntexist.
 #if Component == "server"
-Source: "..\..\builddir-release\server\TheWatcherServer.exe"; DestDir: "{app}\server"; Flags: ignoreversion
+; The server is the Rust build (server-rs/), which the release workflow stages here.
+Source: "..\..\release-stage\server\TheWatcherServer.exe"; DestDir: "{app}\server"; Flags: ignoreversion
 Source: "..\..\dashboard\dist\*"; DestDir: "{app}\dashboard"; Flags: ignoreversion recursesubdirs createallsubdirs skipifsourcedoesntexist
 Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\server"; Flags: ignoreversion skipifsourcedoesntexist
 #else
-; The agent is the Rust build (agent-rs/), which the release workflow stages
-; here; the server above is the Meson build.
+; The agent is the Rust build too (agent-rs/), staged beside the server's.
 Source: "..\..\release-stage\agent\TheWatcherAgent.exe"; DestDir: "{app}\agent"; Flags: ignoreversion
 Source: "..\..\release-stage\crt\*.dll"; DestDir: "{app}\agent"; Flags: ignoreversion skipifsourcedoesntexist
 #endif
@@ -139,6 +139,11 @@ var
   // True once the files are installed (ssPostInstall). DeinitializeSetup uses
   // it to tell an aborted install from a finished one.
   PostInstallReached: Boolean;
+  // The built-in admin's first password (ADR-0016), when this install's
+  // --init-config wrote a new one: shown on PasswordPage, never logged.
+  InitialPassword: String;
+  PasswordPage: TWizardPage;
+  PasswordEdit: TNewEdit;
 
 // True when sc query reports the service as STOPPED.
 function ServiceIsStopped(const Name: String): Boolean;
@@ -238,7 +243,7 @@ begin
 end;
 
 // The value of Key, or '' when it is absent or empty. This mirrors the server
-// parser (server/config.cpp): lines are trimmed, blank and '#' lines and
+// parser (server-rs/src/config.rs): lines are trimmed, blank and '#' lines and
 // lines without '=' are skipped, keys and values are trimmed, and a key that
 // appears twice keeps its last value. A JSON file that merely mentions a key
 // therefore does not match.
@@ -533,17 +538,46 @@ begin
 end;
 
 // Server: create the config, register the service with its recovery actions.
+// Where --init-config writes the built-in admin's first password, beside the
+// config (ADR-0016). The server deletes it once the password is changed.
+function InitialPasswordPath(): String;
+begin
+  Result := ExpandConstant('{commonappdata}\TheWatcher\initial-admin-password.txt');
+end;
+
+// The password in the first-password file, or '' when there is none.
+function ReadInitialPassword(): String;
+var
+  Text: AnsiString;
+begin
+  Result := '';
+  if FileExists(InitialPasswordPath()) then
+    if LoadStringFromFile(InitialPasswordPath(), Text) then
+      Result := Trim(String(Text));
+end;
+
 // The config comes first, so the service never starts on a missing one and
 // generates a config without a token or with the API on every interface.
 // --init-config never changes an existing config, so an upgrade keeps it.
+// A new config also gets the built-in admin's first password beside it, unless
+// its database exists; PasswordPage shows it. A file left by an earlier install
+// is replaced only when --init-config writes a new password, so the password
+// is compared before and after rather than trusted because the file exists.
 procedure SetUpServer();
 var
-  Exe, Conf: String;
+  Exe, Conf, PreviousPassword, CurrentPassword: String;
 begin
   Exe := ExpandConstant('{app}\server\TheWatcherServer.exe');
   Conf := ConfigPath();
   ServerConfigCreatedNow := not FileExists(Conf);
+  PreviousPassword := ReadInitialPassword();
   RunChecked(Exe, '--init-config --config ' + QuoteArgument(Conf), 'create the server config');
+  CurrentPassword := ReadInitialPassword();
+  if (CurrentPassword <> '') and (CurrentPassword <> PreviousPassword) then
+  begin
+    InitialPassword := CurrentPassword;
+    Log('The first password of the built-in admin thewatcher was written to ' + InitialPasswordPath());
+  end;
   RegisterService('TheWatcherServer', Exe, Conf);
   SetRestartOnFailure('TheWatcherServer');
 end;
@@ -1028,6 +1062,14 @@ end;
 
 procedure CurPageChanged(CurPageID: Integer);
 begin
+  if InstallsServer then
+    if CurPageID = PasswordPage.ID then
+    begin
+      PasswordEdit.Text := InitialPassword;
+      // Selected and focused, so Ctrl+C copies it straight away.
+      WizardForm.ActiveControl := PasswordEdit;
+      PasswordEdit.SelectAll;
+    end;
   if CurPageID = wpFinished then
   begin
     if PostInstallFailureText <> '' then
@@ -1035,6 +1077,45 @@ begin
     else if PostInstallNote <> '' then
       WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 + PostInstallNote;
   end;
+end;
+
+// The page after installing that shows the built-in admin's first password
+// (ADR-0016), in large type and selected, so it cannot be missed in the
+// install's other messages. Skipped (ShouldSkipPage) unless this install's
+// --init-config wrote a new one. A silent install shows no pages: the password
+// is then in the file the page names.
+procedure CreatePasswordPage();
+var
+  Intro, Note: TNewStaticText;
+begin
+  PasswordPage := CreateCustomPage(wpInstalling, 'Your dashboard password',
+    'Copy this password now: you need it to sign in to the dashboard for the first time.');
+
+  Intro := TNewStaticText.Create(PasswordPage);
+  Intro.Parent := PasswordPage.Surface;
+  Intro.Top := 0;
+  Intro.Width := PasswordPage.SurfaceWidth;
+  Intro.WordWrap := True;
+  Intro.Caption := 'Sign in to the TheWatcher dashboard as the user thewatcher, with this password:';
+
+  PasswordEdit := TNewEdit.Create(PasswordPage);
+  PasswordEdit.Parent := PasswordPage.Surface;
+  PasswordEdit.ReadOnly := True;
+  PasswordEdit.Font.Name := 'Consolas';
+  PasswordEdit.Font.Size := 16;
+  PasswordEdit.Font.Style := [fsBold];
+  PasswordEdit.Top := Intro.Top + Intro.Height + ScaleY(12);
+  PasswordEdit.Width := PasswordPage.SurfaceWidth;
+  PasswordEdit.Height := ScaleY(34);
+
+  Note := TNewStaticText.Create(PasswordPage);
+  Note.Parent := PasswordPage.Surface;
+  Note.Top := PasswordEdit.Top + PasswordEdit.Height + ScaleY(16);
+  Note.Width := PasswordPage.SurfaceWidth;
+  Note.WordWrap := True;
+  Note.Caption := 'The first sign-in asks you to choose a new password. Until then this one is also kept in ' +
+    InitialPasswordPath() + ', which only administrators can read. The server deletes that file once the ' +
+    'password is changed.';
 end;
 
 // The agent is told where the server is: from /SERVER= and the ENROLLMENT_TOKEN
@@ -1046,6 +1127,8 @@ procedure InitializeWizard();
 begin
   AgentHost := Trim(ExpandConstant('{param:SERVER|}'));
   AgentToken := Trim(GetEnv('ENROLLMENT_TOKEN'));
+  if InstallsServer then
+    CreatePasswordPage();
   if InstallsAgent then
   begin
     AgentPage := CreateInputQueryPage(wpSelectDir, 'Server connection', 'Where is the TheWatcher server?',
@@ -1060,13 +1143,17 @@ begin
 end;
 
 // An agent that already has a config (an upgrade) is not asked again: the config
-// is never overwritten, so the answers would be ignored.
+// is never overwritten, so the answers would be ignored. The server's password
+// page is shown only when this install wrote a new first password.
 function ShouldSkipPage(PageID: Integer): Boolean;
 begin
   Result := False;
   if InstallsAgent then
     if PageID = AgentPage.ID then
       Result := FileExists(ConfigPath());
+  if InstallsServer then
+    if PageID = PasswordPage.ID then
+      Result := InitialPassword = '';
 end;
 
 function NextButtonClick(CurPageID: Integer): Boolean;

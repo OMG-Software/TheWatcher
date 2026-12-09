@@ -1,8 +1,8 @@
 # API authorization policy
 
 Who may call what, per role. The table at the end is enforced by
-`server_tests/api_authorization_matrix_test.cpp`: every route registered in
-`server/api.cpp` is called once per role and must return the status stated
+`server-rs/tests/api_authorization_matrix.rs`: every route registered in
+`server-rs/src/api/` is called once per role and must return the status stated
 there. A new route needs a row in that test and a line here.
 
 ## Roles
@@ -47,6 +47,20 @@ test. Do not change a single route to 404 without changing the rule.
 - **Passwords.** Permission is checked before the user is looked up: anyone but
   a global admin gets 403 for every id except their own, whether or not it
   exists. Only a global admin sees 404 for an unknown id.
+- **First-sign-in passwords.** Two passwords open no session: the one
+  generated for the built-in admin `thewatcher` when its database was created,
+  while that account still has it
+  ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)),
+  and the published default `look_at_me` that an older release gave it, for any
+  account that has it (the same ADR). A login with
+  either is answered 403 with `password_change_required`, after the password and
+  the account have been checked as for any login, so a wrong password or a
+  disabled account still gets 401. The login succeeds only when it also carries
+  `new_password`, which replaces the password and ends the account's other
+  sessions in the same transaction, under the change lock. A new password, here
+  or wherever one is chosen, must have at least 15 characters, must not be
+  `look_at_me` and must not be the current password, or it is refused with
+  400.
 - **Reject** applies to pending agents only: unknown is 404, already approved
   or rejected is 409, and nothing changes in either case.
 - **Agent groups** are changed by global operators and admins only. The
@@ -63,6 +77,16 @@ test. Do not change a single route to 404 without changing the rule.
   list sent with the current revision, or with none, is still 403. The runbook
   endpoint takes the same lock as the Configure save, so a runbook edit cannot
   be silently reverted by a save that read the agent earlier.
+- **Access revoked while a request waits.** Every change of access (a user's
+  role or groups, creating, disabling, enabling or deleting a user, a password
+  change, an agent's groups or its deletion) holds that lock, as do the routes that
+  check and then change agents (their settings and thresholds included),
+  views and users. Those routes check the caller's role and groups again once
+  they hold it, so a request that waited while its access was revoked gets
+  the answer its new access gets (403 for an agent outside its groups or a
+  role too low) and changes nothing. A self-service password change is the
+  one exception: its store write itself applies only while the request's
+  session is still live.
 - **Views.** Visibility is decided in one place in the API
   (`view_visible_to_session`):
   - global roles see every view;

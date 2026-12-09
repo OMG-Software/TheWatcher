@@ -12,7 +12,7 @@ calls this file for everything that can be tested without a CI runner:
   checksums         print SHA256SUMS lines for every file in a directory
   stale-assets      print release assets the new build no longer produces
   notes             print the release notes (Markdown)
-  freebsd-manifest  print the FreeBSD +MANIFEST for one staged package
+  freebsd-manifest  print the FreeBSD +MANIFEST for the staged agent package
 
 Standard library only. Paths given on the command line are read, never run.
 Exit status: 0 on success, 2 on invalid input (message on stderr).
@@ -28,6 +28,9 @@ from pathlib import Path
 # Release components. Server and agent are always separate packages on every
 # platform; nothing bundles the two.
 COMPONENTS = ("server", "agent")
+# FreeBSD packages the agent only: the server is written in Rust for Linux and
+# Windows (docs/adr/0010), so there is no FreeBSD server package.
+FREEBSD_COMPONENTS = ("agent",)
 
 # Package format -> file extension of the package nfpm writes.
 FORMAT_EXTENSIONS = {"deb": "deb", "rpm": "rpm", "apk": "apk", "archlinux": "pkg.tar.zst"}
@@ -182,10 +185,20 @@ def service_helper_path(component):
     return f"{SERVICE_HELPER_DIR}/service-setup-{component}"
 
 
-def freebsd_service_helper_path(component):
-    """Where the FreeBSD package of a component installs its setup helper."""
+def _require_freebsd_component(component):
+    """Refuses the components that have no FreeBSD package, saying why."""
     if component not in COMPONENTS:
         raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
+    if component not in FREEBSD_COMPONENTS:
+        raise ValueError(
+            f"there is no FreeBSD {component} package; the server supports Linux and Windows only "
+            f"(FreeBSD packages: {list(FREEBSD_COMPONENTS)})"
+        )
+
+
+def freebsd_service_helper_path(component):
+    """Where the FreeBSD package of a component installs its setup helper."""
+    _require_freebsd_component(component)
     return f"{FREEBSD_SERVICE_HELPER_DIR}/service-setup-{component}"
 
 
@@ -402,8 +415,7 @@ def render_freebsd_scripts(component):
     cannot start the service again (pkg ends what a script leaves running), so a
     stop in pre-deinstall left every upgraded service down. A removal runs both.
     """
-    if component not in COMPONENTS:
-        raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
+    _require_freebsd_component(component)
     call = f"{freebsd_service_helper_path(component)} {component}"
     return {
         # pkg ends every process a script leaves running, so the service cannot be
@@ -454,8 +466,7 @@ def render_freebsd_manifest(component, version, release, stage_dir, abi):
     `pkg create -M` is given every file with its sha256: the pkg-create(8) page
     documents no scan of the root directory, so the list is explicit.
     """
-    if component not in COMPONENTS:
-        raise ValueError(f"unknown component {component!r}; choose from {list(COMPONENTS)}")
+    _require_freebsd_component(component)
     root = Path(stage_dir)
     files = sorted(p for p in root.rglob("*") if p.is_file())
     if not files:

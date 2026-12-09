@@ -1,21 +1,22 @@
 #!/bin/sh
-# Package the FreeBSD build as native .pkg files.
+# Package the FreeBSD build as a native .pkg file.
 #
-# Runs inside the FreeBSD VM of .github/workflows/release.yml after
-# meson-build-bsd.sh has built and tested builddir-release/. Needs python3
+# FreeBSD releases the agent only: the server supports Linux and Windows only
+# (docs/adr/0010). Runs inside the FreeBSD VM of
+# .github/workflows/release.yml after meson-build-bsd.sh has built and tested
+# the C++ agent in builddir-release/. Needs python3
 # (for scripts/release/release_tool.py) and pkg.
 #
 # Environment:
 #   THEWATCHER_VERSION   project version (from meson.build)
 #   THEWATCHER_RELEASE   build number; becomes the package's _<revision>
 #
-# Output: release-out/thewatcher-{server,agent}-freebsd-14-amd64.pkg
+# Output: release-out/thewatcher-agent-freebsd-14-amd64.pkg
 #
-# The packages install under /usr/local, with an rc.d script and the pkg
+# The package installs under /usr/local, with an rc.d script and the pkg
 # post-install / post-deinstall scripts that set the service up and stop it (see
-# packaging/freebsd/service-setup.sh), and depend on nothing outside the base
-# system (libc++ and libc are part of FreeBSD). The server carries the
-# dashboard bundle; dashboard/dist must already be in place.
+# packaging/freebsd/service-setup.sh), and depends on nothing outside the base
+# system (libc++ and libc are part of FreeBSD).
 
 set -eu
 
@@ -30,11 +31,8 @@ abi="$(pkg config ABI)" # e.g. FreeBSD:14:amd64
 rm -rf "${stage_root}" "${out_dir}"
 mkdir -p "${stage_root}" "${out_dir}"
 
-for component in server agent; do
-    case "${component}" in
-        server) binary="TheWatcherServer" ;;
-        agent) binary="TheWatcherAgent" ;;
-    esac
+for component in agent; do
+    binary="TheWatcherAgent"
 
     stage="${stage_root}/${component}"
     doc_dir="${stage}/usr/local/share/doc/thewatcher-${component}"
@@ -48,14 +46,7 @@ for component in server agent; do
     # service without it: the files are gone by then.
     install -d "${stage}/usr/local/etc/rc.d" "${stage}/usr/local/libexec/thewatcher"
     install -m 0555 "packaging/freebsd/thewatcher_${component}" "${stage}/usr/local/etc/rc.d/thewatcher_${component}"
-    # One copy per package: pkg refuses a package that ships a file another installed
-    # package owns, and both are installed on a host that monitors itself.
     install -m 0755 packaging/freebsd/service-setup.sh "${stage}/usr/local/libexec/thewatcher/service-setup-${component}"
-
-    if [ "${component}" = "server" ]; then
-        mkdir -p "${stage}/usr/local/share/thewatcher"
-        cp -R dashboard/dist "${stage}/usr/local/share/thewatcher/dashboard"
-    fi
 
     # The manifest lives outside the staged tree so it is not packaged itself.
     manifest="${stage_root}/${component}.MANIFEST"

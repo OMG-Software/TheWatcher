@@ -5,15 +5,20 @@ line overrides, and every supported option.
 
 ## Server Config
 
-The server config is `KEY=VALUE` text (one option per line, `#` for comments).
+The server config is `KEY=VALUE` text (one option per line, `#` for comments),
+saved as UTF-8. A file with a byte that is not UTF-8 (one saved in a legacy
+code page, say) stops startup with an error that names the file: read with the
+byte replaced, a path in it would name a different file.
 
 Default paths:
 
 ```text
 Windows: C:\ProgramData\TheWatcher\TheWatcherServer.conf
 Linux: /etc/thewatcher/TheWatcherServer.conf
-FreeBSD/OpenBSD/NetBSD/DragonFly: /usr/local/etc/thewatcher/TheWatcherServer.conf
 ```
+
+The server (the Rust `TheWatcherServer`) runs on Linux and Windows only; the
+FreeBSD package has the C++ agent and no server.
 
 On Windows the common application data folder comes from the system; if it
 cannot be determined the server stops with an error asking for `--config`
@@ -82,10 +87,6 @@ directory (a home directory is fine). A server started by hand against a
 directory with loose permissions, which worked before, now stops until it is
 fixed.
 
-On the BSDs an existing `/etc/thewatcher/TheWatcherServer.conf` is still used
-when no file exists under `/usr/local/etc/thewatcher/`, so upgrades keep their
-settings.
-
 The server uses `--config <path>` when provided. Otherwise it uses the platform
 default path. If the file does not exist, the server creates it and generates a
 CURVE keypair. Existing config files above 1 MiB, or with any single line above
@@ -115,7 +116,7 @@ Options:
 | `API_HOST` | `0.0.0.0` | HTTP REST API bind host. |
 | `API_PORT` | `8080` | HTTP REST API port consumed by the dashboard. Must be a number from 1 to 65535. |
 | `DB_PATH` | `thewatcher.db` | SQLite database path when `DB_TYPE` is `sqlite`. Relative paths resolve beside the active server config file so server restarts from different working directories keep using the same database. |
-| `DB_TYPE` | `sqlite` | Storage backend: `sqlite` (default) or `postgres`. `postgres` needs a server binary built with PostgreSQL support (libpq; Meson detects it and the build message says whether PostgreSQL support is enabled; see [Build Environment](build-environment.md)); a binary built without it stops at startup with `Unsupported db_type: postgres`. Any other value is a config error at startup (`must be 'sqlite' or 'postgres'`), and `postgres` with an empty `POSTGRES_DSN` is too. |
+| `DB_TYPE` | `sqlite` | Storage backend: `sqlite` (default) or `postgres`. `postgres` needs a server binary built with PostgreSQL support (the `postgres` cargo feature, which links libpq; the Linux packages have it, the Windows installer does not, and `TheWatcherServer --version` says whether a binary does; see [Build Environment](build-environment.md#postgresql-support-in-the-server)); a binary built without it stops at startup with `Unsupported db_type: postgres`. Any other value is a config error at startup (`must be 'sqlite' or 'postgres'`), and `postgres` with an empty `POSTGRES_DSN` is too. |
 | `POSTGRES_DSN` | empty | libpq connection string (`host=... port=... dbname=... user=... password=... sslmode=require`) or `postgresql://` URI, used when `DB_TYPE` is `postgres`. The store uses the schema selected by `options=-csearch_path=NAME` (default `public`), creates its tables on first start, and reconnects after a dropped connection. Add `connect_timeout=5`. It usually holds a password, so keep the config file owner-only like `SERVER_SECRET_KEY`; the password is redacted wherever the DSN is logged. The server always runs its PostgreSQL work at READ COMMITTED: a `default_transaction_isolation` set in the DSN `options` or on the role or database is overridden for its connections. Ignored when `DB_TYPE` is `sqlite`. |
 | `OFFLINE_AFTER_SECONDS` | `60` | Default offline timeout. Approved connected agents are marked disconnected when `last_seen` is older than the effective timeout `max(base, 3 x the agent's heartbeat interval)`, where base is the `offline_after_seconds` runtime setting if saved in the dashboard, else this value. Must be a number from 0 to 604800; negative values are rejected. `0` disables automatic offline marking (a warning is logged at startup), unless a positive `offline_after_seconds` is saved in the dashboard, which then takes over. |
 | `SERVER_PUBLIC_KEY` | generated | Server CURVE public key. Approved enrollment responses include this key and its fingerprint so agents can learn and pin it. |
@@ -170,7 +171,7 @@ dedicated dashboard controls exist.
 | `status_history_retention_days` | `90` | Status history older than this is deleted, except the newest row per indicator (1-3650). |
 | `alerts_retention_days` | `90` | Acknowledged or deleted alerts older than this are deleted; open alerts are kept. Also applies to expired silences and ended maintenance windows (1-3650). |
 | `log_matches_retention_days` | `30` | Log matches older than this are deleted (1-3650). |
-| `notifications.webhook_url` | empty | Optional HTTP webhook URL. The server posts alert JSON when an alert is generated. `http://` URLs are supported by the current build. Localhost, private, link-local, multicast, documentation, benchmark, malformed authority, userinfo, and invalid-port targets are rejected before sending. Delivery runs on a background worker with a 2 second timeout and up to 3 attempts; only a 2xx response counts as delivered. Only a global admin can read or change this URL and `reports.webhook_url` through the API; global operators see them masked (`https://host/…`). |
+| `notifications.webhook_url` | empty | Optional HTTP webhook URL. The server posts alert JSON when an alert is generated. `http://` URLs are supported by the current build. Localhost, private, link-local, multicast, documentation, benchmark, IETF protocol assignment (`192.0.0.0/24`), Teredo (`2001::/32`), malformed authority, userinfo, and invalid-port targets are rejected before sending. A host name is reached only through the addresses it resolves to outside those ranges; one that resolves only to restricted addresses is not sent to, and a warning names it ([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)). Delivery runs on a background worker with a 2 second timeout and up to 3 attempts; only a 2xx response counts as delivered. Only a global admin can read or change this URL and `reports.webhook_url` through the API; global operators see them masked (`https://host/…`). |
 | `reports.enabled`, `reports.webhook_url`, `reports.schedule`, `reports.hour`, `reports.day_of_week`, `reports.last_sent_ms` | disabled | Scheduled fleet digest. See [Scheduled reports](architecture.md#scheduled-reports). |
 
 ## Per-Agent Collector Configuration
@@ -261,14 +262,44 @@ Status colors:
 
 ## Authentication And RBAC
 
-The first SQLite database initialization creates:
+A new database (SQLite or PostgreSQL) gets one account:
 
 ```text
 username: thewatcher
-password: look_at_me
 role: global_admin
 group: Admins
 ```
+
+Its password is generated for that database and never published
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)):
+24 characters in six groups of four, 120 random bits. It lives in
+`initial-admin-password.txt` beside the config, readable by the config's owner
+only, like the config itself:
+
+- **Who writes it.** `--init-config` writes a new one beside a new server config
+  whose database does not exist yet, for the installer to show
+  ([Creating the first config](#creating-the-first-config)). A server that
+  creates its database and finds no such file writes one itself. Either way the
+  log names the file, never the password.
+- **A file that is there is used**, so a password can be chosen by writing it
+  there before the first start: one line, at most 256 bytes, and not the
+  published default `look_at_me`. Whitespace around it (spaces, tabs, the line
+  break) is ignored, so the password is the line without it and cannot start or
+  end with a space; write the password alone on the line. A file that does not hold a usable
+  password stops a server that is creating its database, with an error that
+  names the file; delete it to have a new one generated.
+- **It opens no session.** The first sign-in with it is answered `403` with
+  `password_change_required` and asks for a new password, which then signs in.
+- **It is deleted once it has been changed**, by that sign-in. At startup the
+  server also deletes a file whose password is not the one the built-in admin
+  still has, and any `initial-admin-password.txt.tmp.*` file older than a
+  minute that a write of the file left when it was stopped part way.
+
+A database from an older release whose admin still has the published default
+password `look_at_me` keeps it, and that password opens no session either: the
+first sign-in with it asks for a new one
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)). This holds for any account given
+that password.
 
 Passwords are stored as libsodium password hashes, not plaintext. Sessions are
 stored in the database (SQLite or PostgreSQL) as the SHA-256 of the session
@@ -311,7 +342,8 @@ maintenance windows and silences are global-account-only operations.
 
 ## Agent Config
 
-The agent config is `KEY=VALUE` text (one option per line, `#` for comments).
+The agent config is `KEY=VALUE` text (one option per line, `#` for comments),
+saved as UTF-8; the Rust agent refuses a file that is not, as the server does.
 JSON agent configs are no longer supported as of 0.3.0; delete any old
 `agent.json` and let the agent create `TheWatcherAgent.conf` on first run.
 
@@ -495,8 +527,9 @@ it and is refused without it.
 ### Creating the first config
 
 `--init-config` is what the packages and the Windows installers run to create
-the first config. It does only that: it needs no database and opens no
-sockets, writes no log file, and prints the path it created.
+the first config. It needs no database, opens no sockets and writes no log
+file. It prints the path it created and, for a new server config, the path of
+the file that holds the password for the first dashboard sign-in.
 
 ```bash
 TheWatcherServer --init-config --config /etc/thewatcher/TheWatcherServer.conf --db-path /var/lib/thewatcher/thewatcher.db
@@ -514,6 +547,17 @@ TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.con
   SQLite database somewhere other than beside the config, which the packages use
   so the config directory holds only config and keys. It must be an absolute
   path on one line.
+- **The first dashboard password (server).** When the database the new config
+  names does not exist yet, a new password for the built-in admin `thewatcher`
+  is written to `initial-admin-password.txt` beside the config, owner-only like
+  the config, replacing any file left there by a database that is gone. The
+  output names the file, never the password: the installers read it from there
+  and show it at the end of the install. When the database exists (a file with
+  something in it), its accounts keep their passwords and nothing is written. An
+  empty file counts as no database: SQLite makes a new one in it
+  ([Authentication And RBAC](#authentication-and-rbac)). The password is
+  written before the config, so if it cannot be written there is no config
+  either, and running the command again tries both.
 - **Agent.** `--server-host` is required: a host name, an IPv4 address or a
   bracketed IPv6 address (`[2001:db8::10]`), without spaces. A port or a `tcp://`
   prefix is accepted and ignored, as for `THEWATCHER_SERVER`: the agent always
@@ -522,7 +566,8 @@ TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.con
   an agent that defaults to `127.0.0.1` looks configured and monitors nothing.
   `--enrollment-token` is optional, for a server that sets `ENROLLMENT_TOKEN`.
 - **Nothing is written on a bad value.** A line break in any value, a relative
-  `--db-path` or an unbracketed IPv6 address is refused with exit status `1`.
+  `--db-path`, a `--db-path` that names a directory or an unbracketed IPv6
+  address is refused with exit status `1`.
 - **Run it as the account the service runs as, or hand the directory over.** The
   server accepts a config directory owned by root or by the user it runs as.
   Run as root against a directory the service user already owns and it refuses,

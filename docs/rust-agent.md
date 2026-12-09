@@ -4,10 +4,12 @@ TheWatcher has two agents. They speak the same protocol and read the same
 config, take the same command line and install as the same service:
 
 - the **C++ agent** in `agent/`, built with Meson;
-- the **Rust agent** in `agent-rs/`, built with Cargo.
+- the **Rust agent** in `agent-rs/`, built with Cargo (with the code it shares
+  with the server in `common-rs/`).
 
 The server cannot tell which one it is talking to, and the dashboard shows both
-the same way.
+the same way. The server is written in Rust too ([Rust server](rust-server.md));
+it lives in the same Cargo workspace.
 
 ## Which agent runs where
 
@@ -51,16 +53,18 @@ C++ agent needs no operator action:
 ## Layout
 
 ```text
-agent-rs/
-  Cargo.toml        Workspace: members, minimum Rust version, lints, release
-                    profile and the zmq-sys patch.
-  Cargo.lock        Committed; every build uses --locked.
-  rustfmt.toml      Formatting (cargo fmt).
+Cargo.toml          Workspace, at the repository root: members, minimum Rust
+                    version, lints, release profile and the zmq-sys patch.
+Cargo.lock          Committed; every build uses --locked.
+rustfmt.toml        Formatting (cargo fmt).
+agent-rs/           The TheWatcherAgent binary and its library: command line,
+                    enrollment, runtime threads.
+server-rs/          The TheWatcherServer binary (docs/rust-server.md).
+common-rs/          Shared by the agent and the server:
   thewatcher/       Library: protocol, config, crypto, collectors, logging,
                     outbox. No networking, so it builds and is tested on its own.
-  agent/            The TheWatcherAgent binary and its library: command line,
-                    enrollment, ZeroMQ settings, runtime threads, signals and
-                    the Windows service.
+  host/             thewatcher-host: signals, the Windows service, service
+                    definitions, ZeroMQ settings.
   vendor/zmq-sys/   zmq-sys 0.12, patched to build libzmq with libsodium (CURVE).
 ```
 
@@ -85,11 +89,11 @@ agent-rs/
 | host name, platform, OS name and version, uptime | `thewatcher::sysinfo` |
 | `agent/collector_set.hpp` | `thewatcher_agent::collector_set` |
 | `agent/enrollment.*` | `thewatcher_agent::enrollment` |
-| `common/zmq_limits.hpp`, `zmq_liveness.hpp`, `zmq_retry.hpp` | `thewatcher_agent::zmq_settings` |
+| `common/zmq_limits.hpp`, `zmq_liveness.hpp`, `zmq_retry.hpp` | `thewatcher_host::zmq_settings` (re-exported as `thewatcher_agent::zmq_settings`) |
 | `agent/agent.*` | `thewatcher_agent::runtime` |
 | `agent/main.cpp` | `thewatcher_agent::{app, cli}`, `agent/src/main.rs` |
-| `common/signal_guard.*`, `common/stop_relay.hpp` | `thewatcher_agent::signals` |
-| `common/windows_service.*` | `thewatcher_agent::{service, service_definition}` |
+| `common/signal_guard.*`, `common/stop_relay.hpp` | `thewatcher_host::signals` (re-exported as `thewatcher_agent::signals`) |
+| `common/windows_service.*` | `thewatcher_host::{service, service_definition}` and `thewatcher_agent::service_definition` |
 
 The threading model is the C++ one
 ([Architecture](architecture.md#agent-threading-and-shutdown)). One IO thread
@@ -100,12 +104,12 @@ them all. Locks are held only through guards, and `Drop` joins every thread.
 ## ZeroMQ and libsodium
 
 The `zmq` crate's own `zmq-sys` builds libzmq without CURVE, so the data plane
-could not be encrypted. `agent-rs/vendor/zmq-sys` is the same crate, patched in
+could not be encrypted. `common-rs/vendor/zmq-sys` is the same crate, patched in
 through `[patch.crates-io]`, that builds libzmq 4.3.5 with libsodium from
 `libsodium-sys-stable`. Both are compiled from source and linked statically, so
 the binary needs neither installed.
 [ADR-0009](adr/0009-the-rust-agent-builds-libzmq-with-libsodium.md) records
-the choice and its alternatives. `agent-rs/vendor/zmq-sys/README.md` says
+the choice and its alternatives. `common-rs/vendor/zmq-sys/README.md` says
 what differs from upstream (only `build/main.rs` and `Cargo.toml`). On Windows,
 `libsodium-sys-stable` downloads libsodium's signed prebuilt static library
 during the build and checks its signature, so a Windows build needs network
@@ -116,8 +120,8 @@ access the first time.
 ## Building
 
 Toolchain setup, the minimum Rust version and the CI jobs are in
-[Build Environment](build-environment.md#rust-agent). In short, from
-`agent-rs/`:
+[Build Environment](build-environment.md#rust-server-and-agent). In short, from
+the repository root:
 
 ```powershell
 cargo build --release --locked      # target\release\TheWatcherAgent.exe
@@ -138,8 +142,8 @@ The release workflow builds the packaged agent with the toolchain pinned by
   the same behaviour.
 - **Live collector tests** read the machine the tests run on (its CPUs, disks,
   interfaces and the test process itself), as the C++ tests do.
-- **End-to-end test** (`agent/tests/e2e_server.rs`). It starts the Meson-built
-  C++ server (CURVE keys, an enrollment token, a fresh SQLite database) and the
+- **End-to-end test** (`agent/tests/e2e_server.rs`). It starts the Rust
+  server binary (CURVE keys, an enrollment token, a fresh SQLite database) and the
   Rust `TheWatcherAgent` binary. It approves the enrollment through the REST
   API and checks that metrics arrive and that the server key and its
   fingerprint are pinned in the agent's config. A second scenario sends a
@@ -148,7 +152,8 @@ The release workflow builds the packaged agent with the toolchain pinned by
   `cargo test`. Run it with the path in `THEWATCHER_SERVER_BIN`:
 
   ```powershell
-  $env:THEWATCHER_SERVER_BIN = "O:\path\to\builddir-release\server\TheWatcherServer.exe"
+  cargo build -p thewatcher-server --locked
+  $env:THEWATCHER_SERVER_BIN = "$PWD\target\debug\TheWatcherServer.exe"
   cargo test -p thewatcher-agent --test e2e_server --locked -- --ignored
   ```
 
@@ -239,6 +244,12 @@ differs is a bug.
   and one that is not exactly an empty delimiter and a payload is dropped
   with a warning. The C++ agent read two parts, and a message with more parts
   could leave it reading the rest as the next message.
+- **Command-line arguments that are not valid Unicode.** An argument that is
+  not valid UTF-8 (on Windows, UTF-16 with an unpaired surrogate) is refused
+  with `Argument is not valid Unicode: ...` and exit status 1, rather than
+  changed into a different path: the agent keeps its config path as text,
+  where the C++ agent took the bytes as they were. `--help` and `--version`
+  still act when such an argument comes after them.
 - **Sockets** are created when the agent starts, not when it is constructed.
 
 ### Processes
@@ -289,6 +300,6 @@ same.
 
 Until the C++ agent is retired, a change to agent behaviour is made in both
 agents, with the same tests in both (`agent_tests/` and the matching file under
-`agent-rs/*/tests/`). This holds for collectors, commands, config keys and the
+`agent-rs/tests/` or `common-rs/*/tests/`). This holds for collectors, commands, config keys and the
 protocol. [Development](development.md#adding-a-new-collector-end-to-end) lists
 the steps for a new collector in each agent.

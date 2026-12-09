@@ -1,47 +1,41 @@
-# TheWatcher agent, Rust implementation (Linux and Windows).
-#
-# The C++ agent in agent/ stays the agent for every other platform (FreeBSD and
-# older or less common Unix systems). Both agents speak the same wire protocol
-# to the same C++ server and read the same TheWatcherAgent.conf; see
-# docs/rust-agent.md.
-#
-#   thewatcher/  library: protocol, crypto, config, collectors, logging. No
-#                networking, so it type-checks for Linux from a Windows host
-#                (cargo check -p thewatcher --target x86_64-unknown-linux-gnu).
-#   agent/       the TheWatcherAgent binary: enrollment, the ZeroMQ data plane,
-#                the runtime threads, the CLI and the Windows service.
-[workspace]
-resolver = "3"
-members = ["thewatcher", "agent"]
-# vendor/ holds patched copies of third-party crates, not workspace code.
-exclude = ["vendor"]
+[package]
+name = "thewatcher-agent"
+description = "TheWatcher monitoring agent (Linux and Windows)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
 
-[workspace.package]
-# Must equal the project version in ../meson.build
-# (scripts/check_version_consistency.py enforces it).
-version = "0.11.1"
-edition = "2024"
-# The oldest Rust that builds the locked dependency tree (zip 9.9, a build
-# dependency of libsodium-sys-stable, needs 1.89). CI checks it (rust-agent-msrv).
-rust-version = "1.89"
-license = "GPL-3.0-only"
-publish = false
+[lints]
+workspace = true
 
-[workspace.lints.rust]
-unsafe_op_in_unsafe_fn = "deny"
-unused_must_use = "deny"
+[lib]
+name = "thewatcher_agent"
+path = "src/lib.rs"
 
-[workspace.lints.clippy]
-# Every unsafe block states why it is sound, in a `// SAFETY:` comment.
-undocumented_unsafe_blocks = "deny"
-# A lock guard is RAII; dropping it by hand or leaking it defeats that.
-mem_forget = "deny"
+# Same name as the C++ agent, so packages, services and docs need no change.
+[[bin]]
+name = "TheWatcherAgent"
+path = "src/main.rs"
 
-# libzmq with CURVE: see vendor/zmq-sys/Cargo.toml.
-[patch.crates-io]
-zmq-sys = { path = "vendor/zmq-sys" }
+[dependencies]
+anyhow = "1.0.105"
+log = "0.4.35"
+thiserror = "2.0.21"
+thewatcher = { path = "../common-rs/thewatcher" }
+thewatcher-host = { path = "../common-rs/host" }
+zmq = "0.10.0"
 
-[profile.release]
-lto = "thin"
-codegen-units = 1
-strip = "debuginfo"
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8.1"
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_Threading"] }
+
+[dev-dependencies]
+regex = "1.13.2"
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+ureq = { version = "2.12.1", default-features = false }

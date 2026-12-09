@@ -102,8 +102,8 @@ working document for audit, design review, and regression testing.
   ingest: invalid UTF-8 is replaced with U+FFFD before status evaluation,
   storage, webhooks and reports (so JSON serialisation cannot throw and
   PostgreSQL cannot reject the row), and every such string is passed through
-  one log sanitiser (`thewatcher::text::sanitize_log_text`, in
-  `common/text_safety.hpp`) before it is logged. The sanitiser replaces
+  one log sanitiser (`thewatcher::text_safety::sanitize_log_text`, in
+  `common-rs/thewatcher/src/text_safety.rs`) before it is logged. The sanitiser replaces
   control characters, Unicode line separators and invalid bytes with `?` and
   truncates, so an agent cannot forge log lines or inject terminal escapes.
   retention pruning run on the server's receive clock.
@@ -168,7 +168,8 @@ working document for audit, design review, and regression testing.
 ### Denial Of Service
 
 - Login failures are rate-limited per username (fixed window that resets on
-  expiry) and throttled per source IP across all usernames.
+  expiry) and throttled per source IP across all usernames. An IPv6 source
+  counts as its /64 network, since one host can use any address in it.
 - The client address used for throttling is taken from forwarding headers
   only when the TCP peer matches `TRUSTED_PROXIES` (addresses or CIDR ranges).
   Headers are parsed strictly; a malformed value goes to its own
@@ -322,7 +323,7 @@ working document for audit, design review, and regression testing.
   encryption. Unknown keys only warn, so a config from a newer release still
   loads after a downgrade; the residual risk is a typo in an optional key being
   noticed only in the log.
-- REST API inputs are bounded by one set of limits (`server/api_validation.hpp`,
+- REST API inputs are bounded by one set of limits (`server-rs/src/validation.rs`,
   listed in [api.md](api.md)): string lengths, list sizes, numeric ranges and
   timestamps, so oversized records cannot bloat the database or the dashboard
   poll. Ids are parsed strictly (400 for malformed, 404 for unknown; a group user gets
@@ -334,8 +335,11 @@ working document for audit, design review, and regression testing.
 - Deleting an agent also deletes its silences, maintenance windows, runbooks and
   view references in one transaction, so a re-enrolled agent with the same id
   cannot inherit a silence that suppresses its alerts.
-- The API still needs a global request-body size limit in httplib or a fronting
-  reverse proxy; this is a residual risk.
+- The API refuses request bodies over 1 MiB (413) and bodies that have not
+  arrived within 30 seconds (408), and serves at most `4 * max(8, cores - 1)`
+  connections at once; more wait until one closes. A client that holds that many
+  connections open still delays everyone else until its 5 s timeouts end, so a
+  fronting reverse proxy should limit connections per client.
 - An hourly retention job prunes metrics, status history, handled alerts, log
   matches, expired silences and ended maintenance windows, independent of
   agent traffic, so a flapping indicator or noisy log watch cannot grow the
@@ -395,21 +399,35 @@ working document for audit, design review, and regression testing.
 ## Webhook SSRF Controls
 
 Alert and report webhook URLs are parsed by a shared validator. It accepts only
-plain HTTP URLs supported by the current httplib build and rejects malformed
+plain `http://` URLs (the server's webhook client has no TLS and does not
+follow redirects) and rejects malformed
 authorities, userinfo, invalid ports, localhost, loopback, private, link-local,
-multicast, documentation, benchmark, and other non-public literal IP ranges.
+multicast, documentation (`3fff::/20` too), benchmark, IETF protocol assignments
+(`192.0.0.0/24`), Teredo (`2001::/32`), and other non-public literal IP ranges.
 IPv6 literals are parsed before range checks so alternate textual forms of the
 same restricted address are handled consistently.
 
 Webhook delivery runs on a separate worker thread with bounded queue (256), 2 s
-or 5 s timeouts and limited retries. The URL is validated before a notification
+or 5 s timeouts and limited retries. One deadline covers resolving the host
+name, connecting to any of its addresses, sending and reading the answer, so a
+slow resolver or a receiver that answers one byte at a time cannot hold the
+worker, and at most 4 lookups the worker stopped waiting for run at once, so a
+resolver that never answers cannot pile up threads. The path is percent-encoded (control characters, CR and LF included)
+and the fragment dropped before it goes on the request line, so a stored URL
+cannot add headers to the request. The URL is validated before a notification
 is queued, so the worker only posts to validated targets. A slow or hostile
 endpoint can no longer stall the data plane; at worst notifications are
 dropped when the queue is full.
 
-Hostname targets that resolve to private IPs after DNS lookup remain a residual
-risk. Deployments should restrict outbound egress at the host or network layer
-when webhooks are enabled.
+A host name is checked again after it is resolved: every address in the
+answer that falls in those restricted ranges is dropped, and the client
+connects only to the rest, so a name whose DNS record points at loopback, a
+private network or the cloud metadata address `169.254.169.254` is not sent to
+([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)).
+The check runs on the very addresses the client connects to, not a separate
+lookup, so a record that changes between a check and the connection cannot
+slip past it. Restricting outbound egress at the host or network layer is
+still worth doing when webhooks are enabled.
 
 ## Residual Risks
 
@@ -442,10 +460,23 @@ when webhooks are enabled.
   last one wins). It is only parsed as an IPv4 or IPv6 literal before it is
   stored, logged or put in JSON (#65); it is a display aid, never used for
   authentication or access control.
-- The built-in first-run `thewatcher` account has a documented default password.
-  It must be changed or disabled immediately after bootstrap.
-- Hostname webhook SSRF cannot be completely prevented without DNS resolution
-  and connect-time IP validation.
+- The built-in first-run `thewatcher` account gets a generated password, never a
+  published one
+  ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+  It opens no session: the first sign-in with it must set a new password. Until
+  then it sits in `initial-admin-password.txt` beside the config, owner-only like
+  the CURVE secret key in the config itself, so whoever can read the config can
+  read it. The Linux packages print it to the terminal that ran the install, so
+  a captured install transcript (a CI log, `script`, a provisioning tool's
+  output) holds it until that first sign-in changes it, and on Debian and
+  Ubuntu apt keeps the package scripts' output in `/var/log/apt/term.log`, which
+  the `adm` group can read; the Windows setup log never does. A database from an older release whose admin still has the
+  published `look_at_me` is still exposed: that password opens no session
+  either ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)), but
+  until it is changed anyone who reaches the API first can choose a new one.
+- A webhook reaches any public address. A receiver at a public address that
+  relays requests into an internal network is outside the server's checks;
+  egress filtering at the network layer covers that.
 - Agent compromise can still produce false local metrics for that host. The
   server authenticates the agent identity, not the truth of host telemetry.
 - Log monitoring is disabled until the operator sets `LOG_ALLOWED_DIRS` on the

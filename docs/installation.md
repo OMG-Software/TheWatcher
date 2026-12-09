@@ -20,7 +20,9 @@ and upgrades from older installers.
 
 ### Server
 
-- Windows 10/11 x64, Linux, or BSD.
+- Windows 10/11 x64 or Linux. The server is written in Rust and runs on these
+  two only; FreeBSD and the other BSDs have the C++ agent but no server
+  ([ADR-0010](adr/0010-the-server-is-written-in-rust-for-linux-and-windows.md)).
 - A writable config/log directory.
 - Network listeners available for:
   - `5555/tcp` agent data and commands;
@@ -28,8 +30,9 @@ and upgrades from older installers.
   - `8080/tcp` REST API.
 - SQLite support from the built binary. No external SQLite service is required.
 - Optional: a PostgreSQL server (14 or later) if you set `DB_TYPE=postgres`.
-  The server binary must have been built with PostgreSQL support; see
-  [Build Environment](build-environment.md). See [Configuration](configuration.md)
+  The server binary must have been built with PostgreSQL support (the Linux
+  packages are; the Windows server is not); see
+  [Build Environment](build-environment.md#postgresql-support-in-the-server). See [Configuration](configuration.md)
   for the settings and [High-Availability Topology](ha-topology.md) for a
   two-node setup.
 - The generated server CURVE public key is returned to agents in approved
@@ -60,15 +63,32 @@ dashboard and serve the static files with a web server.
 
 ### Build Machine
 
-- Meson 1.4+, Ninja, and the C++ toolchain described in
+- For the server and the Rust agent: Rust (rustup) and a C and C++ compiler
+  with `make` (Visual Studio 2022 Build Tools on Windows); libpq's development
+  files for PostgreSQL support on Linux. See
+  [Build Environment](build-environment.md#rust-server-and-agent).
+- For the C++ agent: Meson 1.4+, Ninja, CMake on PATH (Meson drives the libzmq
+  subproject build via CMake) and the C++ toolchain described in
   [Build Environment](build-environment.md).
-- CMake on PATH (Meson drives the libzmq subproject build via CMake).
-- Visual Studio 2022 Build Tools on Windows.
 - npm for dashboard build and tests.
 
 ## Build Artifacts
 
-Build the server and agent from the repository root:
+Build the server and the Rust agent from the repository root
+([Rust server](rust-server.md)):
+
+```powershell
+cargo build --release --locked
+```
+
+They are written to `target\release\TheWatcherServer.exe` and
+`target\release\TheWatcherAgent.exe` (without `.exe` under
+`target/release/` on Linux). On Linux, add
+`--features thewatcher-server/postgres` for PostgreSQL support (needs libpq's
+development files). The Windows server has no PostgreSQL support.
+
+The C++ agent, the agent that FreeBSD and other Unix systems use, is built with
+Meson from the repository root:
 
 ```powershell
 .\meson-build.cmd
@@ -81,24 +101,8 @@ meson setup builddir-release --buildtype=release --default-library=static
 meson compile -C builddir-release
 ```
 
-The Windows binaries are written under:
-
-```text
-builddir-release\server\TheWatcherServer.exe
-builddir-release\agent\TheWatcherAgent.exe
-```
-
-That agent is the C++ one. The Windows installer and the Linux packages ship
-the Rust agent instead, built with Cargo ([Rust agent](rust-agent.md)):
-
-```powershell
-cd agent-rs
-cargo build --release --locked
-```
-
-It is written to `agent-rs\target\release\TheWatcherAgent.exe`
-(`agent-rs/target/release/TheWatcherAgent` on Linux). Either binary runs with
-the same config and options.
+It is written to `builddir-release\agent\TheWatcherAgent.exe`. Either agent
+binary runs with the same config and options ([Rust agent](rust-agent.md)).
 
 The dashboard production bundle is written to `dashboard\dist`:
 
@@ -108,24 +112,25 @@ npm.cmd install
 npm.cmd run build
 ```
 
-The C++ server currently exposes the REST API. It does not serve the dashboard
+The server exposes the REST API. It does not serve the dashboard
 production bundle itself, so run the Vite dev server during development or host
 `dashboard\dist` behind a reverse proxy ([Reverse Proxy](reverse-proxy.md)).
 
-Default dashboard login after first database initialization:
-
-```text
-username: thewatcher
-password: look_at_me
-```
-
-Change this account immediately after initial setup once user-editing controls
-are available for your deployment process.
+The first dashboard sign-in is as the built-in account `thewatcher`, with a
+password generated when its database is created
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+The Windows server installer and the Linux server packages show it at the end
+of a first install, where it is not lost in the other messages. Until that
+sign-in replaces it, it is also kept in `initial-admin-password.txt` beside the
+server config, which only administrators and the service can read; a server you
+start yourself writes it there and logs where. The first sign-in asks for a new
+password, and the server deletes the file once it has been changed.
 
 ## Prebuilt Packages
 
-Every push to `main` publishes server and agent packages for Windows, FreeBSD
-and the major Linux distros to the rolling `latest` release on GitHub. Use them
+Every push to `main` publishes server and agent packages for Windows and the
+major Linux distros, and an agent package for FreeBSD, to the rolling `latest`
+release on GitHub. Use them
 instead of building from source. Installing one sets the service up: the
 service user, the config, the service definition and (when it can) the running
 service, with no manual steps. [Rolling Release](releases.md) lists the assets,
@@ -334,7 +339,7 @@ Foreground mode is the simplest local setup. No service registration is needed.
 Create the server config and print its public key:
 
 ```powershell
-.\builddir-release\server\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
+.\target\release\TheWatcherServer.exe --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
 ```
 
 Stop it with `Ctrl+C` if you only wanted to create the config. Normal agents
@@ -360,7 +365,7 @@ Open the dashboard and approve the pending agent.
 Install the server service:
 
 ```powershell
-.\builddir-release\server\TheWatcherServer.exe --install-service --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
+.\target\release\TheWatcherServer.exe --install-service --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
 ```
 
 Install the agent service:
@@ -381,7 +386,7 @@ sc.exe stop TheWatcherAgent
 Uninstall services:
 
 ```powershell
-.\builddir-release\server\TheWatcherServer.exe --uninstall-service
+.\target\release\TheWatcherServer.exe --uninstall-service
 .\builddir-release\agent\TheWatcherAgent.exe --uninstall-service
 ```
 
@@ -407,8 +412,23 @@ rolling release ([Rolling Release](releases.md)) publishes both.
 
 Prerequisites:
 
-- Build the server and agent with `.\meson-build.cmd` (or `meson compile -C
-  builddir-release TheWatcherServer TheWatcherAgent`).
+- Build the server and agent from the repository root and stage them where
+  the script reads them, `release-stage\server` and `release-stage\agent`, as
+  the release workflow does:
+
+  ```powershell
+  cargo build --release --locked
+  foreach ($component in 'server', 'agent') {
+    New-Item -ItemType Directory -Force "release-stage\$component" | Out-Null
+  }
+  Copy-Item target\release\TheWatcherServer.exe release-stage\server\
+  Copy-Item target\release\TheWatcherAgent.exe release-stage\agent\
+  ```
+
+  The release workflow also stages the Visual C++ runtime DLLs in
+  `release-stage\crt`, which the installers put beside the executables; a
+  local build without that folder relies on the runtime already installed on
+  the target machine.
 - Build the dashboard with `npm.cmd run build` if the server installer should
   include static dashboard files.
 - Install Inno Setup 7 on the packaging machine. The release workflow uses
@@ -454,6 +474,18 @@ loopback: publish the dashboard through a TLS reverse proxy,
 or change `API_HOST` if you must. Read the `ENROLLMENT_TOKEN` line from the
 server config as an administrator and give it to every agent.
 
+**The server shows the dashboard password.** A first install of the server
+shows a page after installing with the password for the first sign-in to the
+dashboard as `thewatcher`, selected so that Ctrl+C copies it. Until that
+sign-in replaces it, it is also in
+`C:\ProgramData\TheWatcher\initial-admin-password.txt`, which only SYSTEM,
+Administrators and the file's owner (the account that installed the server)
+can read; the server deletes the file once the password has been
+changed. A silent install shows no pages, so read it from the file. An upgrade,
+or an install over a database that already exists, makes no new password and
+shows no page. The setup log names the file but never holds the password
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+
 **The agent asks where the server is.** The agent installer shows a page for the
 server host name or IP address and the enrollment token. For a silent install
 pass the address as `/SERVER=` and the token in the `ENROLLMENT_TOKEN`
@@ -491,7 +523,9 @@ problem; silent installs show nothing, so check the exit code.
 
 **Uninstall.** Settings, Apps, Installed apps. The service and the firewall rule
 are removed. `C:\ProgramData\TheWatcher` stays, so reinstalling keeps the same
-keys and agents do not have to enroll again. Delete it to start from nothing.
+keys and agents do not have to enroll again. So does
+`initial-admin-password.txt` if nobody has signed in yet, since its password
+still opens the database kept there. Delete the folder to start from nothing.
 
 **Upgrading from the old combined installer.** Earlier versions had one
 installer for both. Neither new installer reuses its identity, and both refuse
@@ -508,7 +542,8 @@ config after the first approved enrollment.
 
 ## Linux And BSD
 
-Linux and BSD builds use the same Meson targets. The binaries run in foreground
+The Linux server and agent are the Cargo builds; on FreeBSD and the other BSDs
+only the C++ agent exists (Meson). The binaries run in foreground
 mode under a host supervisor. The Windows service flags intentionally return an
 explanatory error outside Windows.
 
@@ -522,9 +557,9 @@ every monitored host; the packages are separate and independent.
 | --- | --- | --- |
 | Service user | `thewatcher` | `thewatcher-agent` |
 | Config | `TheWatcherServer.conf`, created with a CURVE key pair, `API_HOST=127.0.0.1` and a random `ENROLLMENT_TOKEN`; `DB_PATH` in the data directory | `TheWatcherAgent.conf`, created from the server address and token you give it |
-| Config directory (mode 0700) | Linux `/etc/thewatcher`, FreeBSD `/usr/local/etc/thewatcher` | Linux `/etc/thewatcher-agent`, FreeBSD `/usr/local/etc/thewatcher-agent` |
-| Database | Linux `/var/lib/thewatcher`, FreeBSD `/var/db/thewatcher` | none |
-| Service | systemd unit `thewatcher-server` (deb, rpm, Arch), OpenRC `thewatcher-server` (Alpine), rc.d `thewatcher_server` (FreeBSD) | the same, named `thewatcher-agent` (rc.d `thewatcher_agent`) |
+| Config directory (mode 0700) | `/etc/thewatcher` (Linux only) | Linux `/etc/thewatcher-agent`, FreeBSD `/usr/local/etc/thewatcher-agent` |
+| Database | `/var/lib/thewatcher` (Linux only) | none |
+| Service | systemd unit `thewatcher-server` (deb, rpm, Arch), OpenRC `thewatcher-server` (Alpine); there is no FreeBSD server package | the same, named `thewatcher-agent` (rc.d `thewatcher_agent`) |
 | Firewall (Linux) | Opens TCP 5555 and 5556 when `ufw` or `firewalld` is running | none |
 
 On Linux the service is enabled for boot and started now, unless the host has no
@@ -532,12 +567,25 @@ running init system (a container, a chroot, an image build). Then it is enabled 
 starts at the next boot. On Debian and Ubuntu the start goes through
 `deb-systemd-invoke` inside the package scripts, so a `policy-rc.d` that denies
 starting services (a container, an image build) is honoured. **FreeBSD is
-different:** `pkg` ends every process a package script leaves running, so the
-package enables the service in `rc.conf` but cannot leave it running; start it
-once the install has finished with `service thewatcher_server start`
-(`service thewatcher_server onestart` if `rc.conf` has it set to `NO` or empty,
-which rc.subr otherwise refuses)
-(`thewatcher_agent` for the agent).
+different** (it has the agent package only): `pkg` ends every process a package
+script leaves running, so the package enables the service in `rc.conf` but
+cannot leave it running; start it once the install has finished with
+`service thewatcher_agent start` (`service thewatcher_agent onestart` if
+`rc.conf` has it set to `NO` or empty, which rc.subr otherwise refuses).
+
+**The server shows the dashboard password.** On a first install the server
+package's setup ends with a banner, printed after all of its other messages,
+that holds the password for the first sign-in to the dashboard as `thewatcher`
+(in bold on a terminal). The package manager may still print lines of its own
+after it, such as trigger processing; the banner's rules of `=` make it easy to
+find above them. It is printed even when a later step of the install
+failed, because the password exists either way. Until that sign-in replaces it,
+it is also in `/etc/thewatcher/initial-admin-password.txt`, mode 0600 and owned
+by the service user, so only root and the service can read it; the server
+deletes it once the password has been changed. An upgrade, an install over an
+existing config, or a config whose database already exists makes no new
+password and prints no banner
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
 
 **Tell the agent where the server is.** An installer cannot know the server's
 address, so the agent package takes it from the environment, or from a config you
@@ -573,8 +621,8 @@ other services are kept). A port the firewall already allowed is left as it is. 
 package records what it added, and removing it takes back exactly that, in the zone
 it used. That is the minimum for agents to connect, but it is wider than most
 networks need: narrow the rule to the network your agents are on. The HTTP API port (8080) is never opened; the API listens on
-loopback and is published through a reverse proxy. FreeBSD
-packages and hosts with another firewall are left alone: open the ports yourself.
+loopback and is published through a reverse proxy. Hosts with another firewall
+are left alone: open the ports yourself.
 
 **Upgrades.** Install the newer package. An existing config is never changed
 and a firewall rule you removed or narrowed is not added back. What happens to
@@ -586,11 +634,10 @@ the running service depends on the platform:
   upgrade cannot start the service again, and the package does not stop it either
   (it stops the service only when the package is removed). A running service keeps
   running on the binary it was started from, and the install says how to restart it
-  onto the new one: `service thewatcher_server restart` (`thewatcher_agent` for the
-  agent; `onerestart` for a service you started with `onestart` while `rc.conf` has it
+  onto the new one: `service thewatcher_agent restart` (`onerestart` for a service you started with `onestart` while `rc.conf` has it
   set to `NO`, which rc.subr refuses a plain `restart` for). `pkg` does that itself with `HANDLE_RC_SCRIPTS=YES` in `pkg.conf`; the
   default is `NO`. A service that was stopped stays stopped: start it with
-  `service thewatcher_server start` (`onestart` for a service `rc.conf` has set to
+  `service thewatcher_agent start` (`onestart` for a service `rc.conf` has set to
   `NO`). The setup reads `rc.conf` (and
   `rc.conf.d/<service>`): a value that is already set, even an empty one, is kept,
   and a service you set to `NO` stays down. Run by hand, the helper starts or
@@ -622,7 +669,8 @@ the service stays disabled: enable it with
 `sudo systemctl enable --now thewatcher-server` (`thewatcher-agent` for the agent
 package).
 
-**Restarts.** The server is restarted after a failure on every platform. The
+**Restarts.** The server is restarted after a failure on every platform it
+runs on. The
 agent is restarted after a failure by systemd and by the Windows service recovery
 actions. A `DISCONNECT` command from the server ends the agent on purpose, and
 OpenRC's `supervise-daemon` and FreeBSD's `daemon -r` restart a process however it

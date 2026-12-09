@@ -11,8 +11,8 @@ Related guides: [Windows](windows-installation.md),
 [Rolling Release](releases.md).
 
 The unit files below use systemd. On Alpine (OpenRC) or another supervisor, run
-the same command lines as the same users under that supervisor. FreeBSD is
-covered in [Installation](installation.md#linux-and-bsd).
+the same command lines as the same users under that supervisor. FreeBSD has no server, only the
+C++ agent; see [Installation](installation.md#linux-and-bsd).
 
 > **Packages set the service up (0.10.3 and later).** Installing a server package
 > creates the service user, the private config directory and the config, installs
@@ -111,7 +111,8 @@ pair, and a config with no key pair makes the server run **without** encryption
 on the agent data port. Do not write the file by hand.
 
 ```bash
-# Starts, writes the config, then is stopped by SIGTERM after 5 seconds.
+# Starts, writes the config and, beside it, the password for the first dashboard
+# sign-in (step 2.6), then is stopped by SIGTERM after 5 seconds.
 # `timeout` itself reports 124 when it had to stop the command; that is expected.
 sudo -u thewatcher timeout 5 /usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf
 sudo cat /etc/thewatcher/TheWatcherServer.conf
@@ -231,15 +232,19 @@ curl -i http://127.0.0.1:8080/api/agents
 
 `401 Unauthorized` means the API is up and wants a session. Serve the dashboard
 through a reverse proxy with HTTPS ([Reverse proxy](reverse-proxy.md)) and sign
-in with the default account:
+in as `thewatcher`. The server generated that account's password when it created
+its database in step 2.2 and wrote it beside the config (the server packages
+print it at the end of the install instead):
 
-```text
-username: thewatcher
-password: look_at_me
+```bash
+sudo cat /etc/thewatcher/initial-admin-password.txt
 ```
 
-Change that password immediately. Browsers will not keep the `Secure` session
-cookie over plain HTTP, so sign-in only works through HTTPS (or `localhost`).
+The first sign-in asks you to choose a new password, and the server deletes that
+file once you have changed it
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)). Browsers will not keep the `Secure`
+session cookie over plain HTTP, so sign-in only works through HTTPS (or
+`localhost`).
 
 ## 3. Install the agent
 
