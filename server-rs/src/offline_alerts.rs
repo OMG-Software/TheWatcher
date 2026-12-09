@@ -45,30 +45,34 @@ pub struct OfflineAlerts {
 }
 
 impl OfflineAlerts {
-    pub fn new(store: Arc<dyn Store>, pipeline: Arc<AlertPipeline>, default_offline_after_seconds: i32) -> Self {
-        // A malformed setting is treated as empty: the worst case is an alert for
-        // an agent that was disconnected on purpose before the restart.
-        let operator_disconnected = match Self::load(store.as_ref()) {
+    /// Reads the operator-disconnected agents from the store. A store error is
+    /// returned, so the server does not start as if no agent had been
+    /// disconnected on purpose; a malformed setting is treated as empty (the
+    /// worst case is an alert for an agent disconnected before the restart).
+    pub fn new(
+        store: Arc<dyn Store>,
+        pipeline: Arc<AlertPipeline>,
+        default_offline_after_seconds: i32,
+    ) -> StoreResult<Self> {
+        let text = store.get_setting(SETTING_KEY, "[]")?;
+        let operator_disconnected = match Self::parse(&text) {
             Ok(ids) => ids,
             Err(message) => {
                 log::warn!("Ignoring malformed {SETTING_KEY} setting: {message}");
                 BTreeSet::new()
             }
         };
-        Self {
+        Ok(Self {
             store,
             pipeline,
             default_offline_after_seconds,
             operator_disconnected,
-        }
+        })
     }
 
-    /// The stored ids; the message is the one the C++ logged for a store or
-    /// JSON error.
-    fn load(store: &dyn Store) -> Result<BTreeSet<String>, String> {
-        let text = store
-            .get_setting(SETTING_KEY, "[]")
-            .map_err(|error| error.to_string())?;
+    /// The ids in the stored setting; the message is the one the C++ logged
+    /// for a JSON error.
+    fn parse(text: &str) -> Result<BTreeSet<String>, String> {
         let stored = nlohmann::parse(text.as_bytes()).map_err(|error| error.to_string())?;
         // nlohmann iterates an array's elements, an object's values and, for any
         // other value, the value itself (null: nothing).
@@ -84,20 +88,27 @@ impl OfflineAlerts {
             .collect()
     }
 
-    /// Records that an operator disconnected `agent_id` on purpose.
+    /// Records that an operator disconnected `agent_id` on purpose. When the
+    /// store refuses, nothing changes and the same call can be made again.
     pub fn mark_operator_disconnect(&mut self, agent_id: &str) -> StoreResult<()> {
-        if self.operator_disconnected.insert(agent_id.to_string()) {
-            self.persist()?;
+        if self.operator_disconnected.contains(agent_id) {
+            return Ok(());
         }
-        Ok(())
+        let mut marked = self.operator_disconnected.clone();
+        marked.insert(agent_id.to_string());
+        self.replace(marked)
     }
 
     /// The agent sent a frame: it is connected again, so the mark is cleared.
+    /// When the store refuses, the mark stays (in memory as in the store) and
+    /// the agent's next frame clears it.
     pub fn agent_seen(&mut self, agent_id: &str) -> StoreResult<()> {
-        if self.operator_disconnected.remove(agent_id) {
-            self.persist()?;
+        if !self.operator_disconnected.contains(agent_id) {
+            return Ok(());
         }
-        Ok(())
+        let mut marked = self.operator_disconnected.clone();
+        marked.remove(agent_id);
+        self.replace(marked)
     }
 
     pub fn is_operator_disconnected(&self, agent_id: &str) -> bool {
@@ -186,8 +197,13 @@ impl OfflineAlerts {
         Ok(raised)
     }
 
-    fn persist(&self) -> StoreResult<()> {
-        let ids: Vec<&String> = self.operator_disconnected.iter().collect();
-        self.store.set_setting(SETTING_KEY, &serde_json::json!(ids).to_string())
+    /// Saves `marked` and only then makes it the set in memory, so memory
+    /// never holds a mark the store does not (or the other way round).
+    fn replace(&mut self, marked: BTreeSet<String>) -> StoreResult<()> {
+        let ids: Vec<&String> = marked.iter().collect();
+        self.store
+            .set_setting(SETTING_KEY, &serde_json::json!(ids).to_string())?;
+        self.operator_disconnected = marked;
+        Ok(())
     }
 }

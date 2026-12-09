@@ -34,8 +34,12 @@ pub fn truncate_utf8(value: &mut String, max_bytes: usize) {
 /// (L-3). Only the media type counts (the part before the first ';', trimmed
 /// and compared case-insensitively per RFC 9110), so parameters such as
 /// "; charset=utf-8" are fine but "application/jsonp" is not. A missing header
-/// is tolerated for backward compatibility.
+/// is tolerated for backward compatibility. Content-Type is a single-value
+/// field, so a request with two of them is refused as well, whatever they say.
 pub fn is_json_content_type(request: &Request) -> bool {
+    if !request.header_at("Content-Type", 1).is_empty() {
+        return false;
+    }
     let content_type = request.header("Content-Type");
     if content_type.is_empty() {
         return true;

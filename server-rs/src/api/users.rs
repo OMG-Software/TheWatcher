@@ -57,17 +57,15 @@ fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     if username.is_empty() || password.is_empty() {
         return Err(ApiError::bad_request("username and password are required"));
     }
+    // check_text also refuses a NUL, which would cut the name short in C-string
+    // APIs and which PostgreSQL text columns cannot hold.
     validation::require_valid(validation::check_text(
         "username",
         &username,
         limits::USERNAME_BYTES,
         false,
     ))?;
-    // A NUL would cut the name short in C-string APIs and in PostgreSQL text columns.
-    if username.contains('\0') {
-        return Err(ApiError::bad_request("username must not contain NUL bytes"));
-    }
-    validation::require_valid(validation::check_text(
+    validation::require_valid(validation::check_length(
         "password",
         &password,
         limits::PASSWORD_BYTES,
@@ -104,10 +102,14 @@ fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         }
     }
 
-    let user_id = api
-        .store()
-        .create_user(&username, &hash_password(&password)?, &normalize_role(&role))?;
-    api.store().set_user_groups(user_id, &group_ids)?;
+    // One transaction: a failed membership write must not leave the user
+    // created without the groups the request asked for.
+    let user_id = api.store().create_user_with_groups(
+        &username,
+        &hash_password(&password)?,
+        &normalize_role(&role),
+        &group_ids,
+    )?;
     log::info!(
         "Created user username={username} role={role} group_count={}",
         group_ids.len()
@@ -283,7 +285,7 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
     };
     let body = parse_json_body(req)?;
     let password: String = json::get_at(&body, "password")?;
-    validation::require_valid(validation::check_text(
+    validation::require_valid(validation::check_length(
         "password",
         &password,
         limits::PASSWORD_BYTES,
@@ -302,7 +304,7 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
             Some(current) => current,
             None => return Err(ApiError::bad_request("current_password is required")),
         };
-        validation::require_valid(validation::check_text(
+        validation::require_valid(validation::check_length(
             "current_password",
             current_password,
             limits::PASSWORD_BYTES,

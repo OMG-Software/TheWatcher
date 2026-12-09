@@ -29,7 +29,8 @@ impl Fixture {
         let store = memory_store();
         let pipeline = Arc::new(AlertPipeline::new(Arc::clone(&store)));
         Self {
-            offline: OfflineAlerts::new(Arc::clone(&store), Arc::clone(&pipeline), 60),
+            offline: OfflineAlerts::new(Arc::clone(&store), Arc::clone(&pipeline), 60)
+                .expect("read the operator-disconnected agents"),
             engine: StatusEngine::with_pipeline(Arc::clone(&store), pipeline),
             store,
         }

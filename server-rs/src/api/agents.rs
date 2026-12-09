@@ -119,7 +119,10 @@ fn approve_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
     // A CURVE key may be bound to one approved agent only: approving a
     // second record with the same key would rebind it in ZAP and cut
     // the original agent off. Enrollment already refuses duplicates;
-    // this also covers records stored before that check existed.
+    // this also covers records stored before that check existed. The
+    // change lock makes the check, the approval and the ZAP binding one
+    // step against other approvals and deletions.
+    let _change_guard = api.change_lock();
     if !pending.curve_public_key_z85.is_empty() {
         for other in api.store().list_approved_agents()? {
             if other.agent_id != id && other.curve_public_key_z85 == pending.curve_public_key_z85 {
@@ -133,6 +136,7 @@ fn approve_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
             }
         }
     }
+    api.change_window("approve_agent", id);
     log::info!("Approving agent id={id} group_count={}", group_ids.len());
     // Approval and group membership are one store transaction; false
     // means another request approved or rejected the agent first.
@@ -180,6 +184,9 @@ fn set_agent_groups(api: &Api, req: &Request, res: &mut Response) -> HandlerResu
     if let Some(missing) = api.first_missing_group(&group_ids)? {
         return Err(ApiError::not_found(format!("group {missing} not found")));
     }
+    // A Configure save in progress writes the groups it read: the change
+    // lock keeps this replacement from landing between its read and write.
+    let _change_guard = api.change_lock();
     api.store().set_agent_groups(id, &group_ids)?;
     log::info!("Updated agent groups id={id} group_count={}", group_ids.len());
     ok(res)
@@ -192,6 +199,10 @@ fn delete_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // Admins only: deleting a host also revokes its key and erases its
     // history. This is also how an approved agent is revoked.
     api.require_agent_access(req, "admin", id)?;
+    // Held from reading the key to removing it from ZAP: an approval of
+    // another agent with the same key cannot bind it in between and then
+    // lose it to this removal. It also covers the views the store rewrites.
+    let _change_guard = api.change_lock();
     let Some(record) = api.store().get_agent(id)? else {
         return Err(ApiError::not_found("agent not found"));
     };
@@ -200,6 +211,7 @@ fn delete_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // committed is its key taken out of ZAP. A failed delete (rolled back)
     // leaves the agent and its key as they were.
     api.store().delete_agent(id)?;
+    api.change_window("delete_agent", id);
     api.zap().remove_key(&record.curve_public_key_z85);
     log::debug!("Deleted agent key removed from ZAP id={id}");
     ok(res)
@@ -248,7 +260,7 @@ fn set_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     ))?;
     // Same lock as the Configure save, which writes the runbook from a
     // record it read earlier: without it that save could revert this one.
-    let _config_guard = api.config_lock();
+    let _change_guard = api.change_lock();
     api.store().set_agent_runbook(id, &markdown)?;
     log::info!("Set agent runbook agent_id={id} by={}", session.username);
     ok(res)

@@ -37,6 +37,10 @@ use raii::{Connection, PgResult, StatementHook, Transaction};
 /// Arbitrary application-wide key for the schema migration advisory lock.
 const MIGRATION_LOCK_KEY: i64 = 0x7477_6D69_6772_6174;
 
+/// Inserts or replaces one server setting (`set_setting`, `set_settings`).
+const SET_SETTING_SQL: &str =
+    "INSERT INTO server_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2;";
+
 // ── Row conversion ────────────────────────────────────────────────────────────
 
 /// Every row of a result, converted.
@@ -874,6 +878,28 @@ impl Backend for PostgresStore {
             )?;
         }
         tx.commit()
+    }
+
+    fn create_user_with_groups(
+        &mut self,
+        username: &str,
+        password_hash: &str,
+        role: &str,
+        group_ids: &[i64],
+    ) -> StoreResult<i64> {
+        // Rolls back unless commit() ran: a failed membership insert (an
+        // unknown group is a foreign-key error) takes the new user with it.
+        let mut tx = Transaction::begin(&mut self.conn)?;
+        let user_id = create_user(&mut tx, username, password_hash, role)?;
+        for group_id in group_ids {
+            tx.exec_params(
+                "create_user_with_groups insert",
+                "INSERT INTO user_groups(user_id,group_id) VALUES($1,$2) ON CONFLICT DO NOTHING;",
+                params![user_id, group_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(user_id)
     }
 
     fn get_user_groups(&mut self, user_id: i64) -> StoreResult<Vec<i64>> {
@@ -1873,13 +1899,17 @@ impl Backend for PostgresStore {
     }
 
     fn set_setting(&mut self, key: &str, value: &str) -> StoreResult<()> {
-        self.conn.exec_params(
-            "set_setting",
-            "INSERT INTO server_settings(key,value) VALUES($1,$2) \
-             ON CONFLICT(key) DO UPDATE SET value=$2;",
-            params![key, value],
-        )?;
+        self.conn
+            .exec_params("set_setting", SET_SETTING_SQL, params![key, value])?;
         Ok(())
+    }
+
+    fn set_settings(&mut self, settings: &[(&str, &str)]) -> StoreResult<()> {
+        let mut tx = Transaction::begin(&mut self.conn)?;
+        for &(key, value) in settings {
+            tx.exec_params("set_settings", SET_SETTING_SQL, params![key, value])?;
+        }
+        tx.commit()
     }
 
     // ── Silences ────────────────────────────────────────────────────────────

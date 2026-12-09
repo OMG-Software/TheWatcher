@@ -4,6 +4,7 @@
 
 mod support;
 
+use support::captured_log::CapturedLog;
 use support::engine::memory_store;
 use thewatcher_server::notification_worker::NotificationKind;
 use thewatcher_server::report_generator::{
@@ -367,4 +368,27 @@ fn given_a_store_with_reports_last_sent_ms_set_when_it_is_read_then_only_a_whole
     assert_eq!(last_sent(Some("123junk")), 0);
     assert_eq!(last_sent(Some("-5")), 0);
     assert_eq!(last_sent(Some("")), 0);
+}
+
+#[test]
+fn given_a_report_url_the_client_refuses_when_the_report_is_built_then_the_warning_shows_only_its_scheme_and_host() {
+    // GIVEN an https report URL (the client sends plain http only) with a token in its path and query
+    let log = CapturedLog::new();
+    let store = memory_store();
+    store
+        .set_setting(
+            "reports.webhook_url",
+            "https://reports.example.com/in/secret-token?key=hunter2",
+        )
+        .expect("set");
+
+    // WHEN the report notification is built
+    let notification = build_report_notification(store.as_ref(), 1000).expect("build");
+
+    // THEN there is none, and the warning keeps the token out of the log (PR #203 review)
+    assert!(notification.is_none());
+    log.settle();
+    let text = log.read();
+    assert!(text.contains("https://reports.example.com"), "{text}");
+    assert!(!text.contains("secret-token") && !text.contains("hunter2"), "{text}");
 }

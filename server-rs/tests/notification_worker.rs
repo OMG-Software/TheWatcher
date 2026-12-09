@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
+use support::captured_log::CapturedLog;
 use support::timing::{Gate, eventually};
 use thewatcher_server::notification_worker::{Notification, NotificationWorker, Options, is_success_status};
 use thewatcher_server::webhook::WebhookTarget;
@@ -55,7 +56,8 @@ fn hanging_worker() -> (NotificationWorker, Arc<Gate>, Arc<AtomicI32>) {
             gate.wait();
             200
         }),
-    );
+    )
+    .expect("start the worker");
     (worker, release, started)
 }
 
@@ -113,7 +115,8 @@ fn given_a_full_queue_when_more_notifications_are_submitted_then_the_overflow_is
             gate.wait();
             200
         }),
-    );
+    )
+    .expect("start the worker");
     assert!(worker.submit(make_notification(0, 1)));
     assert!(eventually(|| busy.load(Ordering::SeqCst), LONG, POLL));
 
@@ -151,7 +154,8 @@ fn given_an_endpoint_failing_twice_when_three_attempts_are_allowed_then_the_thir
                 200
             }
         }),
-    );
+    )
+    .expect("start the worker");
 
     // WHEN a notification allowing three attempts is submitted
     worker.submit(make_notification(7, 3));
@@ -172,7 +176,7 @@ fn given_an_endpoint_failing_twice_when_three_attempts_are_allowed_then_the_thir
 #[test]
 fn given_an_endpoint_that_always_fails_when_a_single_attempt_is_made_then_the_result_is_a_failure_with_the_status() {
     // GIVEN an endpoint that always answers 500
-    let worker = NotificationWorker::with_deliverer(fast_retries(), Box::new(|_| 500));
+    let worker = NotificationWorker::with_deliverer(fast_retries(), Box::new(|_| 500)).expect("start the worker");
 
     // WHEN a report notification with a single attempt is submitted
     worker.submit(make_notification(9, 1));
@@ -200,7 +204,8 @@ fn given_a_full_queue_behind_a_slow_delivery_when_the_worker_is_dropped_then_shu
                 std::thread::sleep(Duration::from_millis(200));
                 200
             }),
-        );
+        )
+        .expect("start the worker");
         for i in 0..20 {
             worker.submit(make_notification(i, 1));
         }
@@ -228,7 +233,8 @@ fn given_a_notification_in_its_retry_backoff_when_another_is_submitted_then_subm
             counter.fetch_add(1, Ordering::SeqCst);
             500
         }),
-    );
+    )
+    .expect("start the worker");
     worker.submit(make_notification(1, 3));
     assert!(eventually(
         || calls.load(Ordering::SeqCst) >= 1,
@@ -257,7 +263,8 @@ fn given_a_deliverer_that_panics_when_a_notification_is_submitted_then_a_failed_
             assert_ne!(notification.tag, 1, "deliberate failure of the deliverer");
             200
         }),
-    );
+    )
+    .expect("start the worker");
 
     // WHEN two notifications are submitted
     worker.submit(make_notification(1, 1));
@@ -270,4 +277,53 @@ fn given_a_deliverer_that_panics_when_a_notification_is_submitted_then_a_failed_
     assert!(!results[0].success);
     assert_eq!(results[0].http_status, 0);
     assert!(results[1].success);
+}
+
+// ── Secrets in logged URLs (PR #203 review) ──────────────────────────────────
+
+fn secret_notification(tag: i64) -> Notification {
+    Notification {
+        url: "http://hooks.example.net/services/secret-token".to_string(),
+        ..make_notification(tag, 1)
+    }
+}
+
+#[test]
+fn given_a_full_queue_when_a_notification_is_dropped_then_the_warning_names_its_tag_and_host_but_not_its_secret() {
+    // GIVEN a worker whose queue holds nothing
+    let log = CapturedLog::new();
+    let worker = NotificationWorker::with_deliverer(
+        Options {
+            capacity: 0,
+            ..Options::default()
+        },
+        Box::new(|_| 200),
+    )
+    .expect("start the worker");
+
+    // WHEN a notification with a token in its URL is submitted
+    assert!(!worker.submit(secret_notification(42)));
+
+    // THEN the drop is logged with the tag and the host, and without the token
+    log.settle();
+    let text = log.read();
+    assert!(text.contains("tag=42"), "{text}");
+    assert!(text.contains("http://hooks.example.net/"), "{text}");
+    assert!(!text.contains("secret-token"), "{text}");
+}
+
+#[test]
+fn given_an_endpoint_that_fails_when_a_notification_gives_up_then_the_warning_does_not_show_its_secret() {
+    // GIVEN a worker whose endpoint always fails
+    let log = CapturedLog::new();
+    let worker = NotificationWorker::with_deliverer(fast_retries(), Box::new(|_| 500)).expect("start the worker");
+
+    // WHEN a notification with a token in its URL gives up
+    assert!(worker.submit(secret_notification(7)));
+
+    // THEN the failure is logged without the token
+    assert!(log.eventually_contains("Notification failed tag=7"));
+    let text = log.read();
+    assert!(text.contains("http://hooks.example.net/"), "{text}");
+    assert!(!text.contains("secret-token"), "{text}");
 }

@@ -482,3 +482,56 @@ fn given_a_global_admin_when_the_body_is_text_plain_or_not_json_then_it_is_415_o
     assert_eq!(plain, 415);
     assert_eq!(malformed, 400);
 }
+
+// ── All or nothing (PR #203 review) ──────────────────────────────────────────
+
+#[test]
+fn given_a_global_admin_when_a_valid_setting_comes_with_an_invalid_schedule_then_it_is_400_and_neither_is_stored() {
+    // GIVEN a global admin and the stored offline threshold
+    let fx = admin_fixture();
+    let before = fx.store.get_setting("offline_after_seconds", "unset").unwrap();
+
+    // WHEN a valid offline threshold arrives in the same request as an invalid report schedule
+    let reply = fx.request(
+        "PUT",
+        "/api/settings",
+        "admin",
+        Some(&json!({ "offline_after_seconds": 120, "reports_schedule": "hourly" })),
+    );
+
+    // THEN the request is refused and the valid field was not applied either
+    assert_eq!(reply.status, 400);
+    assert_eq!(fx.store.get_setting("offline_after_seconds", "unset").unwrap(), before);
+}
+
+#[test]
+fn given_a_global_admin_when_several_valid_settings_are_saved_then_all_of_them_are_stored() {
+    // GIVEN a global admin
+    let fx = admin_fixture();
+
+    // WHEN several valid settings are saved together
+    let reply = fx.request(
+        "PUT",
+        "/api/settings",
+        "admin",
+        Some(&json!({
+            "offline_after_seconds": 120,
+            "reports_enabled": true,
+            "reports_schedule": "weekly",
+            "reports_hour": 7,
+            "alerts_retention_days": 30,
+        })),
+    );
+
+    // THEN every one is stored
+    assert_eq!(reply.status, 200);
+    for (key, value) in [
+        ("offline_after_seconds", "120"),
+        ("reports.enabled", "true"),
+        ("reports.schedule", "weekly"),
+        ("reports.hour", "7"),
+        ("alerts_retention_days", "30"),
+    ] {
+        assert_eq!(fx.store.get_setting(key, "unset").unwrap(), value, "{key}");
+    }
+}

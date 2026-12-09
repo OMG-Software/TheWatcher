@@ -105,6 +105,9 @@ pub type AfterReservationHook = Arc<dyn Fn(&str) + Send + Sync>;
 /// Runs with the user id after a self-service password change verified the
 /// current password and before the store applies the change.
 pub type PasswordChangeHook = Arc<dyn Fn(i64) + Send + Sync>;
+/// Runs with the route's name and the id it changes, inside the change lock,
+/// between a route's checks and its write (see [`Api::change_lock`]).
+pub type ChangeWindowHook = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// Locks a mutex, ignoring poison: a panic elsewhere must not take the API down.
 pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -131,8 +134,8 @@ pub struct Api {
     zap: Arc<ZapHandler>,
     connectivity_check: RwLock<Option<ConnectivityCheck>>,
     cmd_queue: Mutex<std::collections::VecDeque<PendingCommand>>,
-    /// Serialises Configure saves (revision check + write).
-    config_mutex: Mutex<()>,
+    /// See [`Api::change_lock`].
+    change_mutex: Mutex<()>,
     login: Mutex<LoginState>,
     login_lockout_ms: i64,
     login_ip_window_ms: i64,
@@ -150,6 +153,7 @@ pub struct Api {
     purge_clock: RwLock<Option<Clock>>,
     after_reservation_hook: RwLock<Option<AfterReservationHook>>,
     password_change_hook: RwLock<Option<PasswordChangeHook>>,
+    change_window_hook: RwLock<Option<ChangeWindowHook>>,
 }
 
 /// The default security headers on every response.
@@ -196,7 +200,7 @@ impl Api {
             zap,
             connectivity_check: RwLock::new(None),
             cmd_queue: Mutex::new(std::collections::VecDeque::new()),
-            config_mutex: Mutex::new(()),
+            change_mutex: Mutex::new(()),
             login: Mutex::new(LoginState::default()),
             login_lockout_ms,
             login_ip_window_ms,
@@ -208,6 +212,7 @@ impl Api {
             purge_clock: RwLock::new(None),
             after_reservation_hook: RwLock::new(None),
             password_change_hook: RwLock::new(None),
+            change_window_hook: RwLock::new(None),
         })
     }
 
@@ -219,10 +224,23 @@ impl Api {
         &self.zap
     }
 
-    /// Held while a Configure save checks the revision and writes, so two
-    /// saves cannot interleave.
-    pub fn config_lock(&self) -> MutexGuard<'_, ()> {
-        locked(&self.config_mutex)
+    /// Held by every route that reads or checks an agent or a view and then
+    /// changes it: the Configure save, the interval, process limit, group and
+    /// runbook routes, approval and deletion (with their ZAP key binding), and
+    /// view creation, update and deletion. A check made under it cannot be
+    /// overtaken by another of these writes before its own write lands, so no
+    /// save is lost to a stale read and no key ends up bound twice or removed
+    /// from the agent that now owns it. Only store calls and in-memory updates
+    /// (the ZAP key set, the command queue) run under it, never network I/O.
+    pub fn change_lock(&self) -> MutexGuard<'_, ()> {
+        locked(&self.change_mutex)
+    }
+
+    /// The change window test seam: a no-op in production.
+    pub(crate) fn change_window(&self, route: &str, id: &str) {
+        if let Some(hook) = read_hook(&self.change_window_hook) {
+            hook(route, id);
+        }
     }
 
     /// The login throttle's clock: the test clock when one is installed.
@@ -464,6 +482,15 @@ impl ApiServer {
     /// in that window. `None` in production.
     pub fn set_password_change_test_hook(&self, after_current_password_verified: Option<PasswordChangeHook>) {
         write_hook(&self.api.password_change_hook, after_current_password_verified);
+    }
+
+    /// Test seam: runs on the request thread inside the change lock, after a
+    /// route made its checks and before its write, with the route's name
+    /// (`approve_agent`, `delete_agent`, `configure_agent`, `update_view`) and
+    /// the id it changes, so a test can send a competing request from inside
+    /// that window. `None` in production.
+    pub fn set_change_window_test_hook(&self, hook: Option<ChangeWindowHook>) {
+        write_hook(&self.api.change_window_hook, hook);
     }
 
     /// Test seam: replaces the monotonic clock (milliseconds) that spaces the

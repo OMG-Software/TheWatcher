@@ -6,7 +6,9 @@ const MASK: &str = "***";
 /// Returns `dsn` with every password value replaced by "***", so the result is
 /// safe to write to a log. Handles libpq keyword/value strings (plain, quoted
 /// with backslash escapes, optional spaces around '=') and URIs (user info and
-/// the "password" query parameter).
+/// the "password" query parameter). The keyword is matched in any case: libpq
+/// itself only accepts "password", but a mistyped `PASSWORD=` still holds a
+/// secret and is logged as the connection string is.
 pub fn redact_dsn(dsn: &str) -> String {
     if dsn.starts_with("postgresql://") || dsn.starts_with("postgres://") {
         return redact_uri(dsn);
@@ -30,7 +32,10 @@ fn redact_uri(dsn: &str) -> String {
     let mut pos = out.find('?');
     while let Some(separator) = pos {
         let key = separator + 1;
-        if out[key..].starts_with("password=") {
+        if out[key..]
+            .get(.."password=".len())
+            .is_some_and(|name| name.eq_ignore_ascii_case("password="))
+        {
             let value_start = key + "password=".len();
             let value_end = out[value_start..].find('&').map_or(out.len(), |end| value_start + end);
             out.replace_range(value_start..value_end, MASK);
@@ -48,8 +53,13 @@ fn redact_keyword_value(dsn: &str) -> String {
     while i < bytes.len() {
         // A keyword starts the string or follows whitespace.
         let token_start = i == 0 || is_space(bytes[i - 1]);
-        if token_start && bytes[i..].starts_with(b"password") {
-            let mut j = i + "password".len();
+        let keyword = i + "password".len();
+        if token_start
+            && bytes
+                .get(i..keyword)
+                .is_some_and(|name| name.eq_ignore_ascii_case(b"password"))
+        {
+            let mut j = keyword;
             while j < bytes.len() && is_space(bytes[j]) {
                 j += 1;
             }
@@ -69,7 +79,8 @@ fn redact_keyword_value(dsn: &str) -> String {
                         j += 1;
                     }
                 }
-                out.extend_from_slice(b"password=");
+                out.extend_from_slice(&bytes[i..keyword]); // the keyword as spelled
+                out.push(b'=');
                 out.extend_from_slice(MASK.as_bytes());
                 i = j;
                 continue;
@@ -167,5 +178,30 @@ mod tests {
         // WHEN redacted
         // THEN everything after the opening quote is hidden
         assert_eq!(redact_dsn("host=db password='abc def"), "host=db password=***");
+    }
+
+    #[test]
+    fn given_a_password_keyword_in_upper_or_mixed_case_when_redacted_then_its_value_is_hidden_too() {
+        // GIVEN keyword/value DSNs spelling the password keyword in other cases, plain and quoted
+        for dsn in [
+            "host=db user=tw PASSWORD=secret",
+            "host=db user=tw Password = 'sec ret'",
+            "PassWord=secret host=db",
+        ] {
+            // WHEN redacted
+            let out = redact_dsn(dsn);
+            // THEN no part of the secret is left, and the keyword is still there to read
+            assert!(!out.contains("secret") && !out.contains("sec ret"), "{dsn} -> {out}");
+            assert!(out.to_ascii_lowercase().contains("password=***"), "{dsn} -> {out}");
+        }
+    }
+
+    #[test]
+    fn given_a_uri_with_an_upper_case_password_parameter_when_redacted_then_its_value_is_hidden() {
+        // GIVEN a URI whose query names the password in upper case
+        // WHEN redacted
+        let out = redact_dsn("postgresql://db/tw?sslmode=require&PASSWORD=secret");
+        // THEN the value is hidden
+        assert!(!out.contains("secret"), "{out}");
     }
 }

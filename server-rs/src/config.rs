@@ -377,9 +377,12 @@ pub fn lexically_normal(path: &Path) -> PathBuf {
     normal.into_iter().collect()
 }
 
-/// Returns a normalised sqlite path. An empty `db_path` means "thewatcher.db".
-/// A relative path is anchored at the config file's directory, or at the
-/// current directory when the config path has no parent.
+/// Returns a normalised, absolute sqlite path. An empty `db_path` means
+/// "thewatcher.db". A relative path is anchored at the config file's
+/// directory, itself anchored at the current directory when the config path
+/// is relative. The result is always absolute because a new config saves it
+/// and the next start resolves the saved value again: a relative base such
+/// as `conf/` would then give `conf/conf/thewatcher.db`.
 fn resolve_sqlite_db_path(config_path: &Path, db_path: &str) -> Result<String, ConfigError> {
     let raw = if db_path.is_empty() {
         PathBuf::from("thewatcher.db")
@@ -389,10 +392,14 @@ fn resolve_sqlite_db_path(config_path: &Path, db_path: &str) -> Result<String, C
     if raw.is_absolute() {
         return Ok(lexically_normal(&raw).to_string_lossy().into_owned());
     }
+    let current_dir = || {
+        std::env::current_dir()
+            .map_err(|error| ConfigError::Io(format!("Cannot determine the current directory: {error}")))
+    };
     let base = match config_path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        Some(parent) => parent.to_path_buf(),
-        None => std::env::current_dir()
-            .map_err(|error| ConfigError::Io(format!("Cannot determine the current directory: {error}")))?,
+        Some(parent) if parent.is_absolute() => parent.to_path_buf(),
+        Some(parent) => current_dir()?.join(parent),
+        None => current_dir()?,
     };
     Ok(lexically_normal(&base.join(raw)).to_string_lossy().into_owned())
 }
@@ -541,10 +548,18 @@ impl ServerConfig {
 
         // "Not found" is the answer we want; any other error means we cannot tell
         // whether a config is there, and overwriting one would lose the CURVE keys.
+        // Something else at the path (a directory) is no config: reporting it as
+        // one would leave an installation whose server cannot start.
         match fs::metadata(path) {
-            Ok(_) => {
+            Ok(metadata) if metadata.is_file() => {
                 log::info!("Server config {} already exists; leaving it unchanged", path.display());
                 return Ok(false);
+            }
+            Ok(_) => {
+                return Err(ConfigError::Io(format!(
+                    "{} exists but is not a regular file",
+                    path.display()
+                )));
             }
             Err(error) if is_not_found(&error) => {}
             Err(error) => {

@@ -1134,3 +1134,61 @@ fn given_paths_with_dot_segments_when_lexically_normalised_then_they_match_std_f
         assert_eq!(normal, expected, "input {input:?}");
     }
 }
+
+// ── Relative config paths and odd config files (PR #203 review) ─────────────
+
+/// `target` (absolute) as a path relative to the current directory.
+fn relative_from_cwd(target: &Path) -> PathBuf {
+    let cwd = std::env::current_dir().expect("the current directory");
+    let cwd_parts: Vec<_> = cwd.components().collect();
+    let target_parts: Vec<_> = target.components().collect();
+    let common = cwd_parts
+        .iter()
+        .zip(&target_parts)
+        .take_while(|(here, there)| here == there)
+        .count();
+    let mut relative = PathBuf::new();
+    for _ in common..cwd_parts.len() {
+        relative.push("..");
+    }
+    for part in &target_parts[common..] {
+        relative.push(part);
+    }
+    relative
+}
+
+#[test]
+fn given_a_relative_config_path_when_the_server_starts_twice_then_both_starts_open_the_same_database() {
+    // GIVEN a config path relative to the current directory, where no config exists yet
+    let dir = tempfile::Builder::new()
+        .prefix("relative-config")
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .expect("a temporary directory");
+    let relative = relative_from_cwd(&dir.path().join("conf").join("TheWatcherServer.conf"));
+    assert!(relative.is_relative() && relative.parent().is_some_and(|parent| !parent.as_os_str().is_empty()));
+
+    // WHEN the server starts with it (creating the config) and then starts again
+    let first = load(&relative);
+    let second = load(&relative);
+
+    // THEN both starts use the same database, the one beside the config file
+    assert_eq!(second.db_path, first.db_path);
+    assert_eq!(
+        lexically_normal(Path::new(&first.db_path)),
+        lexically_normal(&dir.path().join("conf").join("thewatcher.db"))
+    );
+}
+
+#[test]
+fn given_a_directory_where_the_config_file_belongs_when_the_installer_creates_the_config_then_it_fails() {
+    // GIVEN a directory with the config file's name
+    let dir = scratch();
+    let path = dir.path().join("TheWatcherServer.conf");
+    fs::create_dir(&path).expect("make the directory");
+
+    // WHEN the installer creates the config
+    let result = ServerConfig::create_installed_default(&path, "");
+
+    // THEN it fails instead of reporting a config the server cannot read
+    assert!(matches!(result, Err(ConfigError::Io(_))), "{result:?}");
+}

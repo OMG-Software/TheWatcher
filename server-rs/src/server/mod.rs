@@ -204,9 +204,10 @@ impl Server {
             let reachable = Arc::clone(&reachable_agents);
             api.set_connectivity_check(move |agent_id| locked(&reachable).contains(agent_id));
         }
-        let notifier = Arc::new(NotificationWorker::new());
+        let notifier = Arc::new(NotificationWorker::new().context("Cannot start the notification worker thread")?);
         let alerts = Arc::new(AlertPipeline::with_worker(Arc::clone(&store), Arc::clone(&notifier)));
-        let offline_alerts = OfflineAlerts::new(Arc::clone(&store), Arc::clone(&alerts), config.offline_after_seconds);
+        let offline_alerts = OfflineAlerts::new(Arc::clone(&store), Arc::clone(&alerts), config.offline_after_seconds)
+            .context("Cannot read the operator-disconnected agents")?;
         // #43: built once the pipeline exists; the engine routes its alerts through it.
         let status_engine = StatusEngine::with_pipeline(Arc::clone(&store), Arc::clone(&alerts));
 

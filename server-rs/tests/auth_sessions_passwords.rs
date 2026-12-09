@@ -7,13 +7,9 @@
 
 mod support;
 
-use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
-
 use serde_json::json;
 use support::api::{ApiFixture, now_ms};
-use thewatcher::log_settings::LogLevel;
+use support::captured_log::CapturedLog;
 use thewatcher_server::sodium;
 use thewatcher_server::store::{SessionRecord, make_store};
 
@@ -30,56 +26,6 @@ fn make_session(token: &str, user_id: i64, expires_at: i64) -> SessionRecord {
         created_at: 0,
         expires_at,
         ..SessionRecord::default()
-    }
-}
-
-/// Points the process-wide log file at a scratch file for the lifetime of the
-/// object so audit lines can be read back. The logger is global, so holders
-/// are serialised.
-struct CapturedLog {
-    _dir: tempfile::TempDir,
-    path: PathBuf,
-    _guard: MutexGuard<'static, ()>,
-}
-
-static LOG_LOCK: Mutex<()> = Mutex::new(());
-
-impl CapturedLog {
-    fn new() -> Self {
-        let guard = LOG_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit.log");
-        let logger = thewatcher::logging::install();
-        logger.set_file_level(LogLevel::Notice);
-        logger.set_log_file_path(&path).unwrap();
-        Self {
-            _dir: dir,
-            path,
-            _guard: guard,
-        }
-    }
-
-    fn read(&self) -> String {
-        std::fs::read_to_string(&self.path).unwrap_or_default()
-    }
-
-    /// True once the log contains `needle`. Notice entries are flushed on write.
-    fn eventually_contains(&self, needle: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if self.read().contains(needle) {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        false
-    }
-}
-
-impl Drop for CapturedLog {
-    fn drop(&mut self) {
-        // Close the scratch file before its directory goes away.
-        thewatcher::logging::install().finish();
     }
 }
 

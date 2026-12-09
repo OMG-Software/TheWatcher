@@ -189,7 +189,7 @@ fn given_an_admin_when_a_runbook_has_a_bad_url_status_or_indicator_then_it_is_40
         "POST",
         "/api/runbooks",
         "admin",
-        Some(&json!({ "status": "red", "url": URL, "indicator": "i".repeat(65) })),
+        Some(&json!({ "status": "red", "url": URL, "indicator": "i".repeat(257) })),
     );
     let missing = fx.request("POST", "/api/runbooks", "admin", Some(&json!({ "url": URL })));
 
@@ -280,4 +280,24 @@ fn given_a_dropped_runbooks_table_when_an_invalid_runbook_is_created_then_it_is_
 
     // THEN it is still a 400 validation error
     assert_eq!(res.status, 400);
+}
+
+#[test]
+fn given_an_admin_when_a_runbook_names_a_100_byte_indicator_then_it_is_stored() {
+    // GIVEN an admin session
+    let fx = admin_fixture();
+    let indicator = format!("disk:/{}", "m".repeat(94));
+
+    // WHEN a runbook is created for a 100-byte per-mount indicator
+    let reply = fx.request(
+        "POST",
+        "/api/runbooks",
+        "admin",
+        Some(&json!({ "status": "red", "url": URL, "indicator": indicator })),
+    );
+
+    // THEN it is created, as a silence for the same indicator is
+    assert_eq!(reply.status, 201);
+    let stored = fx.store.list_runbooks().unwrap();
+    assert!(stored.iter().any(|runbook| runbook.indicator == indicator));
 }

@@ -953,3 +953,32 @@ fn given_a_target_that_gained_a_group_when_memberships_are_merged_then_the_fresh
     );
     assert_eq!(groups_of(s.store.as_ref(), s.shared), vec![s.group_b, s.group_c]);
 }
+
+// ── Creation is all or nothing (PR #203 review) ──────────────────────────────
+
+#[test]
+fn given_a_membership_table_that_fails_when_a_user_is_created_in_a_group_then_it_is_500_and_no_user_is_left_behind() {
+    // GIVEN an admin, a group, and a file database whose membership table is dropped behind the API's back
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("fault.db");
+    let store = make_store("sqlite", &db_path.to_string_lossy()).unwrap();
+    let fx = ApiFixture::with_store(store, |_| {});
+    fx.add_user("admin", "global_admin", &[]);
+    let group = fx.add_group("ops");
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch("DROP TABLE user_groups;")
+        .unwrap();
+
+    // WHEN a user is created in that group
+    let reply = fx.request(
+        "POST",
+        "/api/users",
+        "admin",
+        Some(&json!({ "username": "half", "password": "half-pass-1", "role": "group_viewer", "group_ids": [group] })),
+    );
+
+    // THEN the request fails and the user was not created without its groups
+    assert_eq!(reply.status, 500);
+    assert!(fx.store.get_user_by_username("half").unwrap().is_none());
+}

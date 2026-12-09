@@ -5,13 +5,12 @@
 
 mod support;
 
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use serde_json::json;
 use support::api::{ApiFixture, now_ms};
-use thewatcher::log_settings::LogLevel;
+use support::captured_log::CapturedLog;
 use thewatcher_server::sodium;
 use thewatcher_server::store::{PasswordChangeStatus, SessionRecord, Store, UserScope, make_store};
 
@@ -49,48 +48,6 @@ fn clock_reaching(first: i64, later: i64) -> impl Fn() -> i64 + Sync {
         } else {
             first
         }
-    }
-}
-
-/// Serialises the tests that capture the process-wide log.
-static LOG_LOCK: Mutex<()> = Mutex::new(());
-
-/// Redirects the process-wide log file to a scratch file for the lifetime of
-/// the object so audit lines can be read back.
-struct CapturedLog {
-    path: PathBuf,
-    settle_count: std::cell::Cell<u32>,
-    _dir: tempfile::TempDir,
-    _guard: MutexGuard<'static, ()>,
-}
-
-impl CapturedLog {
-    fn new() -> Self {
-        let guard = LOG_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("audit.log");
-        let logger = thewatcher::logging::install();
-        logger.set_file_level(LogLevel::Notice);
-        logger.set_log_file_path(&path).unwrap();
-        Self {
-            path,
-            settle_count: std::cell::Cell::new(0),
-            _dir: dir,
-            _guard: guard,
-        }
-    }
-
-    fn read(&self) -> String {
-        std::fs::read_to_string(&self.path).unwrap_or_default()
-    }
-
-    /// Writes a marker and checks it arrived: entries at notice and above are
-    /// written synchronously, so everything logged earlier is in the file too.
-    fn settle(&self) {
-        self.settle_count.set(self.settle_count.get() + 1);
-        let marker = format!("test-settle-marker-{}", self.settle_count.get());
-        thewatcher::logging::install().write(LogLevel::Notice, "settle", &marker);
-        assert!(self.read().contains(&marker));
     }
 }
 

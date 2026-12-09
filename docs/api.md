@@ -11,10 +11,14 @@ can answer with.
 
 `POST /api/login` sets an `HttpOnly` cookie named `tw_session` (8 hour
 lifetime). Every route except these needs that cookie and answers `401` without
-it: `POST /api/login`, `POST /api/logout` (it succeeds without a cookie, subject
-to the origin check, and clears it) and `OPTIONS` preflight requests. Unsafe methods (`POST`, `PUT`, `DELETE`) are rejected with `403`
+it: `POST /api/login`, `POST /api/logout` (it succeeds without a cookie and
+clears it) and `OPTIONS` preflight requests. Unsafe methods (`POST`, `PUT`,
+`DELETE`) on every route, login and logout included, are rejected with `403`
 when an `Origin` or `Referer` header names a different origin than the API
-(loopback dashboards on another port are allowed).
+(loopback dashboards on another port are allowed). On login this stops another
+site from signing a visitor's browser in to an account of its choosing; a
+refused login sets no cookie. The cookie is found by its exact name, so a
+cookie such as `x_tw_session` is not taken for it.
 
 ### Roles
 
@@ -34,9 +38,17 @@ the agent's groups gets `403`. The legacy role names `admin`, `operator` and
 ### Requests and responses
 
 - Request bodies are JSON. Every route that parses a JSON body answers `415` when
-  a `Content-Type` header is present but is not `application/json` (a missing
-  header is tolerated). A route that takes no body, such as acknowledging an
-  alert, also accepts an empty one.
+  a `Content-Type` header is present but is not `application/json`, or when
+  there is more than one `Content-Type` header (a missing header is tolerated).
+  A route that takes no body, such as acknowledging an alert, also accepts an
+  empty one.
+- Text the server stores (agent ids, user, group and view names, reasons,
+  notes, descriptions, indicators, runbook URLs and markdown) must not contain a
+  NUL character (`\u0000`): `400` with `<field> must not contain NUL characters`.
+  Passwords may; they are only hashed.
+- A request that changes several things changes all of them or none: a
+  `PUT /api/settings` with one invalid field stores none of the others, and a
+  user whose groups cannot be saved is not created.
 - A number that must be an integer (`interval_seconds`, `limit`, the collector
   config intervals, the `settings` fields, `until_ms`, `start_ms`, `end_ms`, each
   `args` byte) must be a JSON integer. `2.5`, a string, `true` or `null` is `400`;
@@ -65,7 +77,7 @@ Every failure uses one shape: `{"error": "<message>"}` with one of:
 | 403 | Signed in but not allowed (role, group scope, cross-origin request). |
 | 404 | The id in the path, or the agent or group id named in the body, does not exist. |
 | 409 | The request conflicts with existing data (duplicate user or group name, public key already bound to another agent). A duplicate username that two requests create at the same moment is also 409: the database constraint decides, not a prior lookup. Two simultaneous requests for one new group name behave the same way: one succeeds and the other gets 409. |
-| 415 | `Content-Type` is not JSON: its media type (the part before any `;`, ignoring surrounding spaces and case) is not exactly `application/json`. `application/json; charset=utf-8` is accepted; `application/jsonp`, `application/json-patch+json` and `text/plain` are not. |
+| 415 | `Content-Type` is not JSON: its media type (the part before any `;`, ignoring surrounding spaces and case) is not exactly `application/json`, or the request has more than one `Content-Type` header. `application/json; charset=utf-8` is accepted; `application/jsonp`, `application/json-patch+json` and `text/plain` are not. |
 | 429 | Login throttled. |
 | 500 | Server fault, such as a database error. The message is always `internal error`; the cause is in the server log. Input the client got wrong is never a 500, and a database failure is never reported as a 400. |
 
@@ -78,7 +90,8 @@ another group, so ids cannot be probed; global users get `404`.
 | Value | Limit |
 | --- | --- |
 | Agent id | 128 bytes |
-| Group, user, view and indicator names | 64 bytes |
+| Group, user and view names | 64 bytes |
+| Indicators (silence, runbook) | 256 bytes |
 | Password | 256 bytes |
 | Reasons (maintenance, silence) | 1024 bytes |
 | Notes, descriptions, runbook notes | 4096 bytes (an alert acknowledgement note is cut to 4096 bytes on a UTF-8 boundary instead of rejected) |
@@ -227,7 +240,7 @@ belong to.
 | Route | Role | Request | Response and errors |
 | --- | --- | --- | --- |
 | `GET /api/runbooks` | viewer | none | Array of `{runbook_id, agent_id, indicator, status, url, markdown, notes, created_by, created_at}`; agent runbooks only for agents the caller can see. |
-| `POST /api/runbooks` | operator; a global runbook needs a global admin, an agent runbook an operator with access to the agent | `{status, url, agent_id?, indicator?, notes?}` (`status` is `yellow`, `amber` or `red`; `url` is an `http://` or `https://` URL without spaces, at most 2048 bytes; `indicator` defaults to `*`) | `201` with the runbook. `404` unknown agent. |
+| `POST /api/runbooks` | operator; a global runbook needs a global admin, an agent runbook an operator with access to the agent | `{status, url, agent_id?, indicator?, notes?}` (`status` is `yellow`, `amber` or `red`; `url` is an `http://` or `https://` URL without spaces, at most 2048 bytes; `indicator` defaults to `*`) | `201` with the runbook. `400` over a limit or a URL that is not one (a bracketed host must be a valid IPv6 address), `404` unknown agent. |
 | `DELETE /api/runbooks/:id` | operator; same rule as creating it | none | `{ok}`. `404`. |
 
 ## Settings and reports

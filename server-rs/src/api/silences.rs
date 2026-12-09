@@ -79,7 +79,7 @@ fn create_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     validation::require_valid(validation::check_text(
         "indicator",
         &rec.indicator,
-        limits::NAME_BYTES,
+        limits::INDICATOR_BYTES,
         true,
     ))?;
     rec.until_ms = json_integer(json::at(&body, "until_ms")?, "until_ms")?;

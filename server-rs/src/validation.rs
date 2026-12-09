@@ -16,8 +16,11 @@ pub mod limits {
     use super::*;
 
     pub const AGENT_ID_BYTES: usize = 128;
-    /// Group, user and view names, indicator names.
+    /// Group, user and view names.
     pub const NAME_BYTES: usize = 64;
+    /// Indicator names in silences and runbooks: a kind with its qualifier,
+    /// such as a disk's mount path, which can be longer than a name.
+    pub const INDICATOR_BYTES: usize = 256;
     pub const USERNAME_BYTES: usize = 64;
     pub const PASSWORD_BYTES: usize = 256;
     /// Maintenance and silence reasons.
@@ -112,9 +115,17 @@ pub fn parse_positive_saturating(text: &str, max: i32) -> Option<i32> {
     Some(if value > i64::from(max) { max } else { value as i32 })
 }
 
-/// An error message when `value` is longer than `max_bytes` (or empty while
-/// `required`), otherwise `None`. `field` names the JSON field in the message.
+/// An error message when `value` is longer than `max_bytes`, empty while
+/// `required`, or contains a NUL byte, otherwise `None`. `field` names the
+/// JSON field in the message. A NUL is refused because PostgreSQL cannot
+/// store it (the request would fail with a 500) while SQLite would keep it.
 pub fn check_text(field: &str, value: &str, max_bytes: usize, required: bool) -> Option<String> {
+    check_length(field, value, max_bytes, required).or_else(|| check_no_nul(field, value))
+}
+
+/// As [`check_text`] without the NUL rule, for text that is never stored as
+/// text: a password is only hashed, so any byte may be part of it.
+pub fn check_length(field: &str, value: &str, max_bytes: usize, required: bool) -> Option<String> {
     if required && value.is_empty() {
         return Some(format!("{field} is required"));
     }
@@ -122,6 +133,13 @@ pub fn check_text(field: &str, value: &str, max_bytes: usize, required: bool) ->
         return Some(format!("{field} must be {max_bytes} bytes or fewer"));
     }
     None
+}
+
+/// An error message when `value` contains a NUL byte, otherwise `None`.
+pub fn check_no_nul(field: &str, value: &str) -> Option<String> {
+    value
+        .contains('\0')
+        .then(|| format!("{field} must not contain NUL characters"))
 }
 
 /// An error message when `value` is outside [min, max], otherwise `None`.
@@ -374,5 +392,14 @@ mod tests {
         assert_eq!(limits::MAX_HEARTBEAT_SECONDS, HEARTBEAT_INTERVAL_RANGE.max);
         assert_eq!(limits::MIN_PROCESS_LIMIT, PROCESS_LIMIT_RANGE.min);
         assert_eq!(limits::MAX_PROCESS_LIMIT, PROCESS_LIMIT_RANGE.max);
+    }
+
+    #[test]
+    fn given_text_with_a_nul_byte_when_checked_then_it_is_refused_naming_the_field() {
+        // GIVEN text that is short enough but carries a NUL byte
+        // WHEN it is checked
+        let error = check_text("reason", "before\u{0}after", 1024, false);
+        // THEN it is refused: PostgreSQL cannot store it and SQLite would keep it
+        assert_eq!(error.as_deref(), Some("reason must not contain NUL characters"));
     }
 }

@@ -601,6 +601,15 @@ store_interface! {
     fn list_users(&self) -> StoreResult<Vec<UserRecord>>;
     fn create_user(&self, username: &str, password_hash: &str, role: &str) -> StoreResult<i64>;
     fn set_user_groups(&self, user_id: i64, group_ids: &[i64]) -> StoreResult<()>;
+    /// Creates a user with its group membership in one transaction, so a
+    /// failure leaves no user behind without its groups.
+    fn create_user_with_groups(
+        &self,
+        username: &str,
+        password_hash: &str,
+        role: &str,
+        group_ids: &[i64],
+    ) -> StoreResult<i64>;
     fn get_user_groups(&self, user_id: i64) -> StoreResult<Vec<i64>>;
     /// `disable_user`/`enable_user`/`delete_user`/`update_user_access` return
     /// the number of affected rows: 0 means the id was unknown or the built_in
@@ -729,6 +738,8 @@ store_interface! {
     /// The stored value, or `fallback` when the key is absent.
     fn get_setting(&self, key: &str, fallback: &str) -> StoreResult<String>;
     fn set_setting(&self, key: &str, value: &str) -> StoreResult<()>;
+    /// Stores every `(key, value)` pair in one transaction: all of them or none.
+    fn set_settings(&self, settings: &[(&str, &str)]) -> StoreResult<()>;
     fn create_silence(&self, rec: &SilenceRecord) -> StoreResult<i64>;
     fn list_silences(&self) -> StoreResult<Vec<SilenceRecord>>;
     fn delete_silence(&self, silence_id: i64) -> StoreResult<()>;

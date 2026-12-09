@@ -37,7 +37,23 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     "no rows", and a value with an interior NUL is refused instead of being
     cut short.
   - The scheduled report orders agents that tie in a top-5 list by agent id.
-  - A malformed stored `agents.operator_disconnected` value is read as empty.
+  - A malformed stored `agents.operator_disconnected` value is read as empty,
+    but a store error reading it stops the server from starting, where the C++
+    server read that as empty too and alerted on agents disconnected on purpose.
+  - `POST /api/login` from another origin is refused with 403 (login CSRF);
+    the session cookie is matched by its exact name, not as a suffix of
+    another cookie's; two `Content-Type` headers are 415; stored text with a
+    NUL character is 400; silence and runbook indicators may be 256 bytes
+    (was 64); a runbook URL with an invalid bracketed IPv6 host is refused.
+  - `PUT /api/settings` validates every field before storing any, in one
+    transaction, and a user is created with its groups in one transaction.
+    Approving, deleting and configuring agents and changing views hold one
+    lock across their check and write, so concurrent requests cannot bind one
+    CURVE key to two agents or overwrite each other's changes.
+  - Webhook URLs are masked in log lines, and `PASSWORD=` in a PostgreSQL
+    connection string is redacted whatever its case.
+  - The server does not start when its notification worker thread cannot be
+    started, instead of accepting webhooks that would never be sent.
   - A request with more than 200 headers, or a header block larger than
     cpp-httplib ever accepted, is answered 431 where the C++ server answered 400.
   - A log file that cannot be opened is reported on the console at startup;

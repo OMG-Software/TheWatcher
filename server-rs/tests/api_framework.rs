@@ -407,3 +407,79 @@ fn given_a_head_request_when_answered_then_accept_ranges_bytes_is_added() {
     // THEN the response carries httplib's Accept-Ranges header
     assert_eq!(reply.header("Accept-Ranges"), "bytes");
 }
+
+// ── Login from another origin (PR #203 review) ───────────────────────────────
+
+#[test]
+fn given_the_default_admin_when_a_browser_on_another_origin_posts_their_credentials_then_it_is_403_without_a_session() {
+    // GIVEN a running server with the default admin
+    let fx = ApiFixture::new();
+
+    // WHEN a page on another origin posts the right credentials to the login route
+    let reply = fx
+        .client
+        .send(
+            "POST",
+            "/api/login",
+            &[("Origin", "http://evil.example")],
+            Some((
+                "application/json",
+                br#"{"username":"thewatcher","password":"look_at_me"}"#,
+            )),
+        )
+        .unwrap();
+
+    // THEN it is refused before the credentials are checked, and no session cookie is set
+    assert_eq!(reply.status, 403);
+    assert_eq!(reply.text(), r#"{"error":"cross-origin request rejected"}"#);
+    assert!(!reply.has_header("Set-Cookie"));
+}
+
+#[test]
+fn given_the_default_admin_when_the_dashboard_on_the_api_origin_logs_in_then_it_gets_a_session() {
+    // GIVEN a running server with the default admin
+    let fx = ApiFixture::new();
+    let origin = format!("http://127.0.0.1:{}", fx.api.port());
+
+    // WHEN the dashboard served from the API's own origin logs in
+    let reply = fx
+        .client
+        .send(
+            "POST",
+            "/api/login",
+            &[("Origin", origin.as_str())],
+            Some((
+                "application/json",
+                br#"{"username":"thewatcher","password":"look_at_me"}"#,
+            )),
+        )
+        .unwrap();
+
+    // THEN it is signed in
+    assert_eq!(reply.status, 200);
+    assert!(reply.header("Set-Cookie").starts_with("tw_session="));
+}
+
+// ── Duplicate Content-Type (PR #203 review) ──────────────────────────────────
+
+#[test]
+fn given_a_route_with_a_json_body_when_a_second_content_type_header_is_not_json_then_it_is_415() {
+    // GIVEN a running server
+    let fx = ApiFixture::new();
+
+    // WHEN a login arrives with a JSON Content-Type followed by a text/plain one
+    let reply = fx
+        .client
+        .send(
+            "POST",
+            "/api/login",
+            // The listed header is written first, the body's after it.
+            &[("Content-Type", "application/json")],
+            Some(("text/plain", br#"{"username":"a","password":"b"}"#)),
+        )
+        .unwrap();
+
+    // THEN the conflicting media types are refused like a non-JSON one
+    assert_eq!(reply.status, 415);
+    assert_eq!(reply.text(), r#"{"error":"Content-Type must be application/json"}"#);
+}

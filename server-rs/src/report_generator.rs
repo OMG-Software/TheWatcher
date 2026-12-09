@@ -11,7 +11,7 @@ use crate::notification_worker::{Notification, NotificationKind};
 use crate::status_engine::{IndicatorStatus, status_from_string};
 use crate::stdlib_parse::stoll_whole;
 use crate::store::{Store, StoreResult};
-use crate::webhook::parse_webhook_url;
+use crate::webhook::{mask_webhook_url, parse_webhook_url};
 
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
@@ -146,7 +146,10 @@ pub fn build_report_notification(store: &dyn Store, now_ms: i64) -> StoreResult<
     }
 
     let Some(target) = parse_webhook_url(&webhook_url) else {
-        log::warn!("Reports: invalid or private webhook URL: {webhook_url}");
+        log::warn!(
+            "Reports: invalid or private webhook URL: {}",
+            mask_webhook_url(&webhook_url)
+        );
         return Ok(None);
     };
 

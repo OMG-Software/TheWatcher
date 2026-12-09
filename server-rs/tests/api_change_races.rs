@@ -1,0 +1,331 @@
+//! Routes that read, check and then change agents or views, raced by a second
+//! request that lands inside that window (PR #203 review). The change window
+//! test hook pauses the first request between its check and its write and
+//! sends the second from there; a route that holds the API's change lock
+//! keeps the second out until the first has written.
+
+mod support;
+
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use support::api::{ApiFixture, HttpClient};
+use support::api_agents::{collector_body, online_agent, revision_of, stored_agent};
+use support::background_call::BackgroundCall;
+use thewatcher_server::store::{Store, ViewRecord};
+
+/// How long the paused request waits for the interfering one. A route that
+/// holds the change lock keeps it waiting for all of this.
+const WINDOW: Duration = Duration::from_millis(300);
+
+/// The request sent from inside the window: method, path, user key, body.
+struct Interference {
+    route: &'static str,
+    id: String,
+    method: &'static str,
+    path: String,
+    as_user: &'static str,
+    body: Value,
+}
+
+type Pending = Arc<Mutex<Option<Interference>>>;
+type Started = Arc<Mutex<Option<BackgroundCall<u16>>>>;
+
+struct RaceFixture {
+    fx: ApiFixture,
+    pending: Pending,
+    started: Started,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sends `method path` as `as_user` (`token-<key>` session) and returns the status.
+fn send(port: u16, method: &str, path: &str, as_user: &str, body: &Value) -> u16 {
+    let client = HttpClient::new(port);
+    let cookie = format!("tw_session=token-{as_user}");
+    let payload = body.to_string();
+    client
+        .send(
+            method,
+            path,
+            &[("Cookie", cookie.as_str())],
+            Some(("application/json", payload.as_bytes())),
+        )
+        .map_or(0, |reply| reply.status)
+}
+
+impl RaceFixture {
+    fn new() -> Self {
+        let pending: Pending = Arc::new(Mutex::new(None));
+        let started: Started = Arc::new(Mutex::new(None));
+        let port = Arc::new(AtomicU16::new(0));
+        let fx = {
+            let (pending, started, port) = (Arc::clone(&pending), Arc::clone(&started), Arc::clone(&port));
+            ApiFixture::configured(move |api| {
+                api.set_change_window_test_hook(Some(Arc::new(move |route: &str, id: &str| {
+                    let armed = {
+                        let mut slot = lock(&pending);
+                        if slot.as_ref().is_some_and(|next| next.route == route && next.id == id) {
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    };
+                    let Some(next) = armed else {
+                        return;
+                    };
+                    let port = port.load(Ordering::SeqCst);
+                    let call =
+                        BackgroundCall::new(move || send(port, next.method, &next.path, next.as_user, &next.body));
+                    // A route holding the change lock keeps it out for the whole window.
+                    let _ = call.wait_for(WINDOW);
+                    *lock(&started) = Some(call);
+                })));
+            })
+        };
+        port.store(fx.api.port(), Ordering::SeqCst);
+        fx.add_user("admin", "global_admin", &[]);
+        fx.add_user("admin2", "global_admin", &[]);
+        Self { fx, pending, started }
+    }
+
+    /// Sends `interference` from inside the window of `route` on `id`.
+    fn arm(&self, interference: Interference) {
+        *lock(&self.pending) = Some(interference);
+    }
+
+    /// The status of the interfering request, once it has finished.
+    fn interference_status(&self) -> u16 {
+        let call = lock(&self.started).take().expect("the change window was reached");
+        call.get()
+    }
+
+    fn store(&self) -> &dyn Store {
+        self.fx.store.as_ref()
+    }
+
+    fn interval_of(&self, agent_id: &str) -> i32 {
+        self.store().get_agent(agent_id).unwrap().unwrap().collection_interval
+    }
+}
+
+// ── Approval ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn given_two_pending_agents_with_one_key_when_both_are_approved_at_once_then_only_the_first_is_approved() {
+    // GIVEN two pending agents enrolled with the same CURVE key
+    let race = RaceFixture::new();
+    race.store()
+        .upsert_agent(&stored_agent("first", "shared-key", false))
+        .unwrap();
+    race.store()
+        .upsert_agent(&stored_agent("second", "shared-key", false))
+        .unwrap();
+    race.arm(Interference {
+        route: "approve_agent",
+        id: "first".to_string(),
+        method: "POST",
+        path: "/api/agents/second/approve".to_string(),
+        as_user: "admin2",
+        body: json!({ "group_ids": [] }),
+    });
+
+    // WHEN the second is approved while the first's approval is between its key check and its write
+    let first = race.fx.request(
+        "POST",
+        "/api/agents/first/approve",
+        "admin",
+        Some(&json!({ "group_ids": [] })),
+    );
+    let second = race.interference_status();
+
+    // THEN the first is approved, the second is refused, and the key stays bound to the first
+    assert_eq!(first.status, 200);
+    assert_eq!(second, 409);
+    let approved: Vec<String> = race
+        .store()
+        .list_approved_agents()
+        .unwrap()
+        .into_iter()
+        .filter(|agent| agent.curve_public_key_z85 == "shared-key")
+        .map(|agent| agent.agent_id)
+        .collect();
+    assert_eq!(approved, ["first"]);
+    assert_eq!(race.fx.zap.user_id_for_key("shared-key").as_deref(), Some("first"));
+}
+
+#[test]
+fn given_an_approved_agent_and_a_pending_one_with_its_key_when_the_first_is_deleted_as_the_second_is_approved_then_the_key_ends_bound_to_the_second()
+ {
+    // GIVEN an approved agent bound in ZAP and a pending agent enrolled with the same key
+    let race = RaceFixture::new();
+    race.store()
+        .upsert_agent(&stored_agent("old", "reused-key", true))
+        .unwrap();
+    race.fx.zap.add_key("reused-key", "old");
+    race.store()
+        .upsert_agent(&stored_agent("new", "reused-key", false))
+        .unwrap();
+    race.arm(Interference {
+        route: "delete_agent",
+        id: "old".to_string(),
+        method: "POST",
+        path: "/api/agents/new/approve".to_string(),
+        as_user: "admin2",
+        body: json!({ "group_ids": [] }),
+    });
+
+    // WHEN the pending agent is approved while the old one's deletion is under way
+    let deleted = race.fx.request("DELETE", "/api/agents/old", "admin", None);
+    let approved = race.interference_status();
+
+    // THEN the deletion and the approval both succeed, and the key is bound to the new agent
+    assert_eq!(deleted.status, 200);
+    assert_eq!(approved, 200);
+    assert_eq!(race.fx.zap.user_id_for_key("reused-key").as_deref(), Some("new"));
+}
+
+// ── Configure save against the single-setting routes ─────────────────────────
+
+/// An online agent, its Configure body (interval 30, current revision) and the fixture.
+fn configure_race(extra: Value) -> (RaceFixture, Value) {
+    let race = RaceFixture::new();
+    race.store().upsert_agent(&online_agent("busy")).unwrap();
+    let listed = race.fx.request("GET", "/api/agents", "admin", None);
+    let mut more = json!({ "config_revision": revision_of(&listed, "busy") });
+    if let (Some(map), Value::Object(extra)) = (more.as_object_mut(), extra) {
+        map.extend(extra);
+    }
+    (race, collector_body(30, more))
+}
+
+#[test]
+fn given_a_configure_save_in_progress_when_the_interval_is_set_inside_it_then_the_later_interval_wins() {
+    // GIVEN a Configure save of interval 30, paused between its revision check and its write
+    let (race, body) = configure_race(json!({}));
+    race.arm(Interference {
+        route: "configure_agent",
+        id: "busy".to_string(),
+        method: "POST",
+        path: "/api/agents/busy/set_interval".to_string(),
+        as_user: "admin2",
+        body: json!({ "interval_seconds": 60 }),
+    });
+
+    // WHEN the interval is set to 60 inside that window
+    let saved = race
+        .fx
+        .request("POST", "/api/agents/busy/collector_config", "admin", Some(&body));
+    let set = race.interference_status();
+
+    // THEN both succeed, in order: the interval set after the save is the one kept
+    assert_eq!(saved.status, 200);
+    assert_eq!(set, 200);
+    assert_eq!(race.interval_of("busy"), 60);
+}
+
+#[test]
+fn given_a_configure_save_in_progress_when_the_process_limit_is_set_inside_it_then_the_later_limit_wins() {
+    // GIVEN a Configure save of process limit 10, paused between its revision check and its write
+    let (race, body) = configure_race(json!({}));
+    race.arm(Interference {
+        route: "configure_agent",
+        id: "busy".to_string(),
+        method: "POST",
+        path: "/api/agents/busy/set_process_limit".to_string(),
+        as_user: "admin2",
+        body: json!({ "limit": 25 }),
+    });
+
+    // WHEN the process limit is set to 25 inside that window
+    let saved = race
+        .fx
+        .request("POST", "/api/agents/busy/collector_config", "admin", Some(&body));
+    let set = race.interference_status();
+
+    // THEN both succeed, in order: the limit set after the save is the one kept
+    assert_eq!(saved.status, 200);
+    assert_eq!(set, 200);
+    assert_eq!(race.store().get_agent("busy").unwrap().unwrap().process_limit, 25);
+}
+
+#[test]
+fn given_a_configure_save_in_progress_when_the_groups_are_replaced_inside_it_then_the_later_groups_win() {
+    // GIVEN an agent in group one, and a Configure save resubmitting group one, paused in its window
+    let (race, body) = configure_race(json!({}));
+    let one = race.fx.add_group("one");
+    let two = race.fx.add_group("two");
+    race.store().set_agent_groups("busy", &[one]).unwrap();
+    let listed = race.fx.request("GET", "/api/agents", "admin", None);
+    let mut body = body;
+    body["config_revision"] = json!(revision_of(&listed, "busy"));
+    body["group_ids"] = json!([one]);
+    race.arm(Interference {
+        route: "configure_agent",
+        id: "busy".to_string(),
+        method: "POST",
+        path: "/api/agents/busy/groups".to_string(),
+        as_user: "admin2",
+        body: json!({ "group_ids": [two] }),
+    });
+
+    // WHEN the agent's groups are replaced with group two inside that window
+    let saved = race
+        .fx
+        .request("POST", "/api/agents/busy/collector_config", "admin", Some(&body));
+    let set = race.interference_status();
+
+    // THEN both succeed, in order: the agent ends in group two
+    assert_eq!(saved.status, 200);
+    assert_eq!(set, 200);
+    assert_eq!(race.store().get_agent_groups("busy").unwrap(), [two]);
+}
+
+// ── Views ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn given_a_view_rename_in_progress_when_its_agents_are_changed_inside_it_then_both_changes_are_kept() {
+    // GIVEN a public view of one agent, and a rename of it paused between its check and its write
+    let race = RaceFixture::new();
+    race.fx.add_agent("a1", true, &[]);
+    race.fx.add_agent("a2", true, &[]);
+    let owner = race.store().get_user_by_username("admin").unwrap().unwrap().user_id;
+    let view_id = race
+        .store()
+        .create_view(&ViewRecord {
+            name: "before".to_string(),
+            owner_user_id: owner,
+            is_public: true,
+            agent_ids: vec!["a1".to_string()],
+            ..ViewRecord::default()
+        })
+        .unwrap();
+    race.arm(Interference {
+        route: "update_view",
+        id: view_id.to_string(),
+        method: "PUT",
+        path: format!("/api/views/{view_id}"),
+        as_user: "admin2",
+        body: json!({ "agent_ids": ["a1", "a2"] }),
+    });
+
+    // WHEN another admin changes the view's agents inside that window
+    let renamed = race.fx.request(
+        "PUT",
+        &format!("/api/views/{view_id}"),
+        "admin",
+        Some(&json!({ "name": "after" })),
+    );
+    let changed = race.interference_status();
+
+    // THEN both succeed and neither change is lost
+    assert_eq!(renamed.status, 200);
+    assert_eq!(changed, 200);
+    let view = race.store().get_view(view_id).unwrap().unwrap();
+    assert_eq!(view.name, "after");
+    assert_eq!(view.agent_ids, ["a1", "a2"]);
+}

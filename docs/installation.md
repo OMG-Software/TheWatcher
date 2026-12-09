@@ -412,9 +412,23 @@ rolling release ([Rolling Release](releases.md)) publishes both.
 
 Prerequisites:
 
-- Build the server and agent with `cargo build --release --locked` from the
-  repository root (the installers ship the Rust builds; the release workflow
-  stages them in `release-stage\server` and `release-stage\agent`).
+- Build the server and agent from the repository root and stage them where
+  the script reads them, `release-stage\server` and `release-stage\agent`, as
+  the release workflow does:
+
+  ```powershell
+  cargo build --release --locked
+  foreach ($component in 'server', 'agent') {
+    New-Item -ItemType Directory -Force "release-stage\$component" | Out-Null
+  }
+  Copy-Item target\release\TheWatcherServer.exe release-stage\server\
+  Copy-Item target\release\TheWatcherAgent.exe release-stage\agent\
+  ```
+
+  The release workflow also stages the Visual C++ runtime DLLs in
+  `release-stage\crt`, which the installers put beside the executables; a
+  local build without that folder relies on the runtime already installed on
+  the target machine.
 - Build the dashboard with `npm.cmd run build` if the server installer should
   include static dashboard files.
 - Install Inno Setup 7 on the packaging machine. The release workflow uses

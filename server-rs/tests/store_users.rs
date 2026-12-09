@@ -39,6 +39,25 @@ fn user_with_session(store: &dyn Store) -> (i64, SessionRecord) {
 }
 
 store_scenarios! {
+    given_a_group_when_a_user_is_created_in_it_then_the_user_and_its_membership_are_stored(store) {
+        // GIVEN a group
+        let group = store.create_group("ops").unwrap();
+        // WHEN a user is created in it
+        let user_id = store.create_user_with_groups("gwen", "hash", "group_viewer", &[group]).unwrap();
+        // THEN the user exists with exactly that membership
+        assert_eq!(find_user(store, "gwen").unwrap().user_id, user_id);
+        assert_eq!(store.get_user_groups(user_id).unwrap(), [group]);
+    }
+
+    given_a_group_that_does_not_exist_when_a_user_is_created_in_it_then_neither_the_user_nor_a_membership_is_stored(store) {
+        // GIVEN no group 987654
+        // WHEN a user is created in it
+        let created = store.create_user_with_groups("ghost", "hash", "group_viewer", &[987_654]);
+        // THEN the creation fails as a whole: there is no user left without its groups
+        assert!(created.is_err());
+        assert!(find_user(store, "ghost").is_none());
+    }
+
     given_the_built_in_admin_when_it_is_disabled_then_no_rows_change_and_it_stays_enabled(store) {
         // GIVEN a store with the bootstrapped built-in admin
         let admin = find_user(store, "thewatcher").unwrap();

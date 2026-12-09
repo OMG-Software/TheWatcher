@@ -188,7 +188,7 @@ fn run_options(options: &Options, stop: &StopSource, signals: Option<SignalGuard
     let result = if options.service {
         run_service(options, config, stop, signals)
     } else {
-        run_console(config, stop)
+        run_console(config, stop, signals)
     };
     match result {
         Ok(status) => ExitCode::from(status),
@@ -219,7 +219,9 @@ impl WorkerOutcome {
 
 /// Runs the server on a worker thread so the main thread can wait for the
 /// stop signal without blocking, as `main.cpp` does. Returns the exit status.
-fn run_console(config: ServerConfig, stop: &StopSource) -> anyhow::Result<u8> {
+/// `_signals` is held until the server has stopped: its handlers are what
+/// turn Ctrl-C or SIGTERM into `stop`.
+fn run_console(config: ServerConfig, stop: &StopSource, _signals: Option<SignalGuard>) -> anyhow::Result<u8> {
     let server = Server::new(config)?;
     let startup = StartupSignal::new();
     let outcome = WorkerOutcome::default();

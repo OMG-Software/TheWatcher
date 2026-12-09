@@ -79,8 +79,11 @@ and tokio; its handlers are synchronous and run on a bounded blocking pool
 (`4 * max(8, cores - 1)` threads). The HTTP behaviour keeps cpp-httplib 0.63's
 limits, which the C++ server used: 5 second read, write and keep-alive timeouts,
 100 requests per connection, an 8192-byte request line (`414`) and header lines,
-at most 100 headers (`400` and close), 100 MiB bodies (`413`), no `Server`
-header, and `Connection: close` on errors ([REST API](api.md#requests-and-responses)).
+at most 100 headers (101 to 200 are `400` and close; above 200, hyper refuses
+the head with `431` before reading it, see
+[Differences](#differences-from-the-c-server)), 100 MiB bodies (`413`), no
+`Server` header, and `Connection: close` on errors
+([REST API](api.md#requests-and-responses)).
 
 Passwords are hashed with libsodium's `crypto_pwhash_str`, and session tokens and
 SHA-256 digests come from libsodium too, called through FFI exactly as the C++
@@ -200,8 +203,27 @@ bug.
   Within those bounds the `400`, `413` and `414` limits are the same.
 - **Scheduled report ties.** The report's top-5 agents are ordered by age, and
   ties are ordered by agent id. The C++ server left ties in an unspecified order.
-- **A malformed `agents.operator_disconnected` setting.** A stored value that
-  cannot be read is treated as empty (no operator-disconnected agents).
+- **The `agents.operator_disconnected` setting at startup.** A malformed
+  stored value is treated as empty (no operator-disconnected agents), as
+  before, but a store error reading it stops the server from starting: the C++
+  server treated that as empty too, and then raised offline alerts for agents
+  an operator had disconnected on purpose.
+- **Request checks.** `POST /api/login` from another origin is refused with
+  `403`, as every other unsafe request was; the session cookie is found by its
+  exact name, where the C++ server took any cookie whose name ended in
+  `tw_session`; a request with two `Content-Type` headers is `415`; stored text
+  with a NUL character is `400` instead of being cut short; silence and runbook
+  indicators may be 256 bytes, not 64; and a runbook URL whose bracketed host
+  is not a valid IPv6 address is refused ([REST API](api.md#requests-and-responses)).
+- **All-or-nothing changes.** `PUT /api/settings` checks every field before it
+  stores any, in one transaction, and a user is created with its groups in one
+  transaction; the C++ server could keep the first fields of a rejected request
+  or a user without its groups. Approving, deleting and configuring agents and
+  changing views take one lock for the whole check-and-write, so two requests
+  can no longer bind one CURVE key to two agents or undo each other's changes.
+- **Logs.** Webhook URLs in log lines are masked to their scheme and host, as
+  the API shows them to non-admins, and a `PASSWORD=` in a connection string
+  is redacted in any case.
 - **Log file.** If the log file cannot be opened the server says so on the
   console and keeps running; the C++ server was silent.
 - **No FreeBSD (or other Unix) build.** See [Where it runs](#where-it-runs).

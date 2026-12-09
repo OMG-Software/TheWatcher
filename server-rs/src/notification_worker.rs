@@ -3,12 +3,13 @@
 //! stall the data plane (#48).
 
 use std::collections::VecDeque;
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use crate::webhook::{WebhookTarget, post_json};
+use crate::webhook::{WebhookTarget, mask_webhook_url, post_json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum NotificationKind {
@@ -132,19 +133,24 @@ pub struct NotificationWorker {
     thread: Option<JoinHandle<()>>,
 }
 
-impl Default for NotificationWorker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl NotificationWorker {
-    /// A worker with the default options that delivers over HTTP.
-    pub fn new() -> Self {
+    /// A worker with the default options that delivers over HTTP. Fails when
+    /// its delivery thread cannot be started.
+    pub fn new() -> io::Result<Self> {
         Self::with_deliverer(Options::default(), Box::new(deliver_notification))
     }
 
-    pub fn with_deliverer(options: Options, deliverer: Deliverer) -> Self {
+    /// Fails when the delivery thread cannot be started: a worker without one
+    /// would accept notifications that nobody ever delivers.
+    pub fn with_deliverer(options: Options, deliverer: Deliverer) -> io::Result<Self> {
+        Self::start(
+            options,
+            deliverer,
+            std::thread::Builder::new().name("notification-worker".to_string()),
+        )
+    }
+
+    fn start(options: Options, deliverer: Deliverer, thread: std::thread::Builder) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             options,
             deliverer,
@@ -152,24 +158,27 @@ impl NotificationWorker {
             wake: Condvar::new(),
         });
         let thread_shared = Arc::clone(&shared);
-        let thread = std::thread::Builder::new()
-            .name("notification-worker".to_string())
-            .spawn(move || run(&thread_shared))
-            .map_err(|error| log::error!("Cannot start the notification worker thread: {error}"))
-            .ok();
-        Self { shared, thread }
+        let thread = thread.spawn(move || run(&thread_shared))?;
+        Ok(Self {
+            shared,
+            thread: Some(thread),
+        })
     }
 
-    /// Queues a notification. Returns false (and drops it) when the queue is full.
+    /// Queues a notification. Returns false (and drops it) when the queue is
+    /// full; the drop is logged with the notification's kind and tag (an
+    /// alert webhook's tag is the alert id) and counted in [`dropped`](Self::dropped).
     pub fn submit(&self, notification: Notification) -> bool {
         {
             let mut state = self.shared.lock();
             if state.queue.len() >= self.shared.options.capacity {
                 state.dropped += 1;
                 log::warn!(
-                    "Notification queue full ({}); dropping notification url={}",
+                    "Notification queue full ({}); dropping {:?} notification tag={} url={}",
                     self.shared.options.capacity,
-                    notification.url
+                    notification.kind,
+                    notification.tag,
+                    mask_webhook_url(&notification.url)
                 );
                 return false;
             }
@@ -277,7 +286,7 @@ fn deliver(shared: &Shared, notification: &Notification) -> DeliveryResult {
         log::warn!(
             "Notification failed tag={} url={} status={} attempt={}/{}",
             notification.tag,
-            notification.url,
+            mask_webhook_url(&notification.url),
             result.http_status,
             attempt,
             attempts
@@ -294,4 +303,19 @@ fn deliver(shared: &Shared, notification: &Notification) -> DeliveryResult {
         attempt += 1;
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_a_delivery_thread_the_system_cannot_create_when_the_worker_starts_then_it_reports_the_error() {
+        // GIVEN a delivery thread with a stack (1 PiB) no system can reserve
+        let builder = std::thread::Builder::new().stack_size(1 << 50);
+        // WHEN the worker starts on it
+        let started = NotificationWorker::start(Options::default(), Box::new(|_| 200), builder);
+        // THEN it fails, rather than returning a worker that queues notifications nobody delivers
+        assert!(started.is_err());
+    }
 }

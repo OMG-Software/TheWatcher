@@ -1,6 +1,7 @@
 //! Validation and versioning of an agent's configuration, shared by the agent
-//! and settings routes (`validate_*`, `apply_threshold_payload`,
-//! `agent_config_revision` and `mask_webhook_url` of `server/api.cpp`).
+//! and settings routes (`validate_*`, `apply_threshold_payload` and
+//! `agent_config_revision` of `server/api.cpp`; its `mask_webhook_url` is in
+//! [`crate::webhook`], where the logging code can use it too).
 
 use serde_json::{Value, json};
 use thewatcher::collector_config::{CollectorConfig, NetworkThresholds, PercentThresholds};
@@ -190,44 +191,9 @@ pub const WEBHOOK_SETTINGS: [(&str, &str); 2] = [
     ("reports_webhook_url", "reports.webhook_url"),
 ];
 
-/// Webhook URLs usually carry a secret in the path or query, so only a global
-/// admin sees or changes them. The mask keeps scheme and host (and port) and
-/// drops credentials, path and query: "https://hooks.slack.com/…". An empty URL
-/// stays empty.
-pub fn mask_webhook_url(url: &str) -> String {
-    if url.is_empty() {
-        return String::new();
-    }
-    let Some(scheme_end) = url.find("://") else {
-        return "\u{2026}".to_string();
-    };
-    let authority_start = scheme_end + 3;
-    let authority_end = url[authority_start..]
-        .find(['/', '?', '#'])
-        .map_or(url.len(), |offset| authority_start + offset);
-    let mut authority = &url[authority_start..authority_end];
-    if let Some(at) = authority.rfind('@') {
-        authority = &authority[at + 1..];
-    }
-    format!("{}{authority}/\u{2026}", &url[..authority_start])
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn given_webhook_urls_when_masked_then_credentials_path_and_query_are_dropped() {
-        // GIVEN urls with credentials, a path and a query
-        // WHEN they are masked
-        // THEN scheme, host and port stay
-        assert_eq!(
-            mask_webhook_url("https://user:pw@hooks.slack.com:8443/services/T0/B0?x=1"),
-            "https://hooks.slack.com:8443/\u{2026}"
-        );
-        assert_eq!(mask_webhook_url(""), "");
-        assert_eq!(mask_webhook_url("not a url"), "\u{2026}");
-    }
 
     #[test]
     fn given_unordered_thresholds_when_validated_then_the_message_names_the_indicator() {

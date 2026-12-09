@@ -40,6 +40,10 @@ use crate::view_config::remove_agent_from_view_config;
 /// is reported (backup, WAL checkpoint, another process).
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
 
+/// Inserts or replaces one server setting (`set_setting`, `set_settings`).
+const SET_SETTING_SQL: &str =
+    "INSERT INTO server_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value;";
+
 /// The message SQLite gave for a failure.
 fn sqlite_message(error: &rusqlite::Error) -> String {
     match error {
@@ -808,6 +812,22 @@ impl Backend for SqliteStore {
         let tx = tx_begin(&mut self.conn, "sqlite exec")?;
         replace_user_groups(&tx, user_id, group_ids)?;
         tx_commit(tx, "sqlite exec")
+    }
+
+    fn create_user_with_groups(
+        &mut self,
+        username: &str,
+        password_hash: &str,
+        role: &str,
+        group_ids: &[i64],
+    ) -> StoreResult<i64> {
+        // Rolls back unless committed: a failed membership insert (an unknown
+        // group is a foreign-key error) takes the new user with it.
+        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
+        let user_id = create_user_row(&tx, username, password_hash, role)?;
+        replace_user_groups(&tx, user_id, group_ids)?;
+        tx_commit(tx, "sqlite exec")?;
+        Ok(user_id)
     }
 
     fn get_user_groups(&mut self, user_id: i64) -> StoreResult<Vec<i64>> {
@@ -1609,14 +1629,15 @@ impl Backend for SqliteStore {
     }
 
     fn set_setting(&mut self, key: &str, value: &str) -> StoreResult<()> {
-        run(
-            &self.conn,
-            "INSERT INTO server_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET \
-             value=excluded.value;",
-            params![key, value],
-            "step set_setting",
-        )
-        .map(|_| ())
+        run(&self.conn, SET_SETTING_SQL, params![key, value], "step set_setting").map(|_| ())
+    }
+
+    fn set_settings(&mut self, settings: &[(&str, &str)]) -> StoreResult<()> {
+        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
+        for &(key, value) in settings {
+            run(&tx, SET_SETTING_SQL, params![key, value], "step set_settings")?;
+        }
+        tx_commit(tx, "sqlite exec")
     }
 
     fn create_silence(&mut self, rec: &SilenceRecord) -> StoreResult<i64> {

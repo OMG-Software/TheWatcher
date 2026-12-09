@@ -7,9 +7,10 @@ use crate::json;
 use crate::notification_worker::{deliver_notification, is_success_status};
 use crate::report_generator::{build_report_json, build_report_notification, load_report_schedule};
 use crate::validation::{self, limits};
+use crate::webhook::mask_webhook_url;
 
 use super::Api;
-use super::agent_config::{WEBHOOK_SETTINGS, mask_webhook_url};
+use super::agent_config::WEBHOOK_SETTINGS;
 use super::auth::{is_global_role, normalize_role};
 use super::error::{ApiError, HandlerResult};
 use super::helpers::{json_integer, now_ms, parse_json_body, setting_int};
@@ -98,6 +99,10 @@ fn put_settings(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let admin = require_global_role(api, req)?;
     let store = api.store();
     let body = parse_json_body(req)?;
+    // Every field is read and checked before anything is written, and the
+    // writes are applied together in one transaction at the end, so a request
+    // that fails anywhere (a bad field, a store error) changes no setting.
+    let mut writes: Vec<(&str, String)> = Vec::new();
     // Webhook URLs. The masked form (what GET shows non-admins) and an
     // omitted field mean "unchanged", so the placeholder is never saved
     // over a real URL. A global admin may send a new URL; for anyone
@@ -122,8 +127,7 @@ fn put_settings(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         }
     }
     // Issue #147: a truncated URL is a different URL, so an oversize one
-    // is rejected. Checked before any setting is written, so this
-    // rejection does not leave earlier fields of the request applied.
+    // is rejected.
     for (_, value) in &webhook_writes {
         validation::require_valid(validation::check_text("webhook URL", value, limits::URL_BYTES, false))?;
     }
@@ -133,7 +137,7 @@ fn put_settings(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         ("metrics_retention_days", 1, 365),
     ] {
         if let Some(value) = bounded_setting(&body, key, min, max)? {
-            store.set_setting(key, &value)?;
+            writes.push((key, value));
         }
     }
     for key in [
@@ -149,27 +153,29 @@ fn put_settings(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
             // The C++ threw a plain runtime_error here, which is a generic 500.
             return Err(ApiError::internal(format!("{key} must be between 1 and 3650")));
         }
-        store.set_setting(key, &value.to_string())?;
+        writes.push((key, value.to_string()));
     }
     if json::contains(&body, "reports_enabled") {
         let enabled: bool = json::get_at(&body, "reports_enabled")?;
-        store.set_setting("reports.enabled", if enabled { "true" } else { "false" })?;
+        writes.push(("reports.enabled", enabled.to_string()));
     }
     if json::contains(&body, "reports_schedule") {
         let schedule: String = json::get_at(&body, "reports_schedule")?;
         if schedule != "daily" && schedule != "weekly" {
             return Err(ApiError::bad_request("reports_schedule must be 'daily' or 'weekly'"));
         }
-        store.set_setting("reports.schedule", &schedule)?;
+        writes.push(("reports.schedule", schedule));
     }
     if let Some(value) = bounded_setting(&body, "reports_hour", 0, 23)? {
-        store.set_setting("reports.hour", &value)?;
+        writes.push(("reports.hour", value));
     }
     if let Some(value) = bounded_setting(&body, "reports_day_of_week", 0, 6)? {
-        store.set_setting("reports.day_of_week", &value)?;
+        writes.push(("reports.day_of_week", value));
     }
-    for (setting, value) in &webhook_writes {
-        store.set_setting(setting, value)?;
+    writes.extend(webhook_writes);
+    if !writes.is_empty() {
+        let settings: Vec<(&str, &str)> = writes.iter().map(|(key, value)| (*key, value.as_str())).collect();
+        store.set_settings(&settings)?;
     }
     res.set_json(&json!({ "ok": true }));
     Ok(())

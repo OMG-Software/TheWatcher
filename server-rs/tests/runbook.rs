@@ -424,7 +424,7 @@ fn given_an_offline_agent_when_the_offline_scan_raises_the_alert_then_it_is_a_re
     let (store, pipeline) = offline_agent_with_runbooks();
 
     // WHEN the offline scan raises the alert
-    let offline = OfflineAlerts::new(Arc::clone(&store), pipeline, 60);
+    let offline = OfflineAlerts::new(Arc::clone(&store), pipeline, 60).expect("read the operator-disconnected agents");
     assert_eq!(offline.raise_for_offline_agents(5000).expect("scan"), 1);
     let alert = find_alert(store.as_ref(), "Heartbeat").expect("a Heartbeat alert");
 
@@ -538,4 +538,37 @@ fn given_a_disk_kind_silence_when_alerts_are_raised_then_the_pipelines_single_ch
         AlertOutcome::SuppressedSilence
     );
     assert_eq!(pipeline.raise(&request("memory")).expect("raise"), AlertOutcome::Raised);
+}
+
+#[test]
+fn given_bracketed_hosts_that_are_not_ipv6_addresses_when_validated_then_they_are_rejected() {
+    // GIVEN URLs whose brackets hold hex digits, colons and dots but no IPv6 address (PR #203 review)
+    // WHEN validated
+    // THEN they are rejected: the link would not work
+    for url in [
+        "http://[::::]/runbook",
+        "http://[dead:beef]/runbook",
+        "http://[1:2:3:4:5:6:7:8:9]/x",
+        "http://[1::2::3]/x",
+        "http://[::1.2.3]/x",
+        "http://[12345::1]/x",
+    ] {
+        assert!(!is_valid_runbook_url(url), "{url}");
+    }
+}
+
+#[test]
+fn given_bracketed_ipv6_addresses_in_their_usual_forms_when_validated_then_they_are_valid() {
+    // GIVEN URLs with full, compressed and IPv4-embedded IPv6 addresses
+    // WHEN validated
+    // THEN they are valid
+    for url in [
+        "http://[::1]/rb",
+        "https://[2001:db8::1]:8443/rb",
+        "http://[2001:0db8:0000:0000:0000:ff00:0042:8329]/rb",
+        "http://[::ffff:192.0.2.1]/rb",
+        "http://[FE80::1]/rb",
+    ] {
+        assert!(is_valid_runbook_url(url), "{url}");
+    }
 }

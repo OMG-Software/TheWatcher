@@ -1,6 +1,8 @@
 //! Runbook links attached to alerts (port of `server/runbook.{hpp,cpp}`):
 //! URL validation (#11) and resolution (#53).
 
+use std::net::Ipv6Addr;
+
 use crate::store::{Store, StoreResult};
 
 const MAX_URL_BYTES: usize = 2048;
@@ -30,11 +32,11 @@ fn is_valid_reg_name(host: &[u8]) -> bool {
     true
 }
 
-/// The inside of "[...]": hex digits, ':' and '.', with at least one ':'.
+/// The inside of "[...]": an IPv6 address in any text form `Ipv6Addr` reads
+/// (compressed, full, IPv4-embedded). A string of hex digits, colons and dots
+/// that is no address (`[::::]`, `[dead:beef]`) would make a dead link.
 fn is_valid_ipv6_literal(literal: &[u8]) -> bool {
-    !literal.is_empty()
-        && literal.contains(&b':')
-        && literal.iter().all(|&byte| is_hex(byte) || byte == b':' || byte == b'.')
+    std::str::from_utf8(literal).is_ok_and(|text| text.parse::<Ipv6Addr>().is_ok())
 }
 
 /// One to five digits, 1..65535.

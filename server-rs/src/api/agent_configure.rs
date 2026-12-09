@@ -46,9 +46,10 @@ fn save_collector_config(api: &Api, req: &Request, res: &mut Response) -> Handle
     let id = req.path_param("id");
     let session = api.require_agent_access(req, "operator", id)?;
 
-    // Held from the revision check to the write, so two saves that
-    // carry the same revision cannot both pass the check (issue #112).
-    let _config_guard = api.config_lock();
+    // Held from the revision check to the write, so two saves that carry
+    // the same revision cannot both pass the check (issue #112), and no
+    // interval, process limit, group or runbook write lands in between.
+    let _change_guard = api.change_lock();
     let Some(record) = api.store().get_agent(id)? else {
         return Err(ApiError::not_found("agent not found"));
     };
@@ -166,6 +167,7 @@ fn save_collector_config(api: &Api, req: &Request, res: &mut Response) -> Handle
         ))?;
         update.runbook_markdown = Some(markdown);
     }
+    api.change_window("configure_agent", id);
     // One transaction: a failed group assignment must not leave the
     // intervals, config and runbook half-saved (#72).
     if !api.store().save_agent_configuration(id, &update)? {

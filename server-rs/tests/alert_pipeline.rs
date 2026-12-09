@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
+use support::captured_log::CapturedLog;
 use support::engine::{add_runbook, memory_store};
 use support::timing::eventually;
 use thewatcher_server::alert_pipeline::{AlertOutcome, AlertPipeline, AlertRequest};
@@ -56,14 +57,17 @@ struct Capture {
 impl Capture {
     fn worker(&self) -> Arc<NotificationWorker> {
         let bodies = Arc::clone(&self.bodies);
-        Arc::new(NotificationWorker::with_deliverer(
-            Options::default(),
-            Box::new(move |notification: &Notification| {
-                let body = serde_json::from_str(&notification.body).expect("a JSON body");
-                bodies.lock().unwrap_or_else(PoisonError::into_inner).push(body);
-                200
-            }),
-        ))
+        Arc::new(
+            NotificationWorker::with_deliverer(
+                Options::default(),
+                Box::new(move |notification: &Notification| {
+                    let body = serde_json::from_str(&notification.body).expect("a JSON body");
+                    bodies.lock().unwrap_or_else(PoisonError::into_inner).push(body);
+                    200
+                }),
+            )
+            .expect("start the worker"),
+        )
     }
 
     fn size(&self) -> usize {
@@ -111,7 +115,7 @@ fn given_a_silence_on_heartbeat_when_the_offline_scan_runs_then_the_offline_aler
         })
         .expect("create a silence");
     let pipeline = Arc::new(AlertPipeline::new(Arc::clone(&store)));
-    let offline = OfflineAlerts::new(Arc::clone(&store), pipeline, 60);
+    let offline = OfflineAlerts::new(Arc::clone(&store), pipeline, 60).expect("read the operator-disconnected agents");
 
     // WHEN the offline scan runs
     let raised = offline.raise_for_offline_agents(5000).expect("scan");
@@ -198,7 +202,7 @@ fn given_a_webhook_and_an_offline_agent_when_the_offline_scan_runs_then_the_webh
     let store = webhook_store(false);
     let capture = Capture::default();
     let pipeline = Arc::new(AlertPipeline::with_worker(Arc::clone(&store), capture.worker()));
-    let offline = OfflineAlerts::new(Arc::clone(&store), pipeline, 60);
+    let offline = OfflineAlerts::new(Arc::clone(&store), pipeline, 60).expect("read the operator-disconnected agents");
 
     // WHEN the offline scan runs
     assert_eq!(offline.raise_for_offline_agents(5000).expect("scan"), 1);
@@ -273,7 +277,7 @@ fn given_a_webhook_url_that_fails_validation_when_an_alert_is_raised_then_it_is_
     store
         .set_setting("notifications.webhook_url", "http://127.0.0.1/alert")
         .expect("set");
-    let worker = Arc::new(NotificationWorker::new());
+    let worker = Arc::new(NotificationWorker::new().expect("start the worker"));
     let pipeline = AlertPipeline::with_worker(Arc::clone(&store), Arc::clone(&worker));
 
     // WHEN an alert is raised
@@ -333,4 +337,31 @@ fn given_a_webhook_alert_when_it_is_raised_then_the_payload_is_exactly_the_docum
             "runbook_markdown": "# App errors\nRestart the app",
         })
     );
+}
+
+#[test]
+fn given_a_webhook_url_the_client_refuses_when_an_alert_is_raised_then_the_warning_shows_only_its_scheme_and_host() {
+    // GIVEN an https webhook (the client sends plain http only) with a token in its path and query
+    let log = CapturedLog::new();
+    let store = webhook_store(false);
+    store
+        .set_setting(
+            "notifications.webhook_url",
+            "https://hooks.example.net/T0/secret-token?key=hunter2",
+        )
+        .expect("set");
+    let capture = Capture::default();
+    let pipeline = AlertPipeline::with_worker(Arc::clone(&store), capture.worker());
+
+    // WHEN an alert is raised
+    assert_eq!(
+        pipeline.raise(&log_alert("a1", "red")).expect("raise"),
+        AlertOutcome::Raised
+    );
+
+    // THEN the skipped URL is logged without its path and query (PR #203 review)
+    log.settle();
+    let text = log.read();
+    assert!(text.contains("https://hooks.example.net/"), "{text}");
+    assert!(!text.contains("secret-token") && !text.contains("hunter2"), "{text}");
 }

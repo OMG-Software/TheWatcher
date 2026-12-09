@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 
 use crate::json;
-use crate::validation::limits;
+use crate::validation::{self, limits};
 
 use super::Api;
 use super::auth::can_manage_groups;
@@ -41,6 +41,7 @@ fn create_group(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     if name.is_empty() || name.len() > limits::NAME_BYTES {
         return Err(ApiError::bad_request("group name must be between 1 and 64 characters"));
     }
+    validation::require_valid(validation::check_no_nul("name", &name))?;
     // One atomic insert decides: two requests for a new name cannot both succeed.
     let Some(group_id) = api.store().create_group_if_absent(&name)? else {
         return Err(ApiError::conflict("a group with this name already exists"));

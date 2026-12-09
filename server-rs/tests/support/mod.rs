@@ -7,6 +7,7 @@ pub mod api;
 pub mod api_agents;
 pub mod api_config;
 pub mod background_call;
+pub mod captured_log;
 pub mod engine;
 pub mod enrollment_client;
 pub mod http_listener;

@@ -93,4 +93,15 @@ mod tests {
         assert_eq!(stoll_whole("99999999999999999999"), None);
         assert_eq!(stoll_whole("-9223372036854775808"), Some(i64::MIN));
     }
+
+    #[test]
+    fn given_forty_digits_when_parsed_then_it_is_out_of_range_rather_than_a_panic() {
+        // GIVEN a stored setting of forty digits, far beyond i64 and i128 alike
+        let forty = "9".repeat(40);
+        // WHEN parsed
+        // THEN both parsers report it out of range
+        assert_eq!(stoi(&forty), None);
+        assert_eq!(stoll_whole(&forty), None);
+        assert_eq!(stoll_whole(&format!("-{forty}")), None);
+    }
 }

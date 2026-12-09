@@ -254,35 +254,20 @@ fn given_an_admin_when_a_silence_timestamp_is_out_of_range_then_it_is_400() {
 }
 
 #[test]
-fn given_an_admin_when_a_silence_indicator_or_agent_id_is_too_long_then_it_is_400() {
+fn given_an_admin_when_a_silence_agent_id_is_too_long_then_it_is_400() {
     // GIVEN an admin session and an agent
     let fx = admin_with_agent();
-    let until = now_ms() + HOUR_MS;
 
-    // WHEN the indicator has 65 bytes, or the agent id 129
-    let indicator = fx.request(
-        "POST",
-        "/api/silences",
-        "admin",
-        Some(&json!({ "agent_id": "a1", "indicator": "i".repeat(65), "until_ms": until })),
-    );
+    // WHEN the agent id has 129 bytes
     let agent = fx.request(
         "POST",
         "/api/silences",
         "admin",
-        Some(&json!({ "agent_id": "a".repeat(129), "until_ms": until })),
-    );
-    let huge_indicator = fx.request(
-        "POST",
-        "/api/silences",
-        "admin",
-        Some(&json!({ "agent_id": "a1", "indicator": "i".repeat(257), "until_ms": until })),
+        Some(&json!({ "agent_id": "a".repeat(129), "until_ms": now_ms() + HOUR_MS })),
     );
 
-    // THEN silence indicators and agent ids are bounded
-    assert_eq!(indicator.status, 400);
+    // THEN silence agent ids are bounded (indicators: see the 257-byte scenario)
     assert_eq!(agent.status, 400);
-    assert_eq!(huge_indicator.body["error"], "indicator must be 1 to 256 characters");
 }
 
 #[test]
@@ -322,4 +307,47 @@ fn given_a_viewer_when_the_indicator_kinds_are_listed_then_the_six_kinds_come_ba
         json!({ "name": "disk", "label": "Disk (every mount point)", "qualifier": "mount point" })
     );
     assert_eq!(w.fx.request("GET", "/api/indicators", "", None).status, 401);
+}
+
+// ── Indicator length (PR #203 review) ────────────────────────────────────────
+
+#[test]
+fn given_an_admin_when_a_silence_names_a_100_byte_indicator_then_it_is_stored() {
+    // GIVEN an admin session and an agent with a long per-mount disk indicator
+    let fx = admin_with_agent();
+    let indicator = format!("disk:/{}", "m".repeat(94));
+    assert_eq!(indicator.len(), 100);
+
+    // WHEN a silence is created for that indicator
+    let reply = fx.request(
+        "POST",
+        "/api/silences",
+        "admin",
+        Some(&json!({ "agent_id": "a1", "indicator": indicator, "until_ms": now_ms() + HOUR_MS })),
+    );
+
+    // THEN it is accepted and stored under that indicator
+    assert_eq!(reply.status, 200);
+    let stored = fx.store.list_silences().unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].indicator, indicator);
+}
+
+#[test]
+fn given_an_admin_when_a_silence_names_a_257_byte_indicator_then_it_is_400() {
+    // GIVEN an admin session and an agent
+    let fx = admin_with_agent();
+
+    // WHEN a silence names an indicator one byte over the limit
+    let reply = fx.request(
+        "POST",
+        "/api/silences",
+        "admin",
+        Some(&json!({ "agent_id": "a1", "indicator": "i".repeat(257), "until_ms": now_ms() + HOUR_MS })),
+    );
+
+    // THEN it is refused, naming the limit, and nothing is stored
+    assert_eq!(reply.status, 400);
+    assert_eq!(reply.body["error"], "indicator must be 1 to 256 characters");
+    assert!(fx.store.list_silences().unwrap().is_empty());
 }

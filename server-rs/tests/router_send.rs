@@ -129,3 +129,24 @@ fn given_a_full_send_queue_when_the_peer_reads_then_everything_it_receives_is_a_
     }
     assert!(whole >= 1, "the peer received no whole message");
 }
+
+#[test]
+fn given_a_refused_send_when_the_peer_has_drained_its_queue_then_the_next_payload_is_delivered_whole() {
+    // GIVEN a ROUTER with a send high-water mark of 1 whose last send to a slow peer was refused
+    let pair = pair("inproc://router-send-after-refusal", "peer-3", Some(1));
+    assert!(fill_until_refused(&pair, b"peer-3"), "no send was refused");
+    let dealer = pair.dealer.as_ref().expect("the dealer");
+    dealer.set_rcvtimeo(200).expect("set the receive timeout");
+    while dealer.recv_bytes(0).is_ok() {}
+
+    // WHEN a distinct payload is sent once the peer has read everything
+    let accepted = send_to_peer(&pair.router, b"peer-3", b"after-the-refusal");
+
+    // THEN it is accepted and arrives as one whole [empty][payload] message:
+    // the refused send left no half-written message behind on the socket
+    assert_eq!(accepted, Ok(true));
+    dealer.set_rcvtimeo(2000).expect("set the receive timeout");
+    assert!(dealer.recv_bytes(0).expect("the delimiter").is_empty());
+    assert_eq!(dealer.recv_bytes(0).expect("the payload"), b"after-the-refusal");
+    assert!(!dealer.get_rcvmore().expect("rcvmore"));
+}

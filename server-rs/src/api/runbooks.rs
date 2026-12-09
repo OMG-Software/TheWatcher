@@ -77,7 +77,7 @@ fn create_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     validation::require_valid(validation::check_text(
         "indicator",
         &rec.indicator,
-        limits::NAME_BYTES,
+        limits::INDICATOR_BYTES,
         true,
     ))?;
     validation::require_valid(validation::check_text("url", &rec.url, limits::URL_BYTES, true))?;

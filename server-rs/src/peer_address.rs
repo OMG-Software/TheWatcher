@@ -20,9 +20,9 @@ pub fn parse_peer_ip(peer: &str) -> String {
         };
         let after = &rest[close + 1..];
         let port = if after.is_empty() {
-            ""
+            None
         } else if let Some(port) = after.strip_prefix(':') {
-            port
+            Some(port)
         } else {
             return String::new();
         };
@@ -30,14 +30,17 @@ pub fn parse_peer_ip(peer: &str) -> String {
     } else {
         match peer.find(':') {
             // Exactly one colon: IPv4 with a port. More colons is a bare IPv6 literal.
-            Some(colon) if !peer[colon + 1..].contains(':') => (&peer[..colon], &peer[colon + 1..]),
-            _ => (peer, ""),
+            Some(colon) if !peer[colon + 1..].contains(':') => (&peer[..colon], Some(&peer[colon + 1..])),
+            _ => (peer, None),
         }
     };
 
-    // The port is not kept, but a malformed one means the value is not what
-    // ZeroMQ produces, so reject it rather than guess.
-    if port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+    // The port is not kept, but a malformed one (empty after its ':', too long,
+    // not digits) means the value is not what ZeroMQ produces, so reject it
+    // rather than guess.
+    if let Some(port) = port
+        && (port.is_empty() || port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()))
+    {
         return String::new();
     }
 
@@ -129,5 +132,14 @@ mod tests {
         assert_eq!(at_limit.len(), 64);
         assert_eq!(parse_peer_ip(&at_limit), "fe80::1");
         assert_eq!(parse_peer_ip(&over), "");
+    }
+
+    #[test]
+    fn given_a_peer_address_with_a_colon_but_no_port_when_parsed_then_it_is_rejected() {
+        // GIVEN IPv4 and bracketed IPv6 addresses followed by a colon and nothing else
+        // WHEN parsed
+        // THEN neither is taken as an address: ZeroMQ never reports an empty port
+        assert_eq!(parse_peer_ip("1.2.3.4:"), "");
+        assert_eq!(parse_peer_ip("[::1]:"), "");
     }
 }

@@ -168,6 +168,9 @@ fn create_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     validate_view_name(&rec.name)?;
     validate_view_agents(&rec.agent_ids)?;
     require_agents_accessible(api, &session, &rec.agent_ids)?;
+    // From the reference check to the insert, so an agent deletion (which
+    // rewrites views) cannot remove a referenced agent in between.
+    let _change_guard = api.change_lock();
     view_references_exist(api, &rec.agent_ids, rec.group_id)?;
     rec.created_at = now_ms();
     rec.view_id = api.store().create_view(&rec)?;
@@ -195,6 +198,11 @@ fn get_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 fn update_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let session = api.require_role(req, "operator")?;
     let view_id = req.path_id()?;
+    // From the read to the write: the request changes only the fields it
+    // sends, so a concurrent change to another field must not be overwritten
+    // with this read's copy, and the permission check must still hold when
+    // the write lands.
+    let _change_guard = api.change_lock();
     let Some(mut existing) = api.store().get_view(view_id)? else {
         return Err(ApiError::not_found("not found"));
     };
@@ -251,6 +259,7 @@ fn update_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         0
     };
     view_references_exist(api, &added_agent_ids, checked_group)?;
+    api.change_window("update_view", &view_id.to_string());
     api.store().update_view(&existing)?;
     res.set_json(&view_for_session(api, &session, &existing)?);
     Ok(())
@@ -260,6 +269,8 @@ fn update_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 fn delete_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let session = api.require_role(req, "operator")?;
     let view_id = req.path_id()?;
+    // The permission check is made on the view as it is when it is deleted.
+    let _change_guard = api.change_lock();
     let Some(existing) = api.store().get_view(view_id)? else {
         return Err(ApiError::not_found("not found"));
     };

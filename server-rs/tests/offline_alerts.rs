@@ -38,6 +38,7 @@ fn pipeline_for(store: &Arc<dyn Store>) -> Arc<AlertPipeline> {
 
 fn offline_alerts(store: &Arc<dyn Store>, default_seconds: i32) -> OfflineAlerts {
     OfflineAlerts::new(Arc::clone(store), pipeline_for(store), default_seconds)
+        .expect("read the operator-disconnected agents")
 }
 
 fn connected(store: &dyn Store, agent_id: &str) -> bool {
@@ -467,4 +468,106 @@ fn given_a_scheduled_window_when_it_has_closed_then_the_agent_is_out_of_maintena
         pipeline.raise(&red_cpu(WINDOW_END)).expect("raise"),
         AlertOutcome::Raised
     );
+}
+
+// ── Storage faults (PR #203 review) ──────────────────────────────────────────
+
+const DISCONNECTED_SETTING: &str = "agents.operator_disconnected";
+
+/// A file store and a second connection to its database, to take the
+/// settings table away behind the store's back and give it back.
+struct FaultyStore {
+    store: Arc<dyn Store>,
+    raw: rusqlite::Connection,
+    _dir: tempfile::TempDir,
+}
+
+impl FaultyStore {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("faults.db");
+        let store = thewatcher_server::store::make_store("sqlite", &path.to_string_lossy()).unwrap();
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        Self { store, raw, _dir: dir }
+    }
+
+    fn break_settings(&self) {
+        self.raw
+            .execute_batch("ALTER TABLE server_settings RENAME TO server_settings_away;")
+            .unwrap();
+    }
+
+    fn repair_settings(&self) {
+        self.raw
+            .execute_batch("ALTER TABLE server_settings_away RENAME TO server_settings;")
+            .unwrap();
+    }
+
+    fn stored_marks(&self) -> String {
+        self.store.get_setting(DISCONNECTED_SETTING, "[]").unwrap()
+    }
+}
+
+#[test]
+fn given_a_settings_table_that_cannot_be_read_when_the_offline_alerts_start_then_the_storage_error_is_reported() {
+    // GIVEN a database whose settings cannot be read
+    let faulty = FaultyStore::new();
+    faulty.break_settings();
+
+    // WHEN the offline alerts start
+    let started = OfflineAlerts::new(Arc::clone(&faulty.store), pipeline_for(&faulty.store), 60);
+
+    // THEN they fail rather than start as if no agent had been disconnected on purpose
+    assert!(started.is_err());
+}
+
+#[test]
+fn given_a_malformed_disconnect_setting_when_the_offline_alerts_start_then_they_start_with_no_marks() {
+    // GIVEN a disconnect setting that is not a JSON list of ids
+    let store = memory_store();
+    store.set_setting(DISCONNECTED_SETTING, "{not json").unwrap();
+
+    // WHEN the offline alerts start
+    let offline = OfflineAlerts::new(Arc::clone(&store), pipeline_for(&store), 60).expect("start");
+
+    // THEN they start, with no agent marked
+    assert!(!offline.is_operator_disconnected("a1"));
+}
+
+#[test]
+fn given_a_disconnect_mark_that_failed_to_save_when_it_is_recorded_again_then_it_is_saved() {
+    // GIVEN offline alerts whose first attempt to save a mark failed
+    let faulty = FaultyStore::new();
+    let mut offline = OfflineAlerts::new(Arc::clone(&faulty.store), pipeline_for(&faulty.store), 60).unwrap();
+    faulty.break_settings();
+    assert!(offline.mark_operator_disconnect("a1").is_err());
+    faulty.repair_settings();
+
+    // WHEN the same disconnect is recorded again
+    offline.mark_operator_disconnect("a1").expect("record the mark");
+
+    // THEN the mark is in the store, so it survives a restart
+    assert_eq!(faulty.stored_marks(), r#"["a1"]"#);
+    assert!(offline.is_operator_disconnected("a1"));
+}
+
+#[test]
+fn given_a_mark_whose_clear_failed_to_save_when_the_agent_is_seen_again_then_the_mark_is_cleared_in_the_store() {
+    // GIVEN a saved mark whose first clear could not be saved
+    let faulty = FaultyStore::new();
+    let mut offline = OfflineAlerts::new(Arc::clone(&faulty.store), pipeline_for(&faulty.store), 60).unwrap();
+    offline.mark_operator_disconnect("a1").unwrap();
+    faulty.break_settings();
+    assert!(offline.agent_seen("a1").is_err());
+
+    // THEN memory still matches the store until the clear is saved
+    assert!(offline.is_operator_disconnected("a1"));
+
+    // WHEN the agent is seen again once the store works
+    faulty.repair_settings();
+    offline.agent_seen("a1").expect("clear the mark");
+
+    // THEN the mark is gone from memory and from the store
+    assert!(!offline.is_operator_disconnected("a1"));
+    assert_eq!(faulty.stored_marks(), "[]");
 }

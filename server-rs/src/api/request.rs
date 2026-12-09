@@ -76,18 +76,17 @@ impl Request {
             .map_or("", |(_, value)| value.as_str())
     }
 
-    /// The value of cookie `name` in the Cookie header, or "". Like the C++
-    /// route code it finds the first `name=` anywhere in the header and reads
-    /// up to the next ';'.
+    /// The value of the first cookie named exactly `name` in the Cookie
+    /// header, or "". The header is split into `;`-separated `name=value`
+    /// pairs and names are compared whole, so `x_tw_session=` is not taken for
+    /// `tw_session=` (the C++ route code searched for `name=` anywhere in the
+    /// header).
     pub fn cookie(&self, name: &str) -> String {
-        let cookie = self.header("Cookie");
-        let needle = format!("{name}=");
-        let Some(position) = cookie.find(&needle) else {
-            return String::new();
-        };
-        let start = position + needle.len();
-        let end = cookie[start..].find(';').map_or(cookie.len(), |offset| start + offset);
-        cookie[start..end].to_string()
+        self.header("Cookie")
+            .split(';')
+            .filter_map(|pair| pair.split_once('='))
+            .find(|(key, _)| key.trim_matches([' ', '\t']) == name)
+            .map_or_else(String::new, |(_, value)| value.trim_matches([' ', '\t']).to_string())
     }
 }
 
@@ -177,5 +176,41 @@ mod tests {
         // THEN it is the text up to the next ';'
         assert_eq!(request.cookie("tw_session"), "tok");
         assert_eq!(request.cookie("missing"), "");
+    }
+
+    #[test]
+    fn given_a_cookie_whose_name_ends_with_the_session_name_when_the_session_cookie_is_read_then_it_is_not_taken() {
+        // GIVEN a request whose only cookie merely ends with "tw_session"
+        let mut request = Request::new("GET", "/");
+        request
+            .headers
+            .push(("cookie".into(), "attacker_tw_session=stolen".into()));
+        // WHEN the session cookie is read
+        // THEN there is none
+        assert_eq!(request.cookie("tw_session"), "");
+    }
+
+    #[test]
+    fn given_a_longer_named_cookie_before_the_session_cookie_when_read_then_the_session_cookie_is_found() {
+        // GIVEN a cookie named like the session one but longer, sent first
+        let mut request = Request::new("GET", "/");
+        request.headers.push((
+            "cookie".into(),
+            "x_tw_session=decoy;tw_session=real; tw_session_old=stale".into(),
+        ));
+        // WHEN the session cookie is read
+        // THEN it is the cookie with exactly that name
+        assert_eq!(request.cookie("tw_session"), "real");
+    }
+
+    #[test]
+    fn given_a_cookie_value_containing_another_name_when_that_name_is_read_then_it_is_not_found_inside_the_value() {
+        // GIVEN a cookie whose value contains "b=2"
+        let mut request = Request::new("GET", "/");
+        request.headers.push(("cookie".into(), "a=b=2".into()));
+        // WHEN cookie "b" is read
+        // THEN there is no cookie named b, and a keeps its whole value
+        assert_eq!(request.cookie("b"), "");
+        assert_eq!(request.cookie("a"), "b=2");
     }
 }

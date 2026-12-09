@@ -10,7 +10,7 @@ use crate::json as nlohmann;
 use crate::notification_worker::{Notification, NotificationKind, NotificationWorker};
 use crate::runbook::resolve_runbook_url;
 use crate::store::{AlertRecord, Store, StoreResult};
-use crate::webhook::parse_webhook_url;
+use crate::webhook::{mask_webhook_url, parse_webhook_url};
 
 fn is_alert_severity(status: &str) -> bool {
     matches!(status, "yellow" | "amber" | "red")
@@ -213,12 +213,15 @@ impl AlertPipeline {
         }
 
         let Some(target) = parse_webhook_url(&webhook_url) else {
-            log::warn!("Skipping unsupported webhook URL: {webhook_url}");
+            // The path and query usually hold the endpoint's secret.
+            log::warn!("Skipping unsupported webhook URL: {}", mask_webhook_url(&webhook_url));
             return Ok(());
         };
 
         let payload = build_webhook_payload(self.store.as_ref(), alert, alert_id)?;
 
+        // A full queue drops the webhook; the worker logs that with the alert
+        // id (the notification's tag) and counts it.
         worker.submit(Notification {
             kind: NotificationKind::AlertWebhook,
             url: webhook_url,

@@ -27,6 +27,13 @@ pub(super) fn register(routes: &mut Routes) {
 const SESSION_LIFETIME_MS: i64 = 8 * 60 * 60 * 1000;
 
 fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
+    // A page on another origin must not sign the browser in, even with
+    // credentials it supplies itself (login CSRF): the victim would then work
+    // in the attacker's account. Checked before the body or the throttle, as
+    // the other state-changing routes do.
+    if rejects_unsafe_browser_origin(req) {
+        return Err(ApiError::forbidden("cross-origin request rejected"));
+    }
     let body = parse_json_body(req)?;
     let username: String = json::get_at(&body, "username")?;
     let password: String = json::get_at(&body, "password")?;
