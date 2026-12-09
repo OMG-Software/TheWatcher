@@ -405,7 +405,8 @@ same restricted address are handled consistently.
 Webhook delivery runs on a separate worker thread with bounded queue (256), 2 s
 or 5 s timeouts and limited retries. One timeout covers resolving the host name
 and connecting to any of its addresses, so a slow resolver cannot hold the
-worker. The path is percent-encoded (control characters, CR and LF included)
+worker, and at most 4 lookups the worker stopped waiting for run at once, so a
+resolver that never answers cannot pile up threads. The path is percent-encoded (control characters, CR and LF included)
 and the fragment dropped before it goes on the request line, so a stored URL
 cannot add headers to the request. The URL is validated before a notification
 is queued, so the worker only posts to validated targets. A slow or hostile

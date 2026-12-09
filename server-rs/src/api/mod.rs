@@ -272,6 +272,11 @@ impl Api {
     /// role and groups as they are now, is the one the write relies on. A
     /// request that waited for the lock while its access was revoked is
     /// refused rather than written with the access it had before.
+    ///
+    /// The caller binds the guard to a name and keeps it until its write has
+    /// landed: `let (_change_guard, session) = ...` holds the lock to the end
+    /// of the scope, as every route does, while a bare `_` in that pattern
+    /// would drop it at once and let a change of access in between.
     pub fn change_lock_authorized<T>(
         &self,
         authorize: impl FnOnce() -> Result<T, ApiError>,

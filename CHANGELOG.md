@@ -96,7 +96,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - PostgreSQL BYTEA values are decoded with libpq's `PQunescapeBytea`, so
     metrics read correctly under `bytea_output=escape` too.
   - Name resolution and connecting share the webhook delivery timeout; the C++
-    server waited for the resolver without a limit.
+    server waited for the resolver without a limit. At most 4 webhook name
+    lookups run at once, so a resolver that never answers cannot pile up
+    threads: while 4 are waiting, a webhook to a host name fails at once.
   - Webhook URLs are masked in log lines, and `PASSWORD=` in a PostgreSQL
     connection string is redacted whatever its case, as is the password of a
     URI whose scheme is in capitals.

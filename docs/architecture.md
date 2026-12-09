@@ -613,8 +613,12 @@ change the C++ server could not read, so it is left for a release that
 changes the schema. The worker does the HTTP POST (`webhook.rs`: a small `http://` client on `std::net`, no redirects, no TLS) with 2 s (alerts) or 5 s (reports)
 connect, read and write timeouts, treats only a 2xx response as delivered, and
 retries a failed alert webhook up to 3 times with a 1 s, then 2 s, backoff.
-The connect timeout covers resolving the host name too (the resolver runs on a
-short-lived thread the worker stops waiting for). Every resolved address in a
+The connect timeout covers resolving the host name too. The system resolver
+cannot be cancelled, so it runs on a thread of its own that the worker stops
+waiting for at the timeout; that thread lives until the resolver answers. At
+most 4 such lookups run at once: with a resolver that does not answer, a
+delivery that finds 4 still running fails at once with a warning instead of
+leaving one more thread behind. Every resolved address in a
 range `parse_webhook_url` refuses as a literal is dropped before connecting, so
 a name that resolves only to such addresses is not sent to
 ([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)). The URL's path and query

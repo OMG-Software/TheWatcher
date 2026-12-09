@@ -293,7 +293,10 @@ bug.
   ([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)).
 - **Webhook timeouts.** Name resolution and connecting share one delivery
   timeout. The C++ server waited for the resolver without a limit and gave
-  each resolved address the whole timeout.
+  each resolved address the whole timeout. A lookup the delivery stopped
+  waiting for keeps its thread until the resolver answers, and at most 4 run
+  at once: while 4 are still waiting, a webhook to a host name fails at once
+  with a warning.
 - **Logs.** Webhook URLs in log lines are masked to their scheme and host, as
   the API shows them to non-admins, and a `PASSWORD=` in a connection string,
   or a URI whose scheme is in capitals, is redacted.

@@ -20,6 +20,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -365,7 +366,9 @@ fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
         Err(_) => {
             let query = (host.to_string(), port);
-            let resolved = resolve_within(timeout, move || query.to_socket_addrs().map(Iterator::collect))?;
+            let resolved = resolve_within(&LOOKUPS, timeout, move || {
+                query.to_socket_addrs().map(Iterator::collect)
+            })?;
             permitted_addresses(host, resolved)?
         }
     };
@@ -394,17 +397,94 @@ fn permitted_addresses(host: &str, resolved: Vec<SocketAddr>) -> io::Result<Vec<
     Ok(permitted)
 }
 
+/// How many webhook name lookups may run at once. A lookup's thread lives
+/// until the system resolver answers, which can be long after the delivery
+/// stopped waiting for it; with a resolver that hangs, every delivery attempt
+/// would leave one more thread behind. The notification worker resolves one
+/// name at a time and "send report now" adds one per request, so only a
+/// resolver that is not answering fills these.
+const MAX_LOOKUPS: usize = 4;
+
+/// The slots every webhook lookup takes one of.
+static LOOKUPS: LookupSlots = LookupSlots::new(MAX_LOOKUPS);
+
+/// Counts the lookups whose threads are still running, up to a limit.
+struct LookupSlots {
+    running: AtomicUsize,
+    limit: usize,
+}
+
+impl LookupSlots {
+    const fn new(limit: usize) -> Self {
+        Self {
+            running: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// A slot for one more lookup, or `None` when `limit` are still running.
+    fn take(&'static self) -> Option<LookupSlot> {
+        // A compare-and-swap loop rather than `fetch_update`, which current
+        // compilers deprecate while the oldest supported one (rust-version)
+        // has no `try_update` yet.
+        let mut running = self.running.load(Ordering::Acquire);
+        loop {
+            if running >= self.limit {
+                return None;
+            }
+            match self
+                .running
+                .compare_exchange_weak(running, running + 1, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Some(LookupSlot { slots: self }),
+                Err(now) => running = now,
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn running(&self) -> usize {
+        self.running.load(Ordering::Acquire)
+    }
+}
+
+/// One running lookup. Its thread owns it, so the slot is given back when
+/// the resolver has answered, not when the delivery stops waiting.
+struct LookupSlot {
+    slots: &'static LookupSlots,
+}
+
+impl Drop for LookupSlot {
+    fn drop(&mut self) {
+        self.slots.running.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Runs `resolve` on a thread of its own and waits at most `timeout` for its
 /// answer. The system resolver cannot be cancelled, so after a timeout the
-/// thread finishes on its own and its answer is dropped.
-fn resolve_within<F>(timeout: Duration, resolve: F) -> io::Result<Vec<SocketAddr>>
+/// thread finishes on its own and its answer is dropped. Each thread holds
+/// one of `slots` until `resolve` returns; when they are all taken nothing
+/// is started and the lookup fails at once (`ResourceBusy`), so lookups the
+/// resolver never answers cannot pile up threads.
+fn resolve_within<F>(slots: &'static LookupSlots, timeout: Duration, resolve: F) -> io::Result<Vec<SocketAddr>>
 where
     F: FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
 {
+    let Some(slot) = slots.take() else {
+        log::warn!(
+            "Webhook not sent: {} earlier name lookups are still waiting for the resolver",
+            slots.limit
+        );
+        return Err(io::Error::new(
+            io::ErrorKind::ResourceBusy,
+            "too many name lookups still waiting for the resolver",
+        ));
+    };
     let (sender, receiver) = mpsc::sync_channel(1);
     std::thread::Builder::new()
         .name("webhook-resolver".to_string())
         .spawn(move || {
+            let _slot = slot;
             // Fails only when the wait below has already given up.
             let _ = sender.send(resolve());
         })?;
@@ -715,10 +795,11 @@ mod tests {
     #[test]
     fn given_a_resolver_slower_than_the_timeout_when_resolving_then_it_times_out_without_waiting_for_it() {
         // GIVEN a resolver that takes far longer than the timeout
+        static SLOTS: LookupSlots = LookupSlots::new(1);
         let started = Instant::now();
 
         // WHEN a name is resolved within 50 ms
-        let resolved = resolve_within(Duration::from_millis(50), || {
+        let resolved = resolve_within(&SLOTS, Duration::from_millis(50), || {
             std::thread::sleep(Duration::from_secs(5));
             Ok(Vec::new())
         });
@@ -726,6 +807,51 @@ mod tests {
         // THEN it gives up at the timeout
         assert_eq!(resolved.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    /// A lookup that answers only once `release` is sent to (or dropped).
+    fn held_lookup(release: mpsc::Receiver<()>) -> impl FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static {
+        move || {
+            let _ = release.recv();
+            Ok(Vec::new())
+        }
+    }
+
+    #[test]
+    fn given_lookups_the_resolver_never_answered_when_the_limit_is_reached_then_no_further_thread_is_started() {
+        // GIVEN room for two lookups, and two that time out while the
+        // resolver keeps their threads
+        static SLOTS: LookupSlots = LookupSlots::new(2);
+        let (release_first, first) = mpsc::channel();
+        let (release_second, second) = mpsc::channel();
+        for held in [first, second] {
+            let resolved = resolve_within(&SLOTS, Duration::from_millis(20), held_lookup(held));
+            assert_eq!(resolved.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        }
+
+        // WHEN a third lookup is asked for
+        let started = Instant::now();
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ran_inside = std::sync::Arc::clone(&ran);
+        let refused = resolve_within(&SLOTS, Duration::from_secs(5), move || {
+            ran_inside.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        });
+
+        // THEN it fails at once without running: no thread is added to the two
+        // still waiting for the resolver
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::ResourceBusy);
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+        assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+
+        // AND once the resolver answers them, their slots come back
+        drop((release_first, release_second));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while SLOTS.running() > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let resolved = resolve_within(&SLOTS, Duration::from_secs(5), || Ok(vec![socket("8.8.8.8:80")]));
+        assert_eq!(resolved.expect("a slot is free"), vec![socket("8.8.8.8:80")]);
     }
 
     fn socket(text: &str) -> SocketAddr {
