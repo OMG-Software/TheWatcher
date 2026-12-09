@@ -279,6 +279,12 @@ bug.
   C++ server skipped the expiry for that second. A heartbeat interval changed
   while the agent is silent counts from the next second, and a heartbeat of
   0 or less counts as 1 s, so no route times out in under three seconds.
+- **Webhook host names.** Every address a webhook's host name resolves to is
+  checked against the ranges refused in literal URLs, and the restricted ones
+  are dropped before connecting, so a name pointing at loopback, a private
+  network or `169.254.169.254` is not sent to (a warning names the host). The
+  C++ server checked only how the host was written
+  ([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)).
 - **Webhook timeouts.** Name resolution and connecting share one delivery
   timeout. The C++ server waited for the resolver without a limit and gave
   each resolved address the whole timeout.

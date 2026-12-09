@@ -49,6 +49,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     sessions in one transaction). Accounts that kept the default password are
     asked at their next sign-in; the database schema is unchanged
     ([ADR-0014](docs/adr/0014-the-default-password-opens-no-session.md)).
+  - A webhook whose host name resolves only to restricted addresses
+    (loopback, private, link-local such as `169.254.169.254`, and the other
+    ranges refused as literals) is not sent, and a warning names the host; a
+    name with public addresses too is reached through those only. The C++
+    server checked how the host was written and connected to whatever the name
+    resolved to. An internal webhook receiver reached by name needs a public
+    address after the upgrade
+    ([ADR-0015](docs/adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)).
   - `POST /api/login` from another origin is refused with 403 (login CSRF);
     the session cookie is matched by its exact name, not as a suffix of
     another cookie's; two `Content-Type` headers are 415; stored text with a

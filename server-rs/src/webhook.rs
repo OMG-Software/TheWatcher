@@ -7,7 +7,10 @@
 //! plain `http://` URLs whose host is not loopback, private, link-local,
 //! multicast, documentation, benchmark or otherwise internal, in any spelling
 //! the system resolver would read as such an address (issue #142). The parser
-//! never resolves names; like the C++ it relies on the spelling checks alone.
+//! never resolves names. The C++ server relied on those spelling checks
+//! alone, so a name whose DNS record pointed at an internal address reached
+//! it; here the client drops every restricted address a name resolves to
+//! before connecting (ADR-0015).
 //!
 //! [`post_json`] is the HTTP/1.1 client: plain TCP only (docs/configuration.md
 //! says `http://` is all the C++ supported), no redirects, one timeout for
@@ -231,8 +234,8 @@ fn is_restricted_ipv6_literal(host: &str) -> bool {
 }
 
 /// True for an address a webhook must never reach: the same ranges
-/// [`parse_webhook_url`] refuses in literals. Exposed for callers that hold an
-/// already resolved address.
+/// [`parse_webhook_url`] refuses in literals. Every address a webhook's host
+/// name resolves to is checked with it before connecting (ADR-0015).
 pub fn is_restricted_ip(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(v4) => is_restricted_ipv4(v4.octets()),
@@ -344,23 +347,51 @@ pub fn host_header_value(host: &str, port: u16) -> String {
 /// A longer status line is treated as no response.
 const MAX_STATUS_LINE_BYTES: usize = 8192;
 
-/// Resolves `host` (an IP literal is used as it is) and connects to the first
-/// of its addresses that accepts, all within `timeout`: name resolution and
-/// every connection attempt share that one budget, so a slow resolver or a
-/// name with many unreachable addresses cannot hold the notification worker
-/// for longer than one attempt's timeout. cpp-httplib, as the C++ server built
-/// it, waited for the resolver without a limit and gave each address the
-/// whole timeout.
+/// Resolves `host` and connects to the first of its permitted addresses that
+/// accepts, all within `timeout`: name resolution and every connection
+/// attempt share that one budget, so a slow resolver or a name with many
+/// unreachable addresses cannot hold the notification worker for longer than
+/// one attempt's timeout. cpp-httplib, as the C++ server built it, waited for
+/// the resolver without a limit and gave each address the whole timeout.
+///
+/// A name reaches only the addresses [`permitted_addresses`] keeps
+/// (ADR-0015), checked on the very addresses connected to, so a name that
+/// resolves differently from one lookup to the next cannot slip past. An IP
+/// literal is used as it is: [`parse_webhook_url`], which builds every target
+/// the server sends to, has already refused a restricted one.
 fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     let deadline = Instant::now() + timeout;
     let addresses = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
         Err(_) => {
             let query = (host.to_string(), port);
-            resolve_within(timeout, move || query.to_socket_addrs().map(Iterator::collect))?
+            let resolved = resolve_within(timeout, move || query.to_socket_addrs().map(Iterator::collect))?;
+            permitted_addresses(host, resolved)?
         }
     };
     connect_before(&addresses, deadline)
+}
+
+/// The addresses `host` resolved to that a webhook may reach, in the
+/// resolver's order: every one [`is_restricted_ip`] matches is dropped, so a
+/// name whose DNS record points at loopback, a private network or the cloud
+/// metadata address cannot reach what the URL check refuses as a literal.
+/// Fails, and logs a warning naming the host, when the resolver answered and
+/// none of its addresses is left. An empty answer stays empty.
+fn permitted_addresses(host: &str, resolved: Vec<SocketAddr>) -> io::Result<Vec<SocketAddr>> {
+    let answered = !resolved.is_empty();
+    let permitted: Vec<SocketAddr> = resolved
+        .into_iter()
+        .filter(|address| !is_restricted_ip(address.ip()))
+        .collect();
+    if answered && permitted.is_empty() {
+        log::warn!("Webhook not sent: {host} resolves only to restricted addresses");
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{host} resolves only to restricted addresses"),
+        ));
+    }
+    Ok(permitted)
 }
 
 /// Runs `resolve` on a thread of its own and waits at most `timeout` for its
@@ -695,6 +726,66 @@ mod tests {
         // THEN it gives up at the timeout
         assert_eq!(resolved.unwrap_err().kind(), io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    fn socket(text: &str) -> SocketAddr {
+        text.parse().expect("a socket address")
+    }
+
+    #[test]
+    fn given_a_name_resolving_to_restricted_and_public_addresses_when_filtered_then_only_the_public_ones_stay_in_order()
+    {
+        // GIVEN resolved addresses mixing loopback, private, link-local
+        // (cloud metadata), IPv4-mapped private and NAT64 forms with public ones
+        let resolved = vec![
+            socket("127.0.0.1:80"),
+            socket("8.8.8.8:80"),
+            socket("[::1]:80"),
+            socket("10.0.0.5:80"),
+            socket("169.254.169.254:80"),
+            socket("[2001:4860:4860::8888]:80"),
+            socket("[::ffff:192.168.1.1]:80"),
+            socket("[64:ff9b::a00:1]:80"),
+            socket("1.1.1.1:80"),
+        ];
+
+        // WHEN the restricted ones are dropped
+        let permitted = permitted_addresses("hooks.example.net", resolved);
+
+        // THEN the public addresses stay, in the resolver's order
+        assert_eq!(
+            permitted.expect("public addresses remain"),
+            vec![
+                socket("8.8.8.8:80"),
+                socket("[2001:4860:4860::8888]:80"),
+                socket("1.1.1.1:80")
+            ]
+        );
+    }
+
+    #[test]
+    fn given_a_name_resolving_only_to_restricted_addresses_when_filtered_then_it_is_refused() {
+        // GIVEN a name whose every address is restricted
+        let resolved = vec![socket("127.0.0.1:80"), socket("[fd00::1]:80"), socket("172.16.0.1:80")];
+
+        // WHEN the restricted ones are dropped
+        let permitted = permitted_addresses("internal.example.net", resolved);
+
+        // THEN no connection may be tried
+        let error = permitted.expect_err("nothing is left to reach");
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("internal.example.net"), "{error}");
+    }
+
+    #[test]
+    fn given_a_name_the_resolver_answered_with_no_address_when_filtered_then_nothing_is_refused() {
+        // GIVEN an empty answer
+        // WHEN filtered
+        // THEN it stays empty, for the connection to fail as "no address"
+        assert_eq!(
+            permitted_addresses("empty.example.net", Vec::new()).expect("empty"),
+            Vec::new()
+        );
     }
 
     #[test]

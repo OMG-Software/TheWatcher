@@ -614,7 +614,10 @@ changes the schema. The worker does the HTTP POST (`webhook.rs`: a small `http:/
 connect, read and write timeouts, treats only a 2xx response as delivered, and
 retries a failed alert webhook up to 3 times with a 1 s, then 2 s, backoff.
 The connect timeout covers resolving the host name too (the resolver runs on a
-short-lived thread the worker stops waiting for), and the URL's path and query
+short-lived thread the worker stops waiting for). Every resolved address in a
+range `parse_webhook_url` refuses as a literal is dropped before connecting, so
+a name that resolves only to such addresses is not sent to
+([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)). The URL's path and query
 are percent-encoded and its fragment dropped as cpp-httplib did, so CR or LF in
 a stored URL cannot reach the request line. It
 never reads or writes the store; results go back to the server loop, which

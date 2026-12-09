@@ -5,6 +5,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
+use support::captured_log::CapturedLog;
 use support::http_listener::HttpListener;
 use thewatcher_server::notification_worker::{Notification, deliver_notification};
 use thewatcher_server::webhook::{WebhookTarget, host_header_value, parse_status_line};
@@ -108,6 +109,32 @@ fn given_nothing_listening_when_a_notification_is_delivered_then_the_status_is_z
 
     // THEN the connection failure is reported as status 0
     assert_eq!(status, 0);
+}
+
+#[test]
+fn given_a_host_name_that_resolves_only_to_loopback_when_a_notification_is_delivered_then_no_connection_is_made() {
+    // GIVEN a listener on 127.0.0.1 and a webhook target naming it "localhost",
+    // a name every resolver answers with loopback addresses only (ADR-0015)
+    let log = CapturedLog::new();
+    let listener = HttpListener::start(1, Some("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n"));
+    let mut notification = notification_for(listener.port(), "{}");
+    notification.target.host = "localhost".to_string();
+    // Room for a refused [::1] first: Windows takes about 2 s to give up on it.
+    notification.timeout_seconds = 5;
+
+    // WHEN a notification is delivered
+    let status = deliver_notification(&notification);
+
+    // THEN nothing is sent: no status, no request reached the listener, and a
+    // warning names the host
+    assert_eq!(status, 0, "the notification reached the restricted address");
+    assert!(listener.requests().is_empty());
+    log.settle();
+    assert!(
+        log.read().contains("localhost resolves only to restricted addresses"),
+        "{}",
+        log.read()
+    );
 }
 
 #[test]

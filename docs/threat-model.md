@@ -412,9 +412,15 @@ is queued, so the worker only posts to validated targets. A slow or hostile
 endpoint can no longer stall the data plane; at worst notifications are
 dropped when the queue is full.
 
-Hostname targets that resolve to private IPs after DNS lookup remain a residual
-risk. Deployments should restrict outbound egress at the host or network layer
-when webhooks are enabled.
+A host name is checked again after it is resolved: every address in the
+answer that falls in those restricted ranges is dropped, and the client
+connects only to the rest, so a name whose DNS record points at loopback, a
+private network or the cloud metadata address `169.254.169.254` is not sent to
+([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)).
+The check runs on the very addresses the client connects to, not a separate
+lookup, so a record that changes between a check and the connection cannot
+slip past it. Restricting outbound egress at the host or network layer is
+still worth doing when webhooks are enabled.
 
 ## Residual Risks
 
@@ -448,9 +454,12 @@ when webhooks are enabled.
   stored, logged or put in JSON (#65); it is a display aid, never used for
   authentication or access control.
 - The built-in first-run `thewatcher` account has a documented default password.
-  It must be changed or disabled immediately after bootstrap.
-- Hostname webhook SSRF cannot be completely prevented without DNS resolution
-  and connect-time IP validation.
+  It opens no session: the first sign-in with it must set a new password
+  ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)), but until
+  then anyone who reaches the API first can choose that password.
+- A webhook reaches any public address. A receiver at a public address that
+  relays requests into an internal network is outside the server's checks;
+  egress filtering at the network layer covers that.
 - Agent compromise can still produce false local metrics for that host. The
   server authenticates the agent identity, not the truth of host telemetry.
 - Log monitoring is disabled until the operator sets `LOG_ALLOWED_DIRS` on the
