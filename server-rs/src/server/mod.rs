@@ -450,8 +450,11 @@ impl Server {
             // #46: the cutoff is per agent (dashboard setting, heartbeat
             // interval). Raising marks silent agents offline first.
             state.offline_alerts.raise_for_offline_agents(now)?;
-            self.expire_routes(state)?;
         }
+        // Routes expire whether or not offline detection is on: the API
+        // refuses commands for an agent with no route, and a silent agent's
+        // route is dead whether or not its silence raises an alert.
+        self.expire_routes(state)?;
 
         // Escalate unacknowledged alerts older than the configurable timeout.
         let escalation_seconds = parse_int_setting(

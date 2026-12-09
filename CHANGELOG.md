@@ -51,9 +51,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     transaction, and a user is created with its groups in one transaction.
     Approving, deleting and configuring agents and changing views hold one
     lock across their check and write, so concurrent requests cannot bind one
-    CURVE key to two agents or overwrite each other's changes. View creation
-    checks access under that lock and a change of a user's role or groups
-    takes it, so no view is written on access revoked in between.
+    CURVE key to two agents or overwrite each other's changes. Every change of
+    access (a user's role, groups, account or password, an agent's groups)
+    takes that lock, and the requests that hold it check the caller's access
+    again under it, so nothing is written on access revoked while a request
+    waited for the lock.
+  - With offline detection off, an agent's command route still expires after
+    three heartbeat intervals without a frame, so commands for a silent agent
+    are refused with 409 instead of being sent to a dead route.
   - Entering maintenance sets the flag and clears active alerts in one
     transaction, a status transition is stored with its alert in one
     transaction (a failed alert is raised by the next reading instead of being

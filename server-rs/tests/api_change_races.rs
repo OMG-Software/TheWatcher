@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use support::api::{ApiFixture, HttpClient};
 use support::api_agents::{collector_body, online_agent, revision_of, stored_agent};
 use support::background_call::BackgroundCall;
-use thewatcher_server::store::{Store, ViewRecord};
+use thewatcher_server::store::{Store, UserScope, ViewRecord};
 
 /// How long the paused request waits for the interfering one. A route that
 /// holds the change lock keeps it waiting for all of this.
@@ -374,4 +374,179 @@ fn given_a_view_write_holding_the_change_lock_when_a_users_groups_are_changed_th
     drop(held);
     assert_eq!(change.get(), 200);
     assert!(race.store().get_user_groups(operator).unwrap().is_empty());
+}
+
+// ── Authorization checked again under the change lock ───────────────────────
+
+/// Sends `method path` as `as_user` in the background while the caller holds
+/// the change lock, and checks that the request waits for that lock.
+fn send_behind_the_lock(
+    race: &RaceFixture,
+    method: &'static str,
+    path: String,
+    as_user: &'static str,
+    body: Value,
+) -> BackgroundCall<u16> {
+    let port = race.fx.api.port();
+    let shown = format!("{method} {path}");
+    let call = BackgroundCall::new(move || send(port, method, &path, as_user, &body));
+    assert!(!call.wait_for(WINDOW), "{shown} waits for the change lock");
+    call
+}
+
+/// A group operator `op` who reaches the connected agent `busy` through group
+/// `g`. Returns the operator's user id.
+fn operator_of_busy(race: &RaceFixture) -> i64 {
+    let group = race.fx.add_group("g");
+    let operator = race.fx.add_user("op", "group_operator", &[group]);
+    race.store().upsert_agent(&online_agent("busy")).unwrap();
+    race.store().set_agent_groups("busy", &[group]).unwrap();
+    operator
+}
+
+fn role_of(race: &RaceFixture, username: &str) -> Option<String> {
+    race.store()
+        .get_user_by_username(username)
+        .unwrap()
+        .map(|user| user.role)
+}
+
+#[test]
+fn given_an_operator_setting_an_interval_when_its_access_is_revoked_while_it_waits_for_the_lock_then_the_interval_is_refused()
+ {
+    // GIVEN a group operator's interval change for an agent of its group,
+    // waiting for the change lock
+    let race = RaceFixture::new();
+    operator_of_busy(&race);
+    let before = race.interval_of("busy");
+    let held = race.fx.api.api().change_lock();
+    let set = send_behind_the_lock(
+        &race,
+        "POST",
+        "/api/agents/busy/set_interval".to_string(),
+        "op",
+        json!({ "interval_seconds": before + 30 }),
+    );
+
+    // WHEN the agent leaves the operator's group before the change gets the lock
+    race.store().set_agent_groups("busy", &[]).unwrap();
+    drop(held);
+
+    // THEN access is checked again under the lock: 403, and the interval is unchanged
+    assert_eq!(set.get(), 403);
+    assert_eq!(race.interval_of("busy"), before);
+}
+
+#[test]
+fn given_an_operators_configure_save_when_its_access_is_revoked_while_it_waits_for_the_lock_then_the_save_is_refused() {
+    // GIVEN a group operator's Configure save for an agent of its group,
+    // waiting for the change lock
+    let race = RaceFixture::new();
+    let operator = operator_of_busy(&race);
+    let before = race.interval_of("busy");
+    let listed = race.fx.request("GET", "/api/agents", "op", None);
+    let body = collector_body(
+        i64::from(before) + 30,
+        json!({ "config_revision": revision_of(&listed, "busy") }),
+    );
+    let held = race.fx.api.api().change_lock();
+    let save = send_behind_the_lock(
+        &race,
+        "POST",
+        "/api/agents/busy/collector_config".to_string(),
+        "op",
+        body,
+    );
+
+    // WHEN the operator leaves the agent's group before the save gets the lock
+    // (the agent's own record, and so its config revision, is unchanged)
+    race.store()
+        .update_user_access(operator, None, Some(&[]), &UserScope::default())
+        .unwrap();
+    drop(held);
+
+    // THEN access is checked again under the lock: 403, and nothing is saved
+    assert_eq!(save.get(), 403);
+    assert_eq!(race.interval_of("busy"), before);
+}
+
+#[test]
+fn given_a_group_admin_changing_a_users_role_when_its_own_admin_role_is_revoked_while_it_waits_then_the_change_is_refused()
+ {
+    // GIVEN a group admin's role change for a viewer of its group, waiting for
+    // the change lock
+    let race = RaceFixture::new();
+    let group = race.fx.add_group("g");
+    let group_admin = race.fx.add_user("gadmin", "group_admin", &[group]);
+    let member = race.fx.add_user("member", "group_viewer", &[group]);
+    let held = race.fx.api.api().change_lock();
+    let change = send_behind_the_lock(
+        &race,
+        "PUT",
+        format!("/api/users/{member}"),
+        "gadmin",
+        json!({ "role": "group_operator" }),
+    );
+
+    // WHEN the group admin is made a group viewer before the change gets the lock
+    race.store()
+        .update_user_access(group_admin, Some("group_viewer"), None, &UserScope::default())
+        .unwrap();
+    drop(held);
+
+    // THEN its role is checked again under the lock: 403, and the member keeps its role
+    assert_eq!(change.get(), 403);
+    assert_eq!(role_of(&race, "member").as_deref(), Some("group_viewer"));
+}
+
+#[test]
+fn given_a_group_admin_deleting_a_user_when_its_own_admin_role_is_revoked_while_it_waits_then_the_user_is_kept() {
+    // GIVEN a group admin's deletion of a viewer of its group, waiting for the
+    // change lock
+    let race = RaceFixture::new();
+    let group = race.fx.add_group("g");
+    let group_admin = race.fx.add_user("gadmin", "group_admin", &[group]);
+    let member = race.fx.add_user("member", "group_viewer", &[group]);
+    let held = race.fx.api.api().change_lock();
+    let delete = send_behind_the_lock(&race, "DELETE", format!("/api/users/{member}"), "gadmin", json!({}));
+
+    // WHEN the group admin is made a group viewer before the deletion gets the lock
+    race.store()
+        .update_user_access(group_admin, Some("group_viewer"), None, &UserScope::default())
+        .unwrap();
+    drop(held);
+
+    // THEN its role is checked again under the lock: 403, and the member still exists
+    assert_eq!(delete.get(), 403);
+    assert!(role_of(&race, "member").is_some());
+}
+
+#[test]
+fn given_a_global_operator_creating_a_view_when_it_is_demoted_while_it_waits_then_the_view_is_refused() {
+    // GIVEN a global operator's view of an agent in group g (which the operator
+    // is not a member of), waiting for the change lock
+    let race = RaceFixture::new();
+    let group = race.fx.add_group("g");
+    let operator = race.fx.add_user("gop", "global_operator", &[]);
+    race.fx.add_agent("a1", true, &[group]);
+    let held = race.fx.api.api().change_lock();
+    let create = send_behind_the_lock(
+        &race,
+        "POST",
+        "/api/views".to_string(),
+        "gop",
+        json!({ "name": "mine", "group_id": group, "agent_ids": ["a1"] }),
+    );
+
+    // WHEN it is made a group operator of no group before the creation gets the lock
+    race.store()
+        .update_user_access(operator, Some("group_operator"), Some(&[]), &UserScope::default())
+        .unwrap();
+    drop(held);
+
+    // THEN its role is checked again under the lock: as a group operator it
+    // cannot give the view group g (400, as for any group outside its own),
+    // and no view is created
+    assert_eq!(create.get(), 400);
+    assert!(race.store().list_views(0).unwrap().is_empty());
 }

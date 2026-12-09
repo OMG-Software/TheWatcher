@@ -59,5 +59,7 @@ windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Secu
 
 [dev-dependencies]
 tempfile = "3.27.0"
+# duplex and the read/write helpers, for the write-timeout unit tests.
+tokio = { version = "1.54.1", features = ["io-util"] }
 # In-process end-to-end tests run the Rust agent against this server.
 thewatcher-agent = { path = "../agent-rs" }

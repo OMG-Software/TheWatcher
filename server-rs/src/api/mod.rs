@@ -70,6 +70,7 @@ mod silences;
 mod throttle;
 mod users;
 mod views;
+mod write_timeout;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
@@ -227,15 +228,35 @@ impl Api {
     /// Held by every route that reads or checks an agent or a view and then
     /// changes it: the Configure save, the interval, process limit, group and
     /// runbook routes, approval and deletion (with their ZAP key binding), and
-    /// view creation, update and deletion (their access checks included). A
-    /// change of a user's role or groups holds it too, as access checks read
-    /// those. A check made under it cannot be overtaken by another of these
-    /// writes before its own write lands, so no save is lost to a stale read,
-    /// no view is written on access revoked in between, and no key ends up
-    /// bound twice or removed from the agent that now owns it. Only store calls and in-memory updates
-    /// (the ZAP key set, the command queue) run under it, never network I/O.
+    /// view creation, update and deletion. Every change of access holds it
+    /// too: a user's role or groups, disabling, enabling or deleting a user, a
+    /// password change (which ends sessions), and an agent's groups or its
+    /// deletion. These routes take it through [`Api::change_lock_authorized`],
+    /// so the caller's own access is checked under it as well. A check made
+    /// under it cannot be overtaken by another of these writes before its own
+    /// write lands, so no save is lost to a stale read, nothing is written on
+    /// access revoked in between, and no key ends up bound twice or removed
+    /// from the agent that now owns it. Only store calls and in-memory updates
+    /// (the ZAP key set, the command queue) run under it, never network I/O
+    /// or password hashing.
     pub fn change_lock(&self) -> MutexGuard<'_, ()> {
         locked(&self.change_mutex)
+    }
+
+    /// Takes the change lock, then authorizes the request again with
+    /// `authorize` and returns the lock with what that returned. The route has
+    /// already authorized the request once, so a client without access is
+    /// turned away without waiting for the lock; this second check, on the
+    /// role and groups as they are now, is the one the write relies on. A
+    /// request that waited for the lock while its access was revoked is
+    /// refused rather than written with the access it had before.
+    pub fn change_lock_authorized<T>(
+        &self,
+        authorize: impl FnOnce() -> Result<T, ApiError>,
+    ) -> Result<(MutexGuard<'_, ()>, T), ApiError> {
+        let guard = self.change_lock();
+        let authorized = authorize()?;
+        Ok((guard, authorized))
     }
 
     /// The change window test seam: a no-op in production.

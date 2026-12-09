@@ -212,7 +212,9 @@ which stays in the Meson build. See [Rolling release](releases.md),
   libsodium is not: `libsodium-sys-stable` downloads libsodium's signed
   prebuilt static library during the build and checks its signature, so a
   Windows build needs network access (the Linux build does not). Windows
-  builds have no PostgreSQL support, as before.
+  release builds have no PostgreSQL support, as before; for local
+  development the `postgres-bundled` feature builds libpq from source,
+  without TLS (see [below](#postgresql-support-in-the-server)).
 - **Cargo.lock.** Commit it and build with `--locked`, as CI and the release
   do, so a build uses exactly the recorded dependency versions.
 
@@ -246,7 +248,7 @@ It needs libpq's client library and headers at build time:
 | Arch | `postgresql-libs` |
 | openSUSE | `postgresql-devel` |
 | Alpine | `libpq-dev` |
-| Windows | not built by default (the Windows server has no PostgreSQL support) |
+| Windows | none for releases, which have no PostgreSQL support; `postgres-bundled` builds libpq from source for local development |
 
 `scripts/setup-build-env-linux.sh` installs libpq's development files (it warns
 when it cannot, because the server then cannot be built with PostgreSQL

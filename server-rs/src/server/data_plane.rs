@@ -558,14 +558,11 @@ impl Server {
         *locked(&self.reachable_agents) = reachable;
     }
 
-    /// Drops routes whose agent has sent no frame for its effective offline
-    /// timeout (the same per-agent timeout the offline scan uses), so a closed
-    /// connection's routing id cannot receive that agent's commands. Does
-    /// nothing when offline detection is disabled.
+    /// Drops routes whose agent has sent no frame for its route timeout (the
+    /// per-agent offline timeout, or three heartbeats with offline detection
+    /// off), so a closed connection's routing id cannot receive that agent's
+    /// commands and the API refuses commands for it.
     pub(super) fn expire_routes(&self, state: &mut LoopState) -> anyhow::Result<()> {
-        if !state.offline_alerts.detection_enabled()? {
-            return Ok(());
-        }
         let now = Instant::now();
         let mut expired = Vec::new();
         for (agent_id, route) in &state.agent_routes {
@@ -573,15 +570,16 @@ impl Server {
                 .store
                 .get_agent(agent_id)?
                 .map_or(0, |agent| agent.heartbeat_interval);
-            let timeout =
-                Duration::from_secs(u64::try_from(state.offline_alerts.timeout_seconds_for(heartbeat)?).unwrap_or(0));
+            let timeout = Duration::from_secs(
+                u64::try_from(state.offline_alerts.route_timeout_seconds_for(heartbeat)?).unwrap_or(0),
+            );
             if now.saturating_duration_since(route.last_frame) > timeout {
                 expired.push(agent_id.clone());
             }
         }
         for agent_id in &expired {
             log::debug!(
-                "Forgetting route of agent_id={} with no frame since the offline threshold",
+                "Forgetting route of agent_id={} with no frame within its route timeout",
                 sanitize_log_text(agent_id)
             );
             if let Some(route) = state.agent_routes.remove(agent_id) {

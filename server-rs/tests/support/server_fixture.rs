@@ -20,6 +20,8 @@ pub struct ServerFixtureOptions {
     pub curve: bool,
     /// Pre-shared enrollment token (empty = none required).
     pub enrollment_token: String,
+    /// The config's `offline_after_seconds`, when not the default.
+    pub offline_after_seconds: Option<i32>,
 }
 
 impl ServerFixtureOptions {
@@ -86,6 +88,9 @@ fn make_config(dir: &std::path::Path, options: &ServerFixtureOptions) -> ServerC
         config.server_secret_key = keys.secret_key_z85;
     }
     config.enrollment_token.clone_from(&options.enrollment_token);
+    if let Some(seconds) = options.offline_after_seconds {
+        config.offline_after_seconds = seconds;
+    }
     config
 }
 

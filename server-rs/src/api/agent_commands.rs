@@ -132,8 +132,9 @@ fn set_interval(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     log::info!("Setting collection interval id={id} interval_seconds={secs}");
 
     // A Configure save in progress writes the interval it read: the change
-    // lock orders this write (and its command) before or after it, never inside.
-    let _change_guard = api.change_lock();
+    // lock orders this write (and its command) before or after it, never
+    // inside. Access is checked again under it.
+    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
     api.store().set_agent_collection_interval(id, secs)?;
 
     let command_id = api.random_command_id()?;
@@ -167,7 +168,7 @@ fn set_process_limit(api: &Api, req: &Request, res: &mut Response) -> HandlerRes
     log::info!("Setting process limit id={id} limit={limit}");
 
     // As for the interval: never inside a Configure save's read and write.
-    let _change_guard = api.change_lock();
+    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
     api.store().set_agent_process_limit(id, limit)?;
 
     let command_id = api.random_command_id()?;

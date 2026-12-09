@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use crate::json;
 use crate::sodium;
-use crate::store::{OUT_OF_SCOPE, PasswordChangeStatus, UserScope};
+use crate::store::{OUT_OF_SCOPE, PasswordChangeStatus, SessionRecord, UserScope};
 use crate::validation::{self, limits};
 
 use super::Api;
@@ -125,6 +125,16 @@ fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     Ok(())
 }
 
+/// The session of a user who may manage users (a global or group admin):
+/// 403 for any other role.
+fn require_user_admin(api: &Api, req: &Request) -> Result<SessionRecord, ApiError> {
+    let session = api.require_role(req, "viewer")?;
+    if !can_administer_users(&session.role) {
+        return Err(ApiError::forbidden("permission denied"));
+    }
+    Ok(session)
+}
+
 /// PUT /api/users/:id: change a user's role and/or group membership (issue #64).
 /// A global admin may set any role and any groups. A group admin may only act
 /// on group-scoped users who share one of their groups: roles are limited to
@@ -133,10 +143,7 @@ fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 /// the admin's own groups. Sessions need no revocation: they hold only the user
 /// id, so the next request already sees the new role and groups.
 fn update_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
-    if !can_administer_users(&session.role) {
-        return Err(ApiError::forbidden("permission denied"));
-    }
+    require_user_admin(api, req)?;
     let user_id = req.path_id()?;
     let body = parse_json_body(req)?;
     if !body.is_object() {
@@ -174,15 +181,18 @@ fn update_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // The scope check, the merge of a group admin's memberships and the write
     // all happen in one store transaction. It holds the change lock, so a
     // change to the user's groups cannot land between another route's access
-    // check and its write (a view created on access just revoked).
-    let changed = {
-        let _change_guard = api.change_lock();
-        api.store().update_user_access(
+    // check and its write (a view created on access just revoked). The
+    // admin's own role and groups are read again under it: an admin demoted
+    // while this request waited is refused.
+    let (changed, session) = {
+        let (_change_guard, session) = api.change_lock_authorized(|| require_user_admin(api, req))?;
+        let changed = api.store().update_user_access(
             user_id,
             role.as_deref(),
             group_ids.as_deref(),
             &api.scope_for(&session)?,
-        )?
+        )?;
+        (changed, session)
     };
     check_refusal(changed)?;
     if changed == 0 {
@@ -221,12 +231,14 @@ fn user_account_action(
     audit_event: &str,
     operation: impl FnOnce(i64, &UserScope) -> Result<i32, ApiError>,
 ) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
-    if !can_administer_users(&session.role) {
-        return Err(ApiError::forbidden("permission denied"));
-    }
+    require_user_admin(api, req)?;
     let user_id = req.path_id()?;
-    let affected = operation(user_id, &api.scope_for(&session)?)?;
+    // A change of access like a role change: under the change lock, with the
+    // admin's own role and groups read again there.
+    let (affected, session) = {
+        let (_change_guard, session) = api.change_lock_authorized(|| require_user_admin(api, req))?;
+        (operation(user_id, &api.scope_for(&session)?)?, session)
+    };
     check_refusal(affected)?;
     if affected == 0 {
         // SEC-14: unknown id or the built_in guard refused the change; a
@@ -355,8 +367,21 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
     // revocation atomically, so a failure cannot leave the new password set
     // while old sessions stay valid.
     let new_hash = hash_password(&password)?;
-    let revoked: Option<i32> = if self_service {
+    if self_service {
         api.after_current_password_verified(user_id);
+    }
+    // A password change ends sessions, so it holds the change lock like every
+    // other change of access (after the hashing, which is slow). An admin's
+    // role is read again under it; a self-service change needs no second
+    // check, as the store's write itself requires this session to be live.
+    let (_change_guard, ()) = api.change_lock_authorized(|| {
+        if self_service || normalize_role(&api.require_role(req, "viewer")?.role) == "global_admin" {
+            Ok(())
+        } else {
+            Err(ApiError::forbidden("forbidden"))
+        }
+    })?;
+    let revoked: Option<i32> = if self_service {
         // Applied only while the hash the current password was verified
         // against is still the stored one, the user is still enabled and this
         // request's session still exists. If an admin reset landed in between,

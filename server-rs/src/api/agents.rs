@@ -121,8 +121,9 @@ fn approve_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
     // the original agent off. Enrollment already refuses duplicates;
     // this also covers records stored before that check existed. The
     // change lock makes the check, the approval and the ZAP binding one
-    // step against other approvals and deletions.
-    let _change_guard = api.change_lock();
+    // step against other approvals and deletions (and the role check against
+    // a role change).
+    let (_change_guard, ()) = api.change_lock_authorized(|| require_global_operator(api, req))?;
     if !pending.curve_public_key_z85.is_empty() {
         for other in api.store().list_approved_agents()? {
             if other.agent_id != id && other.curve_public_key_z85 == pending.curve_public_key_z85 {
@@ -186,7 +187,7 @@ fn set_agent_groups(api: &Api, req: &Request, res: &mut Response) -> HandlerResu
     }
     // A Configure save in progress writes the groups it read: the change
     // lock keeps this replacement from landing between its read and write.
-    let _change_guard = api.change_lock();
+    let (_change_guard, ()) = api.change_lock_authorized(|| require_global_operator(api, req))?;
     api.store().set_agent_groups(id, &group_ids)?;
     log::info!("Updated agent groups id={id} group_count={}", group_ids.len());
     ok(res)
@@ -202,7 +203,7 @@ fn delete_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // Held from reading the key to removing it from ZAP: an approval of
     // another agent with the same key cannot bind it in between and then
     // lose it to this removal. It also covers the views the store rewrites.
-    let _change_guard = api.change_lock();
+    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, "admin", id))?;
     let Some(record) = api.store().get_agent(id)? else {
         return Err(ApiError::not_found("agent not found"));
     };
@@ -242,7 +243,7 @@ fn set_description(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
 
 /// POST /api/agents/:id/runbook: sets the agent's runbook text.
 fn set_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
+    api.require_role(req, "operator")?;
     let id = req.path_param("id");
     api.require_agent_access(req, "operator", id)?;
     if !is_json_content_type(req) {
@@ -260,7 +261,7 @@ fn set_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     ))?;
     // Same lock as the Configure save, which writes the runbook from a
     // record it read earlier: without it that save could revert this one.
-    let _change_guard = api.change_lock();
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
     api.store().set_agent_runbook(id, &markdown)?;
     log::info!("Set agent runbook agent_id={id} by={}", session.username);
     ok(res)

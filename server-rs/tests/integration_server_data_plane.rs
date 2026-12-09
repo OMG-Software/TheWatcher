@@ -36,7 +36,11 @@ impl Deref for DataPlaneFixture {
 
 impl DataPlaneFixture {
     fn start() -> Self {
-        let mut fixture = ServerFixture::new(&ServerFixtureOptions::with_curve(true));
+        Self::start_with(&ServerFixtureOptions::with_curve(true))
+    }
+
+    fn start_with(options: &ServerFixtureOptions) -> Self {
+        let mut fixture = ServerFixture::new(options);
         fixture.start_and_login();
         Self(fixture)
     }
@@ -416,4 +420,38 @@ fn given_an_old_connection_still_open_when_the_agent_reconnects_with_the_same_ro
 
     // THEN a command reaches the new connection
     assert!(fresh.receive(Duration::from_secs(3)).is_some());
+}
+
+// ── Route expiry ────────────────────────────────────────────────────────────
+
+#[test]
+fn given_offline_detection_disabled_when_a_connected_agent_falls_silent_then_its_route_expires_and_commands_are_refused()
+ {
+    // GIVEN a server with offline detection off (offline_after_seconds 0) and
+    // an agent with a one-second heartbeat whose route the server has learned
+    let fx = DataPlaneFixture::start_with(&ServerFixtureOptions {
+        offline_after_seconds: Some(0),
+        ..ServerFixtureOptions::with_curve(true)
+    });
+    let keys = keys();
+    fx.enroll_and_approve_with_key("dp-agent", &keys.public_key_z85);
+    rusqlite::Connection::open(fx.scratch_dir().join("thewatcher.db"))
+        .unwrap()
+        .execute("UPDATE agents SET heartbeat_interval=1 WHERE agent_id='dp-agent';", [])
+        .unwrap();
+    let peer = fx.connect(&keys, "");
+    peer.send_cpu("dp-agent", 5.0);
+    assert!(fx.wait_for_rows("dp-agent", 1));
+    assert_eq!(fx.queue("dp-agent", "get_status"), 200, "the route is learned");
+
+    // WHEN the agent, still connected, sends nothing for more than three heartbeats
+    let refused = eventually(
+        || fx.queue("dp-agent", "get_status") == 409,
+        Duration::from_secs(10),
+        Duration::from_millis(250),
+    );
+
+    // THEN its route is dropped all the same, and commands are refused
+    assert!(refused, "the silent agent's route expires with offline detection off");
+    drop(peer);
 }

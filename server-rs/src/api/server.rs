@@ -2,7 +2,8 @@
 //! cpp-httplib (the C++ server used its defaults for everything below).
 //!
 //! - Reads time out after 5 seconds: the request head (also while a kept-alive
-//!   connection waits for its next request) and each chunk of a body.
+//!   connection waits for its next request) and each chunk of a body. So do
+//!   writes: a client that takes no response bytes for 5 seconds is cut off.
 //! - A connection serves at most 100 requests, then answers `Connection: close`;
 //!   kept-alive responses carry `Keep-Alive: timeout=5, max=100`.
 //! - The request line may be at most 8192 bytes (414 above), a body at most
@@ -31,10 +32,13 @@ use tokio::sync::watch;
 use super::request::{Request, split_target};
 use super::response::Response;
 use super::router::Routes;
+use super::write_timeout::WriteTimeout;
 use super::{Api, response_with_default_headers};
 
 /// cpp-httplib's read timeout and keep-alive timeout.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// cpp-httplib's write timeout: how long a response write may stay blocked.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Requests served on one connection before it is closed.
 const KEEP_ALIVE_MAX_REQUESTS: usize = 100;
 /// The longest request target accepted.
@@ -141,7 +145,7 @@ async fn serve_connection(
         // Let more than 100 headers reach `handle`, which answers like httplib.
         .max_headers(HEADER_MAX_COUNT * 2)
         .keep_alive(true)
-        .serve_connection(TokioIo::new(stream), service);
+        .serve_connection(TokioIo::new(WriteTimeout::new(stream, WRITE_TIMEOUT)), service);
     tokio::pin!(connection);
     tokio::select! {
         result = connection.as_mut() => {

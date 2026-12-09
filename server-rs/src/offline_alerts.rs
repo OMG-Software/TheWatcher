@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use serde_json::Value;
+use thewatcher::limits::HEARTBEAT_INTERVAL_RANGE;
 use thewatcher::text_safety::sanitize_log_text;
 
 use crate::alert_pipeline::{AlertOutcome, AlertPipeline, AlertRequest};
@@ -135,6 +136,24 @@ impl OfflineAlerts {
         Ok(effective_offline_timeout_seconds(
             base_seconds,
             heartbeat_interval_seconds,
+        ))
+    }
+
+    /// How long an agent's route may go without a frame before the server
+    /// drops it: the offline timeout, or, with offline detection off,
+    /// [`OFFLINE_HEARTBEAT_MULTIPLE`] heartbeat intervals. An agent silent for
+    /// that long cannot be reached, whether or not its silence raises an
+    /// alert, so commands for it are refused rather than sent to a dead route.
+    /// A non-positive heartbeat (a record that predates the setting) counts
+    /// as the shortest valid one.
+    pub fn route_timeout_seconds_for(&self, heartbeat_interval_seconds: i32) -> StoreResult<i32> {
+        let timeout = self.timeout_seconds_for(heartbeat_interval_seconds)?;
+        if timeout > 0 {
+            return Ok(timeout);
+        }
+        Ok(effective_offline_timeout_seconds(
+            0,
+            heartbeat_interval_seconds.max(HEARTBEAT_INTERVAL_RANGE.min),
         ))
     }
 

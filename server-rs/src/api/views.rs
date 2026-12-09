@@ -167,10 +167,11 @@ fn create_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     validate_view_name(&rec.name)?;
     validate_view_agents(&rec.agent_ids)?;
     // From the access checks to the insert, as update and delete do: a change
-    // of the agent's or the user's groups, or an agent deletion (which
-    // rewrites views), lands wholly before the checks or after the insert,
-    // so the view is never written on access that was revoked in between.
-    let _change_guard = api.change_lock();
+    // of the agent's or the user's groups or role, or an agent deletion
+    // (which rewrites views), lands wholly before the checks or after the
+    // insert, so the view is never written on access that was revoked in
+    // between. The role is read again under the lock for the same reason.
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_role(req, "operator"))?;
     require_assignable_view_group(api, &session, rec.group_id)?;
     require_agents_accessible(api, &session, &rec.agent_ids)?;
     view_references_exist(api, &rec.agent_ids, rec.group_id)?;
@@ -198,13 +199,13 @@ fn get_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 
 /// PUT /api/views/:id: update (see `can_modify_view`).
 fn update_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
+    api.require_role(req, "operator")?;
     let view_id = req.path_id()?;
     // From the read to the write: the request changes only the fields it
     // sends, so a concurrent change to another field must not be overwritten
-    // with this read's copy, and the permission check must still hold when
-    // the write lands.
-    let _change_guard = api.change_lock();
+    // with this read's copy, and the permission check (on the role as it is
+    // now) must still hold when the write lands.
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_role(req, "operator"))?;
     let Some(mut existing) = api.store().get_view(view_id)? else {
         return Err(ApiError::not_found("not found"));
     };
@@ -269,10 +270,11 @@ fn update_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 
 /// DELETE /api/views/:id (see `can_modify_view`).
 fn delete_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
+    api.require_role(req, "operator")?;
     let view_id = req.path_id()?;
-    // The permission check is made on the view as it is when it is deleted.
-    let _change_guard = api.change_lock();
+    // The permission check is made on the view, and the role, as they are
+    // when it is deleted.
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_role(req, "operator"))?;
     let Some(existing) = api.store().get_view(view_id)? else {
         return Err(ApiError::not_found("not found"));
     };

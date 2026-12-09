@@ -44,12 +44,13 @@ fn set_thresholds(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
 
 fn save_collector_config(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let id = req.path_param("id");
-    let session = api.require_agent_access(req, "operator", id)?;
+    api.require_agent_access(req, "operator", id)?;
 
     // Held from the revision check to the write, so two saves that carry
     // the same revision cannot both pass the check (issue #112), and no
     // interval, process limit, group or runbook write lands in between.
-    let _change_guard = api.change_lock();
+    // Access is checked again under it, on the groups as they are now.
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
     let Some(record) = api.store().get_agent(id)? else {
         return Err(ApiError::not_found("agent not found"));
     };

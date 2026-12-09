@@ -171,7 +171,9 @@ offline and then raises their `Heartbeat` alerts through `AlertPipeline`:
   value of 0 or less disables offline detection, and a saved positive value
   enables it even when `OFFLINE_AFTER_SECONDS` is 0 in the config.
 - The same per-agent timeout expires an agent's learned command route when it
-  has sent no frame for that long.
+  has sent no frame for that long. With offline detection off, routes still
+  expire, after three heartbeat intervals (the floor of the rule above), so
+  the API refuses commands for a silent agent either way.
 - Agents in maintenance are never marked offline.
 - An agent an operator disconnected on purpose (#156) is marked offline but
   raises no alert until it sends a frame again.
