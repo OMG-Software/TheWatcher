@@ -118,8 +118,8 @@ export function SilencesPage({
               const expired = s.until_ms <= now;
               return (
                 <tr key={s.silence_id} className={expired ? 'row-muted' : ''}>
-                  <td>{s.agent_id === '*' ? 'All agents' : (agent?.name || s.agent_id)}</td>
-                  <td>{s.indicator === '*' ? 'All indicators' : s.indicator}</td>
+                  <td className="wrap">{s.agent_id === '*' ? 'All agents' : (agent?.name || s.agent_id)}</td>
+                  <td className="wrap">{s.indicator === '*' ? 'All indicators' : s.indicator}</td>
                   <td className="wrap">{s.reason}</td>
                   <td>{new Date(s.until_ms).toLocaleString()}{expired ? ' (expired)' : ''}</td>
                   <td>{s.created_by}</td>

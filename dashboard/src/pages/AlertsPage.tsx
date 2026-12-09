@@ -193,7 +193,7 @@ export function AlertsPage({
                   </button>
                 </td>
                 <td><AgentIdentity id={alert.agentId} name={alert.agentName} /></td>
-                <td>{alert.indicator}</td>
+                <td className="wrap">{alert.indicator}</td>
                 <td><StatusDot color={alert.new_status} label={colorLabel(alert.new_status)} acknowledged={isAcknowledged} /></td>
                 <td className="uptime">{new Date(alert.created_at).toLocaleString()}</td>
                 <td className="wrap">

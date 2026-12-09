@@ -112,8 +112,8 @@ export function RunbooksPage({
               <tr><td colSpan={7} className="uptime">No runbooks configured.</td></tr>
             ) : runbooks.map((rb) => (
               <tr key={rb.runbook_id}>
-                <td>{agentName(rb.agent_id)}</td>
-                <td>{rb.indicator}</td>
+                <td className="wrap">{agentName(rb.agent_id)}</td>
+                <td className="wrap">{rb.indicator}</td>
                 <td><StatusDot color={rb.status} label={rb.status} /></td>
                 <td className="wrap">
                   {safeRunbookUrl(rb.url) ? <a href={safeRunbookUrl(rb.url) as string} target="_blank" rel="noopener noreferrer">{rb.url}</a> : rb.url}

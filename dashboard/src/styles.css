@@ -795,10 +795,6 @@ td {
   flex-wrap: nowrap;
 }
 
-.management-table .agent-id {
-  max-width: 216px;
-}
-
 /* A row being edited in place: its form spans the row. */
 .management-table tr.editing-row,
 .management-table tr.editing-row:hover {
@@ -815,6 +811,13 @@ td {
 
 .agent-identity-text {
   min-width: 0;
+}
+
+/* In a table a host's name and id stop at the agent column's width (240px less the cell's padding)
+   and end in an ellipsis. A table sizes a column to fit its longest unbreakable text, so without a
+   cap one long host name would widen the column and push the actions out of view. */
+td > .agent-identity {
+  max-width: 220px;
 }
 
 .agent-identity .server-name {
@@ -1622,6 +1625,25 @@ label.check-control span {
 
   .config-grid {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* A narrow dialog cannot fit a table's columns, so each column keeps a usable width and the
+     table scrolls sideways inside its section, rather than squeezing its text boxes to nothing.
+     Wider screens fit the columns, and there a table must not clip the help under its headings. */
+  .config-table {
+    overflow-x: auto;
+  }
+
+  .metric-columns {
+    --table-columns: minmax(120px, 2fr) repeat(5, minmax(72px, 1fr));
+  }
+
+  .process-columns {
+    --table-columns: 72px minmax(160px, 1fr) 140px 96px;
+  }
+
+  .log-columns {
+    --table-columns: 72px minmax(140px, 1.3fr) minmax(140px, 1.3fr) minmax(110px, 1fr) 110px 96px;
   }
 }
 
