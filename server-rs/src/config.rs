@@ -446,6 +446,22 @@ pub fn existing_path_or_legacy(preferred: &Path, legacy: &Path) -> Result<PathBu
 }
 
 /// A missing path, or one below a file (libstdc++ reports ENOTDIR as not found).
+/// Whether a SQLite database is at `path`, for `--init-config`: a regular file
+/// with something in it. Nothing there, or an empty file, is a new database
+/// (SQLite makes one in an empty file). Anything else, such as a directory,
+/// can hold none and is `Invalid`; `Io` when the path cannot be inspected.
+pub fn sqlite_database_exists(path: &Path) -> Result<bool, ConfigError> {
+    match fs::metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(metadata.len() > 0),
+        Ok(_) => Err(ConfigError::Invalid(format!(
+            "The database path {} exists but is not a regular file",
+            path.display()
+        ))),
+        Err(error) if is_not_found(&error) => Ok(false),
+        Err(error) => Err(ConfigError::Io(format!("Cannot inspect {}: {error}", path.display()))),
+    }
+}
+
 fn is_not_found(error: &std::io::Error) -> bool {
     matches!(
         error.kind(),
@@ -512,8 +528,8 @@ impl ServerConfig {
     /// HTTP) and a random ENROLLMENT_TOKEN. An existing file is neither read
     /// nor written and the function returns `Ok(false)`, so it is safe on
     /// every upgrade. A non-empty `database_path` becomes DB_PATH instead of
-    /// the default beside the config; it must be absolute and on one line
-    /// (`Invalid` otherwise, and nothing is written). Fails with `Io` when the
+    /// the default beside the config; it must be absolute, on one line and not
+    /// name a directory (`Invalid` otherwise, and nothing is written). Fails with `Io` when the
     /// path cannot be inspected or written.
     pub fn create_installed_default(path: &Path, database_path: &str) -> Result<bool, ConfigError> {
         // Package scripts run this on every install and upgrade, so an
@@ -544,6 +560,9 @@ impl ServerConfig {
                     "The database path must be absolute: {database_path}"
                 )));
             }
+            // A directory there can hold no database: a config naming it would leave a server
+            // that cannot start, and no first password for the installer to show.
+            sqlite_database_exists(Path::new(database_path))?;
         }
 
         // "Not found" is the answer we want; any other error means we cannot tell

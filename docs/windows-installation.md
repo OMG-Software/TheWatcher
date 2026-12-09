@@ -181,7 +181,7 @@ Get-Content C:\ProgramData\TheWatcher\initial-admin-password.txt
 ```
 
 The first sign-in asks you to choose a new password, and the server deletes that
-file once you have
+file once you have changed it
 ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)). Browsers will not keep the `Secure`
 session cookie over plain HTTP, so sign-in only works through HTTPS (or
 `localhost`).

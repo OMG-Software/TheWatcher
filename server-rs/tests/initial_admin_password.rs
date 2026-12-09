@@ -493,6 +493,48 @@ fn given_the_database_exists_when_init_config_creates_the_config_then_no_passwor
 }
 
 #[test]
+fn given_a_directory_at_the_database_path_when_init_config_runs_then_it_is_refused_and_nothing_is_written() {
+    // GIVEN no config, and a directory where the new config's database would be
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let (config, file) = config_and_password_file(dir.path());
+    let db_path = dir.path().join("thewatcher.db");
+    fs::create_dir(&db_path).unwrap();
+
+    // WHEN --init-config is pointed at it
+    let error =
+        cli::init_config(&config, Some(&db_path.to_string_lossy())).expect_err("a directory can hold no database");
+
+    // THEN it is refused with a reason naming the path, and neither a config nor a password is written
+    assert!(
+        error.message().contains(&db_path.display().to_string()),
+        "{}",
+        error.message()
+    );
+    assert!(!config.exists(), "a config was written for a database that cannot open");
+    assert!(!file.exists(), "a password was written");
+}
+
+#[test]
+fn given_an_empty_file_at_the_database_path_when_init_config_creates_the_config_then_a_password_is_written() {
+    // GIVEN no config, and an empty file where the database will be: SQLite makes a new
+    // database in it, whose admin needs a first password like any other
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let (config, file) = config_and_password_file(dir.path());
+    let db_path = dir.path().join("thewatcher.db");
+    fs::write(&db_path, b"").unwrap();
+
+    // WHEN --init-config creates the config
+    let output = cli::init_config(&config, Some(&db_path.to_string_lossy())).expect("init-config");
+
+    // THEN a password is written beside it, as for no database at all
+    assert!(
+        looks_generated(&read_trimmed(&file)),
+        "the file does not hold a generated password"
+    );
+    assert!(output.contains(&file.display().to_string()), "{output}");
+}
+
+#[test]
 fn given_a_config_when_init_config_runs_again_then_the_password_file_is_left_alone() {
     // GIVEN an installed config and its password file
     let dir = tempfile::tempdir().expect("scratch directory");

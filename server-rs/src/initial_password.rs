@@ -23,7 +23,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use thewatcher::log_settings::LogLevel;
-use thewatcher::secure_file::write_private_file_atomic;
+use thewatcher::secure_file::{create_private_file_atomic, write_private_file_atomic};
 
 use crate::sodium;
 use crate::store::{INITIAL_ADMIN_PASSWORD_HASH_SETTING, Store, StoreResult};
@@ -135,21 +135,55 @@ pub fn write_new(path: &Path) -> Result<String, InitialPasswordError> {
 /// or a new one written there first. Either way the file holds the password
 /// the account is created with, and the log says where it is.
 pub fn read_or_write_new(path: &Path) -> Result<String, InitialPasswordError> {
-    if let Some(password) = read(path)? {
+    match read(path)? {
+        Some(password) => {
+            notice_created_with_the_file(path);
+            Ok(password)
+        }
+        None => create_or_adopt(path),
+    }
+}
+
+/// Writes a new password to `path` only if no file is there, in one step,
+/// and returns the password the file then holds. A process that shares the
+/// file (a server whose config is in the same directory, starting on another
+/// new database) may write one between `read` finding none and this: its
+/// password is used then, so every admin created from the file gets the one
+/// the file holds. Two servers on the same database never get this far
+/// together: its bootstrap transaction serialises them, and the second finds
+/// the admin made.
+fn create_or_adopt(path: &Path) -> Result<String, InitialPasswordError> {
+    let password = generate()?;
+    let created = create_private_file_atomic(path, format!("{password}\n").as_bytes()).map_err(|error| {
+        InitialPasswordError(format!(
+            "Cannot write the first admin password to {}: {error}",
+            path.display()
+        ))
+    })?;
+    if created {
         notice(&format!(
-            "The built-in admin thewatcher is created with the password in {}: \
+            "The built-in admin thewatcher is created with a generated password, written to {}: \
              the first sign-in must replace it",
             path.display()
         ));
         return Ok(password);
     }
-    let password = write_new(path)?;
+    let theirs = read(path)?.ok_or_else(|| {
+        InitialPasswordError(format!(
+            "{} was written by another process and deleted again; start again to have a new one generated",
+            path.display()
+        ))
+    })?;
+    notice_created_with_the_file(path);
+    Ok(theirs)
+}
+
+fn notice_created_with_the_file(path: &Path) {
     notice(&format!(
-        "The built-in admin thewatcher is created with a generated password, written to {}: \
+        "The built-in admin thewatcher is created with the password in {}: \
          the first sign-in must replace it",
         path.display()
     ));
-    Ok(password)
 }
 
 /// Deletes `path`. `Ok(false)` when there was no file.
@@ -386,5 +420,51 @@ mod tests {
         assert!(delete(&path).unwrap());
         assert!(!path.exists());
         assert!(!delete(&path).unwrap());
+    }
+
+    #[test]
+    fn given_a_file_another_process_wrote_after_none_was_found_when_this_one_creates_it_then_it_uses_that_password() {
+        // GIVEN a file that another process wrote after this one found none
+        let (_dir, path) = scratch();
+        std::fs::write(&path, "theirs\n").unwrap();
+
+        // WHEN this one goes on to create the file
+        let password = create_or_adopt(&path).expect("a password");
+
+        // THEN it uses the password in the file, which is left as it was
+        assert!(password == "theirs", "the password in the file was not used");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "theirs\n");
+    }
+
+    #[test]
+    fn given_no_file_when_many_callers_ask_for_the_password_at_once_then_they_all_get_the_one_the_file_holds() {
+        // GIVEN no file, and callers that share it, released together: servers whose configs
+        // share a directory, starting on new databases at the same moment
+        let (_dir, path) = scratch();
+        let callers = 16;
+        let barrier = std::sync::Barrier::new(callers);
+
+        // WHEN each asks for the password its admin is created with
+        let passwords: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..callers)
+                .map(|_| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        read_or_write_new(&path).expect("a password")
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().expect("caller"))
+                .collect()
+        });
+
+        // THEN they all get the same one, and it is the one the file holds
+        let in_file = read(&path).expect("read").expect("a file");
+        assert!(
+            passwords.iter().all(|password| *password == in_file),
+            "a caller got a password that is not the one in the file"
+        );
     }
 }

@@ -44,9 +44,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     server read that as empty too and alerted on agents disconnected on purpose.
   - A new database gives the built-in admin `thewatcher` a generated password
     (120 random bits) instead of the published `look_at_me`. `--init-config`
-    writes it to `initial-admin-password.txt` beside a new server config, and a
-    server that creates its database with no such file writes one there itself;
-    the output and the log name the file, never the password. The Linux server
+    writes it to `initial-admin-password.txt` beside a new server config whose
+    database does not exist yet (a `--db-path` naming a directory is refused),
+    and a server that creates its database with no such file writes one there
+    itself, created only if absent so that servers sharing the file agree on
+    it; the output and the log name the file, never the password. The Linux server
     packages print it in a banner after all of their setup's other messages,
     even when a later step failed, and the Windows server installer shows it, selected
     for copying, on a page of its own after installing. The file is owner-only

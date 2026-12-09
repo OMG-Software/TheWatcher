@@ -137,7 +137,7 @@ done
 mkdir -p "$(dirname "$conf")"
 echo "created by --init-config" > "$conf"
 [ "$(basename "$0")" = TheWatcherServer ] || exit 0
-[ -n "$db" ] && [ -e "$THEWATCHER_ROOT$db" ] && exit 0
+[ -n "$db" ] && [ -f "$THEWATCHER_ROOT$db" ] && [ -s "$THEWATCHER_ROOT$db" ] && exit 0
 echo "first-$$-$(od -An -N4 -tx4 /dev/urandom | tr -d ' ')" > "$(dirname "$conf")/initial-admin-password.txt"
 """
 

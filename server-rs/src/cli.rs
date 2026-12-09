@@ -23,7 +23,7 @@ use thewatcher::log_settings::LogSettings;
 use thewatcher::version::VERSION;
 use thewatcher_host::service_definition::{ServiceDefinition, StartType};
 
-use crate::config::{ServerConfig, ensure_private_directory};
+use crate::config::{ServerConfig, ensure_private_directory, sqlite_database_exists};
 use crate::initial_password;
 
 /// The service name used when `--service-name` is not given.
@@ -342,10 +342,11 @@ pub fn init_config(config_path: &Path, database_path: Option<&str>) -> Result<St
     // The database as the server will open it: read back from the new config.
     let config =
         ServerConfig::load_or_create(config_path).map_err(|error| CliError::CannotCreateConfig(error.to_string()))?;
+    // A given --db-path was checked before the config was written; the default one beside the
+    // config is checked here.
     let database = Path::new(&config.db_path);
-    let database_exists = database.try_exists().map_err(|error| {
-        CliError::CannotWriteInitialPassword(format!("Cannot inspect {}: {error}", database.display()))
-    })?;
+    let database_exists =
+        sqlite_database_exists(database).map_err(|error| CliError::CannotWriteInitialPassword(error.to_string()))?;
     if database_exists {
         let _ = writeln!(
             output,

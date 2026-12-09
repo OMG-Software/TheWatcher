@@ -2,7 +2,8 @@
 //! `common/secure_file.*` and `common/secure_file_acl.hpp` the agent uses):
 //! the config file holds the CURVE secret key.
 //!
-//! The agent only needs `write_private_file_atomic`. `ensure_private_directory`
+//! The agent only needs `write_private_file_atomic`; the server also uses
+//! `create_private_file_atomic` for its admin's first password. `ensure_private_directory`
 //! and the ACL classifier are used by the C++ server alone, so they are not
 //! ported.
 
@@ -32,6 +33,22 @@ pub fn write_private_file_atomic(target: &Path, content: &[u8]) -> Result<(), Se
     replace_file(temp.path(), target)?;
     temp.keep();
     Ok(())
+}
+
+/// Creates `target` with `content` unless something is already at that path,
+/// and says whether it did. The content goes to an owner-only temporary file
+/// first, as for `write_private_file_atomic`, which then takes the name
+/// `target` in one step that fails when the name is taken. So a reader never
+/// sees the file half-written, and of several processes creating it at once
+/// exactly one does: the others get `Ok(false)` and the winner's file is left
+/// as it is. No temporary file is left behind either way.
+pub fn create_private_file_atomic(target: &Path, content: &[u8]) -> Result<bool, SecureFileError> {
+    let temp = write_temp_file(target, content)?;
+    match move_if_absent(temp, target) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(SecureFileError(format!("Cannot create {}: {error}", target.display()))),
+    }
 }
 
 /// A temporary file that is deleted on drop unless `keep` is called.
@@ -138,6 +155,15 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
 #[cfg(target_os = "linux")]
 fn replace_file(temp: &Path, target: &Path) -> Result<(), SecureFileError> {
     fs::rename(temp, target).map_err(|error| cannot_replace(target, &error))
+}
+
+/// link(2) never replaces `target`: it fails with EEXIST when the name is
+/// taken. The file then has both names until `temp` drops and removes the
+/// temporary one, on success and failure alike. Every file system that can
+/// hold an owner-only file (create_private_file sets 0600) has hard links.
+#[cfg(target_os = "linux")]
+fn move_if_absent(temp: TempFile, target: &Path) -> std::io::Result<()> {
+    fs::hard_link(temp.path(), target)
 }
 
 #[cfg(windows)]
@@ -249,6 +275,21 @@ mod windows_impl {
         }
         Ok(())
     }
+
+    /// Atomic move that never replaces `target`: without
+    /// MOVEFILE_REPLACE_EXISTING, MoveFileExW fails with
+    /// ERROR_ALREADY_EXISTS when the name is taken. The moved file keeps the
+    /// temp file's DACL.
+    pub fn move_if_absent(temp: &Path, target: &Path) -> io::Result<()> {
+        let temp = wide(temp.as_os_str());
+        let target = wide(target.as_os_str());
+        // SAFETY: both paths are NUL-terminated and outlive the call.
+        let ok = unsafe { MoveFileExW(temp.as_ptr(), target.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]
@@ -259,6 +300,15 @@ fn create_private_file(path: &Path) -> std::io::Result<File> {
 #[cfg(windows)]
 fn replace_file(temp: &Path, target: &Path) -> Result<(), SecureFileError> {
     windows_impl::replace_file(temp, target).map_err(|error| cannot_replace(target, &error))
+}
+
+/// The temporary file was moved to `target`: there is nothing left to delete.
+/// On failure `temp` drops and removes it.
+#[cfg(windows)]
+fn move_if_absent(temp: TempFile, target: &Path) -> std::io::Result<()> {
+    windows_impl::move_if_absent(temp.path(), target)?;
+    temp.keep();
+    Ok(())
 }
 
 #[cfg(test)]
@@ -275,5 +325,51 @@ mod tests {
     fn given_a_bare_file_name_when_a_temp_path_is_built_then_it_stays_relative() {
         let path = temp_path(Path::new("agent.conf"), 1);
         assert_eq!(path, Path::new("agent.conf.tmp.0000000000000001"));
+    }
+
+    fn names_in(dir: &Path) -> Vec<OsString> {
+        let mut names: Vec<OsString> = fs::read_dir(dir)
+            .expect("list the directory")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn given_no_file_when_one_is_created_atomically_then_it_holds_the_content_and_nothing_else_is_left() {
+        // GIVEN a directory without the file
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let target = dir.path().join("secret.txt");
+
+        // WHEN it is created
+        let created = create_private_file_atomic(&target, b"first\n").expect("create");
+
+        // THEN it was, with the content, and no temporary file is left beside it
+        assert!(created);
+        assert_eq!(fs::read(&target).expect("read"), b"first\n");
+        assert_eq!(names_in(dir.path()), [OsString::from("secret.txt")]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&target).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "mode {mode:o}");
+        }
+    }
+
+    #[test]
+    fn given_a_file_when_one_is_created_atomically_then_it_is_left_unchanged_and_false_is_returned() {
+        // GIVEN a file that is already there
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let target = dir.path().join("secret.txt");
+        fs::write(&target, b"theirs\n").expect("write the existing file");
+
+        // WHEN another is created at the same path
+        let created = create_private_file_atomic(&target, b"ours\n").expect("create");
+
+        // THEN nothing was created: the file keeps its content and no temporary file is left
+        assert!(!created);
+        assert_eq!(fs::read(&target).expect("read"), b"theirs\n");
+        assert_eq!(names_in(dir.path()), [OsString::from("secret.txt")]);
     }
 }

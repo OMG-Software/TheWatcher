@@ -37,7 +37,9 @@ directory is private, like the config, which holds the CURVE secret key.
 - **Where it comes from.** `--init-config` writes a new password to the file
   when it creates a config whose database does not exist yet. When the server
   creates the account, it uses the password in the file, and writes a new one
-  there first if there is none. The account is created in the bootstrap
+  there first if there is none. That write creates the file only if it is still
+  absent, in one step, so servers whose configs share a directory agree on one
+  password even when they start at once. The account is created in the bootstrap
   transaction. The store records its hash in `server_settings`, under
   `initial_admin_password_hash`.
 - **Shown at install.** The Linux package script prints the password last, in

@@ -278,9 +278,11 @@ only, like the config itself:
   ([Creating the first config](#creating-the-first-config)). A server that
   creates its database and finds no such file writes one itself. Either way the
   log names the file, never the password.
-- **A file that is there is used as it is**, so a password can be chosen by
-  writing it there before the first start: one line, at most 256 bytes, and not
-  the published default `look_at_me`. A file that does not hold a usable
+- **A file that is there is used**, so a password can be chosen by writing it
+  there before the first start: one line, at most 256 bytes, and not the
+  published default `look_at_me`. Whitespace around it (spaces, tabs, the line
+  break) is ignored, so the password is the line without it and cannot start or
+  end with a space; write the password alone on the line. A file that does not hold a usable
   password stops a server that is creating its database, with an error that
   names the file; delete it to have a new one generated.
 - **It opens no session.** The first sign-in with it is answered `403` with
@@ -545,8 +547,9 @@ TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.con
   is written to `initial-admin-password.txt` beside the config, owner-only like
   the config, replacing any file left there by a database that is gone. The
   output names the file, never the password: the installers read it from there
-  and show it at the end of the install. When the database exists, its accounts
-  keep their passwords and nothing is written
+  and show it at the end of the install. When the database exists (a file with
+  something in it), its accounts keep their passwords and nothing is written. An
+  empty file counts as no database: SQLite makes a new one in it
   ([Authentication And RBAC](#authentication-and-rbac)).
 - **Agent.** `--server-host` is required: a host name, an IPv4 address or a
   bracketed IPv6 address (`[2001:db8::10]`), without spaces. A port or a `tcp://`
@@ -556,7 +559,8 @@ TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.con
   an agent that defaults to `127.0.0.1` looks configured and monitors nothing.
   `--enrollment-token` is optional, for a server that sets `ENROLLMENT_TOKEN`.
 - **Nothing is written on a bad value.** A line break in any value, a relative
-  `--db-path` or an unbracketed IPv6 address is refused with exit status `1`.
+  `--db-path`, a `--db-path` that names a directory or an unbracketed IPv6
+  address is refused with exit status `1`.
 - **Run it as the account the service runs as, or hand the directory over.** The
   server accepts a config directory owned by root or by the user it runs as.
   Run as root against a directory the service user already owns and it refuses,

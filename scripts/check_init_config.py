@@ -125,13 +125,33 @@ def server_scenarios(root):
     existing = root / "server-existing-db" / SERVER_CONF
     existing_db = root / "server-existing-db-data" / "thewatcher.db"
     existing_db.parent.mkdir(parents=True)
-    existing_db.write_bytes(b"")
+    existing_db.write_bytes(b"SQLite format 3\x00")
     result = run("server", "--init-config", "--config", str(existing), "--db-path", str(existing_db))
     check(result.returncode == 0 and existing.is_file(),
           f"server: --init-config creates a config for an existing database (rc={result.returncode}, "
           f"stderr={result.stderr.strip()!r})")
     check(not (existing.parent / INITIAL_PASSWORD_FILE).exists(),
           "server: no first admin password is written when the database exists")
+
+    # GIVEN an empty file at the database path THEN it is a new database (SQLite makes one in
+    # it), so a first password is written.
+    empty = root / "server-empty-db" / SERVER_CONF
+    empty_db = root / "server-empty-db-data" / "thewatcher.db"
+    empty_db.parent.mkdir(parents=True)
+    empty_db.write_bytes(b"")
+    result = run("server", "--init-config", "--config", str(empty), "--db-path", str(empty_db))
+    check(result.returncode == 0 and (empty.parent / INITIAL_PASSWORD_FILE).is_file(),
+          "server: an empty database file gets a first admin password")
+
+    # GIVEN a directory at the database path THEN it is refused and nothing is written: no
+    # database can be there.
+    directory = root / "server-directory-db" / SERVER_CONF
+    directory_db = root / "server-directory-db-data" / "thewatcher.db"
+    directory_db.mkdir(parents=True)
+    result = run("server", "--init-config", "--config", str(directory), "--db-path", str(directory_db))
+    check(result.returncode != 0 and not directory.exists()
+          and not (directory.parent / INITIAL_PASSWORD_FILE).exists(),
+          "server: a --db-path that is a directory is refused and nothing is written")
 
     # GIVEN a database path WHEN --init-config THEN the config points at it, so
     # the database is not left in the config directory.
