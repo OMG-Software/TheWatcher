@@ -3,6 +3,7 @@ import { Plus, Trash2 } from 'lucide-react';
 import { createRunbook, deleteRunbook, fetchIndicatorKinds, fetchRunbooks } from '../api';
 import { ActionError } from '../components/ActionError';
 import { ActionButton } from '../components/ActionButton';
+import { Field } from '../components/Field';
 import { LoadFailed } from '../components/LoadFailed';
 import { StatusDot } from '../components/StatusDot';
 import { usePolling } from '../hooks/usePolling';
@@ -43,7 +44,7 @@ export function RunbooksPage({
     <main className="table-wrap management-wrap">
       <div className="management-header"><h1>Runbooks</h1></div>
       <form
-        className="settings-form"
+        className="form-section page-form"
         onSubmit={(event) => {
           event.preventDefault();
           void runAction('runbook:create', () => createRunbook(indicator, status, url, notes, selectedAgent).then(() => undefined), { inline: true }).then(async (saved) => {
@@ -55,66 +56,55 @@ export function RunbooksPage({
           });
         }}
       >
-        <div className="form-grid">
-          <label>
-            Agent
-            <select value={selectedAgent} onChange={(e) => setAgentId(e.target.value)}>
-              {global ? <option value="">All agents</option> : null}
-              {agents.map((a) => (
-                <option key={a.id} value={a.id}>{a.name || a.id}</option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Indicator (name, kind such as disk, or * for any)
-            <input
-              list="runbook-indicators"
-              placeholder="cpu"
-              value={indicator}
-              onChange={(e) => setIndicator(e.target.value)}
-            />
-            <datalist id="runbook-indicators">
-              <option value="*" />
-              {kinds.map((kind) => <option key={kind.name} value={kind.name} />)}
-            </datalist>
-          </label>
-          <label>
-            Status
-            <select value={status} onChange={(e) => setStatus(e.target.value as 'yellow' | 'amber' | 'red')}>
-              <option value="yellow">Yellow</option>
-              <option value="amber">Amber</option>
-              <option value="red">Red</option>
-            </select>
-          </label>
-          <label>
-            Runbook URL
-            <input
-              placeholder="https://wiki.example.com/runbook"
-              type="url"
-              value={url}
-              onChange={(e) => setUrl(e.target.value)}
-            />
-          </label>
-          <label>
-            Notes
-            <input
-              placeholder="Optional notes"
-              value={notes}
-              onChange={(e) => setNotes(e.target.value)}
-            />
-          </label>
+        <h2>New Runbook</h2>
+        {/* The URL starts the second row, level with the notes and the button. */}
+        <div className="field-grid">
+          <Field label="Agent">
+            {(id) => (
+              <select id={id} value={selectedAgent} onChange={(e) => setAgentId(e.target.value)}>
+                {global ? <option value="">All agents</option> : null}
+                {agents.map((a) => (
+                  <option key={a.id} value={a.id}>{a.name || a.id}</option>
+                ))}
+              </select>
+            )}
+          </Field>
+          <Field help="An indicator name such as disk:/data, a kind such as disk, or * for any indicator." label="Indicator">
+            {(id) => (
+              <>
+                <input id={id} list="runbook-indicators" placeholder="cpu" value={indicator} onChange={(e) => setIndicator(e.target.value)} />
+                <datalist id="runbook-indicators">
+                  <option value="*" />
+                  {kinds.map((kind) => <option key={kind.name} value={kind.name} />)}
+                </datalist>
+              </>
+            )}
+          </Field>
+          <Field label="Status">
+            {(id) => (
+              <select id={id} value={status} onChange={(e) => setStatus(e.target.value as 'yellow' | 'amber' | 'red')}>
+                <option value="yellow">Yellow</option>
+                <option value="amber">Amber</option>
+                <option value="red">Red</option>
+              </select>
+            )}
+          </Field>
+          <Field className="span-2 row-start" label="Runbook URL">
+            {(id) => <input id={id} placeholder="https://wiki.example.com/runbook" type="url" value={url} onChange={(e) => setUrl(e.target.value)} />}
+          </Field>
+          <Field label="Notes">{(id) => <input id={id} placeholder="Optional notes" value={notes} onChange={(e) => setNotes(e.target.value)} />}</Field>
+          <div className="form-action">
+            <button className="text-button" type="submit" disabled={!url || isBusy('runbook:create')}>
+              <Plus size={14} /> Add Runbook
+            </button>
+          </div>
         </div>
         <ActionError actionKey="runbook:create" />
-        <div className="button-row">
-          <button className="text-button" type="submit" disabled={!url || isBusy('runbook:create')}>
-            <Plus size={14} /> Add Runbook
-          </button>
-        </div>
       </form>
       {error ? <LoadFailed what="runbooks" message={error} stale={data !== null} onRetry={() => void refresh()} /> : null}
-      <div className="table-outer">
-        <table className="agent-table">
-          <thead><tr><th>Agent</th><th>Indicator</th><th>Status</th><th>URL</th><th>Notes</th><th>Created By</th><th>Actions</th></tr></thead>
+      <div className="table-container">
+        <table className="management-table">
+          <thead><tr><th className="col-agent">Agent</th><th>Indicator</th><th>Status</th><th className="fill">URL</th><th>Notes</th><th>Created by</th><th>Actions</th></tr></thead>
           <tbody>
             {loading ? (
               <tr><td colSpan={7} className="uptime">Loading runbooks...</td></tr>
@@ -125,10 +115,10 @@ export function RunbooksPage({
                 <td>{agentName(rb.agent_id)}</td>
                 <td>{rb.indicator}</td>
                 <td><StatusDot color={rb.status} label={rb.status} /></td>
-                <td>
+                <td className="wrap">
                   {safeRunbookUrl(rb.url) ? <a href={safeRunbookUrl(rb.url) as string} target="_blank" rel="noopener noreferrer">{rb.url}</a> : rb.url}
                 </td>
-                <td>{rb.notes}</td>
+                <td className="wrap">{rb.notes}</td>
                 <td className="uptime">{rb.created_by}</td>
                 <td>
                   <ActionButton

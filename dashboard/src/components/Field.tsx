@@ -31,6 +31,22 @@ export function Field({
   );
 }
 
+/**
+ * A checkbox in a field grid: a caption above it, like the fields beside it, and the box with its
+ * own label. The caption only heads the column; the label beside the box names it.
+ */
+export function CheckField({ caption, checked, label, onChange }: { caption: string; checked: boolean; label: string; onChange: (checked: boolean) => void }) {
+  return (
+    <div className="field">
+      <div className="field-label"><span className="field-caption">{caption}</span></div>
+      <label className="check-control">
+        <input type="checkbox" checked={checked} onChange={(event) => onChange(event.target.checked)} />
+        <span>{label}</span>
+      </label>
+    </div>
+  );
+}
+
 export function NumberField({
   className,
   disabled,

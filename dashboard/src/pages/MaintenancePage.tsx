@@ -3,6 +3,7 @@ import { Plus, Trash2 } from 'lucide-react';
 import { createMaintenanceWindow, deleteMaintenanceWindow } from '../api';
 import { ActionError } from '../components/ActionError';
 import { ActionButton } from '../components/ActionButton';
+import { Field, NumberField } from '../components/Field';
 import { AgentIdentity } from '../components/AgentIdentity';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { useNow } from '../hooks/useNow';
@@ -57,7 +58,7 @@ export function MaintenancePage({
       <div className="management-header"><h1>Maintenance Windows</h1></div>
       {operator ? (
         <form
-          className="inline-form maint-form"
+          className="form-section page-form"
           onSubmit={(event) => {
             event.preventDefault();
             if (!startDate) return;
@@ -70,52 +71,37 @@ export function MaintenancePage({
             });
           }}
         >
-          <select aria-label="Agent" value={agentId} onChange={(event) => setAgentId(event.target.value)}>
-            {global ? <option value="*">All agents</option> : null}
-            {agents.map((a) => <option key={a.id} value={a.id}>{a.name || a.id}</option>)}
-          </select>
-          <input
-            aria-label="Reason"
-            placeholder="Reason"
-            value={reason}
-            onChange={(event) => setReason(event.target.value)}
-          />
-          <input
-            aria-label="Start date"
-            type="date"
-            value={startDate}
-            onChange={(event) => setStartDate(event.target.value)}
-          />
-          <input
-            aria-label="Start time"
-            type="time"
-            value={startTime}
-            onChange={(event) => setStartTime(event.target.value)}
-          />
-          <label>
-            Duration (h)
-            <input
-              aria-label="Duration hours"
-              min={1}
-              step={1}
-              type="number"
-              value={durationHours}
-              onChange={(event) => setDurationHours(Math.max(1, Number(event.target.value)))}
-              className="duration-input"
-            />
-          </label>
-          <ActionButton busy={isBusy('mw:create')} disabled={!operator} icon={<Plus size={14} />} label="Schedule" onClick={() => undefined} type="submit" />
+          <h2>New Maintenance Window</h2>
+          <div className="field-grid">
+            <Field label="Agent">
+              {(id) => (
+                <select id={id} value={agentId} onChange={(event) => setAgentId(event.target.value)}>
+                  {global ? <option value="*">All agents</option> : null}
+                  {agents.map((a) => <option key={a.id} value={a.id}>{a.name || a.id}</option>)}
+                </select>
+              )}
+            </Field>
+            <Field label="Start date">{(id) => <input id={id} required type="date" value={startDate} onChange={(event) => setStartDate(event.target.value)} />}</Field>
+            <Field label="Start time">{(id) => <input id={id} type="time" value={startTime} onChange={(event) => setStartTime(event.target.value)} />}</Field>
+            <NumberField label="Duration (hours)" min={1} value={durationHours} onChange={(hours) => setDurationHours(Math.max(1, hours))} />
+            <Field className="span-2 row-start" label="Reason">
+              {(id) => <input id={id} placeholder="Disk replacement…" value={reason} onChange={(event) => setReason(event.target.value)} />}
+            </Field>
+            <div className="form-action">
+              <ActionButton busy={isBusy('mw:create')} disabled={!operator} icon={<Plus size={14} />} label="Schedule" onClick={() => undefined} type="submit" />
+            </div>
+          </div>
+          <ActionError actionKey="mw:create" />
         </form>
       ) : null}
-      <ActionError actionKey="mw:create" />
       <div className="table-container">
         <table className="management-table">
           <thead>
             <tr>
-              <th>Agent</th>
+              <th className="col-agent">Agent</th>
               <th>Start</th>
               <th>End</th>
-              <th>Reason</th>
+              <th className="fill">Reason</th>
               <th>Created by</th>
               <th>Delete</th>
             </tr>
@@ -132,7 +118,7 @@ export function MaintenancePage({
                   <td>{w.agent_id === '*' ? <em>All agents</em> : <AgentIdentity id={w.agent_id} name={agent?.name ?? w.agent_id} />}</td>
                   <td className="uptime">{fmt(w.start_ms)}</td>
                   <td className="uptime">{fmt(w.end_ms)}</td>
-                  <td>{w.reason}</td>
+                  <td className="wrap">{w.reason}</td>
                   <td>{w.created_by}</td>
                   <td>
                     <ActionButton

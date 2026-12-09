@@ -42,7 +42,7 @@ export function ConfirmDialog({
       <p className="confirm-message">{message}</p>
       {reasonLabel ? (
         <label>
-          {reasonLabel} <span className="field-hint">(optional)</span>
+          <span className="field-caption-line">{reasonLabel} <span className="field-hint">(optional)</span></span>
           <input data-autofocus maxLength={500} value={reason} onChange={(event) => setReason(event.target.value)} />
         </label>
       ) : null}

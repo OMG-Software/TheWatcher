@@ -21,7 +21,7 @@ export function PendingEnrollments({ agents, isBusy, groups, loadFailed = false,
       <div className="management-header"><h1>Pending Enrollments</h1></div>
       <div className="table-container">
         <table className="management-table">
-          <thead><tr><th>Agent</th><th>Platform</th><th>Last Seen</th><th>Group</th><th>Actions</th></tr></thead>
+          <thead><tr><th className="col-agent">Agent</th><th className="fill">Platform</th><th>Last Seen</th><th>Group</th><th>Actions</th></tr></thead>
           <tbody>{agents.map((agent) => (
             <tr key={agent.id}>
               <td><AgentIdentity id={agent.id} name={agent.name} secondary={`${agent.ipAddress || 'IP unknown'} / ${agent.id}`} /></td>

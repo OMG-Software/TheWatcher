@@ -73,14 +73,13 @@ export function AgentsPage({
         <table className="management-table">
           <thead>
             <tr>
-              <th>Agent</th>
+              <th className="col-agent">Agent</th>
+              <th className="fill">Description</th>
               <th>Platform</th>
               <th>State</th>
               <th>Last Seen</th>
               <th>Groups</th>
-              <th>Commands</th>
-              <th>Configure</th>
-              <th>Delete</th>
+              <th>Actions</th>
             </tr>
           </thead>
           <tbody>
@@ -90,47 +89,44 @@ export function AgentsPage({
               const maintenanceCommand = maintenanceAction(agent);
               return (
                 <tr key={agent.id}>
+                  <td><AgentIdentity id={agent.id} name={agent.name} secondary={`${agent.ipAddress || 'IP unknown'} / ${agent.id}`} /></td>
                   <td>
-                    <div className="agent-config-cell">
-                      <AgentIdentity id={agent.id} name={agent.name} secondary={`${agent.ipAddress || 'IP unknown'} / ${agent.id}`} />
-                      <div className="settings-grid desc-settings">
-                        <input
-                          disabled={!operator}
-                          placeholder="Description…"
-                          value={descValue}
-                          onChange={(event) => setDescDrafts((current) => ({ ...current, [agent.id]: event.target.value }))}
-                        />
-                        <ActionButton
-                          busy={isBusy(`${agent.id}:desc`)}
-                          disabled={!operator || descValue === agent.description}
-                          icon={<Check size={14} />}
-                          label="Set"
-                          onClick={() => runAction(`${agent.id}:desc`, () => setAgentDescription(agent.id, descValue))}
-                        />
-                      </div>
+                    <div className="inline-field">
+                      <input
+                        aria-label={`Description of ${agent.name || agent.id}`}
+                        disabled={!operator}
+                        placeholder="Description…"
+                        value={descValue}
+                        onChange={(event) => setDescDrafts((current) => ({ ...current, [agent.id]: event.target.value }))}
+                      />
+                      <ActionButton
+                        busy={isBusy(`${agent.id}:desc`)}
+                        disabled={!operator || descValue === agent.description}
+                        icon={<Check size={14} />}
+                        label="Set"
+                        onClick={() => runAction(`${agent.id}:desc`, () => setAgentDescription(agent.id, descValue))}
+                      />
                     </div>
                   </td>
                   <td>{agent.platform}</td>
                   <td><StatusDot color={agent.status} label={hostStatusLabel(agent)} /></td>
                   <td className="uptime">{agent.lastSeen > 0 ? `${Math.max(0, Math.floor((now - agent.lastSeen) / 60000))}m` : 'never'}</td>
-                  <td>{agent.groupIds.map((id) => groups.find((group) => group.group_id === id)?.name ?? id).join(', ') || 'No group'}</td>
+                  <td className="wrap">{agent.groupIds.map((id) => groups.find((group) => group.group_id === id)?.name ?? id).join(', ') || 'No group'}</td>
                   <td>
-                    <div className="button-row">
+                    <div className="button-row command-buttons">
                       <ActionButton busy={isBusy(`${agent.id}:${maintenanceCommand}`)} disabled={!manageable} icon={agent.maintenance ? <Play size={14} /> : <Pause size={14} />} label={maintenanceActionLabel(agent)} onClick={() => (agent.maintenance ? void runAction(`${agent.id}:${maintenanceCommand}`, () => resumeAgent(agent.id)) : setConfirming({ kind: 'maintenance', agent }))} />
                       <ActionButton busy={isBusy(`${agent.id}:restart`)} disabled={!manageable} icon={<RotateCw size={14} />} label="Restart" onClick={() => runAction(`${agent.id}:restart`, () => restartAgentCollectors(agent.id))} />
                       <ActionButton busy={isBusy(`${agent.id}:status`)} disabled={!manageable} icon={<Search size={14} />} label="Status" onClick={() => runAction(`${agent.id}:status`, () => requestAgentStatus(agent.id))} />
+                      <ActionButton
+                        busy={isBusy(`${agent.id}:configure`)}
+                        disabled={!manageable}
+                        icon={<SlidersHorizontal size={14} />}
+                        label="Configure"
+                        onClick={() => onConfigure(agent.id)}
+                      />
+                      {canDelete ? <ActionButton busy={isBusy(`${agent.id}:delete`)} danger disabled={!manageable} icon={<Trash2 size={14} />} label="Delete" onClick={() => setConfirming({ kind: 'delete', agent })} /> : null}
                     </div>
                   </td>
-                  <td>
-                    <ActionButton
-                      busy={isBusy(`${agent.id}:configure`)}
-                      disabled={!manageable}
-                      icon={<SlidersHorizontal size={14} />}
-                      label="Configure"
-                      onClick={() => onConfigure(agent.id)}
-                    />
-                  </td>
-                  <td>{canDelete ? <ActionButton busy={isBusy(`${agent.id}:delete`)} danger disabled={!manageable} icon={<Trash2 size={14} />} label="Delete" onClick={() => setConfirming({ kind: 'delete', agent })} /> : null}</td>
                 </tr>
               );
             })}

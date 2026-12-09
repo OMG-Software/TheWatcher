@@ -737,88 +737,95 @@ td {
   margin-bottom: 16px;
 }
 
-.inline-form {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 8px;
-  align-items: center;
+/* List tables. Each column is only as wide as its content, except the one marked .fill, which
+   takes the rest of the row; the agent column has one width on every page, so it lines up from
+   page to page. Headings sit left over their (left-aligned) data, and every cell in a row is
+   centred on the row, so a button, a status and a two-line name stay level. */
+.management-table {
+  table-layout: auto;
 }
 
-.inline-form.user-form {
-  grid-template-columns: minmax(110px, 1fr) minmax(110px, 1fr) 110px minmax(120px, 1fr) auto;
-}
-
-.inline-form input,
-.inline-form select {
-  min-width: 0;
-  height: 30px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg2);
-  color: var(--text);
-  font: inherit;
-  padding: 0 8px;
-}
-
-.management-table thead th {
+.management-table thead th,
+.management-table thead th:first-child,
+.management-table thead th:nth-child(2) {
   position: static;
   top: auto;
+  width: 1%;
+  min-width: 0;
   text-align: left;
-  white-space: normal;
+  white-space: nowrap;
+}
+
+.management-table thead th.fill {
+  width: auto;
+}
+
+.management-table thead th.col-agent {
+  width: 240px;
+  min-width: 240px;
 }
 
 .management-table tbody tr {
   cursor: default;
 }
 
-.management-table {
-  min-width: 1160px;
-  table-layout: fixed;
-}
-
-.management-table th:nth-child(1) {
-  width: 18%;
-}
-
-.management-table th:nth-child(2) {
-  width: 8%;
-}
-
-.management-table th:nth-child(3) {
-  width: 8%;
-}
-
-.management-table th:nth-child(4) {
-  width: 8%;
-}
-
-.management-table th:nth-child(5) {
-  width: 10%;
-}
-
-.management-table th:nth-child(6) {
-  width: 17%;
-}
-
-.management-table th:nth-child(7) {
-  width: 8%;
-}
-
-.management-table th:nth-child(8) {
-  width: 5%;
-}
-
+/* Headings and cells share their side padding, so each heading starts over its column's text. */
 .management-table th,
 .management-table td {
-  vertical-align: top;
+  padding-right: 10px;
+  padding-left: 10px;
 }
 
 .management-table td {
-  height: auto;
-  min-height: 64px;
-  padding-top: 12px;
-  padding-bottom: 12px;
+  height: 52px;
+  padding-top: 10px;
+  padding-bottom: 10px;
+  vertical-align: middle;
+  white-space: nowrap;
+}
+
+/* Text that may run long: it wraps instead of widening the table. */
+.management-table td.wrap {
+  min-width: 140px;
   white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.management-table .button-row {
+  flex-wrap: nowrap;
+}
+
+.management-table .agent-id {
+  max-width: 216px;
+}
+
+/* A row being edited in place: its form spans the row. */
+.management-table tr.editing-row,
+.management-table tr.editing-row:hover {
+  background: var(--bg2);
+}
+
+/* A host's name with its address or id under it; a row toggle, if any, sits to the left of both. */
+.agent-identity {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.agent-identity-text {
+  min-width: 0;
+}
+
+.agent-identity .server-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-identity .row-toggle {
+  height: 16px;
 }
 
 .agent-id {
@@ -828,13 +835,7 @@ td {
   color: var(--dim);
   font-size: 10px;
   text-overflow: ellipsis;
-}
-
-.agent-config-cell {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 10px;
+  white-space: nowrap;
 }
 
 .embedded-management {
@@ -865,64 +866,6 @@ td {
 .text-button:disabled {
   cursor: not-allowed;
   opacity: 0.45;
-}
-
-.settings-grid {
-  display: grid;
-  grid-template-columns: minmax(78px, 1fr) auto;
-  gap: 6px;
-  align-items: end;
-}
-
-.settings-grid label {
-  display: grid;
-  gap: 4px;
-  color: var(--muted);
-  font-size: 10px;
-}
-
-.settings-grid input,
-.settings-grid select {
-  width: 100%;
-  height: 28px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-  background: var(--bg2);
-  color: var(--text);
-  font: inherit;
-  padding: 0 8px;
-}
-
-.group-settings {
-  grid-template-columns: minmax(0, 1fr) auto;
-}
-
-.threshold-settings {
-  grid-column: 1 / -1;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-}
-
-.threshold-settings fieldset {
-  min-width: 0;
-  margin: 0;
-  padding: 6px;
-  border: 1px solid var(--border);
-  border-radius: 4px;
-}
-
-.threshold-settings legend {
-  padding: 0 3px;
-  color: var(--muted);
-  font-size: 10px;
-  text-transform: capitalize;
-}
-
-.threshold-settings label {
-  grid-template-columns: 52px minmax(0, 1fr);
-  align-items: center;
-  margin-top: 4px;
 }
 
 /* The configure dialog is a wide .modal-panel (Modal sets both classes). The two-class
@@ -993,12 +936,6 @@ td {
   text-transform: uppercase;
 }
 
-.form-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 8px;
-}
-
 .empty-config {
   padding: 10px;
   border: 1px dashed var(--border);
@@ -1047,11 +984,6 @@ td {
   background: oklch(0.62 0.16 240 / 0.06);
 }
 
-.maint-form {
-  grid-template-columns: minmax(140px, 1fr) minmax(100px, 1fr) 120px 80px 100px auto;
-  margin-bottom: 20px;
-}
-
 @media (max-width: 760px) {
   .topbar {
     align-items: flex-start;
@@ -1094,9 +1026,7 @@ td {
     flex-direction: column;
   }
 
-  .management-grid,
-  .inline-form,
-  .inline-form.user-form {
+  .management-grid {
     grid-template-columns: 1fr;
   }
 }
@@ -1369,17 +1299,8 @@ td {
 
 /* Shared small layout helpers (moved out of inline styles). */
 .sparkline { overflow: visible; }
-.duration-input { width: 60px; }
 .banner-action { margin-left: 1rem; }
 .empty-row { text-align: center; padding: 1rem; }
-
-/* Views page forms. */
-.view-form { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
-.view-form-create { align-items: flex-start; gap: 0.75rem; padding: 1rem; }
-.view-form-check { display: flex; align-items: center; gap: 0.25rem; }
-.view-agent-select { min-width: 14rem; }
-.view-name-input { min-width: 12rem; }
-.view-create { margin-top: 1rem; }
 
 .app-footer { padding: 1rem; text-align: center; color: var(--muted); font-size: 0.75rem; }
 
@@ -1713,4 +1634,203 @@ label.check-control span {
   .field.span-2 {
     grid-column-end: span 1;
   }
+}
+
+/* ── Page forms (Silences, Maintenance, Runbooks, Views, Users) ──────────── */
+
+/* A form above a list: a .form-section card whose fields sit in a .field-grid. */
+.page-form {
+  margin-bottom: 16px;
+}
+
+.form-section > .banner {
+  margin: 12px 0 0;
+}
+
+/* The submit button as a grid cell, level with the inputs beside it. */
+.form-action {
+  display: flex;
+  gap: 6px;
+}
+
+/* One row of fields with the button in a column of its own at the end. */
+.field-grid.with-action {
+  grid-template-columns: repeat(var(--field-columns, 4), minmax(0, 1fr)) auto;
+}
+
+.field-grid.one-column {
+  --field-columns: 1;
+}
+
+/* A checkbox under a caption, so it lines up with the inputs beside it. The caption is not the
+   checkbox's label: the text beside the box is. */
+.field-caption {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.field select[multiple] {
+  height: auto;
+  padding: 4px;
+}
+
+/* Two forms side by side (Users & Groups); one alone takes the whole row. */
+.management-grid > :only-child {
+  grid-column: 1 / -1;
+}
+
+/* A text box with its button, in a table cell. */
+.inline-field {
+  display: flex;
+  gap: 6px;
+  min-width: 160px;
+}
+
+.inline-field .text-button {
+  min-width: 0;
+}
+
+/* width: 100% lets the column shrink to the minimum above rather than to the box's own width. */
+.inline-field input {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  padding: 0 8px;
+}
+
+/* ── Monitoring detail ──────────────────────────────────────────────────── */
+
+/* The log matches take the whole row of cards rather than one card's width. */
+.detail-card-wide {
+  grid-column: 1 / -1;
+}
+
+.detail-card-wide .history-table {
+  table-layout: auto;
+}
+
+.detail-card-wide .history-table td {
+  height: auto;
+}
+
+/* ── Small dialogs ──────────────────────────────────────────────────────── */
+
+/* A caption and its "(optional)" stay on one line above the control. */
+.modal-panel label > .field-caption-line {
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.modal-panel > label.checkbox-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px 14px;
+  color: var(--text);
+  font-size: 11px;
+}
+
+/* A group of checkboxes: no box of its own, laid out like the fields above it. */
+.modal-panel > fieldset {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  margin: 0;
+  padding: 0 16px 14px;
+  border: 0;
+}
+
+.modal-panel > fieldset legend {
+  margin-bottom: 4px;
+  padding: 0;
+  color: var(--muted);
+  font-size: 10px;
+}
+
+.modal-panel > fieldset label.checkbox-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
+  padding: 0;
+  color: var(--text);
+  font-size: 11px;
+}
+
+/* A hint under a field, indented with it and tucked up to it. */
+.modal-panel > .field-hint {
+  margin: -8px 16px 14px;
+}
+
+.modal-panel > .banner {
+  margin: 0 16px 14px;
+}
+
+.modal-panel input:not([type='checkbox']),
+.modal-panel select {
+  height: 28px;
+  padding: 0 8px;
+}
+
+@media (max-width: 760px) {
+  .field-grid.with-action {
+    grid-template-columns: repeat(var(--field-columns), minmax(0, 1fr));
+  }
+}
+
+/* A status in a list stays on one line with its dot. */
+.management-table .state-note {
+  white-space: nowrap;
+}
+
+/* The filters beside a page title: every control the same height. */
+.header-controls .checkbox-label {
+  min-height: 28px;
+}
+
+/* A tooltip in the last two columns opens leftwards from its dot, so it stays inside the table
+   (even hidden, a tooltip hanging past the edge gave the table a needless scrollbar). */
+.dot-cell:nth-last-child(-n + 2) .tooltip {
+  right: -8px;
+  left: auto;
+  transform: translateY(4px);
+}
+
+.dot-cell:nth-last-child(-n + 2) .dot-wrap:hover .tooltip,
+.dot-cell:nth-last-child(-n + 2) .dot-wrap:focus .tooltip,
+.dot-cell:nth-last-child(-n + 2) .dot-wrap:focus-visible .tooltip {
+  transform: translateY(0);
+}
+
+/* A row's actions one above another, all as wide as the widest, so the column stays narrow. */
+/* A flex column, not a grid: a grid would size itself from the buttons' min-width rather than
+   their labels, and a table column sized from it would cut the labels off. */
+.button-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.button-stack > .text-button {
+  justify-content: flex-start;
+}
+
+/* An agent's commands: the first button is as wide for "Maintenance" as for "Resume", so the
+   buttons after it line up from row to row. */
+.command-buttons > :first-child {
+  min-width: 112px;
+  justify-content: flex-start;
+}
+
+/* The sign-in buttons as tall as the boxes above them. */
+.login-panel .text-button {
+  min-height: 34px;
+}
+
+/* A checkbox starts at the same left edge as the boxes above it, without the browser's margin. */
+.checkbox-label input[type='checkbox'],
+.check-control input[type='checkbox'] {
+  margin: 0;
 }
