@@ -181,20 +181,29 @@ test('raii_locks', lint_python,
 # Rolling-release tooling (docs/releases.md): the helper the release workflow
 # calls, plus the safety properties of .github/workflows/release.yml. Run on
 # its own with `meson test --suite release`.
+#
+# These tests give each helper they run a timeout of their own, up to 120 s.
+# Meson's default of 30 s for the whole file is shorter, so a hung helper was
+# killed with the file and never named, and one stall on a slow runner failed
+# a run that normally takes a few seconds. 180 s lets their own timeouts fire.
+release_test_timeout = 180
 test('release_tool', lint_python,
   args: [files('scripts/release/release_tool_test.py')],
   suite: 'release',
+  timeout: release_test_timeout,
 )
 # The helper every Linux package runs to set the service up (docs/releases.md),
 # tested against a fake root with stand-in commands.
 test('service_setup', lint_python,
   args: [files('scripts/release/service_setup_test.py')],
   suite: 'release',
+  timeout: release_test_timeout,
 )
 # Its FreeBSD counterpart: the pkg-script helper and the rc.d scripts.
 test('freebsd_setup', lint_python,
   args: [files('scripts/release/freebsd_setup_test.py')],
   suite: 'release',
+  timeout: release_test_timeout,
 )
 
 # Repository-level checks. Both run under `meson test --suite thewatcher`.
