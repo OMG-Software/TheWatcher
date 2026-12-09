@@ -225,10 +225,14 @@ bug.
   creating, disabling, enabling or deleting a user, a password change, an
   agent's groups), and a request that holds it checks the caller's role and
   groups again under it, so nothing is written on access revoked while the
-  request waited: not a view, an agent's settings, a new user, or a change to
-  another user by an admin who has just been demoted. An interval or process
-  limit change also admits its command again under the lock, so an agent that
-  went offline meanwhile gets `409` with nothing stored.
+  request waited: not a view, an agent's settings or thresholds, a new user,
+  or a change to another user by an admin who has just been demoted. (A
+  self-service password change is stored only while its session is still
+  live, checked in the same store statement.) An interval or process limit
+  change also admits its command again under the lock, so an agent that went
+  offline meanwhile gets `409` with nothing stored, and routes expire only
+  under it, so an admitted command is sent before its agent's route can
+  expire.
   Entering maintenance sets the flag and clears the agent's active alerts in
   one transaction; a status transition is stored with the alert it raises in
   one transaction, so a failed alert is raised again by the next reading
@@ -250,7 +254,10 @@ bug.
   once it has sent nothing for three heartbeat intervals, so commands for it
   are refused with `409`. The C++ server kept such a route until a send to it
   failed, and accepted the commands. Routes also expire when the offline scan
-  fails, where the C++ server skipped the expiry for that second.
+  fails or the settings cannot be read, with the setting last read, where the
+  C++ server skipped the expiry for that second. A heartbeat interval changed
+  while the agent is silent counts from the next second, and a heartbeat of
+  0 or less counts as 1 s, so no route times out in under three seconds.
 - **Webhook timeouts.** Name resolution and connecting share one delivery
   timeout. The C++ server waited for the resolver without a limit and gave
   each resolved address the whole timeout.

@@ -471,6 +471,90 @@ fn given_an_operators_configure_save_when_its_access_is_revoked_while_it_waits_f
     assert_eq!(race.interval_of("busy"), before);
 }
 
+/// A thresholds body with every indicator's warning level at `warning`.
+fn thresholds_body(warning: f64) -> Value {
+    let band = json!({ "warning_pct_of_avg": warning, "degraded_pct_of_avg": warning + 20.0, "critical_pct_of_avg": warning + 40.0 });
+    json!({ "thresholds": { "cpu": band, "memory": band, "disk": band, "network": band } })
+}
+
+fn cpu_warning_of(race: &RaceFixture, agent_id: &str) -> f64 {
+    race.store()
+        .get_agent(agent_id)
+        .unwrap()
+        .unwrap()
+        .cpu_warning_pct_of_avg
+}
+
+#[test]
+fn given_an_operator_setting_thresholds_when_its_access_is_revoked_while_it_waits_for_the_lock_then_nothing_is_written()
+{
+    // GIVEN a group operator's thresholds change for an agent of its group,
+    // waiting for the change lock
+    let race = RaceFixture::new();
+    let operator = operator_of_busy(&race);
+    let before = cpu_warning_of(&race, "busy");
+    let held = race.fx.api.api().change_lock();
+    let set = send_behind_the_lock(
+        &race,
+        "POST",
+        "/api/agents/busy/thresholds".to_string(),
+        "op",
+        thresholds_body(before + 15.0),
+    );
+
+    // WHEN the operator leaves the agent's group before the change gets the lock
+    race.store()
+        .update_user_access(operator, None, Some(&[]), &UserScope::default())
+        .unwrap();
+    drop(held);
+
+    // THEN access is checked again under the lock: 403, and the thresholds are unchanged
+    assert_eq!(set.get(), 403);
+    assert!((cpu_warning_of(&race, "busy") - before).abs() < f64::EPSILON);
+}
+
+#[test]
+fn given_two_thresholds_changes_waiting_for_the_lock_when_it_is_released_then_one_whole_change_is_stored() {
+    // GIVEN two operators' thresholds changes for one agent, both waiting for the change lock
+    let race = RaceFixture::new();
+    operator_of_busy(&race);
+    let held = race.fx.api.api().change_lock();
+    let first = send_behind_the_lock(
+        &race,
+        "POST",
+        "/api/agents/busy/thresholds".to_string(),
+        "op",
+        thresholds_body(111.0),
+    );
+    let second = send_behind_the_lock(
+        &race,
+        "POST",
+        "/api/agents/busy/thresholds".to_string(),
+        "admin",
+        thresholds_body(222.0),
+    );
+
+    // WHEN the lock is released
+    drop(held);
+
+    // THEN both are applied in turn, and the stored thresholds are all from one of them
+    assert_eq!(first.get(), 200);
+    assert_eq!(second.get(), 200);
+    let stored = race.store().get_agent("busy").unwrap().unwrap();
+    let warning = stored.cpu_warning_pct_of_avg;
+    assert!(warning == 111.0 || warning == 222.0, "cpu warning {warning}");
+    for other in [
+        stored.memory_warning_pct_of_avg,
+        stored.disk_warning_pct_of_avg,
+        stored.network_warning_pct_of_avg,
+    ] {
+        assert!(
+            (other - warning).abs() < f64::EPSILON,
+            "a mix of both changes was stored"
+        );
+    }
+}
+
 #[test]
 fn given_a_group_admin_changing_a_users_role_when_its_own_admin_role_is_revoked_while_it_waits_then_the_change_is_refused()
  {

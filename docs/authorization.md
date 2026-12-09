@@ -66,10 +66,13 @@ test. Do not change a single route to 404 without changing the rule.
 - **Access revoked while a request waits.** Every change of access (a user's
   role or groups, creating, disabling, enabling or deleting a user, a password
   change, an agent's groups or its deletion) holds that lock, as do the routes that
-  check and then change agents, views and users. Those routes check the
-  caller's role and groups again once they hold it, so a request that waited
-  while its access was revoked gets the answer its new access gets (403 for
-  an agent outside its groups or a role too low) and changes nothing.
+  check and then change agents (their settings and thresholds included),
+  views and users. Those routes check the caller's role and groups again once
+  they hold it, so a request that waited while its access was revoked gets
+  the answer its new access gets (403 for an agent outside its groups or a
+  role too low) and changes nothing. A self-service password change is the
+  one exception: its store write itself applies only while the request's
+  session is still live.
 - **Views.** Visibility is decided in one place in the API
   (`view_visible_to_session`):
   - global roles see every view;

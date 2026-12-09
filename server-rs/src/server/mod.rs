@@ -83,9 +83,9 @@ struct DispatchedCommand {
 struct AgentRoute {
     routing_id: Vec<u8>,
     last_frame: Instant,
-    /// The agent's heartbeat interval as stored when that frame arrived (the
-    /// frame handler reads the agent's record for every frame anyway), so
-    /// route expiry needs no store read per route.
+    /// The agent's heartbeat interval as last read from the store: on every
+    /// frame (the frame handler reads the agent's record anyway) and on every
+    /// route expiry. Expiry uses it as is when the store cannot be read.
     heartbeat_seconds: i32,
 }
 
@@ -273,6 +273,12 @@ impl Server {
         self.api.port()
     }
 
+    /// The REST API's state, for code that embeds the server (tests take its
+    /// change lock through it).
+    pub fn api(&self) -> &crate::api::Api {
+        self.api.api()
+    }
+
     /// Thread-safe: true when `agent_id` has a learned route. Used by API threads.
     pub fn has_route(&self, agent_id: &str) -> bool {
         locked(&self.reachable_agents).contains(agent_id)
@@ -442,21 +448,21 @@ impl Server {
             // Advance first so a failing check is retried once a second
             // instead of on every poll.
             *next_offline_scan = Instant::now() + Duration::from_secs(1);
-            self.tick(state, now_ms())?;
+            self.tick(state, router, now_ms())?;
         }
         Ok(())
     }
 
     /// The once-a-second work: offline scan and route expiry, escalation,
     /// maintenance, command eviction and the scheduled report.
-    fn tick(&self, state: &mut LoopState, now: i64) -> anyhow::Result<()> {
+    fn tick(&self, state: &mut LoopState, router: &zmq::Socket, now: i64) -> anyhow::Result<()> {
         let scanned = Self::scan_offline_agents(state, now);
         // Routes expire whether or not offline detection is on, and whether
         // or not the scan worked: the API refuses commands for an agent with
         // no route, and a silent agent's route is dead whether or not its
         // silence raises an alert. A scan error is still returned (after the
         // expiry), so the loop logs and counts it.
-        let expired = self.expire_routes(state);
+        let expired = self.expire_routes(state, router);
         scanned?;
         expired?;
 

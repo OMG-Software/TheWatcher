@@ -43,12 +43,12 @@ impl RouteTimeouts {
     /// intervals. An agent silent for that long cannot be reached, whether or
     /// not its silence raises an alert, so commands for it are refused rather
     /// than sent to a dead route. A non-positive heartbeat counts as the
-    /// shortest valid one.
+    /// shortest valid one, with offline detection on or off.
     pub fn seconds_for(&self, heartbeat_interval_seconds: i32) -> i32 {
-        if self.base_seconds > 0 {
-            return effective_offline_timeout_seconds(self.base_seconds, heartbeat_interval_seconds);
-        }
-        effective_offline_timeout_seconds(0, heartbeat_interval_seconds.max(HEARTBEAT_INTERVAL_RANGE.min))
+        effective_offline_timeout_seconds(
+            self.base_seconds.max(0),
+            heartbeat_interval_seconds.max(HEARTBEAT_INTERVAL_RANGE.min),
+        )
     }
 }
 
@@ -69,6 +69,9 @@ pub struct OfflineAlerts {
     pipeline: Arc<AlertPipeline>,
     default_offline_after_seconds: i32,
     operator_disconnected: BTreeSet<String>,
+    /// The route timeouts last read from the store; at first, the
+    /// configured default.
+    last_route_timeouts: RouteTimeouts,
 }
 
 impl OfflineAlerts {
@@ -94,6 +97,9 @@ impl OfflineAlerts {
             pipeline,
             default_offline_after_seconds,
             operator_disconnected,
+            last_route_timeouts: RouteTimeouts {
+                base_seconds: default_offline_after_seconds,
+            },
         })
     }
 
@@ -159,10 +165,22 @@ impl OfflineAlerts {
     }
 
     /// The route timeouts for one server tick, from one read of the setting.
-    pub fn route_timeouts(&self) -> StoreResult<RouteTimeouts> {
-        Ok(RouteTimeouts {
+    /// They are also kept as [`last_route_timeouts`](Self::last_route_timeouts).
+    pub fn route_timeouts(&mut self) -> StoreResult<RouteTimeouts> {
+        let timeouts = RouteTimeouts {
             base_seconds: self.base_seconds()?,
-        })
+        };
+        self.last_route_timeouts = timeouts;
+        Ok(timeouts)
+    }
+
+    /// The route timeouts last read by [`route_timeouts`](Self::route_timeouts),
+    /// or the configured default before any read has worked. Routes expire
+    /// with these when the store cannot be read, so an outage does not keep
+    /// a dead agent's route, and with it the API's admission of its
+    /// commands, alive.
+    pub fn last_route_timeouts(&self) -> RouteTimeouts {
+        self.last_route_timeouts
     }
 
     /// The saved `offline_after_seconds`, else the configured default. Not

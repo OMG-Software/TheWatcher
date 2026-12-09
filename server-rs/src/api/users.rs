@@ -390,8 +390,9 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
     }
     // A password change ends sessions, so it holds the change lock like every
     // other change of access (after the hashing, which is slow). An admin's
-    // role is read again under it; a self-service change needs no second
-    // check, as the store's write itself requires this session to be live.
+    // role is read again under it. A self-service change is not checked again
+    // here: its store write applies only while this request's session is
+    // still live, in the same statement, and audits a session that ended.
     let (_change_guard, ()) = api.change_lock_authorized(|| {
         if self_service || normalize_role(&api.require_role(req, "viewer")?.role) == "global_admin" {
             Ok(())

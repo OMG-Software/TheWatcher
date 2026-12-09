@@ -49,18 +49,22 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     (was 64); a runbook URL with an invalid bracketed IPv6 host is refused.
   - `PUT /api/settings` validates every field before storing any, in one
     transaction, and a user is created with its groups in one transaction.
-    Approving, deleting and configuring agents and changing views hold one
-    lock across their check and write, so concurrent requests cannot bind one
-    CURVE key to two agents or overwrite each other's changes. Every change of
-    access (creating a user, a user's role, groups, account or password, an
-    agent's groups) takes that lock, and the requests that hold it check the
-    caller's access again under it, so nothing is written on access revoked
-    while a request waited for the lock. Interval and process limit changes
-    also admit their command again under it.
+    Approving, deleting and configuring agents (their thresholds included)
+    and changing views hold one lock across their check and write, so
+    concurrent requests cannot bind one CURVE key to two agents or overwrite
+    each other's changes. Every change of access (creating a user, a user's
+    role, groups, account or password, an agent's groups) takes that lock,
+    and the requests that hold it check the caller's access again under it,
+    so nothing is written on access revoked while a request waited for the
+    lock. Interval and process limit changes also admit their command again
+    under it, and command routes expire only under it, so an admitted command
+    is sent before its agent's route can expire.
   - With offline detection off, an agent's command route still expires after
     three heartbeat intervals without a frame, so commands for a silent agent
     are refused with 409 instead of being sent to a dead route. Routes also
-    expire when the offline scan fails.
+    expire when the offline scan fails or the settings cannot be read (with
+    the setting last read), follow a heartbeat interval changed while the
+    agent is silent, and never time out in under three seconds.
   - Entering maintenance sets the flag and clears active alerts in one
     transaction, a status transition is stored with its alert in one
     transaction (a failed alert is raised by the next reading instead of being

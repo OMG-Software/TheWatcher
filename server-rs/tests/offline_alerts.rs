@@ -579,7 +579,7 @@ fn given_route_timeouts_read_for_a_tick_when_the_setting_changes_then_they_keep_
     // GIVEN route timeouts read once, with offline_after_seconds saved as 120
     let store = memory_store();
     store.set_setting("offline_after_seconds", "120").unwrap();
-    let alerts = offline_alerts(&store, 60);
+    let mut alerts = offline_alerts(&store, 60);
     let timeouts = alerts.route_timeouts().unwrap();
 
     // WHEN the setting is changed to 0, turning offline detection off
@@ -598,7 +598,7 @@ fn given_offline_detection_off_when_a_route_timeout_is_computed_then_it_is_three
     // GIVEN offline detection turned off by the saved setting
     let store = memory_store();
     store.set_setting("offline_after_seconds", "0").unwrap();
-    let alerts = offline_alerts(&store, 60);
+    let mut alerts = offline_alerts(&store, 60);
     let timeouts = alerts.route_timeouts().unwrap();
 
     // WHEN route timeouts are computed for several heartbeat intervals
@@ -608,4 +608,53 @@ fn given_offline_detection_off_when_a_route_timeout_is_computed_then_it_is_three
     assert_eq!(timeouts.seconds_for(60), 180);
     assert_eq!(timeouts.seconds_for(0), 3);
     assert_eq!(timeouts.seconds_for(-4), 3);
+}
+
+#[test]
+fn given_offline_detection_on_with_a_one_second_base_when_the_heartbeat_is_not_positive_then_the_route_timeout_is_three_seconds()
+ {
+    // GIVEN offline detection on with the shortest base, 1 s
+    let store = memory_store();
+    store.set_setting("offline_after_seconds", "1").unwrap();
+    let mut alerts = offline_alerts(&store, 60);
+    let timeouts = alerts.route_timeouts().unwrap();
+
+    // WHEN route timeouts are computed for a missing or invalid heartbeat
+    // THEN the heartbeat counts as the shortest valid one (1 s), as with
+    // detection off: three heartbeats, never the 1 s base alone
+    assert_eq!(timeouts.seconds_for(0), 3);
+    assert_eq!(timeouts.seconds_for(-4), 3);
+    assert_eq!(timeouts.seconds_for(1), 3);
+}
+
+#[test]
+fn given_route_timeouts_read_once_when_the_settings_can_no_longer_be_read_then_the_last_read_ones_are_kept() {
+    // GIVEN route timeouts read once with offline_after_seconds saved as 120
+    let faulty = FaultyStore::new();
+    faulty.store.set_setting("offline_after_seconds", "120").unwrap();
+    let mut alerts = OfflineAlerts::new(Arc::clone(&faulty.store), pipeline_for(&faulty.store), 60).unwrap();
+    alerts.route_timeouts().unwrap();
+
+    // WHEN the settings can no longer be read
+    faulty.break_settings();
+    let read = alerts.route_timeouts();
+
+    // THEN the read fails, and the timeouts read before are the ones to use
+    assert!(read.is_err());
+    assert_eq!(alerts.last_route_timeouts().seconds_for(5), 120);
+}
+
+#[test]
+fn given_settings_that_have_never_been_read_when_the_route_timeouts_are_needed_then_the_configured_default_is_used() {
+    // GIVEN offline alerts with a configured default of 45 s whose settings cannot be read
+    let faulty = FaultyStore::new();
+    let mut alerts = OfflineAlerts::new(Arc::clone(&faulty.store), pipeline_for(&faulty.store), 45).unwrap();
+    faulty.break_settings();
+
+    // WHEN the route timeouts cannot be read
+    let read = alerts.route_timeouts();
+
+    // THEN the configured default is the one to use
+    assert!(read.is_err());
+    assert_eq!(alerts.last_route_timeouts().seconds_for(5), 45);
 }

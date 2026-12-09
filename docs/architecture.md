@@ -173,10 +173,18 @@ offline and then raises their `Heartbeat` alerts through `AlertPipeline`:
 - The same per-agent timeout expires an agent's learned command route when it
   has sent no frame for that long. With offline detection off, routes still
   expire, after three heartbeat intervals (the floor of the rule above), so
-  the API refuses commands for a silent agent either way. Expiry runs every
-  second even when the offline scan fails, and reads the setting once per
-  run: each route keeps the heartbeat interval stored when its last frame
-  was checked (the frame handler reads the agent's record anyway).
+  the API refuses commands for a silent agent either way. For a route, a
+  heartbeat of 0 or less counts as 1 s, so no route times out in under three
+  seconds.
+- Expiry runs every second, under the API's change lock, which the loop
+  takes without waiting: a second in which an API change holds it is
+  skipped. It first sends the commands already queued, so a command admitted
+  under the lock goes out before its route can expire. Each run reads the
+  setting and the approved agents' heartbeat intervals once (not once per
+  route), so a heartbeat interval changed while an agent is silent counts at
+  once. When the offline scan or those reads fail, routes still expire, with
+  the setting last read (at first, the configured default) and the interval
+  each route last had.
 - Agents in maintenance are never marked offline.
 - An agent an operator disconnected on purpose (#156) is marked offline but
   raises no alert until it sends a frame again.
@@ -654,7 +662,9 @@ queued for later. Every route that queues a command (`pause`, `resume`,
 check changes nothing: no setting is stored and nothing is queued. The
 interval and process limit routes, which store the setting before queueing
 the command, make the check again once they hold the change lock, so an agent
-that went offline while they waited for it gets the same `409`. "Can
+that went offline while they waited for it gets the same `409`. Route expiry
+takes that lock too, so the command they queue under it is sent before the
+agent's route can expire. "Can
 receive" means the server holds a live route for the agent (it has sent an
 authenticated frame since the server started and the route has not expired),
 not just the persisted `connected` flag, which survives a restart. `POST
@@ -664,7 +674,9 @@ not just the persisted `connected` flag, which survives a restart. `POST
 The ROUTER socket uses `ZMQ_ROUTER_MANDATORY` and every part of a command is
 sent with `dontwait`. A peer whose connection has just closed (`EHOSTUNREACH`)
 or a full send queue makes the command undelivered: it is logged and not
-recorded as dispatched.
+recorded as dispatched. A setting stored with an undelivered command still
+reaches the agent, which asks for its config when it connects and at every
+config poll.
 
 `GET /api/settings` returns the effective `reports_schedule`, `reports_hour`
 and `reports_day_of_week`; a malformed stored value reads as its default.

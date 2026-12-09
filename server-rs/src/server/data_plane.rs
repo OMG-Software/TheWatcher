@@ -565,14 +565,31 @@ impl Server {
     /// Drops routes whose agent has sent no frame for its route timeout (the
     /// per-agent offline timeout, or three heartbeats with offline detection
     /// off), so a closed connection's routing id cannot receive that agent's
-    /// commands and the API refuses commands for it. One store read per call
-    /// (the offline setting), none per route: each route carries the
-    /// heartbeat interval its last frame was checked against.
-    pub(super) fn expire_routes(&self, state: &mut LoopState) -> anyhow::Result<()> {
+    /// commands and the API refuses commands for it.
+    ///
+    /// It runs under the API's change lock, taken without waiting: while an
+    /// API change holds it, expiry waits for the next tick. The interval and
+    /// process-limit routes admit their command, store the setting and queue
+    /// the command under that lock, so the commands queued by then are sent
+    /// first, on the routes they were admitted against, and a route cannot
+    /// expire between a command's admission and its sending.
+    ///
+    /// Two store reads per call, none per route: the offline setting and the
+    /// approved agents' heartbeat intervals, so a heartbeat interval changed
+    /// while the agent is silent counts at once. When either read fails, the
+    /// routes still expire, with the setting last read and the intervals each
+    /// route last had, and the error is returned afterwards.
+    pub(super) fn expire_routes(&self, state: &mut LoopState, router: &zmq::Socket) -> anyhow::Result<()> {
         if state.agent_routes.is_empty() {
             return Ok(());
         }
-        let timeouts = state.offline_alerts.route_timeouts()?;
+        let Some(_change_guard) = self.api.api().try_change_lock() else {
+            log::trace!("Route expiry waits for an API change to finish");
+            return Ok(());
+        };
+        self.dispatch_commands(state, router);
+        let read = self.read_route_timeouts(state);
+        let timeouts = state.offline_alerts.last_route_timeouts();
         let now = Instant::now();
         let mut expired = Vec::new();
         for (agent_id, route) in &state.agent_routes {
@@ -593,6 +610,18 @@ impl Server {
         }
         if !expired.is_empty() {
             self.publish_reachable_agents(state);
+        }
+        read
+    }
+
+    /// Reads the route timeout setting and refreshes each route's heartbeat
+    /// interval from the agents' records.
+    fn read_route_timeouts(&self, state: &mut LoopState) -> anyhow::Result<()> {
+        state.offline_alerts.route_timeouts()?;
+        for agent in self.store.list_approved_agents()? {
+            if let Some(route) = state.agent_routes.get_mut(&agent.agent_id) {
+                route.heartbeat_seconds = agent.heartbeat_interval;
+            }
         }
         Ok(())
     }

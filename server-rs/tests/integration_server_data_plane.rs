@@ -424,32 +424,47 @@ fn given_an_old_connection_still_open_when_the_agent_reconnects_with_the_same_ro
 
 // ── Route expiry ────────────────────────────────────────────────────────────
 
+/// A server with `offline_after_seconds` saved, an agent `dp-agent` with a
+/// `heartbeat`-second heartbeat whose route the server has learned, and a
+/// second connection to the database.
+fn routed_agent(offline_after_seconds: i32, heartbeat: i32) -> (DataPlaneFixture, AgentPeer, rusqlite::Connection) {
+    let fx = DataPlaneFixture::start_with(&ServerFixtureOptions {
+        offline_after_seconds: Some(offline_after_seconds),
+        ..ServerFixtureOptions::with_curve(true)
+    });
+    let keys = keys();
+    fx.enroll_and_approve_with_key("dp-agent", &keys.public_key_z85);
+    let db = rusqlite::Connection::open(fx.scratch_dir().join("thewatcher.db")).unwrap();
+    db.execute(
+        "UPDATE agents SET heartbeat_interval=?1 WHERE agent_id='dp-agent';",
+        [heartbeat],
+    )
+    .unwrap();
+    let peer = fx.connect(&keys, "");
+    peer.send_cpu("dp-agent", 5.0);
+    assert!(fx.wait_for_rows("dp-agent", 1));
+    assert!(fx.runner.server.has_route("dp-agent"), "the route is learned");
+    (fx, peer, db)
+}
+
+/// Waits up to 10 s for commands to `dp-agent` to be refused (its route gone).
+fn commands_refused(fx: &DataPlaneFixture) -> bool {
+    eventually(
+        || fx.queue("dp-agent", "get_status") == 409,
+        Duration::from_secs(10),
+        Duration::from_millis(250),
+    )
+}
+
 #[test]
 fn given_offline_detection_disabled_when_a_connected_agent_falls_silent_then_its_route_expires_and_commands_are_refused()
  {
     // GIVEN a server with offline detection off (offline_after_seconds 0) and
     // an agent with a one-second heartbeat whose route the server has learned
-    let fx = DataPlaneFixture::start_with(&ServerFixtureOptions {
-        offline_after_seconds: Some(0),
-        ..ServerFixtureOptions::with_curve(true)
-    });
-    let keys = keys();
-    fx.enroll_and_approve_with_key("dp-agent", &keys.public_key_z85);
-    rusqlite::Connection::open(fx.scratch_dir().join("thewatcher.db"))
-        .unwrap()
-        .execute("UPDATE agents SET heartbeat_interval=1 WHERE agent_id='dp-agent';", [])
-        .unwrap();
-    let peer = fx.connect(&keys, "");
-    peer.send_cpu("dp-agent", 5.0);
-    assert!(fx.wait_for_rows("dp-agent", 1));
-    assert_eq!(fx.queue("dp-agent", "get_status"), 200, "the route is learned");
+    let (fx, peer, _db) = routed_agent(0, 1);
 
     // WHEN the agent, still connected, sends nothing for more than three heartbeats
-    let refused = eventually(
-        || fx.queue("dp-agent", "get_status") == 409,
-        Duration::from_secs(10),
-        Duration::from_millis(250),
-    );
+    let refused = commands_refused(&fx);
 
     // THEN its route is dropped all the same, and commands are refused
     assert!(refused, "the silent agent's route expires with offline detection off");
@@ -461,33 +476,90 @@ fn given_an_offline_scan_that_keeps_failing_when_a_connected_agent_falls_silent_
     // GIVEN offline detection on (base 1 s), an agent with a one-second
     // heartbeat whose route the server has learned, and a database that
     // refuses to mark any agent offline, so every offline scan fails
-    let fx = DataPlaneFixture::start_with(&ServerFixtureOptions {
-        offline_after_seconds: Some(1),
-        ..ServerFixtureOptions::with_curve(true)
-    });
-    let keys = keys();
-    fx.enroll_and_approve_with_key("dp-agent", &keys.public_key_z85);
-    let db = rusqlite::Connection::open(fx.scratch_dir().join("thewatcher.db")).unwrap();
-    db.execute("UPDATE agents SET heartbeat_interval=1 WHERE agent_id='dp-agent';", [])
-        .unwrap();
+    let (fx, peer, db) = routed_agent(1, 1);
     db.execute_batch(
-        "CREATE TRIGGER refuse_offline BEFORE UPDATE OF connected ON agents \
-         WHEN NEW.connected=0 BEGIN SELECT RAISE(ABORT,'injected fault'); END;",
+        "CREATE TRIGGER refuse_offline BEFORE UPDATE OF connected ON agents          WHEN NEW.connected=0 BEGIN SELECT RAISE(ABORT,'injected fault'); END;",
     )
     .unwrap();
-    let peer = fx.connect(&keys, "");
-    peer.send_cpu("dp-agent", 5.0);
-    assert!(fx.wait_for_rows("dp-agent", 1));
-    assert_eq!(fx.queue("dp-agent", "get_status"), 200, "the route is learned");
 
     // WHEN the agent, still connected, sends nothing for more than three heartbeats
-    let refused = eventually(
-        || fx.queue("dp-agent", "get_status") == 409,
-        Duration::from_secs(10),
-        Duration::from_millis(250),
-    );
+    let refused = commands_refused(&fx);
 
     // THEN its route is dropped although marking it offline fails
     assert!(refused, "the route expires even when the offline scan fails");
     drop(peer);
+}
+
+#[test]
+fn given_settings_the_server_can_no_longer_read_when_a_connected_agent_falls_silent_then_its_route_still_expires() {
+    // GIVEN offline detection on (base 1 s), an agent with a one-second
+    // heartbeat whose route the server has learned, and a settings table that
+    // goes away, so the offline scan and the route timeout read both fail
+    let (fx, peer, db) = routed_agent(1, 1);
+    db.execute_batch("ALTER TABLE server_settings RENAME TO server_settings_away;")
+        .unwrap();
+
+    // WHEN the agent, still connected, sends nothing for more than three heartbeats
+    let refused = commands_refused(&fx);
+
+    // THEN its route is dropped with the route timeouts last read
+    assert!(refused, "the route expires even when the settings cannot be read");
+    drop(peer);
+}
+
+#[test]
+fn given_a_silent_agent_whose_heartbeat_interval_is_lowered_when_the_new_route_timeout_passes_then_its_route_expires() {
+    // GIVEN offline detection off and an agent whose route was learned with a
+    // 60-second heartbeat (a three-minute route timeout)
+    let (fx, peer, db) = routed_agent(0, 60);
+
+    // WHEN its heartbeat interval is lowered to one second while it sends nothing
+    db.execute("UPDATE agents SET heartbeat_interval=1 WHERE agent_id='dp-agent';", [])
+        .unwrap();
+    let refused = commands_refused(&fx);
+
+    // THEN the route timeout follows the stored interval: the route expires
+    // after three seconds of silence, not three minutes
+    assert!(refused, "the route timeout uses the heartbeat interval stored now");
+    drop(peer);
+}
+
+#[test]
+fn given_an_api_change_holding_the_change_lock_when_a_silent_agents_route_times_out_then_it_outlives_the_change_and_its_command_is_sent()
+ {
+    // GIVEN offline detection off, an agent with a one-second heartbeat (a
+    // three-second route timeout) whose route the server has learned, and an
+    // API change holding the change lock, as a command route does from the
+    // command's admission to its queueing
+    let (fx, peer, _db) = routed_agent(0, 1);
+    let api = fx.runner.server.api();
+    let held = api.change_lock();
+
+    // WHEN the agent sends nothing for longer than its route timeout while the
+    // change holds the lock, and the change then queues its command and ends
+    std::thread::sleep(Duration::from_millis(4500));
+    let kept = fx.runner.server.has_route("dp-agent");
+    api.enqueue_command(
+        "dp-agent",
+        CommandMessage {
+            command_type: CommandType::GetStatus as u8,
+            command_id: "admitted-before-expiry".to_string(),
+            args: Vec::new(),
+        },
+    );
+    drop(held);
+
+    // THEN the route is not expired under the change, the admitted command is
+    // sent on it, and the route expires once the change is over
+    assert!(kept, "the route expired while an API change held the change lock");
+    let command = receive_command(&peer);
+    assert_eq!(command.command_id, "admitted-before-expiry");
+    assert!(
+        eventually(
+            || !fx.runner.server.has_route("dp-agent"),
+            Duration::from_secs(10),
+            POLL
+        ),
+        "the route expires after the change"
+    );
 }

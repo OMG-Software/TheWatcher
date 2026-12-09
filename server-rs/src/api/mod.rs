@@ -74,7 +74,7 @@ mod write_timeout;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
 use std::time::Duration;
 
 use crate::sodium;
@@ -226,21 +226,40 @@ impl Api {
     }
 
     /// Held by every route that reads or checks an agent or a view and then
-    /// changes it: the Configure save, the interval, process limit, group and
-    /// runbook routes, approval and deletion (with their ZAP key binding), and
-    /// view creation, update and deletion. Every change of access holds it
-    /// too: a user's role or groups, creating, disabling, enabling or deleting
-    /// a user, a password change (which ends sessions), and an agent's groups
+    /// changes it: the Configure save, the thresholds, interval, process
+    /// limit, group and runbook routes, approval and deletion (with their ZAP
+    /// key binding), and view creation, update and deletion. Every change of
+    /// access holds it too: a user's role or groups, creating, disabling,
+    /// enabling or deleting a user, a password change (which ends the
+    /// account's other sessions: all of them for an admin's reset, all but
+    /// the one that made it for a self-service change), and an agent's groups
     /// or its deletion. These routes take it through [`Api::change_lock_authorized`],
-    /// so the caller's own access is checked under it as well. A check made
-    /// under it cannot be overtaken by another of these writes before its own
-    /// write lands, so no save is lost to a stale read, nothing is written on
-    /// access revoked in between, and no key ends up bound twice or removed
-    /// from the agent that now owns it. Only store calls and in-memory updates
-    /// (the ZAP key set, the command queue) run under it, never network I/O
-    /// or password hashing.
+    /// so the caller's access is checked under it as well; the exception is a
+    /// self-service password change, whose store write itself applies only
+    /// while the request's session is still live. A check made under
+    /// it cannot be overtaken by another of these writes before its own write
+    /// lands, so no save is lost to a stale read, nothing is written on access
+    /// revoked in between, and no key ends up bound twice or removed from the
+    /// agent that now owns it.
+    ///
+    /// The server loop takes it to expire routes, without waiting (see
+    /// [`Api::try_change_lock`]), so a command admitted under it is queued,
+    /// and sent, before its agent's route can expire. Only store calls and
+    /// in-memory updates (the ZAP key set, the command queue, the loop's
+    /// routes and its non-blocking sends) run under it, never password
+    /// hashing or anything that waits on a client or an agent.
     pub fn change_lock(&self) -> MutexGuard<'_, ()> {
         locked(&self.change_mutex)
+    }
+
+    /// The change lock if it is free now, else `None`: for the server loop,
+    /// which must not wait for an API request.
+    pub(crate) fn try_change_lock(&self) -> Option<MutexGuard<'_, ()>> {
+        match self.change_mutex.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        }
     }
 
     /// Takes the change lock, then authorizes the request again with

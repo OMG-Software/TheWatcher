@@ -31,6 +31,10 @@ fn set_thresholds(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     let id = req.path_param("id");
     api.require_agent_access(req, "operator", id)?;
 
+    // Like the Configure save: access is checked again under the change lock,
+    // so nothing is written for a caller whose access was revoked while it
+    // waited, and two changes are applied one after the other.
+    let (_change_guard, _session) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
     let Some(record) = api.store().get_agent(id)? else {
         return Err(ApiError::not_found("agent not found"));
     };

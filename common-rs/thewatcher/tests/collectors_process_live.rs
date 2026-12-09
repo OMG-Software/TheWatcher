@@ -243,11 +243,21 @@ fn given_a_linux_child_when_listed_then_its_comm_and_state_come_from_proc() {
     // GIVEN a sleeping child process
     let child = IdleChild::start();
 
-    // WHEN it is listed
-    let processes = collect(&mut ProcessCollector::new(ALL));
+    // WHEN it is listed until it has settled: a child that has just started
+    // is briefly running ("R") or waiting on disk while its program pages in
+    // ("D", seen in CI), and only then goes to sleep
+    let mut collector = ProcessCollector::new(ALL);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let found = loop {
+        let processes = collect(&mut collector);
+        let found = find(&processes, child.pid()).expect("the child is listed").clone();
+        if found.status == "S" || Instant::now() >= deadline {
+            break found;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
 
-    // THEN it is reported as "sleep" with a one-letter run state (sleeping, or running for a moment)
-    let found = find(&processes, child.pid()).expect("the child is listed");
+    // THEN it is reported by its comm, "sleep", with the one-letter state for sleeping
     assert_eq!(found.name, "sleep");
-    assert!(found.status == "S" || found.status == "R", "state {}", found.status);
+    assert_eq!(found.status, "S", "the child never reached the sleeping state");
 }
