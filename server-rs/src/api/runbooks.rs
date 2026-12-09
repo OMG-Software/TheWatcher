@@ -52,6 +52,11 @@ fn create_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     // SEC-11: an optional agent_id scopes the runbook to one agent;
     // it is only shown to sessions that can see that agent.
     let agent_id: String = json::value(&body, "agent_id", String::new())?;
+    // Refused before any lookup, as every other agent id in a body is: the
+    // store cannot be asked for an id with a NUL byte (PostgreSQL cannot bind
+    // it). Its length is left to the lookup, which finds no agent (404), as
+    // in the C++ server.
+    validation::require_valid(validation::check_no_nul("agent_id", &agent_id))?;
     require_runbook_scope(api, &session, &agent_id)?;
     let mut rec = RunbookRecord {
         agent_id,

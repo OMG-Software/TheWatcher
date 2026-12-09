@@ -496,6 +496,31 @@ fn given_an_operator_creating_a_silence_when_its_access_is_revoked_while_it_wait
 }
 
 #[test]
+fn given_a_silence_that_ends_while_its_request_waits_for_the_lock_when_it_gets_the_lock_then_it_is_refused_as_past() {
+    // GIVEN a silence that ends 1.5 s from now, its creation waiting for the change lock
+    let race = Revocation::new();
+    let until_ms = now_ms() + 1_500;
+
+    // WHEN its end passes before the creation gets the lock
+    let status = race.send_then_revoke(
+        "POST",
+        "/api/silences".to_string(),
+        "gop",
+        json!({ "agent_id": "busy", "indicator": "cpu", "until_ms": until_ms }),
+        |_| {
+            while now_ms() <= until_ms + 50 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        },
+    );
+
+    // THEN the end is checked again under the lock: 400, and no silence that
+    // has already ended is stored
+    assert_eq!(status, 400);
+    assert!(race.store().list_silences().unwrap().is_empty());
+}
+
+#[test]
 fn given_an_operator_deleting_a_silence_when_its_access_is_revoked_while_it_waits_then_the_silence_is_kept() {
     // GIVEN a silence for an agent of a group operator's group, and its deletion waiting for the change lock
     let race = Revocation::new();

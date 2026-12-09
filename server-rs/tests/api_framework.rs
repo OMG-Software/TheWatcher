@@ -485,6 +485,27 @@ fn given_a_route_with_a_json_body_when_a_second_content_type_header_is_not_json_
 }
 
 #[test]
+fn given_a_route_with_a_json_body_when_its_only_content_type_header_is_empty_then_the_body_is_read_as_json() {
+    // GIVEN a running server
+    let fx = ApiFixture::new();
+
+    // WHEN a login arrives with one Content-Type header whose value is empty
+    let reply = fx
+        .client
+        .send(
+            "POST",
+            "/api/login",
+            &[],
+            Some(("", br#"{"username":"a","password":"b"}"#)),
+        )
+        .unwrap();
+
+    // THEN it is read as a missing header, as cpp-httplib's
+    // get_header_value("Content-Type") gave "" for both: the login is checked (401)
+    assert_eq!(reply.status, 401);
+}
+
+#[test]
 fn given_a_route_with_a_json_body_when_a_second_content_type_header_is_empty_then_it_is_415() {
     // GIVEN a running server
     let fx = ApiFixture::new();

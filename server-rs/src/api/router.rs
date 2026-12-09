@@ -5,7 +5,8 @@
 //! `api/mod.rs` calls it once. Patterns are `/`-separated segments; a segment
 //! `:name` matches any one segment (possibly empty) and is read back with
 //! `Request::path_param("name")`. The whole path must match, so `/api/users/:id`
-//! does not match `/api/users/5/disable`. The first matching route in
+//! does not match `/api/users/5/disable`. A `:name` segment never matches text
+//! with a NUL byte. The first matching route in
 //! registration order wins. A path no route of the method matches is a 404 with
 //! no body, also when another method has a route for it (cpp-httplib sends no
 //! 405). `HEAD` runs the `GET` handlers; the body is dropped when it is sent.
@@ -126,6 +127,10 @@ fn match_path(segments: &[Segment], path: &str) -> Option<Vec<(String, String)>>
         match segment {
             Segment::Literal(literal) if literal == part => {}
             Segment::Literal(_) => return None,
+            // A NUL byte (%00 decoded) names nothing that can be stored, and
+            // PostgreSQL cannot bind it, so such a path matches no route
+            // rather than reach the store with it.
+            Segment::Param(_) if part.contains('\0') => return None,
             Segment::Param(name) => params.push((name.clone(), part.to_string())),
         }
     }
@@ -153,6 +158,25 @@ mod tests {
         assert!(matches!(routes.find("PUT", "/api/users/5/disable"), Routed::NotFound));
         assert!(matches!(routes.find("PUT", "/api/users/5/"), Routed::NotFound));
         assert!(matches!(routes.find("GET", "/api/users/5"), Routed::NotFound));
+    }
+
+    #[test]
+    fn given_a_parameter_route_when_the_decoded_segment_holds_a_nul_byte_then_no_route_matches() {
+        // GIVEN a route whose parameter names a stored record
+        let mut routes = Routes::new();
+        routes.get("/api/agents/:id/history", ok);
+        // WHEN a path whose segment decoded to text with a NUL byte (%00) is looked up
+        // THEN no route matches: no record can have that name, and the store
+        // never sees it (PostgreSQL cannot bind it)
+        assert!(matches!(
+            routes.find("GET", "/api/agents/a1\0x/history"),
+            Routed::NotFound
+        ));
+        assert!(matches!(routes.find("GET", "/api/agents/\0/history"), Routed::NotFound));
+        assert!(matches!(
+            routes.find("GET", "/api/agents/a1/history"),
+            Routed::Handler(..)
+        ));
     }
 
     #[test]

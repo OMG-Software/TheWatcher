@@ -65,7 +65,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
         || "TheWatcherAgent".to_string(),
         |program| program.to_string_lossy().into_owned(),
     );
-    match cli::arguments_as_text(args).and_then(cli::parse_args) {
+    match cli::parse_args(args) {
         Ok(Invocation::Help) => {
             print_out(&cli::usage(&program));
             ExitCode::SUCCESS

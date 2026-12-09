@@ -202,12 +202,16 @@ bug.
   with `Argument is not valid Unicode: ...` and exit status 1. The C++ server
   took the bytes as they were; the Rust server keeps its config and database
   paths as text, so it refuses such an argument rather than change it into a
-  different path. The Rust agent does the same.
+  different path. Each argument is read when the parser reaches it, so
+  `--help` and `--version` still act when such an argument comes after them.
+  The Rust agent does the same.
 - **Deeply nested JSON.** A malformed request body gets nlohmann/json's error
   message word for word, a NUL byte after a document ends it, and a number too
   large for a double is the same `out_of_range.406` error, all as the C++
-  server answered. A document nested more than 128 levels deep is refused with
-  `400`; nlohmann had no limit.
+  server answered. A document nested 128 levels deep or more is refused with
+  `400`; nlohmann had no limit. The limit keeps a request from overflowing a
+  thread's stack, which would abort the whole server: working on a JSON value
+  in Rust recurses once per level. No API body comes near it.
 - **Very large request heads.** A request with more than 200 headers, or a
   head larger than cpp-httplib ever accepted, is answered `431` where the C++
   server answered `400` ([ADR-0013](adr/0013-the-rust-servers-rest-api-runs-on-hyper-with-cpp-httplibs-limits.md)).
@@ -228,7 +232,9 @@ bug.
   `403`, as every other unsafe request was; the session cookie is found by its
   exact name, where the C++ server took any cookie whose name ended in
   `tw_session`; a request with two `Content-Type` headers is `415`; stored text
-  with a NUL character is `400` instead of being cut short; silence and runbook
+  with a NUL character is `400` instead of being cut short, as is a runbook's
+  `agent_id` with one, and a path segment with an encoded NUL (`%00`) matches
+  no route (`404`) instead of reaching the store; silence and runbook
   indicators may be 256 bytes, not 64; and a runbook URL whose bracketed host
   is not a valid IPv6 address is refused ([REST API](api.md#requests-and-responses)).
 - **All-or-nothing changes.** `PUT /api/settings` checks every field before it
@@ -249,11 +255,11 @@ bug.
   to another user by an admin who has just been demoted. (A self-service
   password change is stored only while its session is still live, checked in
   the same store statement.) An agent deleted while a change of its groups
-  waited is `404`. An interval or process limit change also admits its
-  command again under the lock, so an agent that went offline meanwhile gets
-  `409` with nothing stored, and routes expire only
-  under it, so an admitted command is sent before its agent's route can
-  expire.
+  waited is `404`, and a silence whose `until_ms` passed while it waited is
+  `400`, not stored already over. An interval or process limit change also
+  admits its command again under the lock, so an agent that went offline
+  meanwhile gets `409` with nothing stored, and routes expire only under it,
+  so an admitted command is sent before its agent's route can expire.
   Entering maintenance sets the flag and clears the agent's active alerts in
   one transaction; a status transition is stored with the alert it raises in
   one transaction, so a failed alert is raised again by the next reading

@@ -33,9 +33,13 @@ pub fn truncate_utf8(value: &mut String, max_bytes: usize) {
 /// Reject bodies where Content-Type is present but is not application/json
 /// (L-3). Only the media type counts (the part before the first ';', trimmed
 /// and compared case-insensitively per RFC 9110), so parameters such as
-/// "; charset=utf-8" are fine but "application/jsonp" is not. A missing header
-/// is tolerated for backward compatibility. Content-Type is a single-value
-/// field, so a request with two of them is refused as well, whatever they say.
+/// "; charset=utf-8" are fine but "application/jsonp" is not. A missing header,
+/// or one header with an empty value, is tolerated for backward compatibility:
+/// cpp-httplib's `get_header_value` gave the C++ server "" for both. An empty
+/// value is also no way past the CSRF defences: a browser sends it only from a
+/// script, cross-origin only after a preflight, and unsafe requests from
+/// another origin are refused anyway. Content-Type is a single-value field, so
+/// a request with two of them is refused as well, whatever they say.
 pub fn is_json_content_type(request: &Request) -> bool {
     // Two Content-Type headers are refused whatever the second one holds, an
     // empty value included.

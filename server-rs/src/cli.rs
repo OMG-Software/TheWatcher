@@ -149,23 +149,39 @@ fn non_empty(value: String) -> Option<String> {
 /// The value of `option`, or the "unknown argument" error that the C++ server
 /// gives an option with no value after it (its `i + 1 < argc` guard falls
 /// through to the unknown-argument branch).
-fn value_of<S: AsRef<str>>(args: &mut impl Iterator<Item = S>, option: &str) -> Result<String, CliError> {
+fn value_of<S: Argument>(args: &mut impl Iterator<Item = S>, option: &str) -> Result<String, CliError> {
     args.next()
-        .map(|value| value.as_ref().to_string())
-        .ok_or_else(|| CliError::UnknownArgument(option.to_string()))
+        .ok_or_else(|| CliError::UnknownArgument(option.to_string()))?
+        .into_text()
 }
 
-/// The arguments after the program name, as text. One that is not valid
-/// Unicode is refused rather than changed: replacing its invalid bytes would
-/// turn a path into a different one, and the paths the server keeps (the config
-/// path and those derived from it) are text.
-pub fn arguments_as_text<I: IntoIterator<Item = OsString>>(args: I) -> Result<Vec<String>, CliError> {
-    args.into_iter()
-        .map(|arg| {
-            arg.into_string()
-                .map_err(|arg| CliError::NotUnicode(arg.to_string_lossy().into_owned()))
-        })
-        .collect()
+/// One command-line argument: text already, or an `OsString` from the
+/// operating system, read as text only when [`parse_args`] reaches it.
+pub trait Argument {
+    /// The argument as text. One that is not valid Unicode is refused rather
+    /// than changed: replacing its invalid bytes would turn a path into a
+    /// different one, and the paths the server keeps (the config path and
+    /// those derived from it) are text.
+    fn into_text(self) -> Result<String, CliError>;
+}
+
+impl Argument for OsString {
+    fn into_text(self) -> Result<String, CliError> {
+        self.into_string()
+            .map_err(|arg| CliError::NotUnicode(arg.to_string_lossy().into_owned()))
+    }
+}
+
+impl Argument for String {
+    fn into_text(self) -> Result<String, CliError> {
+        Ok(self)
+    }
+}
+
+impl Argument for &str {
+    fn into_text(self) -> Result<String, CliError> {
+        Ok(self.to_string())
+    }
 }
 
 /// Parses the arguments after the program name.
@@ -173,11 +189,13 @@ pub fn arguments_as_text<I: IntoIterator<Item = OsString>>(args: I) -> Result<Ve
 /// Like the C++ server, `--help` and `--version` act at once, so they win over
 /// any argument after them but not over an unknown argument before them.
 /// `--genkey` wins over every other option that parsed, then
-/// `--uninstall-service`.
+/// `--uninstall-service`. Each argument is read as text only when it is
+/// reached, so one that is not valid Unicode after `--help` or `--version`
+/// does not stop them.
 pub fn parse_args<I, S>(args: I) -> Result<Invocation, CliError>
 where
     I: IntoIterator<Item = S>,
-    S: AsRef<str>,
+    S: Argument,
 {
     let mut args = args.into_iter();
     let mut options = Options::default();
@@ -185,7 +203,8 @@ where
     let mut uninstall_service = false;
 
     while let Some(arg) = args.next() {
-        let arg = arg.as_ref();
+        let arg = arg.into_text()?;
+        let arg = arg.as_str();
         match arg {
             "--help" | "-h" => return Ok(Invocation::Help),
             "--version" => return Ok(Invocation::Version),
@@ -381,12 +400,12 @@ mod tests {
     // ---- arguments that are not Unicode ------------------------------------
 
     #[test]
-    fn given_an_argument_that_is_not_unicode_when_read_then_it_is_refused_rather_than_changed() {
+    fn given_an_argument_that_is_not_unicode_when_parsed_then_it_is_refused_rather_than_changed() {
         // GIVEN a config path with a code unit that is not valid Unicode
         let args = vec![OsString::from("--config"), not_unicode("/etc/thewatcher/server")];
 
-        // WHEN the arguments are read as text
-        let result = arguments_as_text(args);
+        // WHEN the arguments are parsed
+        let result = parse_args(args);
 
         // THEN the argument is refused, naming it, instead of being changed into another path
         let Err(CliError::NotUnicode(shown)) = result else {
@@ -401,18 +420,48 @@ mod tests {
     }
 
     #[test]
-    fn given_unicode_arguments_when_read_then_they_are_kept_as_given() {
+    fn given_unicode_arguments_when_parsed_then_they_are_kept_as_given() {
         // GIVEN arguments with non-ASCII text
         let args = vec![OsString::from("--config"), OsString::from("/srv/données/server.conf")];
 
-        // WHEN read as text
-        let result = arguments_as_text(args);
+        // WHEN parsed
+        let result = parse_args(args);
 
-        // THEN they are kept exactly
-        assert_eq!(
-            result,
-            Ok(vec!["--config".to_string(), "/srv/données/server.conf".to_string()])
-        );
+        // THEN the path is kept exactly
+        let Ok(Invocation::Run(options)) = result else {
+            panic!("expected a run, got {result:?}");
+        };
+        assert_eq!(options.config_path.as_deref(), Some("/srv/données/server.conf"));
+    }
+
+    #[test]
+    fn given_help_or_version_before_an_argument_that_is_not_unicode_when_parsed_then_they_still_act() {
+        // GIVEN --help, -h and --version, each followed by an argument that is not valid Unicode
+        for (option, expected) in [
+            ("--help", Invocation::Help),
+            ("-h", Invocation::Help),
+            ("--version", Invocation::Version),
+        ] {
+            let args = vec![OsString::from(option), not_unicode("junk")];
+
+            // WHEN parsed
+            let result = parse_args(args);
+
+            // THEN they act at once, as they win over every later argument
+            assert_eq!(result, Ok(expected), "{option}");
+        }
+    }
+
+    #[test]
+    fn given_an_argument_that_is_not_unicode_before_help_when_parsed_then_it_is_refused() {
+        // GIVEN an argument that is not valid Unicode, then --help
+        let args = vec![not_unicode("junk"), OsString::from("--help")];
+
+        // WHEN parsed
+        let result = parse_args(args);
+
+        // THEN it is refused, as an unknown argument before --help is
+        assert!(matches!(result, Err(CliError::NotUnicode(_))), "{result:?}");
     }
 
     fn run_options(args: &[&str]) -> Options {

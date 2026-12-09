@@ -55,8 +55,13 @@ pub fn type_name(value: &Value) -> &'static str {
 pub fn parse(text: &[u8]) -> Result<Value, JsonError> {
     let document = crate::json_syntax::check(text)?;
     let text = &text[document];
-    // A document nlohmann accepts that serde_json refuses nests more than 128
-    // deep (nlohmann has no limit): that error keeps serde_json's reason.
+    // A document nlohmann accepts that serde_json refuses nests 128 levels or
+    // more (nlohmann had no limit): that error keeps serde_json's reason. The
+    // limit stays on purpose. Building, cloning, comparing, serialising and
+    // dropping a `Value` all recurse once per level, so a request nested
+    // without limit could overflow a server thread's stack, and a stack
+    // overflow aborts the whole process. No API body or stored document comes
+    // near that depth; nlohmann's own copy and dump() recursed as well.
     serde_json::from_slice(text).map_err(|error| {
         let full = error.to_string();
         // serde_json appends " at line L column C"; the position goes first here.

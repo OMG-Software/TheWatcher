@@ -103,6 +103,41 @@ fn given_an_admin_when_runbook_notes_contain_a_nul_byte_then_it_is_400_and_no_ru
 }
 
 /// A collector config whose `field` holds a NUL byte, every other text valid.
+#[test]
+fn given_an_admin_when_a_runbook_agent_id_contains_a_nul_byte_then_it_is_400_before_any_lookup() {
+    // GIVEN an admin session and an agent "a1"
+    let fx = admin_with_agent();
+
+    // WHEN a runbook is created for "a1" followed by a NUL byte
+    let reply = fx.request(
+        "POST",
+        "/api/runbooks",
+        "admin",
+        Some(&json!({ "agent_id": "a1\u{0}x", "status": "red", "url": "https://wiki.example.com/cpu" })),
+    );
+
+    // THEN it is a 400 naming the field, as for every other agent id in a
+    // body, on both backends (PostgreSQL could not even look it up), and
+    // nothing is stored
+    assert_eq!(reply.status, 400);
+    assert_eq!(reply.body["error"], "agent_id must not contain NUL characters");
+    assert!(fx.store.list_runbooks().unwrap().is_empty());
+}
+
+#[test]
+fn given_an_admin_when_an_agent_path_holds_an_encoded_nul_byte_then_it_is_404_from_the_router() {
+    // GIVEN an admin session and an agent "a1"
+    let fx = admin_with_agent();
+
+    // WHEN the agent's history is asked for with %00 in its id
+    let reply = fx.request("GET", "/api/agents/a1%00x/history", "admin", None);
+
+    // THEN no route matches it: the router's 404, without a body, on both
+    // backends (the handler would have asked the store for that id)
+    assert_eq!(reply.status, 404);
+    assert_eq!(reply.body, serde_json::Value::Null);
+}
+
 fn collector_config_with_nul_in(field: &str) -> thewatcher::collector_config::CollectorConfig {
     use thewatcher::collector_config::{
         CollectorConfig, DiskMonitorConfig, LogMonitorConfig, NetworkInterfaceConfig, ProcessWatchConfig,

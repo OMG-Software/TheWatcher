@@ -125,6 +125,76 @@ fn given_documents_nlohmann_accepts_when_parsed_then_each_is_accepted() {
 }
 
 #[test]
+fn given_integers_beyond_64_bits_when_parsed_then_they_are_the_doubles_nlohmann_makes_of_them() {
+    // GIVEN integers just past the 64-bit range, one far past it, and the
+    // range's own ends. nlohmann/json 3.12.0 parses the first three as the
+    // doubles 1.8446744073709552e+19, -9.223372036854776e+18 and 1e+30, and
+    // keeps the ends as integers
+    let cases: [(&[u8], serde_json::Value); 6] = [
+        (
+            b"18446744073709551616",
+            serde_json::json!(18_446_744_073_709_551_616.0_f64),
+        ),
+        (
+            b"-9223372036854775809",
+            serde_json::json!(-9_223_372_036_854_775_809.0_f64),
+        ),
+        (b"1000000000000000000000000000000", serde_json::json!(1e30_f64)),
+        (
+            b"{\"n\":18446744073709551616}",
+            serde_json::json!({ "n": 18_446_744_073_709_551_616.0_f64 }),
+        ),
+        (b"18446744073709551615", serde_json::json!(u64::MAX)),
+        (b"-9223372036854775808", serde_json::json!(i64::MIN)),
+    ];
+    for (input, expected) in cases {
+        // WHEN parsed
+        let value = json::parse(input).expect("nlohmann accepts it");
+
+        // THEN it is the same number nlohmann makes of it
+        assert_eq!(value, expected, "input {:?}", String::from_utf8_lossy(input));
+    }
+}
+
+/// `depth` arrays, one inside the other.
+fn nested_arrays(depth: usize) -> Vec<u8> {
+    let mut text = vec![b'['; depth];
+    text.extend(std::iter::repeat_n(b']', depth));
+    text
+}
+
+#[test]
+fn given_documents_nested_up_to_127_levels_when_parsed_then_they_are_accepted_and_deeper_ones_are_not() {
+    // GIVEN arrays nested 127 and 128 levels deep
+    // WHEN parsed
+    let at_limit = json::parse(&nested_arrays(127));
+    let past_limit = json::parse(&nested_arrays(128));
+
+    // THEN the limit that keeps the server's stack bounded (serde_json's
+    // recursion limit) lets 127 levels through and refuses one more with a
+    // parse error
+    assert!(at_limit.is_ok(), "{at_limit:?}");
+    let message = past_limit.expect_err("past the limit").0;
+    assert!(
+        message.starts_with("[json.exception.parse_error.101] parse error at line 1, column "),
+        "{message}"
+    );
+}
+
+#[test]
+fn given_a_document_nested_100000_levels_deep_when_parsed_then_it_is_refused_without_exhausting_the_stack() {
+    // GIVEN arrays nested 100 000 levels deep, which recursion over a value
+    // that deep would need far more stack than a thread has
+    let text = nested_arrays(100_000);
+
+    // WHEN parsed
+    let result = json::parse(&text);
+
+    // THEN it is a parse error, and the test thread is still here to see it
+    assert!(result.is_err());
+}
+
+#[test]
 fn given_a_nul_byte_after_a_document_when_parsed_then_what_follows_it_is_ignored() {
     // GIVEN an object followed by a NUL byte and text that is not JSON
     let input = b"{\"a\":1}\x00junk";

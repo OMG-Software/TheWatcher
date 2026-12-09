@@ -47,13 +47,15 @@ the agent's groups gets `403`. The legacy role names `admin`, `operator` and
 
 - Request bodies are JSON. Every route that parses a JSON body answers `415` when
   a `Content-Type` header is present but is not `application/json`, or when
-  there is more than one `Content-Type` header (a missing header is tolerated).
+  there is more than one `Content-Type` header (a missing header, or a single
+  one with an empty value, is tolerated).
   A route that takes no body, such as acknowledging an alert, also accepts an
   empty one.
 - Text the server stores (agent ids, user, group and view names, reasons,
   notes, descriptions, indicators, runbook URLs and markdown) must not contain a
   NUL character (`\u0000`): `400` with `<field> must not contain NUL characters`.
-  Passwords may; they are only hashed.
+  Passwords may; they are only hashed. A path whose id or name decodes to text
+  with a NUL character (`%00`) matches no route: `404` with no body.
 - A request that changes several things changes all of them or none: a
   `PUT /api/settings` with one invalid field stores none of the others, and a
   user whose groups cannot be saved is not created.

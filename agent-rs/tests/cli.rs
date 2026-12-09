@@ -6,8 +6,7 @@ use std::ffi::OsString;
 
 use thewatcher::crypto::CurveKeyPair;
 use thewatcher_agent::cli::{
-    CliError, DEFAULT_SERVICE_NAME, EXIT_USAGE, Invocation, Options, arguments_as_text, genkey_text, parse_args, usage,
-    version_line,
+    CliError, DEFAULT_SERVICE_NAME, EXIT_USAGE, Invocation, Options, genkey_text, parse_args, usage, version_line,
 };
 
 /// `prefix` followed by a code unit that is not valid Unicode on this
@@ -30,12 +29,12 @@ fn not_unicode(prefix: &str) -> OsString {
 }
 
 #[test]
-fn given_an_argument_that_is_not_unicode_when_read_then_it_is_refused_rather_than_changed() {
+fn given_an_argument_that_is_not_unicode_when_parsed_then_it_is_refused_rather_than_changed() {
     // GIVEN a config path with a code unit that is not valid Unicode
     let args = vec![OsString::from("--config"), not_unicode("/etc/thewatcher/agent")];
 
-    // WHEN the arguments are read as text
-    let result = arguments_as_text(args);
+    // WHEN the arguments are parsed
+    let result = parse_args(args);
 
     // THEN the argument is refused, naming it, instead of being changed into another path
     let Err(CliError::NotUnicode(shown)) = result else {
@@ -50,18 +49,48 @@ fn given_an_argument_that_is_not_unicode_when_read_then_it_is_refused_rather_tha
 }
 
 #[test]
-fn given_unicode_arguments_when_read_then_they_are_kept_as_given() {
+fn given_unicode_arguments_when_parsed_then_they_are_kept_as_given() {
     // GIVEN arguments with non-ASCII text
     let args = vec![OsString::from("--config"), OsString::from("/srv/données/agent.conf")];
 
-    // WHEN read as text
-    let result = arguments_as_text(args);
+    // WHEN parsed
+    let result = parse_args(args);
 
-    // THEN they are kept exactly
-    assert_eq!(
-        result,
-        Ok(vec!["--config".to_string(), "/srv/données/agent.conf".to_string()])
-    );
+    // THEN the path is kept exactly
+    let Ok(Invocation::Run(options)) = result else {
+        panic!("expected a run, got {result:?}");
+    };
+    assert_eq!(options.config_path.as_deref(), Some("/srv/données/agent.conf"));
+}
+
+#[test]
+fn given_help_or_version_before_an_argument_that_is_not_unicode_when_parsed_then_they_still_act() {
+    // GIVEN --help, -h and --version, each followed by an argument that is not valid Unicode
+    for (option, expected) in [
+        ("--help", Invocation::Help),
+        ("-h", Invocation::Help),
+        ("--version", Invocation::Version),
+    ] {
+        let args = vec![OsString::from(option), not_unicode("junk")];
+
+        // WHEN parsed
+        let result = parse_args(args);
+
+        // THEN they act at once, as they win over every later argument
+        assert_eq!(result, Ok(expected), "{option}");
+    }
+}
+
+#[test]
+fn given_an_argument_that_is_not_unicode_before_help_when_parsed_then_it_is_refused() {
+    // GIVEN an argument that is not valid Unicode, then --help
+    let args = vec![not_unicode("junk"), OsString::from("--help")];
+
+    // WHEN parsed
+    let result = parse_args(args);
+
+    // THEN it is refused, as an unknown argument before --help is
+    assert!(matches!(result, Err(CliError::NotUnicode(_))), "{result:?}");
 }
 
 fn parse(args: &[&str]) -> Result<Invocation, CliError> {

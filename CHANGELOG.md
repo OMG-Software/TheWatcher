@@ -60,7 +60,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - `POST /api/login` from another origin is refused with 403 (login CSRF);
     the session cookie is matched by its exact name, not as a suffix of
     another cookie's; two `Content-Type` headers are 415; stored text with a
-    NUL character is 400; silence and runbook indicators may be 256 bytes
+    NUL character is 400, as is a runbook `agent_id` with one; a path segment
+    with an encoded NUL (`%00`) matches no route (404) instead of reaching the
+    store; silence and runbook indicators may be 256 bytes
     (was 64); a runbook URL with an invalid bracketed IPv6 host is refused.
   - `PUT /api/settings` validates every field before storing any, in one
     transaction, and a user is created with its groups in one transaction.
@@ -104,10 +106,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     cpp-httplib ever accepted, is answered 431 where the C++ server answered 400.
   - A malformed JSON body gets nlohmann/json's error message word for word,
     and a NUL byte after a document ends it, as in the C++ server; a document
-    nested more than 128 levels deep is refused (nlohmann had no limit).
+    nested 128 levels deep or more is refused (nlohmann had no limit), so no
+    request can overflow a server thread's stack.
   - A command-line argument that is not valid Unicode is refused with an error
     by the server and the agent, rather than changed into a different path; the
-    C++ programs took its bytes as they were.
+    C++ programs took its bytes as they were. `--help` and `--version` still
+    act when such an argument comes after them.
   - A log file that cannot be opened is reported on the console at startup;
     the C++ server carried on silently.
 - The Rust code is laid out like the C++ code: the agent in `agent-rs/`, the

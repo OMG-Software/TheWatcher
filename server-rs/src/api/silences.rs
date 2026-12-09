@@ -95,6 +95,13 @@ fn create_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
         api.check_body_agent(&rec.agent_id, true)?;
         Ok(session)
     })?;
+    // The end is checked again against the time the silence is stored: one
+    // that ended while the request waited for the lock is refused, not
+    // stored already over.
+    rec.created_at = now_ms();
+    if rec.until_ms <= rec.created_at {
+        return Err(ApiError::bad_request("until_ms must be in the future"));
+    }
     rec.created_by = session.username.clone();
     let silence_id = api.store().create_silence(&rec)?;
     log::info!(

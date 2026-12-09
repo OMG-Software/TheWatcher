@@ -248,7 +248,8 @@ differs is a bug.
   not valid UTF-8 (on Windows, UTF-16 with an unpaired surrogate) is refused
   with `Argument is not valid Unicode: ...` and exit status 1, rather than
   changed into a different path: the agent keeps its config path as text,
-  where the C++ agent took the bytes as they were.
+  where the C++ agent took the bytes as they were. `--help` and `--version`
+  still act when such an argument comes after them.
 - **Sockets** are created when the agent starts, not when it is constructed.
 
 ### Processes
