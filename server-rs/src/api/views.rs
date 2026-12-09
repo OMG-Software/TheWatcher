@@ -161,16 +161,18 @@ fn create_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         group_id: json::value(&body, "group_id", 0_i64)?,
         ..ViewRecord::default()
     };
-    require_assignable_view_group(api, &session, rec.group_id)?;
     if let Some(agent_ids) = read_agent_ids(&body)? {
         rec.agent_ids = agent_ids;
     }
     validate_view_name(&rec.name)?;
     validate_view_agents(&rec.agent_ids)?;
-    require_agents_accessible(api, &session, &rec.agent_ids)?;
-    // From the reference check to the insert, so an agent deletion (which
-    // rewrites views) cannot remove a referenced agent in between.
+    // From the access checks to the insert, as update and delete do: a change
+    // of the agent's or the user's groups, or an agent deletion (which
+    // rewrites views), lands wholly before the checks or after the insert,
+    // so the view is never written on access that was revoked in between.
     let _change_guard = api.change_lock();
+    require_assignable_view_group(api, &session, rec.group_id)?;
+    require_agents_accessible(api, &session, &rec.agent_ids)?;
     view_references_exist(api, &rec.agent_ids, rec.group_id)?;
     rec.created_at = now_ms();
     rec.view_id = api.store().create_view(&rec)?;

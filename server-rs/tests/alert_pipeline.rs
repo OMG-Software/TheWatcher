@@ -10,6 +10,7 @@ use std::time::Duration;
 use serde_json::Value;
 use support::captured_log::CapturedLog;
 use support::engine::{add_runbook, memory_store};
+use support::faulty_sqlite::FaultySqlite;
 use support::timing::eventually;
 use thewatcher_server::alert_pipeline::{AlertOutcome, AlertPipeline, AlertRequest};
 use thewatcher_server::notification_worker::{Notification, NotificationWorker, Options};
@@ -364,4 +365,30 @@ fn given_a_webhook_url_the_client_refuses_when_an_alert_is_raised_then_the_warni
     let text = log.read();
     assert!(text.contains("https://hooks.example.net/"), "{text}");
     assert!(!text.contains("secret-token") && !text.contains("hunter2"), "{text}");
+}
+
+#[test]
+fn given_the_webhook_setting_unreadable_when_an_alert_is_raised_then_the_stored_alert_is_reported_as_raised() {
+    // GIVEN a configured webhook whose setting can no longer be read once the
+    // checks are done (its table is renamed away under the store)
+    let faulty = FaultySqlite::new();
+    add_agent(faulty.store.as_ref(), "a1", false, true);
+    faulty
+        .store
+        .set_setting("notifications.webhook_url", "http://hooks.example.net/alert")
+        .expect("set");
+    let capture = Capture::default();
+    let pipeline = AlertPipeline::with_worker(Arc::clone(&faulty.store), capture.worker());
+    faulty
+        .raw()
+        .execute_batch("ALTER TABLE server_settings RENAME TO server_settings_gone;")
+        .expect("rename the settings table");
+
+    // WHEN an alert is raised
+    let outcome = pipeline.raise(&log_alert("a1", "red"));
+
+    // THEN the alert is stored and reported as raised: only its webhook is lost
+    assert_eq!(outcome.expect("raise"), AlertOutcome::Raised);
+    assert_eq!(alerts(faulty.store.as_ref(), false).len(), 1);
+    assert_eq!(capture.size(), 0);
 }

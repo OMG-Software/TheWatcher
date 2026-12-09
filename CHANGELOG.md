@@ -51,18 +51,25 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     transaction, and a user is created with its groups in one transaction.
     Approving, deleting and configuring agents and changing views hold one
     lock across their check and write, so concurrent requests cannot bind one
-    CURVE key to two agents or overwrite each other's changes.
+    CURVE key to two agents or overwrite each other's changes. View creation
+    checks access under that lock and a change of a user's role or groups
+    takes it, so no view is written on access revoked in between.
   - Entering maintenance sets the flag and clears active alerts in one
     transaction, a status transition is stored with its alert in one
     transaction (a failed alert is raised by the next reading instead of being
     lost), Blue marking for maintenance is retried, and SQLite creates the
-    default admin in one transaction.
-  - Interface rates are added without wrapping and confirmation counts
-    saturate, so out-of-range readings cannot turn red into green or panic.
+    default admin in one transaction. A stored alert whose webhook cannot be
+    prepared is still reported as raised; only the webhook is lost.
+  - Interface rates are added without wrapping, confirmation counts saturate
+    and the process Amber threshold is worked out in 64 bits, so out-of-range
+    readings or settings cannot turn red into green or panic.
+  - PostgreSQL BYTEA values are decoded with libpq's `PQunescapeBytea`, so
+    metrics read correctly under `bytea_output=escape` too.
   - Name resolution and connecting share the webhook delivery timeout; the C++
     server waited for the resolver without a limit.
   - Webhook URLs are masked in log lines, and `PASSWORD=` in a PostgreSQL
-    connection string is redacted whatever its case.
+    connection string is redacted whatever its case, as is the password of a
+    URI whose scheme is in capitals.
   - The server does not start when its notification worker thread cannot be
     started, instead of accepting webhooks that would never be sent.
   - A request with more than 200 headers, or a header block larger than

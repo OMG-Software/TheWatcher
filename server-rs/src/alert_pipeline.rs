@@ -148,7 +148,7 @@ impl AlertPipeline {
             log::debug!("Heartbeat alert already open agent_id={}", alert.agent_id);
             return Ok(AlertOutcome::Deduplicated);
         }
-        self.announce(&alert, alert_id)
+        Ok(self.announce(&alert, alert_id))
     }
 
     /// [`raise`](Self::raise) for a status transition, whose history row is
@@ -172,7 +172,7 @@ impl AlertPipeline {
             }
             Decision::Raise(alert) => {
                 let alert_id = self.store.insert_status_history_with_alert(history, &alert)?;
-                self.announce(&alert, alert_id)
+                Ok(self.announce(&alert, alert_id))
             }
         }
     }
@@ -236,7 +236,12 @@ impl AlertPipeline {
     }
 
     /// Logs the stored alert and queues its webhook.
-    fn announce(&self, alert: &AlertRecord, alert_id: i64) -> StoreResult<AlertOutcome> {
+    /// The alert is already committed, so this cannot fail: a store error
+    /// while preparing the webhook loses only the webhook, and is logged. Were
+    /// it returned, the caller would take a stored alert for a failed one,
+    /// stop work it still has to do (the offline check's other agents) and
+    /// could raise the alert a second time.
+    fn announce(&self, alert: &AlertRecord, alert_id: i64) -> AlertOutcome {
         log::warn!(
             "Generated alert id={} agent_id={} indicator={} old={} new={}",
             alert_id,
@@ -245,8 +250,10 @@ impl AlertPipeline {
             sanitize_log_text(&alert.old_status),
             sanitize_log_text(&alert.new_status)
         );
-        self.notify(alert, alert_id)?;
-        Ok(AlertOutcome::Raised)
+        if let Err(error) = self.notify(alert, alert_id) {
+            log::warn!("Alert webhook not queued alert_id={alert_id}: {error}");
+        }
+        AlertOutcome::Raised
     }
 
     /// Queues the alert webhook. The URL is read and validated here and the

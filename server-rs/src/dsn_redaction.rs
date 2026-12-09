@@ -10,7 +10,14 @@ const MASK: &str = "***";
 /// itself only accepts "password", but a mistyped `PASSWORD=` still holds a
 /// secret and is logged as the connection string is.
 pub fn redact_dsn(dsn: &str) -> String {
-    if dsn.starts_with("postgresql://") || dsn.starts_with("postgres://") {
+    // A URI scheme is case-insensitive (RFC 3986). libpq itself only takes
+    // the lowercase spellings, but `POSTGRESQL://user:secret@db` still holds a
+    // secret and is logged as the connection string is.
+    let is_uri = ["postgresql://", "postgres://"].iter().any(|scheme| {
+        dsn.get(..scheme.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(scheme))
+    });
+    if is_uri {
         return redact_uri(dsn);
     }
     redact_keyword_value(dsn)
@@ -97,6 +104,15 @@ fn redact_keyword_value(dsn: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_a_uri_dsn_with_its_scheme_in_capitals_when_redacted_then_the_password_is_replaced() {
+        // GIVEN URI DSNs whose scheme is not lowercase (a scheme is case-insensitive)
+        // WHEN redacted
+        // THEN the user-info password is hidden and the scheme keeps its spelling
+        assert_eq!(redact_dsn("POSTGRESQL://tw:pw@db/tw"), "POSTGRESQL://tw:***@db/tw");
+        assert_eq!(redact_dsn("Postgres://tw:pw@db/tw"), "Postgres://tw:***@db/tw");
+    }
 
     #[test]
     fn given_a_keyword_value_dsn_with_a_plain_password_when_redacted_then_only_the_password_is_replaced() {

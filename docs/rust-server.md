@@ -221,22 +221,31 @@ bug.
   or a user without its groups. Approving, deleting and configuring agents and
   changing views take one lock for the whole check-and-write, so two requests
   can no longer bind one CURVE key to two agents or undo each other's changes.
+  A view's access checks run under that lock, and changing a user's role or
+  groups takes it too, so a view is never written on access revoked between
+  its check and its insert.
   Entering maintenance sets the flag and clears the agent's active alerts in
   one transaction; a status transition is stored with the alert it raises in
   one transaction, so a failed alert is raised again by the next reading
   instead of being lost; marking indicators Blue for maintenance is retried
   until it works; and SQLite creates the default admin in one transaction, as
-  PostgreSQL did.
+  PostgreSQL did. Once an alert is stored, a failure preparing its webhook is
+  logged and loses only the webhook: the C++ server reported the stored alert
+  as failed.
 - **Out-of-range readings.** An interface's received and sent rates are added
   without wrapping, so two rates whose sum overflows 64 bits are red, not near
-  zero, and a stored confirmation count at its maximum stays there instead of
-  overflowing.
+  zero; a stored confirmation count at its maximum stays there instead of
+  overflowing; and a `process_readings` near the 32-bit maximum no longer
+  overflows working out the Amber threshold.
+- **PostgreSQL BYTEA.** Metrics are read whichever `bytea_output` the server
+  uses: libpq's `PQunescapeBytea` decodes the hex and the escape form. The C++
+  server decoded only the hex form, the default.
 - **Webhook timeouts.** Name resolution and connecting share one delivery
   timeout. The C++ server waited for the resolver without a limit and gave
   each resolved address the whole timeout.
 - **Logs.** Webhook URLs in log lines are masked to their scheme and host, as
-  the API shows them to non-admins, and a `PASSWORD=` in a connection string
-  is redacted in any case.
+  the API shows them to non-admins, and a `PASSWORD=` in a connection string,
+  or a URI whose scheme is in capitals, is redacted.
 - **Log file.** If the log file cannot be opened the server says so on the
   console and keeps running; the C++ server was silent.
 - **No FreeBSD (or other Unix) build.** See [Where it runs](#where-it-runs).

@@ -172,13 +172,18 @@ fn update_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     }
 
     // The scope check, the merge of a group admin's memberships and the write
-    // all happen in one store transaction.
-    let changed = api.store().update_user_access(
-        user_id,
-        role.as_deref(),
-        group_ids.as_deref(),
-        &api.scope_for(&session)?,
-    )?;
+    // all happen in one store transaction. It holds the change lock, so a
+    // change to the user's groups cannot land between another route's access
+    // check and its write (a view created on access just revoked).
+    let changed = {
+        let _change_guard = api.change_lock();
+        api.store().update_user_access(
+            user_id,
+            role.as_deref(),
+            group_ids.as_deref(),
+            &api.scope_for(&session)?,
+        )?
+    };
     check_refusal(changed)?;
     if changed == 0 {
         return Err(ApiError::not_found("user not found or built-in"));

@@ -577,6 +577,11 @@ it:
    `notifications.webhook_url` webhook, whose payload also carries the agent's
    `runbook_markdown`.
 
+Once the alert is stored, `raise` reports it as raised. A store error while
+preparing its webhook (reading `notifications.webhook_url`, building the
+payload) is logged and loses only the webhook, so a caller never takes a
+stored alert for a failed one and raises it again.
+
 A new alert source builds an `AlertRequest` and calls `raise`; behaviour that
 applies to every alert (for example another notification channel or extra
 alert fields) is added in that one function.

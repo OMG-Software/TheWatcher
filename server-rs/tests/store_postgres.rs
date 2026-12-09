@@ -2355,3 +2355,27 @@ fn given_a_legacy_view_with_its_group_only_in_its_config_when_the_store_is_opene
     let views = store.list_views(member_id).unwrap();
     assert!(views.iter().any(|view| view.view_id == view_id));
 }
+
+#[test]
+fn given_either_bytea_output_setting_when_bytes_are_read_then_they_are_decoded_to_the_same_bytes() {
+    let schema = schema_or_skip!();
+    for output in ["hex", "escape"] {
+        // GIVEN a session whose server sends BYTEA in the `output` form
+        let mut conn = Connection::open(&schema.dsn()).unwrap();
+        conn.exec("bytea output", &format!("SET bytea_output = '{output}';"))
+            .unwrap();
+
+        // WHEN bytes with a NUL, a backslash, a quote and non-ASCII are read back
+        let res = conn
+            .exec("bytea read", r"SELECT '\x00ff805c2741'::bytea, '\x'::bytea;")
+            .unwrap();
+
+        // THEN both forms decode to exactly those bytes
+        assert_eq!(
+            res.bytea(0, 0).unwrap(),
+            [0x00, 0xff, 0x80, 0x5c, 0x27, 0x41],
+            "bytea_output={output}"
+        );
+        assert!(res.bytea(0, 1).unwrap().is_empty(), "bytea_output={output}");
+    }
+}

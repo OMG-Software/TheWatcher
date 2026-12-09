@@ -184,11 +184,15 @@ fn classify_network_mbps(value: f64, thresholds: &NetworkThresholds) -> Indicato
     }
 }
 
+/// Red after `readings_to_red` missing readings, Amber from two thirds of the
+/// way (rounded up, at least 2). Worked out in `i64`, so a configured count
+/// near `i32::MAX` cannot overflow.
 fn process_status_for_count(missing_count: i32, readings_to_red: i32) -> IndicatorStatus {
-    let red_after = readings_to_red.max(1);
+    let missing_count = i64::from(missing_count);
+    let red_after = i64::from(readings_to_red.max(1));
     if missing_count >= red_after {
         IndicatorStatus::Red
-    } else if missing_count >= 2.max(((red_after * 2) + 2) / 3) {
+    } else if missing_count >= 2.max((red_after * 2 + 2) / 3) {
         IndicatorStatus::Amber
     } else {
         IndicatorStatus::Yellow

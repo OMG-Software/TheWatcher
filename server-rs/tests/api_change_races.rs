@@ -329,3 +329,49 @@ fn given_a_view_rename_in_progress_when_its_agents_are_changed_inside_it_then_bo
     assert_eq!(view.name, "after");
     assert_eq!(view.agent_ids, ["a1", "a2"]);
 }
+
+// ── Access changes against view writes ──────────────────────────────────────
+
+#[test]
+fn given_an_operator_creating_a_view_when_access_to_its_agent_is_revoked_before_the_write_then_the_view_is_refused() {
+    // GIVEN a group operator who can see agent a1 through group g, and a view
+    // creation for a1 that has to wait for the change lock
+    let race = RaceFixture::new();
+    let group = race.fx.add_group("g");
+    race.fx.add_user("op", "group_operator", &[group]);
+    race.fx.add_agent("a1", true, &[group]);
+    let held = race.fx.api.api().change_lock();
+    let port = race.fx.api.port();
+    let body = json!({ "name": "mine", "group_id": group, "agent_ids": ["a1"] });
+    let create = BackgroundCall::new(move || send(port, "POST", "/api/views", "op", &body));
+    assert!(!create.wait_for(WINDOW), "the creation waits for the change lock");
+
+    // WHEN the agent leaves group g before the creation gets the lock
+    race.store().set_agent_groups("a1", &[]).unwrap();
+    drop(held);
+
+    // THEN the creation checks access under the lock and is refused
+    assert_eq!(create.get(), 400);
+    assert!(race.store().list_views(0).unwrap().is_empty());
+}
+
+#[test]
+fn given_a_view_write_holding_the_change_lock_when_a_users_groups_are_changed_then_the_change_waits_for_it() {
+    // GIVEN a group operator, and a view write in progress holding the change lock
+    let race = RaceFixture::new();
+    let group = race.fx.add_group("g");
+    let operator = race.fx.add_user("op", "group_operator", &[group]);
+    let held = race.fx.api.api().change_lock();
+
+    // WHEN an admin removes the operator from its groups
+    let port = race.fx.api.port();
+    let path = format!("/api/users/{operator}");
+    let change = BackgroundCall::new(move || send(port, "PUT", &path, "admin", &json!({ "group_ids": [] })));
+
+    // THEN the change waits until the view write is done, so it cannot land
+    // between that write's access check and its insert
+    assert!(!change.wait_for(WINDOW), "the group change waits for the change lock");
+    drop(held);
+    assert_eq!(change.get(), 200);
+    assert!(race.store().get_user_groups(operator).unwrap().is_empty());
+}

@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use pq_sys::{
     ConnStatusType, ExecStatusType, PG_DIAG_SQLSTATE, PGconn, PGresult, PQclear, PQcmdTuples, PQerrorMessage, PQexec,
-    PQexecParams, PQfinish, PQgetisnull, PQgetvalue, PQnfields, PQntuples, PQreset, PQresultErrorField,
-    PQresultErrorMessage, PQresultStatus, PQsetNoticeProcessor, PQstatus,
+    PQexecParams, PQfinish, PQfreemem, PQgetisnull, PQgetvalue, PQnfields, PQntuples, PQreset, PQresultErrorField,
+    PQresultErrorMessage, PQresultStatus, PQsetNoticeProcessor, PQstatus, PQunescapeBytea,
 };
 use thewatcher::text_safety::replace_invalid_utf8;
 
@@ -35,6 +35,45 @@ fn text_of(ptr: *const c_char) -> String {
     // checked for null and the bytes are copied before libpq can free them.
     let bytes = unsafe { CStr::from_ptr(ptr) }.to_bytes();
     replace_invalid_utf8(bytes)
+}
+
+/// A buffer libpq allocated for the caller, freed with `PQfreemem` when
+/// dropped.
+struct LibpqBuffer {
+    ptr: NonNull<u8>,
+    length: usize,
+}
+
+impl LibpqBuffer {
+    /// Owns `ptr` (`length` bytes); `None` when libpq returned null.
+    fn new(ptr: *mut u8, length: usize) -> Option<Self> {
+        NonNull::new(ptr).map(|ptr| Self { ptr, length })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: libpq allocated `length` bytes at `ptr`, which stay valid
+        // until `drop` frees them.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.length) }
+    }
+}
+
+impl Drop for LibpqBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `ptr` came from libpq and is freed exactly once, here.
+        unsafe { PQfreemem(self.ptr.as_ptr().cast::<c_void>()) };
+    }
+}
+
+/// The bytes of a BYTEA value in its text form, hex or escape, decoded by
+/// libpq's `PQunescapeBytea`.
+fn unescape_bytea(text: &CStr) -> StoreResult<Vec<u8>> {
+    let mut length = 0_usize;
+    // SAFETY: `text` is NUL-terminated. libpq returns a buffer of `length`
+    // bytes it allocated, or null when it could not allocate one.
+    let decoded = unsafe { PQunescapeBytea(text.as_ptr().cast(), &raw mut length) };
+    let buffer =
+        LibpqBuffer::new(decoded, length).ok_or_else(|| StoreError::failed("PQunescapeBytea: out of memory"))?;
+    Ok(buffer.bytes().to_vec())
 }
 
 /// Something that cannot be sent as a libpq string (a NUL byte inside it).
@@ -106,19 +145,24 @@ impl PgResult {
         unsafe { PQgetisnull(self.ptr.as_ptr(), row, column) != 0 }
     }
 
-    /// The raw bytes of a cell (without the terminating NUL); empty for NULL.
-    fn raw(&self, row: usize, column: usize) -> &[u8] {
+    /// The NUL-terminated text of a cell, owned by the result; `None` for
+    /// NULL or a cell out of range. Results are in text mode, so no cell holds
+    /// a NUL before its end: a BYTEA cell is its escaped text form.
+    fn value(&self, row: usize, column: usize) -> Option<*const c_char> {
         if self.is_null(row, column) {
-            return &[];
+            return None;
         }
-        let Some((row, column)) = Self::position(row, column) else {
-            return &[];
-        };
+        let (row, column) = Self::position(row, column)?;
         // SAFETY: `ptr` is a live result.
         let value = unsafe { PQgetvalue(self.ptr.as_ptr(), row, column) };
-        if value.is_null() {
+        (!value.is_null()).then_some(value.cast_const())
+    }
+
+    /// The raw bytes of a cell (without the terminating NUL); empty for NULL.
+    fn raw(&self, row: usize, column: usize) -> &[u8] {
+        let Some(value) = self.value(row, column) else {
             return &[];
-        }
+        };
         // SAFETY: libpq returns a NUL-terminated string that lives as long as
         // the result, which the returned borrow of `self` keeps alive.
         unsafe { CStr::from_ptr(value) }.to_bytes()
@@ -160,21 +204,18 @@ impl PgResult {
         matches!(self.raw(row, column).first(), Some(b't' | b'1'))
     }
 
-    /// BYTEA cell in the hex form libpq's text mode returns (`\xABCD...`).
-    pub fn bytea(&self, row: usize, column: usize) -> Vec<u8> {
-        let value = self.raw(row, column);
-        let Some(hex) = value.strip_prefix(b"\\x") else {
-            return value.to_vec(); // not the hex form: treat as raw bytes
+    /// BYTEA cell; NULL is empty. The text the server sends depends on its
+    /// `bytea_output` setting: the hex form (`\xABCD...`, the default) or the
+    /// older escape form (octal escapes such as `\000`, `\\` for a
+    /// backslash). libpq's `PQunescapeBytea` reads both; the C++ server read
+    /// only the hex form and returned escape-form text undecoded.
+    pub fn bytea(&self, row: usize, column: usize) -> StoreResult<Vec<u8>> {
+        let Some(value) = self.value(row, column) else {
+            return Ok(Vec::new());
         };
-        let digit = |byte: u8| char::from(byte).to_digit(16).and_then(|d| u8::try_from(d).ok());
-        hex.as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| match (digit(pair[0]), digit(pair[1])) {
-                (Some(high), Some(low)) => (high << 4) | low,
-                _ => 0,
-            })
-            .collect()
+        // SAFETY: libpq returns a NUL-terminated string that lives as long as
+        // the result, which `self` keeps alive for this call.
+        unescape_bytea(unsafe { CStr::from_ptr(value) })
     }
 
     /// Rows affected by an INSERT, UPDATE or DELETE (the command tag's count).
@@ -482,5 +523,24 @@ impl Drop for Transaction<'_> {
             self.conn.run_command("ROLLBACK");
             self.conn.in_transaction = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_bytea_text_in_the_hex_and_the_escape_form_when_unescaped_then_both_give_the_same_bytes() {
+        // GIVEN the bytes 00 ff 80 5c 27 41 as `bytea_output=hex` and
+        // `bytea_output=escape` send them, and the empty value in each form
+        let expected = [0x00, 0xff, 0x80, 0x5c, 0x27, 0x41];
+
+        // WHEN they are unescaped
+        // THEN both forms give exactly those bytes
+        assert_eq!(unescape_bytea(cr"\x00ff805c2741").unwrap(), expected);
+        assert_eq!(unescape_bytea(cr"\000\377\200\\'A").unwrap(), expected);
+        assert!(unescape_bytea(cr"\x").unwrap().is_empty());
+        assert!(unescape_bytea(c"").unwrap().is_empty());
     }
 }

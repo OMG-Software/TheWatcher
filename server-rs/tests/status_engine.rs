@@ -961,6 +961,22 @@ fn given_a_stored_missing_count_at_the_maximum_when_the_process_is_missing_again
 }
 
 #[test]
+fn given_process_readings_at_the_maximum_when_the_process_goes_missing_then_it_is_yellow_without_overflow() {
+    // GIVEN a watched process that needs i32::MAX missing readings to turn red
+    let mut h = Harness::new("agent-max-readings");
+    h.configure(|config| {
+        config.processes.push(watch("TheWatcherAgent.exe", 1));
+        config.process_readings = i32::MAX;
+    });
+
+    // WHEN the process is missing once
+    h.record(&metrics_with_processes(&["other.exe"]), 1000);
+
+    // THEN the amber threshold is worked out without overflowing: still yellow
+    assert_eq!(h.status("process:TheWatcherAgent.exe").as_deref(), Some("yellow"));
+}
+
+#[test]
 fn given_a_stored_confirmation_count_at_the_maximum_when_another_high_reading_arrives_then_red_is_committed() {
     // GIVEN a green CPU whose stored count of red readings is already i32::MAX
     let mut h = Harness::new("agent-max-pending");

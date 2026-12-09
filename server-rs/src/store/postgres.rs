@@ -180,7 +180,7 @@ fn row_to_metrics(r: &PgResult, row: usize) -> StoreResult<MetricsRow> {
     Ok(MetricsRow {
         agent_id: r.text(row, 0),
         timestamp_ms: r.int64(row, 1)?,
-        metrics_cbor: r.bytea(row, 2),
+        metrics_cbor: r.bytea(row, 2)?,
     })
 }
 
