@@ -129,7 +129,7 @@ jobs:
           cargo --version
 
       - name: Cache Cargo downloads and build output
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -200,7 +200,7 @@ jobs:
           cargo --version
 
       - name: Cache Cargo downloads and build output
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -256,7 +256,7 @@ jobs:
           rustup toolchain install "$msrv" --profile minimal --no-self-update
 
       - name: Cache Cargo downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -329,7 +329,7 @@ jobs:
           rustc --version
 
       - name: Cache Cargo downloads and build output
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -369,7 +369,7 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
       - name: Cache Meson subproject downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: subprojects/packagecache
           key: meson-wrap-linux-san-${{ hashFiles('subprojects/*.wrap') }}
@@ -443,7 +443,7 @@ jobs:
           pip3 install --quiet --only-binary :all: meson==1.11.1
 
       - name: Cache Meson subproject downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: subprojects/packagecache
           key: meson-wrap-linux-${{ hashFiles('subprojects/*.wrap') }}
@@ -493,7 +493,7 @@ jobs:
           pip install --only-binary :all: meson==1.11.1 ninja==1.13.2
 
       - name: Cache Meson subproject downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: subprojects/packagecache
           key: meson-wrap-windows-${{ hashFiles('subprojects/*.wrap') }}
@@ -541,7 +541,7 @@ jobs:
       # can build libzmq and libsodium from source inside the VM without
       # needing the system packages or fresh downloads.
       - name: Cache Meson subproject downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: subprojects/packagecache
           key: meson-wrap-freebsd-${{ hashFiles('subprojects/*.wrap') }}
