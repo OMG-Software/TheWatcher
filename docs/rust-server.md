@@ -221,6 +221,19 @@ bug.
   or a user without its groups. Approving, deleting and configuring agents and
   changing views take one lock for the whole check-and-write, so two requests
   can no longer bind one CURVE key to two agents or undo each other's changes.
+  Entering maintenance sets the flag and clears the agent's active alerts in
+  one transaction; a status transition is stored with the alert it raises in
+  one transaction, so a failed alert is raised again by the next reading
+  instead of being lost; marking indicators Blue for maintenance is retried
+  until it works; and SQLite creates the default admin in one transaction, as
+  PostgreSQL did.
+- **Out-of-range readings.** An interface's received and sent rates are added
+  without wrapping, so two rates whose sum overflows 64 bits are red, not near
+  zero, and a stored confirmation count at its maximum stays there instead of
+  overflowing.
+- **Webhook timeouts.** Name resolution and connecting share one delivery
+  timeout. The C++ server waited for the resolver without a limit and gave
+  each resolved address the whole timeout.
 - **Logs.** Webhook URLs in log lines are masked to their scheme and host, as
   the API shows them to non-admins, and a `PASSWORD=` in a connection string
   is redacted in any case.

@@ -10,12 +10,15 @@
 //! never resolves names; like the C++ it relies on the spelling checks alone.
 //!
 //! [`post_json`] is the HTTP/1.1 client: plain TCP only (docs/configuration.md
-//! says `http://` is all the C++ supported), no redirects, a connection, read
-//! and write timeout of the same length, and a strict status line parse.
+//! says `http://` is all the C++ supported), no redirects, one timeout for
+//! resolving and connecting together and the same length for each read and
+//! write, a request target encoded as cpp-httplib's `encode_request_target`
+//! did ([`encode_request_target`]), and a strict status line parse.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, Ipv6Addr, TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 const MAX_WEBHOOK_URL_BYTES: usize = 2048;
 
@@ -341,15 +344,186 @@ pub fn host_header_value(host: &str, port: u16) -> String {
 /// A longer status line is treated as no response.
 const MAX_STATUS_LINE_BYTES: usize = 8192;
 
+/// Resolves `host` (an IP literal is used as it is) and connects to the first
+/// of its addresses that accepts, all within `timeout`: name resolution and
+/// every connection attempt share that one budget, so a slow resolver or a
+/// name with many unreachable addresses cannot hold the notification worker
+/// for longer than one attempt's timeout. cpp-httplib, as the C++ server built
+/// it, waited for the resolver without a limit and gave each address the
+/// whole timeout.
 fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    let addresses = match host.parse::<IpAddr>() {
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => {
+            let query = (host.to_string(), port);
+            resolve_within(timeout, move || query.to_socket_addrs().map(Iterator::collect))?
+        }
+    };
+    connect_before(&addresses, deadline)
+}
+
+/// Runs `resolve` on a thread of its own and waits at most `timeout` for its
+/// answer. The system resolver cannot be cancelled, so after a timeout the
+/// thread finishes on its own and its answer is dropped.
+fn resolve_within<F>(timeout: Duration, resolve: F) -> io::Result<Vec<SocketAddr>>
+where
+    F: FnOnce() -> io::Result<Vec<SocketAddr>> + Send + 'static,
+{
+    let (sender, receiver) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("webhook-resolver".to_string())
+        .spawn(move || {
+            // Fails only when the wait below has already given up.
+            let _ = sender.send(resolve());
+        })?;
+    match receiver.recv_timeout(timeout) {
+        Ok(addresses) => addresses,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "name resolution timed out"))
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(io::Error::other("name resolution stopped")),
+    }
+}
+
+/// Tries each address in turn, each with what is left of the time before
+/// `deadline`.
+fn connect_before(addresses: &[SocketAddr], deadline: Instant) -> io::Result<TcpStream> {
     let mut last_error = io::Error::new(io::ErrorKind::NotFound, "no address");
-    for address in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&address, timeout) {
+    for address in addresses {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "connection timed out"));
+        }
+        match TcpStream::connect_timeout(address, remaining) {
             Ok(stream) => return Ok(stream),
             Err(error) => last_error = error,
         }
     }
     Err(last_error)
+}
+
+const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+
+fn push_percent_encoded(out: &mut String, byte: u8) {
+    out.push('%');
+    out.push(char::from(HEX_DIGITS[usize::from(byte >> 4)]));
+    out.push(char::from(HEX_DIGITS[usize::from(byte & 0x0f)]));
+}
+
+/// The request target that goes on the request line, built from a target's
+/// path as cpp-httplib 0.63 (`encode_request_target`) built it for the C++
+/// server: the fragment is dropped, since it belongs to the client (RFC 9110
+/// section 7.1); the path is percent-encoded wherever a request line cannot
+/// carry the byte as it is (controls, CR and LF among them, and non-ASCII
+/// bytes) and for httplib's few other characters (space, `+ ' , ;`); and each
+/// `key=value` pair of the query is decoded and encoded again. So no byte of a
+/// configured URL can end the request line early or add a header.
+pub fn encode_request_target(path: &str) -> String {
+    let target = path.split('#').next().unwrap_or_default();
+    let (path_part, query) = match target.split_once('?') {
+        Some((path_part, query)) => (path_part, query),
+        None => (target, ""),
+    };
+    let mut encoded = encode_path(path_part.as_bytes());
+    let query = normalize_query(query.as_bytes());
+    if !query.is_empty() {
+        encoded.push('?');
+        encoded.push_str(&query);
+    }
+    encoded
+}
+
+/// httplib's `encode_path`. Like it, stops at a NUL byte.
+fn encode_path(path: &[u8]) -> String {
+    let mut out = String::with_capacity(path.len());
+    for &byte in path.iter().take_while(|&&byte| byte != 0) {
+        match byte {
+            b' ' => out.push_str("%20"),
+            b'+' => out.push_str("%2B"),
+            b'\'' => out.push_str("%27"),
+            b',' => out.push_str("%2C"),
+            b';' => out.push_str("%3B"),
+            byte if !(0x20..0x7f).contains(&byte) => push_percent_encoded(&mut out, byte),
+            byte => out.push(char::from(byte)),
+        }
+    }
+    out
+}
+
+/// httplib's `normalize_query_string`: the `&`-separated pairs, each trimmed
+/// of spaces and tabs, without empty ones or ones with an empty key, decoded
+/// and encoded again in their order. A pair keeps its `=` even when its value
+/// is empty, and gets none when it had none.
+fn normalize_query(query: &[u8]) -> String {
+    let mut out = String::new();
+    for pair in query.split(|&byte| byte == b'&') {
+        let pair = trim_space_or_tab(pair);
+        let (key, value, has_equals) = match pair.iter().position(|&byte| byte == b'=') {
+            Some(equals) => (&pair[..equals], &pair[equals + 1..], true),
+            None => (pair, &pair[pair.len()..], false),
+        };
+        if key.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('&');
+        }
+        encode_query_component(&decode_query_component(key), &mut out);
+        if has_equals {
+            out.push('=');
+            encode_query_component(&decode_query_component(value), &mut out);
+        }
+    }
+    out
+}
+
+/// httplib's `trim`: only spaces and tabs.
+fn trim_space_or_tab(bytes: &[u8]) -> &[u8] {
+    let is_blank = |byte: &u8| *byte == b' ' || *byte == b'\t';
+    let start = bytes.iter().position(|byte| !is_blank(byte)).unwrap_or(bytes.len());
+    let end = bytes
+        .iter()
+        .rposition(|byte| !is_blank(byte))
+        .map_or(start, |last| last + 1);
+    &bytes[start..end]
+}
+
+/// httplib's `decode_query_component` with `plus_as_space`: `%XX` becomes the
+/// byte (a `%` without two hex digits after it stays), `+` becomes a space.
+fn decode_query_component(component: &[u8]) -> Vec<u8> {
+    let hex = |byte: u8| char::from(byte).to_digit(16).and_then(|digit| u8::try_from(digit).ok());
+    let mut out = Vec::with_capacity(component.len());
+    let mut index = 0;
+    while index < component.len() {
+        let byte = component[index];
+        if byte == b'%'
+            && index + 2 < component.len()
+            && let (Some(high), Some(low)) = (hex(component[index + 1]), hex(component[index + 2]))
+        {
+            out.push(high * 16 + low);
+            index += 3;
+            continue;
+        }
+        out.push(if byte == b'+' { b' ' } else { byte });
+        index += 1;
+    }
+    out
+}
+
+/// httplib's `encode_query_component` with `space_as_plus`: unreserved
+/// characters and the sub-delimiters a query may hold stay, a space becomes
+/// `+`, and every other byte is percent-encoded.
+fn encode_query_component(component: &[u8], out: &mut String) {
+    for &byte in component {
+        match byte {
+            b' ' => out.push('+'),
+            byte if byte.is_ascii_alphanumeric() => out.push(char::from(byte)),
+            b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'\'' | b'(' | b')' | b'*' | b',' | b';' | b':' | b'@' | b'/'
+            | b'?' => out.push(char::from(byte)),
+            byte => push_percent_encoded(out, byte),
+        }
+    }
 }
 
 /// Parses `HTTP/1.0 200 OK` strictly: the version is 1.0 or 1.1, then one
@@ -396,8 +570,10 @@ fn read_status(stream: &mut TcpStream, deadline_per_read: Duration) -> Option<i3
 /// POSTs `body` as `application/json` to `target` and returns the HTTP status,
 /// or `None` when no valid response arrived (the name did not resolve, no
 /// connection, a timeout, a malformed status line). Redirects are not
-/// followed: a 3xx status is returned as it is. `timeout` bounds the
-/// connection and each read and write, as `httplib::Client` did.
+/// followed: a 3xx status is returned as it is. `timeout` bounds name
+/// resolution and connecting together, then each read and write, as
+/// `httplib::Client` bounded the connection and each read and write. The path
+/// goes on the request line through [`encode_request_target`].
 pub fn post_json(target: &WebhookTarget, body: &str, timeout: Duration) -> Option<i32> {
     let timeout = timeout.max(Duration::from_millis(1));
     let mut stream = connect(&target.host, target.port, timeout).ok()?;
@@ -405,7 +581,7 @@ pub fn post_json(target: &WebhookTarget, body: &str, timeout: Duration) -> Optio
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nUser-Agent: TheWatcherServer\r\n\
          Content-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
-        path = target.path,
+        path = encode_request_target(&target.path),
         host = host_header_value(&target.host, target.port),
         length = body.len(),
     );
@@ -456,5 +632,81 @@ mod tests {
         );
         assert_eq!(mask_webhook_url(""), "");
         assert_eq!(mask_webhook_url("not a url"), "\u{2026}");
+    }
+
+    #[test]
+    fn given_paths_with_special_bytes_when_encoded_then_they_are_percent_encoded_as_httplib_did() {
+        // GIVEN paths with controls, httplib's listed characters and non-ASCII
+        // WHEN they are turned into request targets
+        // THEN those bytes are percent-encoded and the rest stay
+        assert_eq!(
+            encode_request_target("/hook\r\nX-Injected: 1"),
+            "/hook%0D%0AX-Injected:%201"
+        );
+        assert_eq!(encode_request_target("/a b+c'd,e;f"), "/a%20b%2Bc%27d%2Ce%3Bf");
+        assert_eq!(encode_request_target("/caf\u{e9}\u{7f}\t"), "/caf%C3%A9%7F%09");
+        assert_eq!(
+            encode_request_target("/services/T0/B0-x_y.z~:@!$&()*="),
+            "/services/T0/B0-x_y.z~:@!$&()*="
+        );
+        assert_eq!(encode_request_target("/a\0b"), "/a");
+    }
+
+    #[test]
+    fn given_targets_with_a_fragment_when_encoded_then_the_fragment_is_dropped() {
+        // GIVEN targets with a fragment, before and after a query
+        // WHEN they are turned into request targets
+        // THEN everything from the '#' on is gone
+        assert_eq!(encode_request_target("/hook#section"), "/hook");
+        assert_eq!(encode_request_target("/hook?x=1#section?y=2"), "/hook?x=1");
+        assert_eq!(encode_request_target("/#only"), "/");
+    }
+
+    #[test]
+    fn given_queries_when_encoded_then_each_pair_is_decoded_and_encoded_again() {
+        // GIVEN queries with spaces, escapes, bare keys and empty pairs
+        // WHEN they are turned into request targets
+        // THEN they come out as httplib's normalize_query_string made them
+        assert_eq!(encode_request_target("/h?x=1&y=a b"), "/h?x=1&y=a+b");
+        assert_eq!(encode_request_target("/h?a=%20&b=%2b&c=%4a"), "/h?a=+&b=%2B&c=J");
+        assert_eq!(
+            encode_request_target("/h?a=100%&b=%zz&c=%4"),
+            "/h?a=100%25&b=%25zz&c=%254"
+        );
+        assert_eq!(encode_request_target("/h?flag&empty="), "/h?flag&empty=");
+        assert_eq!(encode_request_target("/h?&& a=1 &\t&=x"), "/h?a=1");
+        assert_eq!(encode_request_target("/h?=x"), "/h");
+        assert_eq!(encode_request_target("/h?"), "/h");
+        assert_eq!(encode_request_target("/h?k=v/w?z:@"), "/h?k=v/w?z:@");
+        assert_eq!(encode_request_target("/h?k=%0D%0A"), "/h?k=%0D%0A");
+    }
+
+    #[test]
+    fn given_a_resolver_slower_than_the_timeout_when_resolving_then_it_times_out_without_waiting_for_it() {
+        // GIVEN a resolver that takes far longer than the timeout
+        let started = Instant::now();
+
+        // WHEN a name is resolved within 50 ms
+        let resolved = resolve_within(Duration::from_millis(50), || {
+            std::thread::sleep(Duration::from_secs(5));
+            Ok(Vec::new())
+        });
+
+        // THEN it gives up at the timeout
+        assert_eq!(resolved.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn given_a_deadline_already_past_when_connecting_then_no_address_is_tried() {
+        // GIVEN a listening address and a deadline that has passed
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+
+        // WHEN a connection is made before that deadline
+        let connected = connect_before(&[address], Instant::now());
+
+        // THEN it times out instead of spending more time
+        assert_eq!(connected.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 }

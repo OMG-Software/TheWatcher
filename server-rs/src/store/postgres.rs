@@ -41,6 +41,58 @@ const MIGRATION_LOCK_KEY: i64 = 0x7477_6D69_6772_6174;
 const SET_SETTING_SQL: &str =
     "INSERT INTO server_settings(key,value) VALUES($1,$2) ON CONFLICT(key) DO UPDATE SET value=$2;";
 
+/// Statements shared by a single-call store method and the transaction that
+/// combines it with another (`enter_agent_maintenance`,
+/// `insert_status_history_with_alert`).
+const SET_MAINTENANCE_SQL: &str =
+    "UPDATE agents SET maintenance=$1::boolean,maintenance_reason=$2,maintenance_until=$3 WHERE agent_id=$4;";
+const CLEAR_ACTIVE_ALERTS_SQL: &str = "UPDATE alerts SET acknowledged_by='maintenance',acknowledged_at=$1 \
+     WHERE agent_id=$2 AND acknowledged_at=0 AND deleted_at=0;";
+
+fn insert_status_history_row(conn: &mut Connection, row: &StatusHistoryRow) -> StoreResult<()> {
+    conn.exec_params(
+        "insert_status_history",
+        "INSERT INTO status_history(agent_id,indicator,old_status,new_status,message,created_at) \
+         VALUES($1,$2,$3,$4,$5,$6);",
+        params![
+            row.agent_id,
+            row.indicator,
+            row.old_status,
+            row.new_status,
+            row.message,
+            row.created_at
+        ],
+    )?;
+    Ok(())
+}
+
+fn insert_alert_row(conn: &mut Connection, alert: &AlertRecord) -> StoreResult<i64> {
+    let res = conn.exec_params(
+        "insert_alert",
+        r"
+        INSERT INTO alerts(agent_id,indicator,old_status,new_status,message,created_at,
+            acknowledged_by,acknowledged_at,deleted_at,note,escalated_at,runbook_url)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        RETURNING alert_id;
+    ",
+        params![
+            alert.agent_id,
+            alert.indicator,
+            alert.old_status,
+            alert.new_status,
+            alert.message,
+            alert.created_at,
+            alert.acknowledged_by,
+            alert.acknowledged_at,
+            alert.deleted_at,
+            alert.note,
+            alert.escalated_at,
+            alert.runbook_url,
+        ],
+    )?;
+    res.int64(0, 0)
+}
+
 // ── Row conversion ────────────────────────────────────────────────────────────
 
 /// Every row of a result, converted.
@@ -648,10 +700,33 @@ impl Backend for PostgresStore {
     ) -> StoreResult<()> {
         self.conn.exec_params(
             "set_agent_maintenance",
-            "UPDATE agents SET maintenance=$1::boolean,maintenance_reason=$2,maintenance_until=$3 WHERE agent_id=$4;",
+            SET_MAINTENANCE_SQL,
             params![maintenance, reason, until_ms, agent_id],
         )?;
         Ok(())
+    }
+
+    fn enter_agent_maintenance(
+        &mut self,
+        agent_id: &str,
+        reason: &str,
+        until_ms: i64,
+        cleared_at: i64,
+    ) -> StoreResult<()> {
+        // Rolls back unless commit() ran: the agent is not left in maintenance
+        // with its alerts still open.
+        let mut tx = Transaction::begin(&mut self.conn)?;
+        tx.exec_params(
+            "enter_agent_maintenance",
+            SET_MAINTENANCE_SQL,
+            params![true, reason, until_ms, agent_id],
+        )?;
+        tx.exec_params(
+            "enter_agent_maintenance clear",
+            CLEAR_ACTIVE_ALERTS_SQL,
+            params![cleared_at, agent_id],
+        )?;
+        tx.commit()
     }
 
     fn set_agent_thresholds(&mut self, rec: &AgentRecord) -> StoreResult<()> {
@@ -1473,20 +1548,17 @@ impl Backend for PostgresStore {
     // ── Status history ──────────────────────────────────────────────────────
 
     fn insert_status_history(&mut self, row: &StatusHistoryRow) -> StoreResult<()> {
-        self.conn.exec_params(
-            "insert_status_history",
-            "INSERT INTO status_history(agent_id,indicator,old_status,new_status,message,created_at) \
-             VALUES($1,$2,$3,$4,$5,$6);",
-            params![
-                row.agent_id,
-                row.indicator,
-                row.old_status,
-                row.new_status,
-                row.message,
-                row.created_at
-            ],
-        )?;
-        Ok(())
+        insert_status_history_row(&mut self.conn, row)
+    }
+
+    fn insert_status_history_with_alert(&mut self, row: &StatusHistoryRow, alert: &AlertRecord) -> StoreResult<i64> {
+        // Rolls back unless commit() ran: no transition is recorded without
+        // its alert.
+        let mut tx = Transaction::begin(&mut self.conn)?;
+        insert_status_history_row(&mut tx, row)?;
+        let alert_id = insert_alert_row(&mut tx, alert)?;
+        tx.commit()?;
+        Ok(alert_id)
     }
 
     fn latest_status_for_indicator(
@@ -1597,30 +1669,7 @@ impl Backend for PostgresStore {
     // ── Alerts ──────────────────────────────────────────────────────────────
 
     fn insert_alert(&mut self, alert: &AlertRecord) -> StoreResult<i64> {
-        let res = self.conn.exec_params(
-            "insert_alert",
-            r"
-        INSERT INTO alerts(agent_id,indicator,old_status,new_status,message,created_at,
-            acknowledged_by,acknowledged_at,deleted_at,note,escalated_at,runbook_url)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)
-        RETURNING alert_id;
-    ",
-            params![
-                alert.agent_id,
-                alert.indicator,
-                alert.old_status,
-                alert.new_status,
-                alert.message,
-                alert.created_at,
-                alert.acknowledged_by,
-                alert.acknowledged_at,
-                alert.deleted_at,
-                alert.note,
-                alert.escalated_at,
-                alert.runbook_url,
-            ],
-        )?;
-        res.int64(0, 0)
+        insert_alert_row(&mut self.conn, alert)
     }
 
     fn insert_heartbeat_alert_if_absent(&mut self, alert: &AlertRecord) -> StoreResult<i64> {
@@ -1786,8 +1835,7 @@ impl Backend for PostgresStore {
     fn clear_active_alerts_for_agent(&mut self, agent_id: &str, cleared_at: i64) -> StoreResult<()> {
         self.conn.exec_params(
             "clear_active_alerts_for_agent",
-            "UPDATE alerts SET acknowledged_by='maintenance',acknowledged_at=$1 \
-             WHERE agent_id=$2 AND acknowledged_at=0 AND deleted_at=0;",
+            CLEAR_ACTIVE_ALERTS_SQL,
             params![cleared_at, agent_id],
         )?;
         Ok(())

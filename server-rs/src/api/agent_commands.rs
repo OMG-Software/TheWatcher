@@ -199,8 +199,9 @@ fn start_maintenance(api: &Api, req: &Request, res: &mut Response) -> HandlerRes
     if until != 0 {
         validation::require_valid(check_timestamp("until_ms", until))?;
     }
-    api.store().set_agent_maintenance(id, true, &reason, until)?;
-    api.store().clear_active_alerts_for_agent(id, now_ms())?;
+    // One transaction: a failure leaves the agent out of maintenance with its
+    // alerts open, rather than in maintenance with them still showing.
+    api.store().enter_agent_maintenance(id, &reason, until, now_ms())?;
     // Maintenance is a server-side state and applies at once. The
     // PAUSE command is only sent to an agent that can receive it (#54).
     if api.agent_reachable(id)? {
@@ -219,8 +220,7 @@ fn simple_command(api: &Api, req: &Request, res: &mut Response, command_type: Co
     api.admit_command(id)?;
     match command_type {
         CommandType::Pause => {
-            api.store().set_agent_maintenance(id, true, "command", 0)?;
-            api.store().clear_active_alerts_for_agent(id, now_ms())?;
+            api.store().enter_agent_maintenance(id, "command", 0, now_ms())?;
         }
         CommandType::Resume => api.store().set_agent_maintenance(id, false, "", 0)?,
         _ => {}

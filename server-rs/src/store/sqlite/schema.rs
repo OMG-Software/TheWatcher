@@ -429,11 +429,16 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Creates the built-in Admins group and `thewatcher` admin in one
+    /// transaction, as PostgreSQL does: a failure (or a crash) part way leaves
+    /// no admin behind, so the next start creates it whole, built in and in
+    /// Admins. A half-created one would be an ordinary user, and the next
+    /// start would see it and never finish it.
     pub(super) fn bootstrap_defaults(&mut self) -> StoreResult<()> {
         self.backfill_view_groups()?;
-        let admin_group = create_group_row(&self.conn, "Admins")?;
-        let admin_exists = self
-            .conn
+        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
+        let admin_group = create_group_row(&tx, "Admins")?;
+        let admin_exists = tx
             .prepare_cached("SELECT user_id FROM users WHERE username='thewatcher';")
             .ctx("prepare default admin lookup")?
             .exists([])
@@ -441,13 +446,15 @@ impl SqliteStore {
         if !admin_exists {
             let hash = sodium::hash_password("look_at_me")
                 .map_err(|_| StoreError::failed("Unable to hash default admin password"))?;
-            let admin_id = create_user_row(&self.conn, "thewatcher", &hash, "global_admin")?;
-            let tx = tx_begin(&mut self.conn, "sqlite exec")?;
+            let admin_id = create_user_row(&tx, "thewatcher", &hash, "global_admin")?;
             replace_user_groups(&tx, admin_id, &[admin_group])?;
-            tx_commit(tx, "sqlite exec")?;
-            exec(&self.conn, "UPDATE users SET built_in=1 WHERE username='thewatcher';")?;
+            exec(&tx, "UPDATE users SET built_in=1 WHERE username='thewatcher';")?;
+        }
+        exec(&tx, "UPDATE groups SET built_in=1 WHERE name='Admins';")?;
+        tx_commit(tx, "sqlite exec")?;
+        if !admin_exists {
             log::info!("Bootstrapped default admin user thewatcher");
         }
-        exec(&self.conn, "UPDATE groups SET built_in=1 WHERE name='Admins';")
+        Ok(())
     }
 }

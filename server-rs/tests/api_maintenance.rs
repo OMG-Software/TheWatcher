@@ -7,8 +7,10 @@ mod support;
 
 use serde_json::json;
 use support::api::{ApiFixture, now_ms};
-use support::api_agents::{post_raw, sign_in_default_admin};
-use thewatcher_server::store::MaintenanceWindowRecord;
+use support::api_agents::{post, post_raw, sign_in_default_admin};
+use support::engine::insert_approved_agent;
+use support::faulty_sqlite::FaultySqlite;
+use thewatcher_server::store::{AlertRecord, MaintenanceWindowRecord};
 
 /// Two groups, a user per interesting role, an agent per group, an all-agents
 /// window and one for agent-a.
@@ -221,4 +223,34 @@ fn given_a_window_body_when_it_is_posted_as_text_plain_then_it_is_a_415() {
     // THEN it is a 415
     assert_eq!(res.status, 415);
     assert_eq!(res.json(), json!({ "error": "Content-Type must be application/json" }));
+}
+
+#[test]
+fn given_clearing_alerts_fails_when_an_operator_starts_maintenance_then_it_is_500_and_the_agent_is_not_in_maintenance()
+{
+    // GIVEN an agent with an active alert, on a database that refuses to change alerts
+    let faulty = FaultySqlite::new();
+    insert_approved_agent(faulty.store.as_ref(), "a1");
+    faulty
+        .store
+        .insert_alert(&AlertRecord {
+            agent_id: "a1".to_string(),
+            indicator: "cpu".to_string(),
+            old_status: "green".to_string(),
+            new_status: "red".to_string(),
+            created_at: now_ms(),
+            ..AlertRecord::default()
+        })
+        .expect("insert an alert");
+    let mut fx = ApiFixture::with_store(std::sync::Arc::clone(&faulty.store), |_| {});
+    sign_in_default_admin(&mut fx);
+    faulty.fail("UPDATE", "alerts");
+
+    // WHEN an operator starts maintenance
+    let reply = post(&fx, "/api/agents/a1/maintenance", &json!({ "reason": "patching" }));
+
+    // THEN the request fails and the agent is not left in maintenance with its alert open
+    assert_eq!(reply.status, 500);
+    let agent = faulty.store.get_agent("a1").expect("agent").expect("the agent");
+    assert!(!agent.maintenance);
 }

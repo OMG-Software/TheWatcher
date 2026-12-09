@@ -154,3 +154,52 @@ fn given_status_lines_when_parsed_then_only_well_formed_http_1_lines_give_a_stat
     assert_eq!(parse_status_line("HTTP/1.1 \r\n"), None);
     assert_eq!(parse_status_line("200 OK\r\n"), None);
 }
+
+// -- The request target (PR #203 review) -----------------------------------------
+// cpp-httplib, which delivered the C++ server's webhooks, percent-encoded the
+// path and dropped the fragment before writing the request line.
+
+fn notification_with_path(port: u16, path: &str) -> Notification {
+    let mut notification = notification_for(port, "{}");
+    notification.target.path = path.to_string();
+    notification
+}
+
+#[test]
+fn given_a_path_with_a_line_break_when_delivered_then_it_is_percent_encoded_and_no_header_is_injected() {
+    // GIVEN a listener, and a webhook path that carries CR LF and a header
+    let listener = HttpListener::start(1, Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+    let port = listener.port();
+
+    // WHEN a notification is delivered
+    deliver_notification(&notification_with_path(port, "/hook\r\nX-Injected: 1"));
+
+    // THEN the line break stays inside the encoded request target
+    let requests = listener.finish();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert!(
+        request.starts_with("POST /hook%0D%0AX-Injected:%201 HTTP/1.1\r\n"),
+        "{request}"
+    );
+    assert!(!request.contains("\r\nX-Injected"), "{request}");
+}
+
+#[test]
+fn given_a_url_with_a_fragment_when_delivered_then_the_fragment_is_not_sent() {
+    // GIVEN a listener, and a webhook path with a query and a fragment
+    let listener = HttpListener::start(1, Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+    let port = listener.port();
+
+    // WHEN a notification is delivered
+    deliver_notification(&notification_with_path(port, "/hook?x=1#section"));
+
+    // THEN the request line has the path and query only
+    let requests = listener.finish();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].starts_with("POST /hook?x=1 HTTP/1.1\r\n"),
+        "{}",
+        requests[0]
+    );
+}

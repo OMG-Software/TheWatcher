@@ -15,7 +15,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   options, exit codes, Windows service, REST API (paths, JSON, status codes,
   messages, roles and group scopes), wire protocol, CURVE/ZAP rules and database
   schema, so a SQLite or PostgreSQL database written by the C++ server opens
-  unchanged and existing password hashes and sessions stay valid. The Linux
+  unchanged and existing password hashes stay valid. Sessions stay valid for a
+  database a 0.9.0 or later server used; an older one has them cleared once,
+  as upgrading the C++ server to 0.9.0 did. The Linux
   packages and the Windows installers ship it
   ([ADR-0010](docs/adr/0010-the-server-is-written-in-rust-for-linux-and-windows.md)).
   PostgreSQL support is the Cargo feature `postgres`, which links the system
@@ -50,6 +52,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     Approving, deleting and configuring agents and changing views hold one
     lock across their check and write, so concurrent requests cannot bind one
     CURVE key to two agents or overwrite each other's changes.
+  - Entering maintenance sets the flag and clears active alerts in one
+    transaction, a status transition is stored with its alert in one
+    transaction (a failed alert is raised by the next reading instead of being
+    lost), Blue marking for maintenance is retried, and SQLite creates the
+    default admin in one transaction.
+  - Interface rates are added without wrapping and confirmation counts
+    saturate, so out-of-range readings cannot turn red into green or panic.
+  - Name resolution and connecting share the webhook delivery timeout; the C++
+    server waited for the resolver without a limit.
   - Webhook URLs are masked in log lines, and `PASSWORD=` in a PostgreSQL
     connection string is redacted whatever its case.
   - The server does not start when its notification worker thread cannot be

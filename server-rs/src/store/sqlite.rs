@@ -209,7 +209,9 @@ pub(super) fn replace_user_groups(conn: &Connection, user_id: i64, group_ids: &[
 
 /// Group replacement without its own transaction, shared by `set_agent_groups`,
 /// `approve_pending_agent` and `save_agent_configuration` (SQLite has no nested
-/// BEGIN).
+/// BEGIN). `OR IGNORE` only skips a group listed twice: conflict clauses do not
+/// cover foreign keys, so an unknown group still fails the statement and the
+/// caller's transaction rolls back.
 fn replace_agent_groups(conn: &Connection, agent_id: &str, group_ids: &[i64]) -> StoreResult<()> {
     run(
         conn,
@@ -226,6 +228,79 @@ fn replace_agent_groups(conn: &Connection, agent_id: &str, group_ids: &[i64]) ->
         )?;
     }
     Ok(())
+}
+
+/// Row writes without a transaction of their own, so the store methods that
+/// combine them (`enter_agent_maintenance`, `insert_status_history_with_alert`)
+/// can run them in one.
+fn set_maintenance_row(
+    conn: &Connection,
+    agent_id: &str,
+    maintenance: bool,
+    reason: &str,
+    until_ms: i64,
+) -> StoreResult<()> {
+    run(
+        conn,
+        "UPDATE agents SET maintenance=?,maintenance_reason=?,maintenance_until=? WHERE agent_id=?;",
+        params![maintenance, reason, until_ms, agent_id],
+        "step set_agent_maintenance",
+    )
+    .map(|_| ())
+}
+
+fn clear_active_alert_rows(conn: &Connection, agent_id: &str, cleared_at: i64) -> StoreResult<()> {
+    run(
+        conn,
+        "UPDATE alerts SET acknowledged_by='maintenance',acknowledged_at=? WHERE agent_id=? \
+         AND acknowledged_at=0 AND deleted_at=0;",
+        params![cleared_at, agent_id],
+        "step clear_active_alerts_for_agent",
+    )
+    .map(|_| ())
+}
+
+fn insert_status_history_row(conn: &Connection, row: &StatusHistoryRow) -> StoreResult<()> {
+    run(
+        conn,
+        "INSERT INTO status_history(agent_id,indicator,old_status,new_status,message,created_at) \
+         VALUES(?,?,?,?,?,?);",
+        params![
+            row.agent_id,
+            row.indicator,
+            row.old_status,
+            row.new_status,
+            row.message,
+            row.created_at
+        ],
+        "step insert_status_history",
+    )
+    .map(|_| ())
+}
+
+fn insert_alert_row(conn: &Connection, alert: &AlertRecord) -> StoreResult<i64> {
+    run(
+        conn,
+        "INSERT INTO alerts(agent_id,indicator,old_status,new_status,message,created_at,\
+         acknowledged_by,acknowledged_at,deleted_at,note,escalated_at,runbook_url) \
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?);",
+        params![
+            alert.agent_id,
+            alert.indicator,
+            alert.old_status,
+            alert.new_status,
+            alert.message,
+            alert.created_at,
+            alert.acknowledged_by,
+            alert.acknowledged_at,
+            alert.deleted_at,
+            alert.note,
+            alert.escalated_at,
+            alert.runbook_url
+        ],
+        "step insert_alert",
+    )?;
+    Ok(conn.last_insert_rowid())
 }
 
 /// `INSERT OR IGNORE` then look the id up: idempotent, used by bootstrap.
@@ -607,13 +682,20 @@ impl Backend for SqliteStore {
         reason: &str,
         until_ms: i64,
     ) -> StoreResult<()> {
-        run(
-            &self.conn,
-            "UPDATE agents SET maintenance=?,maintenance_reason=?,maintenance_until=? WHERE agent_id=?;",
-            params![maintenance, reason, until_ms, agent_id],
-            "step set_agent_maintenance",
-        )
-        .map(|_| ())
+        set_maintenance_row(&self.conn, agent_id, maintenance, reason, until_ms)
+    }
+
+    fn enter_agent_maintenance(
+        &mut self,
+        agent_id: &str,
+        reason: &str,
+        until_ms: i64,
+        cleared_at: i64,
+    ) -> StoreResult<()> {
+        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
+        set_maintenance_row(&tx, agent_id, true, reason, until_ms)?;
+        clear_active_alert_rows(&tx, agent_id, cleared_at)?;
+        tx_commit(tx, "sqlite exec")
     }
 
     fn set_agent_thresholds(&mut self, rec: &AgentRecord) -> StoreResult<()> {
@@ -1206,21 +1288,15 @@ impl Backend for SqliteStore {
     }
 
     fn insert_status_history(&mut self, row: &StatusHistoryRow) -> StoreResult<()> {
-        run(
-            &self.conn,
-            "INSERT INTO status_history(agent_id,indicator,old_status,new_status,message,created_at) \
-             VALUES(?,?,?,?,?,?);",
-            params![
-                row.agent_id,
-                row.indicator,
-                row.old_status,
-                row.new_status,
-                row.message,
-                row.created_at
-            ],
-            "step insert_status_history",
-        )
-        .map(|_| ())
+        insert_status_history_row(&self.conn, row)
+    }
+
+    fn insert_status_history_with_alert(&mut self, row: &StatusHistoryRow, alert: &AlertRecord) -> StoreResult<i64> {
+        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
+        insert_status_history_row(&tx, row)?;
+        let alert_id = insert_alert_row(&tx, alert)?;
+        tx_commit(tx, "sqlite exec")?;
+        Ok(alert_id)
     }
 
     fn latest_status_for_indicator(
@@ -1323,28 +1399,7 @@ impl Backend for SqliteStore {
     }
 
     fn insert_alert(&mut self, alert: &AlertRecord) -> StoreResult<i64> {
-        run(
-            &self.conn,
-            "INSERT INTO alerts(agent_id,indicator,old_status,new_status,message,created_at,\
-             acknowledged_by,acknowledged_at,deleted_at,note,escalated_at,runbook_url) \
-             VALUES(?,?,?,?,?,?,?,?,?,?,?,?);",
-            params![
-                alert.agent_id,
-                alert.indicator,
-                alert.old_status,
-                alert.new_status,
-                alert.message,
-                alert.created_at,
-                alert.acknowledged_by,
-                alert.acknowledged_at,
-                alert.deleted_at,
-                alert.note,
-                alert.escalated_at,
-                alert.runbook_url
-            ],
-            "step insert_alert",
-        )?;
-        Ok(self.conn.last_insert_rowid())
+        insert_alert_row(&self.conn, alert)
     }
 
     fn insert_heartbeat_alert_if_absent(&mut self, alert: &AlertRecord) -> StoreResult<i64> {
@@ -1478,14 +1533,7 @@ impl Backend for SqliteStore {
     }
 
     fn clear_active_alerts_for_agent(&mut self, agent_id: &str, cleared_at: i64) -> StoreResult<()> {
-        run(
-            &self.conn,
-            "UPDATE alerts SET acknowledged_by='maintenance',acknowledged_at=? WHERE agent_id=? \
-             AND acknowledged_at=0 AND deleted_at=0;",
-            params![cleared_at, agent_id],
-            "step clear_active_alerts_for_agent",
-        )
-        .map(|_| ())
+        clear_active_alert_rows(&self.conn, agent_id, cleared_at)
     }
 
     fn set_agent_description(&mut self, agent_id: &str, description: &str) -> StoreResult<()> {

@@ -572,6 +572,11 @@ store_interface! {
     /// Marks one agent disconnected. Used by the per-agent offline check (#46).
     fn mark_agent_offline(&self, agent_id: &str) -> StoreResult<()>;
     fn set_agent_maintenance(&self, agent_id: &str, maintenance: bool, reason: &str, until_ms: i64) -> StoreResult<()>;
+    /// Puts an agent in maintenance and clears its active alerts (as
+    /// `clear_active_alerts_for_agent`) in one transaction: a failure leaves
+    /// the agent out of maintenance with its alerts open, so the whole step can
+    /// be retried.
+    fn enter_agent_maintenance(&self, agent_id: &str, reason: &str, until_ms: i64, cleared_at: i64) -> StoreResult<()>;
     fn set_agent_thresholds(&self, rec: &AgentRecord) -> StoreResult<()>;
     fn set_agent_collector_config(&self, agent_id: &str, config: &CollectorConfig) -> StoreResult<()>;
     /// Narrow update of last_seen, connected and (when not empty) the peer
@@ -696,6 +701,10 @@ store_interface! {
     fn latest_metrics(&self) -> StoreResult<Vec<MetricsRow>>;
 
     fn insert_status_history(&self, row: &StatusHistoryRow) -> StoreResult<()>;
+    /// Records a status transition and the alert it raises in one transaction
+    /// and returns the alert id. A failure stores neither, so the next
+    /// evaluation still sees the old status and raises the alert again.
+    fn insert_status_history_with_alert(&self, row: &StatusHistoryRow, alert: &AlertRecord) -> StoreResult<i64>;
     fn latest_status_for_indicator(&self, agent_id: &str, indicator: &str) -> StoreResult<Option<StatusHistoryRow>>;
     fn list_status_history(&self, agent_id: &str, limit: i32) -> StoreResult<Vec<StatusHistoryRow>>;
     /// The newest status row of every indicator the agent has (one row each).

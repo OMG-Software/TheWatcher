@@ -8,6 +8,7 @@ mod support;
 use std::sync::Arc;
 
 use support::engine::{configure_agent, insert_approved_agent, memory_store, metrics_with_cpu};
+use support::faulty_sqlite::FaultySqlite;
 use thewatcher::collector_config::ProcessWatchConfig;
 use thewatcher_server::status_engine::StatusEngine;
 use thewatcher_server::store::{AlertRecord, MaintenanceWindowRecord, Store};
@@ -555,4 +556,80 @@ fn given_timed_maintenance_expiring_inside_an_active_window_when_the_tick_runs_t
     let agent = h.agent("agent-overlap");
     assert!(agent.maintenance);
     assert_eq!(agent.maintenance_reason, "mw:nightly");
+}
+
+// -- Storage failures (PR #203 review) --------------------------------------------
+
+fn active_cpu_alert(agent_id: &str) -> AlertRecord {
+    AlertRecord {
+        agent_id: agent_id.to_string(),
+        indicator: "cpu".to_string(),
+        old_status: "green".to_string(),
+        new_status: "red".to_string(),
+        message: "cpu changed from green to red".to_string(),
+        created_at: 1000,
+        ..AlertRecord::default()
+    }
+}
+
+#[test]
+fn given_clearing_alerts_fails_when_the_engine_enters_maintenance_then_the_agent_is_not_left_in_maintenance() {
+    // GIVEN an agent with an active alert, on a database that refuses to change alerts
+    let faulty = FaultySqlite::new();
+    insert_approved_agent(faulty.store.as_ref(), "agent-maint");
+    faulty
+        .store
+        .insert_alert(&active_cpu_alert("agent-maint"))
+        .expect("insert an alert");
+    let mut engine = StatusEngine::new(Arc::clone(&faulty.store));
+    faulty.fail("UPDATE", "alerts");
+
+    // WHEN the engine enters maintenance
+    let entered = engine.enter_maintenance("agent-maint", "patch window", 5000, 2000);
+
+    // THEN it fails without putting the agent in maintenance, so the whole
+    // step is retried, and the retry clears the alert
+    assert!(entered.is_err());
+    let agent = faulty
+        .store
+        .get_agent("agent-maint")
+        .expect("agent")
+        .expect("the agent");
+    assert!(!agent.maintenance);
+    faulty.repair();
+    engine
+        .enter_maintenance("agent-maint", "patch window", 5000, 2000)
+        .expect("enter");
+    assert!(faulty.store.list_unacknowledged_alerts().expect("alerts").is_empty());
+}
+
+#[test]
+fn given_marking_indicators_blue_fails_when_maintenance_is_reconciled_then_the_next_pass_marks_them() {
+    // GIVEN an agent with a green CPU put in maintenance outside the engine
+    // (the API), on a database that refuses new status history
+    let faulty = FaultySqlite::new();
+    insert_approved_agent(faulty.store.as_ref(), "agent-blue");
+    let mut engine = StatusEngine::new(Arc::clone(&faulty.store));
+    engine
+        .evaluate_metrics("agent-blue", &metrics_with_cpu(10.0), 1000)
+        .expect("evaluate");
+    faulty
+        .store
+        .set_agent_maintenance("agent-blue", true, "api", 0)
+        .expect("set maintenance");
+    faulty.fail("INSERT", "status_history");
+
+    // WHEN a maintenance pass fails, and the next runs after the database recovers
+    let failed = engine.reconcile_maintenance(2000);
+    faulty.repair();
+    engine.reconcile_maintenance(3000).expect("reconcile");
+
+    // THEN the second pass marks the indicators blue
+    assert!(failed.is_err());
+    let cpu = faulty
+        .store
+        .latest_status_for_indicator("agent-blue", "cpu")
+        .expect("status")
+        .map(|row| row.new_status);
+    assert_eq!(cpu.as_deref(), Some("blue"));
 }

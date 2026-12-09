@@ -102,16 +102,26 @@ Status rules:
 - Grey and Blue carry no severity when they are the previous state: leaving
   either for Yellow, Amber or Red is a worsening and alerts (after the
   configured consecutive readings), leaving them for Green does not.
+- A worsening transition is stored with the alert it raises in one transaction
+  (`AlertPipeline::raise_for_transition`); the pipeline's checks only read. If
+  the alert cannot be stored, neither is the transition, so the next reading
+  still sees the old status and raises the alert. The pending confirmation
+  count is cleared only once the transition is stored, so that reading does
+  not have to count the consecutive readings again.
 
 ### Maintenance State Machine
 
 Manual, timed and scheduled maintenance share one state machine in
 `StatusEngine`:
 
-- `enter_maintenance(agent, reason, until_ms, now)` sets the flag, clears the
-  agent's active alerts and marks the agent's real indicators Blue: `cpu`,
-  `memory` and every indicator already in its status history (`disk:<mount>`,
-  `network:<iface>`, `process:<name>`, ...).
+- `enter_maintenance(agent, reason, until_ms, now)` sets the flag and clears
+  the agent's active alerts in one store transaction
+  (`Store::enter_agent_maintenance`), then marks the agent's real indicators
+  Blue: `cpu`, `memory` and every indicator already in its status history
+  (`disk:<mount>`, `network:<iface>`, `process:<name>`, ...). If the
+  transaction fails nothing changed and the step is retried; if only the Blue
+  marking fails, the next tick marks them (an agent counts as marked only once
+  the marking has worked).
 - `exit_maintenance(agent)` clears the flag. Indicators stay Blue until the
   next metrics frame replaces them; the first real reading after maintenance
   alerts normally even if it is already Red. Entering and leaving maintenance
@@ -128,8 +138,9 @@ Manual, timed and scheduled maintenance share one state machine in
   maintenance with the reason `mw:<window reason>` and ends it when the window
   is over. Only maintenance whose reason starts with `mw:` is ended by a
   window; manual maintenance is never ended by the absence of a window.
-- Maintenance set by the API (`POST /api/agents/:id/maintenance`, pause) only
-  sets the flag; the next tick marks the indicators Blue.
+- Maintenance set by the API (`POST /api/agents/:id/maintenance`, pause) sets
+  the flag and clears active alerts through the same store transaction; the
+  next tick marks the indicators Blue.
 - "In maintenance" means the agent's stored maintenance flag, for manual,
   timed and scheduled maintenance alike. The state machine is the only writer
   of the flag for timed and scheduled maintenance, and both `StatusEngine`
@@ -545,7 +556,10 @@ deletion.
 
 Every alert kind (metric transitions from `StatusEngine`, the offline-agent
 `Heartbeat` alert, and `LOG_MATCH` alerts) is raised through
-`AlertPipeline::raise` (`alert_pipeline.rs`). In order it:
+`AlertPipeline::raise` (`alert_pipeline.rs`), or `raise_for_transition` for a
+metric transition, which stores the status-history row with the alert in one
+transaction. Steps 1-5 only read; nothing is written until they pass. In order
+it:
 
 1. rejects a severity other than `yellow`, `amber` or `red`;
 2. skips the alert while the agent is in maintenance;
@@ -575,7 +589,11 @@ and a bounded queue (256 entries). The data plane only validates the URL
 which never blocks: if the queue is full the notification is dropped and
 logged. The worker does the HTTP POST (`webhook.rs`: a small `http://` client on `std::net`, no redirects, no TLS) with 2 s (alerts) or 5 s (reports)
 connect, read and write timeouts, treats only a 2xx response as delivered, and
-retries a failed alert webhook up to 3 times with a 1 s, then 2 s, backoff. It
+retries a failed alert webhook up to 3 times with a 1 s, then 2 s, backoff.
+The connect timeout covers resolving the host name too (the resolver runs on a
+short-lived thread the worker stops waiting for), and the URL's path and query
+are percent-encoded and its fragment dropped as cpp-httplib did, so CR or LF in
+a stored URL cannot reach the request line. It
 never reads or writes the store; results go back to the server loop, which
 records them. Shutdown stops the thread, abandons queued notifications and
 joins once the request in flight ends.

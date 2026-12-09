@@ -11,6 +11,7 @@ use support::engine::{
     add_runbook, configure_agent, insert_approved_agent, insert_metrics, memory_store, metrics_with_cpu,
     metrics_with_processes,
 };
+use support::faulty_sqlite::FaultySqlite;
 use thewatcher::collector_config::{DiskMonitorConfig, NetworkInterfaceConfig, ProcessWatchConfig};
 use thewatcher::metrics::{NetworkMetrics, SystemMetrics};
 use thewatcher_server::status_engine::{
@@ -918,4 +919,130 @@ fn given_an_old_metrics_row_when_a_frame_is_evaluated_long_afterwards_then_evalu
 
     // THEN the old row is still there (retention is a separate periodic task)
     assert_eq!(h.store.get_metrics("agent-no-prune", 10).expect("metrics").len(), 1);
+}
+
+// -- Out-of-range values and storage failures (PR #203 review) ------------------
+
+#[test]
+fn given_interface_rates_whose_sum_exceeds_u64_when_evaluated_then_the_interface_is_red() {
+    // GIVEN an approved agent watching eth0
+    let mut h = Harness::new("agent-huge-rate");
+    h.configure(|config| {
+        config.networks.push(NetworkInterfaceConfig {
+            interface_name: "eth0".to_string(),
+            ..NetworkInterfaceConfig::default()
+        });
+    });
+
+    // WHEN the received and sent rates add up to more than u64::MAX bytes per second
+    let mut metrics = metrics_with_cpu(10.0);
+    metrics.networks[0].bytes_recv_per_sec = u64::MAX;
+    metrics.networks[0].bytes_sent_per_sec = 1;
+    h.record(&metrics, 1000);
+
+    // THEN the rate is classified as the enormous value it is, not wrapped to zero
+    assert_eq!(h.status("network:eth0").as_deref(), Some("red"));
+}
+
+#[test]
+fn given_a_stored_missing_count_at_the_maximum_when_the_process_is_missing_again_then_it_is_red_without_overflow() {
+    // GIVEN a watched process whose stored missing count is already i32::MAX
+    let mut h = Harness::new("agent-max-missing");
+    h.configure(|config| config.processes.push(watch("TheWatcherAgent.exe", 1)));
+    h.store
+        .set_pending_status("agent-max-missing", "process:TheWatcherAgent.exe", "missing", i32::MAX)
+        .expect("store the pending count");
+
+    // WHEN the process is missing once more
+    h.record(&metrics_with_processes(&["other.exe"]), 1000);
+
+    // THEN the count stays at its maximum and the process is red
+    assert_eq!(h.status("process:TheWatcherAgent.exe").as_deref(), Some("red"));
+}
+
+#[test]
+fn given_a_stored_confirmation_count_at_the_maximum_when_another_high_reading_arrives_then_red_is_committed() {
+    // GIVEN a green CPU whose stored count of red readings is already i32::MAX
+    let mut h = Harness::new("agent-max-pending");
+    h.record(&metrics_with_cpu(10.0), 1000);
+    h.store
+        .set_pending_status("agent-max-pending", "cpu", "red", i32::MAX)
+        .expect("store the pending count");
+
+    // WHEN another high reading arrives
+    h.record(&metrics_with_cpu(96.0), 2000);
+
+    // THEN the reading is confirmed without overflowing the count
+    assert_eq!(h.status("cpu").as_deref(), Some("red"));
+}
+
+#[test]
+fn given_alert_storage_failing_when_a_status_worsens_then_a_later_reading_still_raises_the_alert() {
+    // GIVEN an approved agent with a green CPU, on a database that refuses new alerts
+    let faulty = FaultySqlite::new();
+    insert_approved_agent(faulty.store.as_ref(), "agent-retry");
+    let mut engine = StatusEngine::new(Arc::clone(&faulty.store));
+    engine
+        .evaluate_metrics("agent-retry", &metrics_with_cpu(10.0), 1000)
+        .expect("evaluate");
+    faulty.fail("INSERT", "alerts");
+
+    // WHEN the CPU goes red while its alert cannot be stored, and the same
+    // reading arrives again once the database has recovered
+    let failed = engine.evaluate_metrics("agent-retry", &metrics_with_cpu(96.0), 2000);
+    faulty.repair();
+    engine
+        .evaluate_metrics("agent-retry", &metrics_with_cpu(96.0), 3000)
+        .expect("evaluate");
+
+    // THEN the first attempt failed without recording the transition, and the
+    // retry recorded it once and raised its alert
+    assert!(failed.is_err());
+    let history = faulty.store.list_status_history("agent-retry", 100).expect("history");
+    let red_transitions = history
+        .iter()
+        .filter(|row| row.indicator == "cpu" && row.new_status == "red")
+        .count();
+    assert_eq!(red_transitions, 1);
+    let alerts = faulty.store.list_unacknowledged_alerts().expect("alerts");
+    assert_eq!(alerts.iter().filter(|alert| alert.indicator == "cpu").count(), 1);
+}
+
+#[test]
+fn given_two_readings_required_and_alert_storage_failing_when_red_is_confirmed_then_the_next_reading_raises_it_without_counting_again()
+ {
+    // GIVEN an approved agent requiring two CPU readings, with a green CPU and
+    // one high reading counted, on a database that refuses new alerts
+    let faulty = FaultySqlite::new();
+    insert_approved_agent(faulty.store.as_ref(), "agent-confirmed");
+    configure_agent(faulty.store.as_ref(), "agent-confirmed", |config| {
+        config.cpu_readings = 2
+    });
+    let mut engine = StatusEngine::new(Arc::clone(&faulty.store));
+    engine
+        .evaluate_metrics("agent-confirmed", &metrics_with_cpu(10.0), 1000)
+        .expect("evaluate");
+    engine
+        .evaluate_metrics("agent-confirmed", &metrics_with_cpu(96.0), 2000)
+        .expect("evaluate");
+    faulty.fail("INSERT", "alerts");
+
+    // WHEN the second high reading confirms red while its alert cannot be
+    // stored, and a third arrives once the database has recovered
+    let failed = engine.evaluate_metrics("agent-confirmed", &metrics_with_cpu(96.0), 3000);
+    faulty.repair();
+    engine
+        .evaluate_metrics("agent-confirmed", &metrics_with_cpu(96.0), 4000)
+        .expect("evaluate");
+
+    // THEN the confirmation survived the failure: the third reading commits
+    // red and raises its alert instead of starting the count again
+    assert!(failed.is_err());
+    let latest = faulty
+        .store
+        .latest_status_for_indicator("agent-confirmed", "cpu")
+        .expect("latest");
+    assert_eq!(latest.map(|row| row.new_status).as_deref(), Some("red"));
+    let alerts = faulty.store.list_unacknowledged_alerts().expect("alerts");
+    assert_eq!(alerts.iter().filter(|alert| alert.indicator == "cpu").count(), 1);
 }

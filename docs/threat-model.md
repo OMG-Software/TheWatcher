@@ -403,7 +403,11 @@ IPv6 literals are parsed before range checks so alternate textual forms of the
 same restricted address are handled consistently.
 
 Webhook delivery runs on a separate worker thread with bounded queue (256), 2 s
-or 5 s timeouts and limited retries. The URL is validated before a notification
+or 5 s timeouts and limited retries. One timeout covers resolving the host name
+and connecting to any of its addresses, so a slow resolver cannot hold the
+worker. The path is percent-encoded (control characters, CR and LF included)
+and the fragment dropped before it goes on the request line, so a stored URL
+cannot add headers to the request. The URL is validated before a notification
 is queued, so the worker only posts to validated targets. A slow or hostile
 endpoint can no longer stall the data plane; at worst notifications are
 dropped when the queue is full.

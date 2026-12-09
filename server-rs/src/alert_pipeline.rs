@@ -9,7 +9,7 @@ use crate::indicators;
 use crate::json as nlohmann;
 use crate::notification_worker::{Notification, NotificationKind, NotificationWorker};
 use crate::runbook::resolve_runbook_url;
-use crate::store::{AlertRecord, Store, StoreResult};
+use crate::store::{AlertRecord, StatusHistoryRow, Store, StoreResult};
 use crate::webhook::{mask_webhook_url, parse_webhook_url};
 
 fn is_alert_severity(status: &str) -> bool {
@@ -59,6 +59,14 @@ pub fn log_match_request(
         deduplicate: true,
         single_open_heartbeat: false,
     }
+}
+
+/// What [`AlertPipeline`] decided before writing anything.
+enum Decision {
+    /// No alert, for this reason.
+    Skip(AlertOutcome),
+    /// Store this alert, its runbook attached.
+    Raise(Box<AlertRecord>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,6 +134,52 @@ impl AlertPipeline {
     }
 
     pub fn raise(&self, request: &AlertRequest) -> StoreResult<AlertOutcome> {
+        let alert = match self.prepare(request)? {
+            Decision::Skip(outcome) => return Ok(outcome),
+            Decision::Raise(alert) => *alert,
+        };
+        let alert_id = if request.single_open_heartbeat {
+            self.store.insert_heartbeat_alert_if_absent(&alert)?
+        } else {
+            self.store.insert_alert(&alert)?
+        };
+        if alert_id == 0 {
+            // Another node won the race; it already stored and announced the alert.
+            log::debug!("Heartbeat alert already open agent_id={}", alert.agent_id);
+            return Ok(AlertOutcome::Deduplicated);
+        }
+        self.announce(&alert, alert_id)
+    }
+
+    /// [`raise`](Self::raise) for a status transition, whose history row is
+    /// stored with the alert in one transaction (alone when no alert is
+    /// raised). Every check runs first and writes nothing, so a failure before
+    /// the commit leaves the old status in place and the next evaluation raises
+    /// the alert again. A transition never asks for `single_open_heartbeat`.
+    pub fn raise_for_transition(
+        &self,
+        history: &StatusHistoryRow,
+        request: &AlertRequest,
+    ) -> StoreResult<AlertOutcome> {
+        debug_assert!(
+            !request.single_open_heartbeat,
+            "a status transition is not a Heartbeat alert"
+        );
+        match self.prepare(request)? {
+            Decision::Skip(outcome) => {
+                self.store.insert_status_history(history)?;
+                Ok(outcome)
+            }
+            Decision::Raise(alert) => {
+                let alert_id = self.store.insert_status_history_with_alert(history, &alert)?;
+                self.announce(&alert, alert_id)
+            }
+        }
+    }
+
+    /// The checks, in order, and the alert to store with its runbook attached.
+    /// Reads only.
+    fn prepare(&self, request: &AlertRequest) -> StoreResult<Decision> {
         let store = self.store.as_ref();
         if !is_alert_severity(&request.new_status) {
             log::warn!(
@@ -134,7 +188,7 @@ impl AlertPipeline {
                 sanitize_log_text(&request.indicator),
                 sanitize_log_text(&request.new_status)
             );
-            return Ok(AlertOutcome::InvalidSeverity);
+            return Ok(Decision::Skip(AlertOutcome::InvalidSeverity));
         }
 
         let agent = store.get_agent(&request.agent_id)?;
@@ -144,7 +198,7 @@ impl AlertPipeline {
                 sanitize_log_text(&request.agent_id),
                 sanitize_log_text(&request.indicator)
             );
-            return Ok(AlertOutcome::SuppressedMaintenance);
+            return Ok(Decision::Skip(AlertOutcome::SuppressedMaintenance));
         }
 
         if is_alert_silenced(store, &request.agent_id, &request.indicator, request.created_at)? {
@@ -153,7 +207,7 @@ impl AlertPipeline {
                 sanitize_log_text(&request.agent_id),
                 sanitize_log_text(&request.indicator)
             );
-            return Ok(AlertOutcome::SuppressedSilence);
+            return Ok(Decision::Skip(AlertOutcome::SuppressedSilence));
         }
 
         if request.deduplicate && store.has_open_alert(&request.agent_id, &request.indicator, &request.new_status)? {
@@ -163,7 +217,7 @@ impl AlertPipeline {
                 sanitize_log_text(&request.indicator),
                 sanitize_log_text(&request.new_status)
             );
-            return Ok(AlertOutcome::Deduplicated);
+            return Ok(Decision::Skip(AlertOutcome::Deduplicated));
         }
 
         let mut alert = AlertRecord {
@@ -178,17 +232,11 @@ impl AlertPipeline {
         // The one runbook resolver: agent before generic, exact indicator before kind before '*', and a
         // stored URL that fails validation is skipped (runbook.rs).
         alert.runbook_url = resolve_runbook_url(store, &alert.agent_id, &alert.indicator, &alert.new_status)?;
+        Ok(Decision::Raise(Box::new(alert)))
+    }
 
-        let alert_id = if request.single_open_heartbeat {
-            store.insert_heartbeat_alert_if_absent(&alert)?
-        } else {
-            store.insert_alert(&alert)?
-        };
-        if alert_id == 0 {
-            // Another node won the race; it already stored and announced the alert.
-            log::debug!("Heartbeat alert already open agent_id={}", alert.agent_id);
-            return Ok(AlertOutcome::Deduplicated);
-        }
+    /// Logs the stored alert and queues its webhook.
+    fn announce(&self, alert: &AlertRecord, alert_id: i64) -> StoreResult<AlertOutcome> {
         log::warn!(
             "Generated alert id={} agent_id={} indicator={} old={} new={}",
             alert_id,
@@ -197,7 +245,7 @@ impl AlertPipeline {
             sanitize_log_text(&alert.old_status),
             sanitize_log_text(&alert.new_status)
         );
-        self.notify(&alert, alert_id)?;
+        self.notify(alert, alert_id)?;
         Ok(AlertOutcome::Raised)
     }
 

@@ -72,8 +72,11 @@ pub fn is_worse_status(previous: IndicatorStatus, current: IndicatorStatus) -> b
 
 // -- Helpers ------------------------------------------------------------------
 
+/// Received plus sent, in megabits per second. Added as `f64`, so two rates
+/// whose sum does not fit in a `u64` give the huge rate they are instead of
+/// wrapping to a small one (the C++ wrapped).
 fn network_mbps(network: &NetworkMetrics) -> f64 {
-    network.bytes_recv_per_sec.wrapping_add(network.bytes_sent_per_sec) as f64 * 8.0 / 1_000_000.0
+    (network.bytes_recv_per_sec as f64 + network.bytes_sent_per_sec as f64) * 8.0 / 1_000_000.0
 }
 
 fn disk_label(disk: &DiskMetrics) -> String {
@@ -390,7 +393,8 @@ impl StatusEngine {
             if seen < watch.expected_count {
                 let pending = self.store.get_pending_status(agent_id, &indicator)?;
                 let missing_count = match pending {
-                    Some(pending) if pending.target_status == "missing" => pending.count + 1,
+                    // Saturates: a stored count at i32::MAX stays there.
+                    Some(pending) if pending.target_status == "missing" => pending.count.saturating_add(1),
                     _ => 1,
                 };
                 self.store
@@ -418,7 +422,7 @@ impl StatusEngine {
     ) -> StoreResult<()> {
         let previous_row = self.store.latest_status_for_indicator(agent_id, reading.indicator)?;
         let previous = previous_row.map_or(IndicatorStatus::Grey, |row| status_from_string(&row.new_status));
-        let confirmed = self.confirm_numeric_status(
+        let (confirmed, clear_pending_once_recorded) = self.confirm_numeric_status(
             agent_id,
             reading.indicator,
             previous,
@@ -446,12 +450,20 @@ impl StatusEngine {
             confirmed
         };
         let message = transition_message(reading.message_label, previous, next, reading.value, reading.unit);
-        self.record_transition(agent_id, reading.indicator, next, &message, timestamp_ms)
+        self.record_transition(agent_id, reading.indicator, next, &message, timestamp_ms)?;
+        if clear_pending_once_recorded {
+            self.store.clear_pending_status(agent_id, reading.indicator)?;
+        }
+        Ok(())
     }
 
+    /// The flag and the clearing of active alerts are one store transaction,
+    /// so a failure there changes nothing and the caller can retry. Marking
+    /// the indicators Blue comes after; if it fails, the agent is in
+    /// maintenance but not yet marked, and the next
+    /// [`reconcile_maintenance`](Self::reconcile_maintenance) marks it.
     pub fn enter_maintenance(&mut self, agent_id: &str, reason: &str, until_ms: i64, now_ms: i64) -> StoreResult<()> {
-        self.store.set_agent_maintenance(agent_id, true, reason, until_ms)?;
-        self.store.clear_active_alerts_for_agent(agent_id, now_ms)?;
+        self.store.enter_agent_maintenance(agent_id, reason, until_ms, now_ms)?;
         self.mark_indicators_blue(agent_id, now_ms)?;
         self.maintenance_marked.insert(agent_id.to_string());
         // Readings frozen during maintenance must not look stale afterwards.
@@ -555,9 +567,13 @@ impl StatusEngine {
                 // Only maintenance started by a window (prefix "mw:") ends with it.
                 self.exit_maintenance(&agent.agent_id)?;
                 log::info!("Scheduled maintenance ended agent_id={}", agent.agent_id);
-            } else if agent.maintenance && self.maintenance_marked.insert(agent.agent_id.clone()) {
-                // Maintenance set outside the engine (API, restart): mark indicators once.
+            } else if agent.maintenance && !self.maintenance_marked.contains(&agent.agent_id) {
+                // Maintenance set outside the engine (API, restart), or entered
+                // here with the marking failed: mark indicators once. The agent
+                // counts as marked only when that worked, so a failure is
+                // retried on the next pass.
                 self.mark_indicators_blue(&agent.agent_id, now_ms)?;
+                self.maintenance_marked.insert(agent.agent_id.clone());
             } else if !agent.maintenance {
                 self.maintenance_marked.remove(&agent.agent_id);
             }
@@ -565,6 +581,11 @@ impl StatusEngine {
         Ok(())
     }
 
+    /// The status the readings so far confirm, and whether the caller must
+    /// clear the pending count once that status is recorded. A worsening
+    /// confirmed by the count keeps its pending row until then: if recording
+    /// the transition fails, the next reading confirms it again at once
+    /// instead of counting from one.
     fn confirm_numeric_status(
         &self,
         agent_id: &str,
@@ -572,17 +593,18 @@ impl StatusEngine {
         previous: IndicatorStatus,
         raw: IndicatorStatus,
         required_readings: i32,
-    ) -> StoreResult<IndicatorStatus> {
+    ) -> StoreResult<(IndicatorStatus, bool)> {
         let required = required_readings.max(1);
         if raw == IndicatorStatus::Green || raw == IndicatorStatus::Grey || !is_worse_status(previous, raw) {
             self.store.clear_pending_status(agent_id, indicator)?;
-            return Ok(raw);
+            return Ok((raw, false));
         }
 
         let target = status_to_string(raw);
         let pending = self.store.get_pending_status(agent_id, indicator)?;
         let count = match pending {
-            Some(pending) if pending.target_status == target => pending.count + 1,
+            // Saturates: a stored count at i32::MAX stays there.
+            Some(pending) if pending.target_status == target => pending.count.saturating_add(1),
             _ => 1,
         };
         if count < required {
@@ -591,17 +613,17 @@ impl StatusEngine {
                 "Pending status confirmation agent_id={agent_id} indicator={indicator} target={target} count={count} required={required}"
             );
             // Grey/Blue carry no state worth keeping while the reading is unconfirmed.
-            return Ok(
+            return Ok((
                 if previous == IndicatorStatus::Grey || previous == IndicatorStatus::Blue {
                     IndicatorStatus::Green
                 } else {
                     previous
                 },
-            );
+                false,
+            ));
         }
 
-        self.store.clear_pending_status(agent_id, indicator)?;
-        Ok(raw)
+        Ok((raw, true))
     }
 
     fn compute_metric_mean(
@@ -763,7 +785,7 @@ impl StatusEngine {
         } else {
             message.to_string()
         };
-        self.store.insert_status_history(&StatusHistoryRow {
+        let history = StatusHistoryRow {
             id: 0,
             agent_id: agent_id.to_string(),
             indicator: indicator.to_string(),
@@ -771,20 +793,28 @@ impl StatusEngine {
             new_status: status_to_string(next).to_string(),
             message: final_message.clone(),
             created_at: timestamp_ms,
-        })?;
+        };
 
         if previous_row.is_some() && is_worse_status(previous, next) {
-            // Maintenance, silences, runbook and webhook are applied by the pipeline.
-            self.pipeline.raise(&AlertRequest {
-                agent_id: agent_id.to_string(),
-                indicator: indicator.to_string(),
-                old_status: status_to_string(previous).to_string(),
-                new_status: status_to_string(next).to_string(),
-                message: final_message,
-                created_at: timestamp_ms,
-                deduplicate: false,
-                single_open_heartbeat: false,
-            })?;
+            // Maintenance, silences, runbook and webhook are applied by the
+            // pipeline, which stores the history row with the alert: if the
+            // alert cannot be stored, neither is the transition, and the next
+            // reading raises it again.
+            self.pipeline.raise_for_transition(
+                &history,
+                &AlertRequest {
+                    agent_id: agent_id.to_string(),
+                    indicator: indicator.to_string(),
+                    old_status: status_to_string(previous).to_string(),
+                    new_status: status_to_string(next).to_string(),
+                    message: final_message,
+                    created_at: timestamp_ms,
+                    deduplicate: false,
+                    single_open_heartbeat: false,
+                },
+            )?;
+        } else {
+            self.store.insert_status_history(&history)?;
         }
         Ok(())
     }

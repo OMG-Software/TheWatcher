@@ -10,6 +10,7 @@ pub mod background_call;
 pub mod captured_log;
 pub mod engine;
 pub mod enrollment_client;
+pub mod faulty_sqlite;
 pub mod http_listener;
 pub mod payload;
 #[cfg(feature = "postgres")]

@@ -3,7 +3,9 @@
 
 mod support;
 
+use support::faulty_sqlite::FaultySqlite;
 use support::store_backend::{db_path, sqlite_store, store_scenarios};
+use thewatcher_server::store::make_store;
 use thewatcher_server::store::{AgentConfigUpdate, AgentRecord, Store, ViewRecord};
 
 struct Groups {
@@ -256,4 +258,43 @@ fn given_a_legacy_view_with_its_group_only_in_the_config_when_the_store_is_reope
     let store = sqlite_store(&path);
     // THEN the column now carries the group
     assert!(store.list_views(member_id).unwrap()[0].group_id > 0);
+}
+
+#[test]
+fn given_a_membership_write_that_fails_when_the_default_admin_is_bootstrapped_then_no_admin_is_left_behind() {
+    // GIVEN a SQLite database without the default admin, whose next group
+    // membership write fails
+    let faulty = FaultySqlite::new();
+    let raw = faulty.raw();
+    raw.execute_batch(
+        "DELETE FROM user_groups WHERE user_id IN (SELECT user_id FROM users WHERE username='thewatcher');",
+    )
+    .expect("remove the default admin's groups");
+    raw.execute_batch("DELETE FROM users WHERE username='thewatcher';")
+        .expect("remove the default admin");
+    faulty.fail("INSERT", "user_groups");
+    let path = faulty.path().to_string_lossy().into_owned();
+
+    // WHEN a server opens it (bootstrapping the admin), and opens it again
+    // once the database has recovered
+    let failed = make_store("sqlite", &path).map(|_| ());
+    let admins_after_failure: i64 = faulty
+        .raw()
+        .query_row("SELECT COUNT(*) FROM users WHERE username='thewatcher';", [], |row| {
+            row.get(0)
+        })
+        .expect("count");
+    faulty.repair();
+    let reopened = make_store("sqlite", &path).expect("open the store");
+
+    // THEN the failed bootstrap left no admin behind, and the next one creates
+    // it built in and in Admins
+    assert!(failed.is_err());
+    assert_eq!(admins_after_failure, 0);
+    let admin = reopened
+        .get_user_by_username("thewatcher")
+        .expect("read")
+        .expect("the default admin");
+    assert!(admin.built_in);
+    assert_eq!(reopened.get_user_groups(admin.user_id).expect("groups").len(), 1);
 }
