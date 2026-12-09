@@ -182,10 +182,11 @@ test('raii_locks', lint_python,
 # calls, plus the safety properties of .github/workflows/release.yml. Run on
 # its own with `meson test --suite release`.
 #
-# These tests give each helper they run a timeout of their own, up to 120 s.
-# Meson's default of 30 s for the whole file is shorter, so a hung helper was
-# killed with the file and never named, and one stall on a slow runner failed
-# a run that normally takes a few seconds. 180 s lets their own timeouts fire.
+# Meson's default of 30 s for a whole file failed one of these on a slow
+# runner, where it normally takes a few seconds, and it was shorter than the
+# 60 to 120 s timeout some cases give a helper. 180 s leaves room for both.
+# Each file names its cases as they run (unittest verbosity 2), so a case that
+# stalls is named in the log however many stall, even if meson ends the file.
 release_test_timeout = 180
 test('release_tool', lint_python,
   args: [files('scripts/release/release_tool_test.py')],
