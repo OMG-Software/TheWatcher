@@ -1,0 +1,53 @@
+# cargo-deny (https://embarkstudios.github.io/cargo-deny/): the checks on the
+# Rust crates the workspace locks. CI runs `cargo deny --all-features check` on
+# every push and pull request and weekly (ci.yml), so an advisory published
+# against a locked crate fails CI without a code change. Run it locally the
+# same way.
+
+[graph]
+# Every platform's dependencies are checked, not only those of the platforms
+# the packages are built for: a stricter answer, and nothing to keep in step.
+all-features = true
+
+[advisories]
+# A crate with a RustSec advisory (a vulnerability, unsound code, or no
+# longer maintained) fails the check. An exception goes in `ignore` with the
+# advisory id and the reason it does not apply.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# The licences of the locked crates, all permissive and compatible with the
+# project's GPL-3.0-only. A crate offering a choice ("MIT OR Apache-2.0")
+# passes when one of them is listed. A licence that is not listed fails the
+# check: look at it before adding it here.
+allow = [
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "BlueOak-1.0.0",
+    "MIT",
+    "PostgreSQL",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.93
+
+[licenses.private]
+# The workspace's own crates (publish = false) are GPL-3.0-only.
+ignore = true
+
+[bans]
+# Two versions of one crate only cost build time; they are not refused.
+multiple-versions = "allow"
+# A dependency must name a version; the workspace's own path dependencies
+# need none.
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+# Crates come from crates.io only. The vendored zmq-sys is a path dependency
+# (common-rs/vendor/zmq-sys, ADR-0009), which this check does not cover.
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

@@ -35,7 +35,10 @@ published one. Until the password is changed, it is kept in
 directory is private, like the config, which holds the CURVE secret key.
 
 - **Where it comes from.** `--init-config` writes a new password to the file
-  when it creates a config whose database does not exist yet. When the server
+  when it creates a config whose database does not exist yet. It writes the
+  password first and the config after it: a config is created only once, so a
+  config written without its password would leave an install that never shows
+  one. When the server
   creates the account, it uses the password in the file, and writes a new one
   there first if there is none. That write creates the file only if it is still
   absent, in one step, so servers whose configs share a directory agree on one
@@ -49,19 +52,35 @@ directory is private, like the config, which holds the CURVE secret key.
   there.
 - **Changed at the first sign-in.** While the account still has the recorded
   hash, a sign-in with its password opens no session. The answer is `403` with
-  `password_change_required`, as for the published password under ADR-0014,
-  and the same sign-in with `new_password` replaces it. `new_password` may not
-  be the same password. The check compares the two hash strings, so it costs
-  nothing and holds whichever route changes the password: a new password gets
-  a new salt, and so a new hash.
+  `password_change_required`, and the same sign-in with `new_password` replaces
+  it. Whether the account still has it is a comparison of two hash strings, so
+  it costs nothing and holds whichever route changes the password: a new
+  password gets a new salt, and so a new hash.
+- **The published password.** This restates ADR-0014's rule, which stands. A
+  sign-in with `look_at_me`, whichever account has it, opens no session in the
+  same way: `403` with `password_change_required`, until the same sign-in
+  carries `new_password`. It is the password of the built-in admin in a
+  database created before this change.
+- **A new password.** Wherever a password is chosen (`new_password` at sign-in,
+  creating a user, and changing a password, one's own or as an admin another
+  user's), it must have at least 15 characters, counted as characters rather
+  than bytes, must not be `look_at_me`, and must not be the password it
+  replaces. Otherwise the request is refused with `400` and nothing changes. 15
+  is the minimum NIST SP 800-63B-4 sets for a password that is the only
+  factor. A password set before this rule still signs in: the rule applies only
+  when a password is chosen.
 - **Deleted once changed.** The server deletes the file when a sign-in replaces
   the password. At every start it keeps the file only while the account still
   has the recorded hash and the file's password verifies against it. Otherwise
   it deletes the file, and forgets the recorded hash once the password has
-  changed.
+  changed. At every start it also deletes the temporary files a write of the
+  password leaves when it is stopped before renaming one into place (older
+  than a minute, so a write still going on is not touched). Their password
+  never reached an account, as the file is written before the account is
+  made.
 
-The published password keeps ADR-0014's rule in databases created before this
-change: it opens no session, whichever account has it.
+The published password keeps ADR-0014's rule, restated above, in databases
+created before this change.
 
 ## Alternatives considered
 
@@ -91,7 +110,9 @@ change: it opens no session, whichever account has it.
 
 - The installer shows the password once, and the file keeps it until the first
   sign-in. A terminal's scrollback or a package manager's log may also hold a
-  copy, which stops working at that sign-in.
+  copy, which stops working at that sign-in. On Debian and Ubuntu, apt keeps
+  the package scripts' output in `/var/log/apt/term.log`, which members of the
+  `adm` group can read, so they can read the password there until then.
 - `--init-config` writes no password when the database it configures already
   exists, so its accounts keep their passwords.
 - A config can later be pointed at another database, such as a PostgreSQL
@@ -107,6 +128,10 @@ change: it opens no session, whichever account has it.
 - Opening a store needs the source of this password: `make_store` takes it as an
   argument, so no code path can quietly create an account with a known
   password.
-- This record supersedes ADR-0014. ADR-0014's rule for the published password
-  still stands; its statement that a new database creates the account with the
-  default password does not.
+- This record supersedes ADR-0014. It restates ADR-0014's rule for the
+  published password, which still stands, so ADR-0014 is needed only for its
+  history; its statement that a new database creates the account with the
+  default password no longer holds.
+- The rules for a new password apply to the dashboard's forms and to any
+  script that creates users or sets passwords through the API: a password of
+  fewer than 15 characters that worked before is now refused when it is set.

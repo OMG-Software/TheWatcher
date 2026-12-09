@@ -232,6 +232,53 @@ fn given_a_locked_out_client_when_another_client_address_logs_in_then_it_succeed
 }
 
 #[test]
+fn given_ten_failures_from_ten_addresses_in_one_ipv6_64_when_another_address_in_it_logs_in_then_it_is_throttled() {
+    // GIVEN a trusted proxy, and ten failed logins for ten usernames, each from
+    // a different address in 2001:db8:1:2::/64 (one host can use them all)
+    let fx = plain(60_000, &["127.0.0.1"]);
+    fail_logins_for_ten_users(&fx, |i| Some(format!("2001:db8:1:2::{:x}", i + 1)));
+
+    // WHEN yet another address in that /64 signs in, even with the right password
+    let status = attempt_login_via_proxy(&fx.client, "2001:db8:1:2:ffff::1", "thewatcher", ADMIN_PASSWORD);
+
+    // THEN the /64 has used its per-address budget
+    assert_eq!(status, 429);
+}
+
+#[test]
+fn given_five_failures_for_one_account_from_one_ipv6_64_when_another_address_in_it_tries_then_it_is_locked_out() {
+    // GIVEN a trusted proxy, and five failures for the admin from five
+    // addresses in 2001:db8:1:2::/64
+    let fx = plain(60_000, &["127.0.0.1"]);
+    for i in 1..=5 {
+        let address = format!("2001:db8:1:2::{i}");
+        assert_eq!(
+            attempt_login_via_proxy(&fx.client, &address, "thewatcher", "wrong-password"),
+            401
+        );
+    }
+
+    // WHEN a sixth address in that /64 tries the account
+    let status = attempt_login_via_proxy(&fx.client, "2001:db8:1:2::6", "thewatcher", "wrong-password");
+
+    // THEN that /64 is locked out of the account
+    assert_eq!(status, 429);
+}
+
+#[test]
+fn given_an_ipv6_64_that_exhausted_the_throttle_when_a_client_in_the_next_64_logs_in_then_it_succeeds() {
+    // GIVEN a trusted proxy, and 2001:db8:1:2::/64 out of attempts
+    let fx = plain(60_000, &["127.0.0.1"]);
+    fail_logins_for_ten_users(&fx, |i| Some(format!("2001:db8:1:2::{:x}", i + 1)));
+
+    // WHEN a client in the neighbouring 2001:db8:1:3::/64 signs in
+    let status = attempt_login_via_proxy(&fx.client, "2001:db8:1:3::1", "thewatcher", ADMIN_PASSWORD);
+
+    // THEN it is not throttled
+    assert_eq!(status, 200);
+}
+
+#[test]
 fn given_a_client_that_exhausted_the_ip_throttle_when_another_client_logs_in_then_only_the_first_is_throttled() {
     // GIVEN an API server that trusts 127.0.0.1 and one client address that exhausts the per-IP throttle
     let fx = plain(60_000, &["127.0.0.1"]);

@@ -18,6 +18,13 @@ pub const HANDSHAKE_IVL_MS: i32 = 10_000;
 /// data-plane thread. The agent has no use for it.
 pub const ENROLL_SEND_TIMEOUT_MS: i32 = 5_000;
 
+/// How many enrollment messages one peer may have queued on the server's REP
+/// socket (`ZMQ_RCVHWM`). Anyone can reach that socket; libzmq's default of
+/// 1000 would let each connection queue about 64 MB before a request is read.
+/// A full queue stops libzmq reading that connection, losing nothing, and a
+/// REQ client sends one request at a time.
+pub const ENROLL_RECEIVE_HWM: i32 = 4;
+
 // Issue #143: ZMTP heartbeats. Each side pings after `HEARTBEAT_IVL_MS` of
 // silence and drops the connection when no reply arrives within
 // `HEARTBEAT_TIMEOUT_MS`; the TTL tells the peer to drop us after the same

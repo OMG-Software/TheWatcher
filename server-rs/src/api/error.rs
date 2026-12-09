@@ -73,7 +73,8 @@ impl ApiError {
             Self::UniqueViolation => response.set_error(409, "an entry with this name already exists"),
             Self::Status(status, message) => response.set_error(*status, message),
             Self::Internal(cause) => {
-                log::warn!("{} {} failed: {cause}", request.method, request.path);
+                // The path is quoted: it is percent-decoded client text.
+                log::warn!("{} {:?} failed: {cause}", request.method, request.path);
                 response.set_error(500, "internal error");
             }
         }

@@ -15,17 +15,16 @@ pub mod private_directory;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 pub use thewatcher::config::ConfigError;
+use thewatcher::config::read_config_text;
 use thewatcher::crypto;
 use thewatcher::log_settings::LogSettings;
 use thewatcher::secure_file;
 
 pub use private_directory::ensure_private_directory;
 
-const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_CONFIG_LINE_BYTES: usize = 8 * 1024;
 /// 24 random bytes (192 bits) as 48 hex characters.
 const INSTALLED_ENROLLMENT_TOKEN_BYTES: usize = 24;
@@ -147,30 +146,11 @@ struct ConfigEntry {
     line: usize,
 }
 
-/// The file's text, refusing anything above `MAX_CONFIG_FILE_BYTES`. Bytes
-/// that are not UTF-8 are replaced, as the values could not be used anyway.
-fn read_limited(path: &Path) -> Result<String, ConfigError> {
-    let too_large = || ConfigError::Io(format!("Config file is too large: {}", path.display()));
-    let file = fs::File::open(path).map_err(|_| ConfigError::Io(format!("Cannot open {}", path.display())))?;
-    if file.metadata().is_ok_and(|m| m.len() > MAX_CONFIG_FILE_BYTES) {
-        return Err(too_large());
-    }
-    // Read one byte past the limit so a file that grows (or reports no size) is caught too.
-    let mut bytes = Vec::new();
-    file.take(MAX_CONFIG_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| ConfigError::Io(format!("Cannot read {}: {error}", path.display())))?;
-    if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
-        return Err(too_large());
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
 /// Parses KEY=VALUE lines in file order. Keys and values are trimmed; blank
 /// lines, '#' comments and lines without '=' are skipped. Fails with `Io` if
 /// the file is over 1 MiB, a line is over 8 KiB, or it cannot be opened.
 fn read_key_value_file(path: &Path) -> Result<Vec<ConfigEntry>, ConfigError> {
-    let text = read_limited(path)?;
+    let text = read_config_text(path)?;
     let mut entries = Vec::new();
     let mut lines = text.split('\n').collect::<Vec<_>>();
     // The text after the last newline is not a line (getline reads nothing there).
@@ -532,6 +512,30 @@ impl ServerConfig {
     /// name a directory (`Invalid` otherwise, and nothing is written). Fails with `Io` when the
     /// path cannot be inspected or written.
     pub fn create_installed_default(path: &Path, database_path: &str) -> Result<bool, ConfigError> {
+        Self::create_installed_default_with(path, database_path, |_| Ok(()))
+    }
+
+    /// [`Self::create_installed_default`], calling `before_save` with the new
+    /// config once it is complete and before it is written. When `before_save`
+    /// fails, its error is returned and no config is written, so a step that
+    /// must go with a new config (the first admin password) is done first: a
+    /// config left without it would never be created again.
+    pub fn create_installed_default_with<E: From<ConfigError>>(
+        path: &Path,
+        database_path: &str,
+        before_save: impl FnOnce(&Self) -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let Some(cfg) = Self::new_installed_default(path, database_path)? else {
+            return Ok(false);
+        };
+        before_save(&cfg)?;
+        cfg.save(path)?;
+        Ok(true)
+    }
+
+    /// The config [`Self::create_installed_default`] would write at `path`, or
+    /// `None` when a config is already there. Nothing is written.
+    fn new_installed_default(path: &Path, database_path: &str) -> Result<Option<Self>, ConfigError> {
         // Package scripts run this on every install and upgrade, so an
         // existing file is never read or written. The existence check and the
         // write are not one atomic step: package managers serialise their
@@ -572,7 +576,7 @@ impl ServerConfig {
         match fs::metadata(path) {
             Ok(metadata) if metadata.is_file() => {
                 log::info!("Server config {} already exists; leaving it unchanged", path.display());
-                return Ok(false);
+                return Ok(None);
             }
             Ok(_) => {
                 return Err(ConfigError::Io(format!(
@@ -601,8 +605,7 @@ impl ServerConfig {
                 .to_string_lossy()
                 .into_owned();
         }
-        cfg.save(path)?;
-        Ok(true)
+        Ok(Some(cfg))
     }
 
     /// Writes the config to `path` atomically (SEC-15): an owner-only temp file

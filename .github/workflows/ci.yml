@@ -147,6 +147,11 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked --features thewatcher-server/postgres -- -D warnings
 
+      - name: Lint the server without PostgreSQL
+        # The default-feature build (docs/build-environment.md): code behind
+        # the `postgres` feature must not be needed to build or lint the rest.
+        run: cargo clippy -p thewatcher-server --all-targets --locked -- -D warnings
+
       - name: Test
         env:
           # A missing PostgreSQL service must fail the job, not skip the tests.
@@ -263,6 +268,34 @@ jobs:
         env:
           MSRV: ${{ steps.msrv.outputs.version }}
         run: cargo "+$MSRV" check --workspace --locked --features thewatcher-server/postgres
+
+  # The locked Rust crates against deny.toml: RustSec advisories and yanked
+  # versions, licences, and sources (crates.io only). The weekly scheduled run
+  # finds an advisory published since the last change.
+  rust-dependencies:
+    name: Rust dependencies (cargo-deny)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      # The action's image has an older Rust; cargo reads the workspace's
+      # manifests, so it gets the version the workspace is built with.
+      - name: Read the minimum supported Rust version
+        id: msrv
+        run: |
+          msrv="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          if [ -z "$msrv" ]; then
+            echo "rust-version not found in Cargo.toml" >&2
+            exit 1
+          fi
+          echo "version=$msrv" >> "$GITHUB_OUTPUT"
+
+      - name: Check advisories, licences, bans and sources
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          rust-version: ${{ steps.msrv.outputs.version }}
+          command: check
+          arguments: --all-features
 
   # The C++ agent (FreeBSD's agent, and every Meson source build) against the
   # Rust server: the agent is the Meson build the `linux` job archives, the
@@ -450,7 +483,8 @@ jobs:
 
       # Puts cl.exe, link.exe, and Windows SDK headers on PATH.
       - name: Set up MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
+        # Third-party actions are pinned to a commit (the one release.yml uses).
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
         with:
           arch: amd64
 
@@ -562,7 +596,7 @@ jobs:
           ls -la subprojects/packagecache/
 
       - name: Build and test on FreeBSD 14 (meson-build-bsd.sh)
-        uses: vmactions/freebsd-vm@v1
+        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
         with:
           release: '14.2'
           usesh: true

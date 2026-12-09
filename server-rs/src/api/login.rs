@@ -11,7 +11,7 @@ use crate::initial_password;
 use crate::json;
 use crate::sodium;
 use crate::store::{DEFAULT_ADMIN_PASSWORD, INITIAL_ADMIN_PASSWORD_HASH_SETTING, SessionRecord};
-use crate::validation::{self, limits};
+use crate::validation;
 
 use super::Api;
 use super::auth::normalize_role;
@@ -53,18 +53,17 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     }
     // Optional: a new password that replaces the current one as part of the
     // sign-in. Checked before the throttle and the slow hash, like the
-    // credentials. Setting the default again would only ask for it once more.
+    // credentials, against the rules for any new password. Setting the current
+    // one again would only ask for a change once more; comparing the two
+    // strings the client sent tells it nothing it did not know.
     let new_password = match body.get("new_password") {
         None => None,
         Some(Value::String(new_password)) => {
-            validation::require_valid(validation::check_length(
-                "new_password",
-                new_password,
-                limits::PASSWORD_BYTES,
-                true,
-            ))?;
-            if new_password == DEFAULT_ADMIN_PASSWORD {
-                return Err(ApiError::bad_request("new_password must not be the default password"));
+            validation::require_valid(validation::check_new_password("new_password", new_password))?;
+            if *new_password == password {
+                return Err(ApiError::bad_request(
+                    "new_password must differ from the current password",
+                ));
             }
             Some(new_password.clone())
         }
@@ -80,7 +79,8 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     //  - per username across all IPs: 50 failures, a high ceiling against
     //    distributed guessing.
     // The client IP honours X-Forwarded-For / X-Real-IP only from trusted
-    // proxies (see client_ip). Expired entries are pruned so all maps stay
+    // proxies (see client_ip). An IPv6 client counts as its /64 network
+    // (see throttle_source); the audit log keeps the full address. Expired entries are pruned so all maps stay
     // bounded.
     //
     // Issue #154: the limit check and the failure count happen in ONE critical
@@ -89,10 +89,9 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // cannot all slip past the check while the slow password hash runs.
     let now = api.login_now();
     let remote = api.client_ip(req);
-    let pair_key = format!("{remote}|{username}");
     api.purge_expired_sessions_if_due(now);
-    let mut reservation = LoginReservation::new(api, &pair_key, &username, &remote);
-    if let Some(denial) = api.reserve_login_attempt(&mut reservation, &pair_key, &username, &remote, now) {
+    let mut reservation = LoginReservation::new(api, &username, &remote);
+    if let Some(denial) = api.reserve_login_attempt(&mut reservation, now) {
         api.audit("login", "locked_out", &username, &remote, "");
         res.status = 429;
         res.set_header("Retry-After", denial.retry_after);
@@ -141,12 +140,6 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
             "password_change_required": true,
         }));
         return Ok(());
-    }
-    // Setting the same password again would keep the shown copy working.
-    if first_password && new_password.as_deref() == Some(password.as_str()) {
-        return Err(ApiError::bad_request(
-            "new_password must differ from the initial password",
-        ));
     }
 
     let session = SessionRecord {

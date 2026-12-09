@@ -152,7 +152,9 @@ fn put_settings(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         if !json::contains(&body, key) {
             continue;
         }
-        let value: i32 = json::get_at(&body, key)?;
+        // Read strictly: a fraction is a 400 and a value past 32 bits is out
+        // of range, never converted into the range (2^32 + 1 is not 1 day).
+        let value = json_integer(json::at(&body, key)?, key)?;
         if !(1..=3650).contains(&value) {
             // The C++ threw a plain runtime_error here, which is a generic 500.
             return Err(ApiError::internal(format!("{key} must be between 1 and 3650")));

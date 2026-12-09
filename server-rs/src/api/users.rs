@@ -62,19 +62,14 @@ fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         limits::USERNAME_BYTES,
         false,
     ))?;
-    validation::require_valid(validation::check_length(
-        "password",
-        &password,
-        limits::PASSWORD_BYTES,
-        false,
-    ))?;
+    validation::require_valid(validation::check_new_password("password", &password))?;
     if !is_valid_role(&role) {
         return Err(ApiError::bad_request("invalid role"));
     }
 
     let mut group_ids: Vec<i64> = Vec::new();
     if json::contains(&body, "group_ids") {
-        group_ids = json::get_at(&body, "group_ids")?;
+        group_ids = parse_group_ids(json::at(&body, "group_ids")?)?;
     }
     validation::require_valid(validation::check_count(
         "group_ids",
@@ -100,7 +95,8 @@ fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
             .create_user_with_groups(&username, &password_hash, &normalize_role(&role), &group_ids)?
     };
     log::info!(
-        "Created user username={username} role={role} group_count={}",
+        // Quoted: a username may hold spaces and pass for more fields.
+        "Created user username={username:?} role={role} group_count={}",
         group_ids.len()
     );
     api.audit(
@@ -320,12 +316,7 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
     };
     let body = parse_json_body(req)?;
     let password: String = json::get_at(&body, "password")?;
-    validation::require_valid(validation::check_length(
-        "password",
-        &password,
-        limits::PASSWORD_BYTES,
-        true,
-    ))?;
+    validation::require_valid(validation::check_new_password("password", &password))?;
     let self_service = user_id == session.user_id;
     // Issue #145: changing your own password, whatever your role, proves
     // knowledge of the current one, so a stolen session cannot lock the owner
@@ -345,10 +336,14 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
             limits::PASSWORD_BYTES,
             false,
         ))?;
-        let pair_key = format!("{remote}|{}", session.username);
-        let mut reservation = LoginReservation::new(api, &pair_key, &session.username, &remote);
+        // Both are the client's, so comparing them tells it nothing. The same
+        // password would change nothing, yet end the user's other sessions.
+        if password == current_password {
+            return Err(ApiError::bad_request("password must differ from the current password"));
+        }
+        let mut reservation = LoginReservation::new(api, &session.username, &remote);
         let now = api.login_now();
-        if let Some(denial) = api.reserve_login_attempt(&mut reservation, &pair_key, &session.username, &remote, now) {
+        if let Some(denial) = api.reserve_login_attempt(&mut reservation, now) {
             api.audit(
                 "password_change",
                 "locked_out",
@@ -377,6 +372,10 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
             return Err(ApiError::forbidden("current password is incorrect"));
         }
         reservation.release();
+    } else if sodium::verify_password(&target_user.password_hash, &password) {
+        // An admin's reset to the password the user has. Checked against the
+        // stored hash, as the admin gives no current password.
+        return Err(ApiError::bad_request("password must differ from the current password"));
     }
     // Issue #145: a new password invalidates existing logins. On a self-service
     // change the current session is kept (so the user is not logged out of the

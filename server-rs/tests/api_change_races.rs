@@ -189,6 +189,40 @@ fn given_an_approved_agent_and_a_pending_one_with_its_key_when_the_first_is_dele
     assert_eq!(race.fx.zap.user_id_for_key("reused-key").as_deref(), Some("new"));
 }
 
+#[test]
+fn given_an_approval_waiting_for_the_lock_when_the_agent_enrolls_again_with_a_new_key_then_the_new_key_is_bound() {
+    // GIVEN a pending agent's approval, waiting for the change lock
+    let race = RaceFixture::new();
+    race.store()
+        .upsert_agent(&stored_agent("agent", "first-key", false))
+        .unwrap();
+    let held = race.fx.api.api().change_lock();
+    let approve = send_behind_the_lock(
+        &race,
+        "POST",
+        "/api/agents/agent/approve".to_string(),
+        "admin",
+        json!({ "group_ids": [] }),
+    );
+
+    // WHEN the record is deleted and the agent enrolls again with another key
+    // before the approval gets the lock
+    race.store().delete_agent("agent").unwrap();
+    race.store()
+        .upsert_agent(&stored_agent("agent", "second-key", false))
+        .unwrap();
+    drop(held);
+
+    // THEN the approval binds the key the approved record holds, not the one
+    // read before the lock
+    assert_eq!(approve.get(), 200);
+    let approved = race.store().get_agent("agent").unwrap().unwrap();
+    assert!(approved.approved);
+    assert_eq!(approved.curve_public_key_z85, "second-key");
+    assert_eq!(race.fx.zap.user_id_for_key("second-key").as_deref(), Some("agent"));
+    assert!(!race.fx.zap.has_key("first-key"));
+}
+
 // ── Configure save against the single-setting routes ─────────────────────────
 
 /// An online agent, its Configure body (interval 30, current revision) and the fixture.
@@ -649,7 +683,7 @@ fn given_a_group_admin_creating_a_user_when_its_own_admin_role_is_revoked_while_
         "POST",
         "/api/users".to_string(),
         "gadmin",
-        json!({ "username": "newcomer", "password": "newcomer-pass", "role": "group_viewer", "group_ids": [group] }),
+        json!({ "username": "newcomer", "password": "newcomer-password", "role": "group_viewer", "group_ids": [group] }),
     );
 
     // WHEN the group admin is made a group viewer before the creation gets the lock

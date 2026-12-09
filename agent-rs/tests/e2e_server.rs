@@ -31,7 +31,7 @@ const SERVER_BIN_VAR: &str = "THEWATCHER_SERVER_BIN";
 const ADMIN_USER: &str = "thewatcher";
 /// The file `--init-config` writes the admin's first password to.
 const INITIAL_PASSWORD_FILE: &str = "initial-admin-password.txt";
-const ADMIN_PASSWORD: &str = "e2e-admin-pass";
+const ADMIN_PASSWORD: &str = "e2e-admin-password";
 /// The agent asks again every 10 s while its enrollment is pending.
 const ENROLLMENT_WAIT: Duration = Duration::from_secs(60);
 const STEP: Duration = Duration::from_millis(250);

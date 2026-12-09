@@ -40,14 +40,14 @@ fn given_an_admin_and_a_user_with_sessions_when_the_admin_resets_the_password_th
     let fx = ApiFixture::new();
     let admin = fx.login_default_admin();
     assert!(!admin.is_empty());
-    let user_id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
-    let carol_a = fx.login("carol", "carol-pass-1");
-    let carol_b = fx.login("carol", "carol-pass-1");
+    let user_id = fx.create_user(&admin, "carol", "carol-password-1", "global_viewer");
+    let carol_a = fx.login("carol", "carol-password-1");
+    let carol_b = fx.login("carol", "carol-password-1");
     assert!(!carol_a.is_empty() && !carol_b.is_empty());
 
     // WHEN the admin resets that user's password
     assert_eq!(
-        fx.put(&admin, &password_path(user_id), r#"{"password":"carol-pass-2"}"#),
+        fx.put(&admin, &password_path(user_id), r#"{"password":"carol-password-2"}"#),
         200
     );
 
@@ -56,7 +56,7 @@ fn given_an_admin_and_a_user_with_sessions_when_the_admin_resets_the_password_th
     assert_eq!(fx.session_status(&carol_b), 401);
     assert_eq!(fx.session_status(&admin), 200);
     // AND the new password logs in
-    assert!(!fx.login("carol", "carol-pass-2").is_empty());
+    assert!(!fx.login("carol", "carol-password-2").is_empty());
 }
 
 #[test]
@@ -65,16 +65,16 @@ fn given_a_user_with_two_sessions_when_they_change_their_own_password_then_the_c
     // GIVEN an admin and a second user, each with a live session
     let fx = ApiFixture::new();
     let admin = fx.login_default_admin();
-    let user_id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
-    let carol_a = fx.login("carol", "carol-pass-1");
-    let carol_b = fx.login("carol", "carol-pass-1");
+    let user_id = fx.create_user(&admin, "carol", "carol-password-1", "global_viewer");
+    let carol_a = fx.login("carol", "carol-password-1");
+    let carol_b = fx.login("carol", "carol-password-1");
 
     // WHEN the user changes their own password from one session
     assert_eq!(
         fx.put(
             &carol_a,
             &password_path(user_id),
-            r#"{"password":"carol-pass-3","current_password":"carol-pass-1"}"#
+            r#"{"password":"carol-password-3","current_password":"carol-password-1"}"#
         ),
         200
     );
@@ -102,9 +102,9 @@ impl CurrentPasswordWorld {
         let admin_a = fx.login_default_admin();
         let admin_b = fx.login_default_admin();
         assert!(!admin_a.is_empty() && !admin_b.is_empty());
-        let carol_id = fx.create_user(&admin_a, "carol", "carol-pass-1", "global_viewer");
-        let carol_a = fx.login("carol", "carol-pass-1");
-        let carol_b = fx.login("carol", "carol-pass-1");
+        let carol_id = fx.create_user(&admin_a, "carol", "carol-password-1", "global_viewer");
+        let carol_a = fx.login("carol", "carol-password-1");
+        let carol_b = fx.login("carol", "carol-password-1");
         assert!(!carol_a.is_empty() && !carol_b.is_empty());
         Self {
             log,
@@ -122,8 +122,8 @@ impl CurrentPasswordWorld {
     fn expect_unchanged(&self) {
         assert_eq!(self.fx.session_status(&self.carol_a), 200);
         assert_eq!(self.fx.session_status(&self.carol_b), 200);
-        assert!(!self.fx.login("carol", "carol-pass-1").is_empty());
-        assert!(self.fx.login("carol", "carol-pass-new").is_empty());
+        assert!(!self.fx.login("carol", "carol-password-1").is_empty());
+        assert!(self.fx.login("carol", "carol-password-new").is_empty());
     }
 }
 
@@ -132,7 +132,8 @@ fn given_two_users_when_the_user_omits_current_password_then_it_is_rejected_with
     // GIVEN an admin and a second user, each with two live sessions
     let w = CurrentPasswordWorld::new();
     // WHEN the user omits current_password
-    let status = w.fx.put(&w.carol_a, &w.carol_path, r#"{"password":"carol-pass-new"}"#);
+    let status =
+        w.fx.put(&w.carol_a, &w.carol_path, r#"{"password":"carol-password-new"}"#);
     // THEN the request is rejected with 400 and nothing changes
     assert_eq!(status, 400);
     w.expect_unchanged();
@@ -146,7 +147,7 @@ fn given_two_users_when_current_password_is_not_a_string_then_it_is_rejected_wit
     let status = w.fx.put(
         &w.carol_a,
         &w.carol_path,
-        r#"{"password":"carol-pass-new","current_password":12345}"#,
+        r#"{"password":"carol-password-new","current_password":12345}"#,
     );
     // THEN the request is rejected with 400 and nothing changes
     assert_eq!(status, 400);
@@ -163,7 +164,7 @@ fn given_two_users_when_the_wrong_current_password_is_sent_then_it_is_refused_wi
             .put_json(
                 &w.carol_path,
                 &[("Cookie", &w.carol_a)],
-                r#"{"password":"carol-pass-new","current_password":"not-my-password"}"#,
+                r#"{"password":"carol-password-new","current_password":"not-my-password"}"#,
             )
             .unwrap();
     // THEN the request is refused with 403, nothing changes and no session is revoked
@@ -181,14 +182,14 @@ fn given_two_users_when_the_wrong_current_password_is_sent_then_the_failure_is_a
     let status = w.fx.put(
         &w.carol_a,
         &w.carol_path,
-        r#"{"password":"carol-pass-new","current_password":"not-my-password"}"#,
+        r#"{"password":"carol-password-new","current_password":"not-my-password"}"#,
     );
     assert_eq!(status, 403);
     // THEN the failure is audited without logging either password
     assert!(w.log.eventually_contains("event=password_change outcome=failure"));
     let text = w.log.read();
     assert!(!text.contains("not-my-password"));
-    assert!(!text.contains("carol-pass-new"));
+    assert!(!text.contains("carol-password-new"));
 }
 
 #[test]
@@ -201,15 +202,15 @@ fn given_two_users_when_the_correct_current_password_is_sent_then_the_password_c
         w.fx.put(
             &w.carol_a,
             &w.carol_path,
-            r#"{"password":"carol-pass-new","current_password":"carol-pass-1"}"#
+            r#"{"password":"carol-password-new","current_password":"carol-password-1"}"#
         ),
         200
     );
     // THEN the password changes, the current session survives and the other is revoked
     assert_eq!(w.fx.session_status(&w.carol_a), 200);
     assert_eq!(w.fx.session_status(&w.carol_b), 401);
-    assert!(!w.fx.login("carol", "carol-pass-new").is_empty());
-    assert!(w.fx.login("carol", "carol-pass-1").is_empty());
+    assert!(!w.fx.login("carol", "carol-password-new").is_empty());
+    assert!(w.fx.login("carol", "carol-password-1").is_empty());
 }
 
 #[test]
@@ -217,8 +218,11 @@ fn given_a_global_admin_when_they_change_their_own_password_without_the_current_
     // GIVEN an admin with two sessions
     let w = CurrentPasswordWorld::new();
     // WHEN the admin changes their own password without the current one
-    let status =
-        w.fx.put(&w.admin_a, "/api/users/1/password", r#"{"password":"admin-pass-new"}"#);
+    let status = w.fx.put(
+        &w.admin_a,
+        "/api/users/1/password",
+        r#"{"password":"admin-password-new"}"#,
+    );
     // THEN the request is rejected with 400 as for any other role
     assert_eq!(status, 400);
     assert_eq!(w.fx.session_status(&w.admin_b), 200);
@@ -233,7 +237,7 @@ fn given_a_global_admin_when_they_change_their_own_password_with_a_wrong_current
     let status = w.fx.put(
         &w.admin_a,
         "/api/users/1/password",
-        r#"{"password":"admin-pass-new","current_password":"wrong"}"#,
+        r#"{"password":"admin-password-new","current_password":"wrong"}"#,
     );
     // THEN the request is refused with 403 and nothing changes
     assert_eq!(status, 403);
@@ -251,14 +255,14 @@ fn given_a_global_admin_when_they_change_their_own_password_with_the_correct_cur
         w.fx.put(
             &w.admin_a,
             "/api/users/1/password",
-            &json!({ "password": "admin-pass-new", "current_password": ADMIN_PASSWORD }).to_string()
+            &json!({ "password": "admin-password-new", "current_password": ADMIN_PASSWORD }).to_string()
         ),
         200
     );
     // THEN the password changes and the admin's other session is revoked
     assert_eq!(w.fx.session_status(&w.admin_a), 200);
     assert_eq!(w.fx.session_status(&w.admin_b), 401);
-    assert!(!w.fx.login("thewatcher", "admin-pass-new").is_empty());
+    assert!(!w.fx.login("thewatcher", "admin-password-new").is_empty());
 }
 
 #[test]
@@ -269,25 +273,25 @@ fn given_a_global_admin_when_they_reset_another_users_password_with_a_wrong_curr
     let status = w.fx.put(
         &w.admin_a,
         &w.carol_path,
-        r#"{"password":"carol-pass-new","current_password":"ignored-for-resets"}"#,
+        r#"{"password":"carol-password-new","current_password":"ignored-for-resets"}"#,
     );
     // THEN the reset succeeds because resets never need the current password
     assert_eq!(status, 200);
-    assert!(!w.fx.login("carol", "carol-pass-new").is_empty());
+    assert!(!w.fx.login("carol", "carol-password-new").is_empty());
 }
 
 /// A user with a live session, as the wrong-guess scenarios need.
 fn throttle_world() -> (ApiFixture, String, String, String) {
     let fx = ApiFixture::new();
     let admin = fx.login_default_admin();
-    let carol_id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
-    let carol = fx.login("carol", "carol-pass-1");
+    let carol_id = fx.create_user(&admin, "carol", "carol-password-1", "global_viewer");
+    let carol = fx.login("carol", "carol-password-1");
     assert!(!carol.is_empty());
     (
         fx,
         carol,
         password_path(carol_id),
-        r#"{"password":"carol-pass-new","current_password":"guess"}"#.to_string(),
+        r#"{"password":"carol-password-new","current_password":"guess"}"#.to_string(),
     )
 }
 
@@ -308,7 +312,7 @@ fn given_five_wrong_guesses_when_the_correct_current_password_follows_then_the_a
         .put_json(
             &path,
             &[("Cookie", &carol)],
-            r#"{"password":"carol-pass-new","current_password":"carol-pass-1"}"#,
+            r#"{"password":"carol-password-new","current_password":"carol-password-1"}"#,
         )
         .unwrap();
     assert_eq!(reply.status, 429);
@@ -318,7 +322,7 @@ fn given_five_wrong_guesses_when_the_correct_current_password_follows_then_the_a
         fx.store.get_user_by_username("carol").unwrap().unwrap().password_hash,
         stored_hash_before
     );
-    assert!(fx.login("carol", "carol-pass-new").is_empty());
+    assert!(fx.login("carol", "carol-password-new").is_empty());
 }
 
 #[test]
@@ -330,7 +334,7 @@ fn given_five_wrong_guesses_when_the_user_logs_in_from_the_same_address_then_the
         assert_eq!(fx.put(&carol, &path, &wrong), 403);
     }
     // THEN a login for that user from the same address shares the lockout
-    let body = json!({"username": "carol", "password": "carol-pass-1"}).to_string();
+    let body = json!({"username": "carol", "password": "carol-password-1"}).to_string();
     let reply = fx.client.post_json("/api/login", &[], &body).unwrap();
     assert_eq!(reply.status, 429);
 }
@@ -346,7 +350,7 @@ fn given_four_wrong_guesses_when_the_correct_current_password_follows_then_it_su
     let status = fx.put(
         &carol,
         &path,
-        r#"{"password":"carol-pass-new","current_password":"carol-pass-1"}"#,
+        r#"{"password":"carol-password-new","current_password":"carol-password-1"}"#,
     );
     // THEN it succeeds
     assert_eq!(status, 200);
@@ -357,8 +361,8 @@ fn given_a_user_with_a_session_when_disabled_and_re_enabled_then_the_old_session
     // GIVEN a user with a live session
     let fx = ApiFixture::new();
     let admin = fx.login_default_admin();
-    let user_id = fx.create_user(&admin, "dave", "dave-pass", "global_viewer");
-    let dave = fx.login("dave", "dave-pass");
+    let user_id = fx.create_user(&admin, "dave", "dave-password-1", "global_viewer");
+    let dave = fx.login("dave", "dave-password-1");
     assert!(!dave.is_empty());
     // WHEN the user is disabled and later re-enabled
     assert_eq!(fx.put(&admin, &format!("/api/users/{user_id}/disable"), "{}"), 200);
@@ -367,7 +371,7 @@ fn given_a_user_with_a_session_when_disabled_and_re_enabled_then_the_old_session
     // THEN the old session does not come back
     assert_eq!(fx.session_status(&dave), 401);
     // AND a fresh login works
-    assert!(!fx.login("dave", "dave-pass").is_empty());
+    assert!(!fx.login("dave", "dave-password-1").is_empty());
 }
 
 #[test]
@@ -375,8 +379,8 @@ fn given_a_user_with_a_session_when_deleted_then_the_session_is_no_longer_valid(
     // GIVEN a user with a live session
     let fx = ApiFixture::new();
     let admin = fx.login_default_admin();
-    let user_id = fx.create_user(&admin, "dave", "dave-pass", "global_viewer");
-    let dave = fx.login("dave", "dave-pass");
+    let user_id = fx.create_user(&admin, "dave", "dave-password-1", "global_viewer");
+    let dave = fx.login("dave", "dave-password-1");
     assert!(!dave.is_empty());
     // WHEN the user is deleted
     assert_eq!(fx.delete(&admin, &format!("/api/users/{user_id}")), 200);
@@ -436,8 +440,8 @@ fn given_a_captured_log_when_a_login_fails_for_a_username_with_control_character
 /// admin logs out.
 fn audited_session(fx: &ApiFixture) {
     let admin = fx.login_default_admin();
-    fx.create_user(&admin, "erin", "erin-pass", "global_viewer");
-    let erin = fx.login("erin", "erin-pass");
+    fx.create_user(&admin, "erin", "erin-password-1", "global_viewer");
+    let erin = fx.login("erin", "erin-password-1");
     assert_eq!(fx.put(&erin, "/api/users/1/disable", "{}"), 403);
     let logout = fx.client.post_json("/api/logout", &[("Cookie", &admin)], "").unwrap();
     assert_eq!(logout.status, 200);
@@ -470,7 +474,7 @@ fn given_a_captured_log_when_the_admin_logs_in_out_and_is_denied_then_no_passwor
     // so the file already holds every earlier line)
     let text = log.read();
     assert!(!text.contains(ADMIN_PASSWORD));
-    assert!(!text.contains("erin-pass"));
+    assert!(!text.contains("erin-password-1"));
 }
 
 #[test]

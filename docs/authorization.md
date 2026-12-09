@@ -52,14 +52,15 @@ test. Do not change a single route to 404 without changing the rule.
   while that account still has it
   ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)),
   and the published default `look_at_me` that an older release gave it, for any
-  account that has it
-  ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). A login with
+  account that has it (the same ADR). A login with
   either is answered 403 with `password_change_required`, after the password and
   the account have been checked as for any login, so a wrong password or a
   disabled account still gets 401. The login succeeds only when it also carries
   `new_password`, which replaces the password and ends the account's other
-  sessions in the same transaction, under the change lock; a `new_password`
-  equal to the generated one is refused with 400.
+  sessions in the same transaction, under the change lock. A new password, here
+  or wherever one is chosen, must have at least 15 characters, must not be
+  `look_at_me` and must not be the current password, or it is refused with
+  400.
 - **Reject** applies to pending agents only: unknown is 404, already approved
   or rejected is 409, and nothing changes in either case.
 - **Agent groups** are changed by global operators and admins only. The

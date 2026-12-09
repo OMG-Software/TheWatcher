@@ -27,6 +27,16 @@ on:
       - common-rs/**
       - Cargo.toml
       - Cargo.lock
+      # The version every package and installer carries.
+      - meson.build
+      # The FreeBSD package's C++ agent and its build.
+      - agent/**
+      - common/**
+      - subprojects/**
+      - meson-build-bsd.sh
+      - scripts/setup-build-env-bsd.sh
+      # Bundled into every server package.
+      - dashboard/**
   workflow_dispatch:
 
 # Least privilege: every job only reads the repository. The publish job alone
@@ -269,7 +279,9 @@ jobs:
           arch: amd64
 
       - name: Install Meson and Ninja
-        run: pip install meson ninja
+        # The versions ci.yml builds with.
+        run: |
+          pip install --only-binary :all: meson==1.11.1 ninja==1.13.2
 
       - name: Cache Meson subproject downloads
         uses: actions/cache@v4
@@ -426,11 +438,26 @@ jobs:
           $program = ($firewall | Get-NetFirewallApplicationFilter).Program
           Assert-That ($program -like '*\TheWatcherServer.exe') 'the rule is tied to the server executable'
 
+          # ── Server: the first admin password (ADR-0016) ──────────────────────
+          # Matched and hashed, never printed: this job's log is public.
+          $passwordFile = Join-Path $configDir 'initial-admin-password.txt'
+          Assert-That (Test-Path $passwordFile) 'a first install leaves the first admin password beside the config'
+          $generated = '^[a-kmnp-z2-9]{4}(-[a-kmnp-z2-9]{4}){5}$'
+          Assert-That ((Get-Content $passwordFile -Raw).Trim() -cmatch $generated) 'the password file holds one generated password'
+          $acl = Get-Acl $passwordFile
+          Assert-That $acl.AreAccessRulesProtected 'the password file does not inherit the permissions of its folder'
+          $holders = @($acl.Access | ForEach-Object { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value })
+          # SYSTEM, Administrators and OWNER RIGHTS, the DACL secure_file.rs gives it.
+          $allowed = @('S-1-5-18', 'S-1-5-32-544', 'S-1-3-4')
+          Assert-That ($holders.Count -eq 3 -and -not (Compare-Object $holders $allowed)) 'only SYSTEM, Administrators and its owner can open the password file'
+          $passwordHash = (Get-FileHash $passwordFile).Hash
+
           # ── Server: upgrade over itself ──────────────────────────────────────
           $before = (Get-FileHash (Join-Path $configDir 'TheWatcherServer.conf')).Hash
           Install-Product 'server'
           Assert-That ((Get-Service TheWatcherServer).Status -eq 'Running') 'the server service is running again after an upgrade'
           Assert-That ((Get-FileHash (Join-Path $configDir 'TheWatcherServer.conf')).Hash -eq $before) 'an upgrade leaves the server config unchanged'
+          Assert-That ((Get-FileHash $passwordFile).Hash -eq $passwordHash) 'an upgrade keeps the first admin password until it is changed'
           Assert-That (@(Get-NetFirewallRule -DisplayName $rule).Count -eq 1) 'an upgrade does not add a second firewall rule'
 
           # ── Server: a replacement that stopped half way ─────────────────────
@@ -484,6 +511,7 @@ jobs:
           Assert-That ($null -eq (Get-Service TheWatcherAgent -ErrorAction SilentlyContinue)) 'the agent service is removed'
           Assert-That ($null -eq (Get-NetFirewallRule -DisplayName $rule -ErrorAction SilentlyContinue)) 'the firewall rule is removed'
           Assert-That (Test-Path (Join-Path $configDir 'TheWatcherServer.conf')) 'uninstalling keeps the server config and its keys'
+          Assert-That ((Get-FileHash $passwordFile).Hash -eq $passwordHash) 'uninstalling keeps the first admin password with the database it belongs to'
 
       - uses: actions/upload-artifact@v4
         with:

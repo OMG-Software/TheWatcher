@@ -43,6 +43,33 @@ fn given_clean_text_when_unpacked_lossily_then_nothing_is_reported_and_the_value
 }
 
 #[test]
+fn given_a_log_line_with_nul_bytes_when_unpacked_lossily_then_each_is_replaced_and_reported() {
+    // GIVEN a log match whose line and path hold NUL bytes (a binary log line)
+    let payload = array(&[
+        text("Errors"),
+        raw_text(b"/var/log/a\x00b.log"),
+        raw_text(b"bin\x00ary\x00"),
+        text("red"),
+    ]);
+    // WHEN the server decodes it
+    let decoded = lossy::unpack::<LogMatch>(&payload).expect("lossy decode");
+    // THEN every NUL is U+FFFD, which every store can hold, and the change is reported
+    assert_eq!(decoded.value.matched_line, "bin\u{FFFD}ary\u{FFFD}");
+    assert_eq!(decoded.value.path, "/var/log/a\u{FFFD}b.log");
+    assert!(decoded.replaced);
+}
+
+#[test]
+fn given_nul_bytes_when_unpacked_strictly_then_they_are_kept_for_the_agent() {
+    // GIVEN a log match whose line holds a NUL byte
+    let payload = log_match_with_line(raw_text(b"a\x00b"));
+    // WHEN it is decoded with the default (agent) decoder
+    let strict = unpack::<LogMatch>(&payload).expect("strict decode");
+    // THEN the NUL is kept: only the server's ingest replaces it
+    assert_eq!(strict.matched_line, "a\u{0}b");
+}
+
+#[test]
 fn given_invalid_utf8_when_unpacked_strictly_then_it_is_refused_even_after_a_lossy_decode() {
     // GIVEN a payload with invalid UTF-8 that was just decoded lossily on this thread
     let payload = log_match_with_line(raw_text(b"\xFF"));

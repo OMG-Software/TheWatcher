@@ -191,19 +191,19 @@ fn given_a_disabled_account_whose_password_is_the_default_when_it_signs_in_then_
 fn given_an_account_with_its_own_password_when_it_signs_in_with_a_new_one_then_the_new_one_replaces_it() {
     // GIVEN an account with a password of its own
     let fx = ApiFixture::new();
-    let hash = sodium::hash_password("erin-own-pass").unwrap();
+    let hash = sodium::hash_password("erin-own-password").unwrap();
     fx.store.create_user("erin", &hash, "global_viewer").unwrap();
 
     // WHEN it signs in with that password and a new one
     let reply = sign_in(
         &fx,
-        &json!({ "username": "erin", "password": "erin-own-pass", "new_password": "erin-next-pass" }),
+        &json!({ "username": "erin", "password": "erin-own-password", "new_password": "erin-next-password" }),
     );
 
     // THEN it is signed in, and only the new password works from now on
     assert_eq!(reply.status, 200, "{}", reply.text());
-    assert!(fx.login("erin", "erin-own-pass").is_empty());
-    assert!(!fx.login("erin", "erin-next-pass").is_empty());
+    assert!(fx.login("erin", "erin-own-password").is_empty());
+    assert!(!fx.login("erin", "erin-next-password").is_empty());
 }
 
 #[test]

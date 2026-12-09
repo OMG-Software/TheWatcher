@@ -39,10 +39,27 @@ The rewrite is a direct replacement
 - Routing is the server's own (`api/router.rs`): httplib-style paths with `:id`
   parameters, and the httplib answer for anything unmatched.
 - Every limit and answer listed above is reproduced and pinned by tests in
-  `server-rs/tests/api_framework.rs`.
+  `server-rs/tests/api_framework.rs`, except where the server is tighter:
+  - **A body is at most 1 MiB** (`413` above), and it must arrive whole within
+    30 s besides the 5 s allowed between two of its chunks (`408` otherwise).
+    httplib allowed 100 MiB and no overall time, so one client could hold a
+    worker thread and that much memory per connection. The largest body any
+    route takes, a collector config, is far below 1 MiB.
+  - **At most 4 * max(8, cores - 1) connections are served at once**, as many
+    as there are worker threads; a connection past that waits in the listen
+    backlog until one closes. httplib's pool had the same bound: an idle
+    keep-alive connection held a thread until its 5 s timeout. hyper alone
+    would accept every connection.
+  - **The "last read" of a JSON syntax error shows at most its last 64 bytes**,
+    after `...`. nlohmann's text, which the server reproduces, held everything
+    read since the last token, so a body of whitespace gave an error as large
+    as the body.
 - Webhooks and reports go out through a small HTTP/1.1 client on `std::net`
-  (`server-rs/src/webhook.rs`): `http://` only, no redirects, one timeout for
-  connect, read and write, as before.
+  (`server-rs/src/webhook.rs`): `http://` only and no redirects, as before.
+  The configured timeout bounds the whole delivery, from resolving the host to
+  reading the status line. httplib applied it to each step, so a receiver
+  sending its answer one byte at a time could hold the delivery thread
+  without end.
 
 ## Alternatives considered
 
@@ -64,9 +81,9 @@ The rewrite is a direct replacement
 
 ## Consequences
 
-- The API's limits live in `api/server.rs` as constants with the httplib
-  values; changing one changes behaviour that clients may rely on, so the tests
-  pin them.
+- The API's limits live in `api/server.rs` as constants, with the httplib
+  values except the bounds above; changing one changes behaviour that clients
+  may rely on, so the tests pin them.
 - A future HTTPS webhook client is a new decision: today `parse_webhook_url`
   refuses anything but `http://`, as the C++ did.
 - The server has two kinds of threads: the ZeroMQ loop and worker threads, and

@@ -3,7 +3,8 @@
 //! the config file holds the CURVE secret key.
 //!
 //! The agent only needs `write_private_file_atomic`; the server also uses
-//! `create_private_file_atomic` for its admin's first password. `ensure_private_directory`
+//! `create_private_file_atomic` and `remove_stale_temp_files` for its admin's
+//! first password. `ensure_private_directory`
 //! and the ACL classifier are used by the C++ server alone, so they are not
 //! ported.
 
@@ -11,6 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 /// A private file could not be written. The message names the path and the
 /// operating system error (the C++ code's std::runtime_error).
@@ -89,6 +91,53 @@ fn temp_path(target: &Path, suffix: u64) -> PathBuf {
         Some(dir) if !dir.as_os_str().is_empty() => dir.join(name),
         _ => PathBuf::from(name),
     }
+}
+
+/// Removes the temporary files beside `target` that a write stopped before
+/// renaming into place (the process died between the two), and returns their
+/// paths. Only regular files named as [`temp_path`] names them, and last
+/// written more than `older_than` ago, are removed: a younger one may belong
+/// to a write still going on in another process. A file that cannot be
+/// inspected or removed is left; a missing directory has none to remove.
+pub fn remove_stale_temp_files(target: &Path, older_than: Duration) -> Result<Vec<PathBuf>, SecureFileError> {
+    let Some(file_name) = target.file_name().and_then(OsStr::to_str) else {
+        return Ok(Vec::new());
+    };
+    let prefix = format!("{file_name}.tmp.");
+    let dir = match target.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(SecureFileError(format!("Cannot list {}: {error}", dir.display()))),
+    };
+    let now = SystemTime::now();
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(prefix.as_str())) else {
+            continue;
+        };
+        if suffix.len() != 16 || !suffix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let path = entry.path();
+        // symlink_metadata: a link of that name is not one of ours.
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let stale = metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > older_than);
+        if metadata.is_file() && stale && fs::remove_file(&path).is_ok() {
+            removed.push(path);
+        }
+    }
+    Ok(removed)
 }
 
 fn random_suffix() -> Result<u64, SecureFileError> {

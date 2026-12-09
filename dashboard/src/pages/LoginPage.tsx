@@ -74,7 +74,7 @@ export function LoginPage({ notice = null, onLogin }: { notice?: string | null; 
         {notice && !changingPassword ? <div className="banner" role="status">{notice}</div> : null}
         {changingPassword ? (
           <div className="banner" role="status">
-            This account still has a password meant only for the first sign-in. Choose a new password to sign in.
+            This account still has a password meant only for the first sign-in. Choose a new password of at least 15 characters to sign in.
           </div>
         ) : null}
         {error ? <div className="banner error" role="alert">Login failed: {error}</div> : null}

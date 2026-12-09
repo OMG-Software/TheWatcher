@@ -71,6 +71,10 @@ fn token_name(token: Token) -> &'static str {
 }
 
 /// The names nlohmann gives control characters U+0000 to U+001F.
+/// How much of "last read" an error message shows: enough to see where a token
+/// went wrong, not a whole body of whitespace.
+const LAST_READ_SHOWN_BYTES: usize = 64;
+
 const CONTROL_NAMES: [&str; 32] = [
     "NUL", "SOH", "STX", "ETX", "EOT", "ENQ", "ACK", "BEL", "BS", "HT", "LF", "VT", "FF", "CR", "SO", "SI", "DLE",
     "DC1", "DC2", "DC3", "DC4", "NAK", "SYN", "ETB", "CAN", "EM", "SUB", "ESC", "FS", "GS", "RS", "US",
@@ -186,9 +190,28 @@ impl<'a> Lexer<'a> {
 
     /// "last read": control characters as `<U+XXXX>`, other bytes as they are
     /// (shown here with ill-formed UTF-8 replaced, as it cannot be sent).
+    /// nlohmann shows everything read since the token began, which after a long
+    /// run of whitespace is the whole body; only the last
+    /// `LAST_READ_SHOWN_BYTES` are shown, after `...`, from a character start.
     fn token_string(&self) -> String {
-        let mut shown = Vec::with_capacity(self.token_string.len());
-        for &byte in &self.token_string {
+        let read = self.token_string.as_slice();
+        let (cut, mut tail) = match read.len().checked_sub(LAST_READ_SHOWN_BYTES) {
+            Some(start) if start > 0 => (true, &read[start..]),
+            _ => (false, read),
+        };
+        if cut {
+            while let [first, rest @ ..] = tail {
+                if *first & 0xC0 != 0x80 {
+                    break;
+                }
+                tail = rest;
+            }
+        }
+        let mut shown = Vec::with_capacity(tail.len() + 3);
+        if cut {
+            shown.extend_from_slice(b"...");
+        }
+        for &byte in tail {
             if byte <= 0x1F {
                 shown.extend_from_slice(format!("<U+{byte:04X}>").as_bytes());
             } else {

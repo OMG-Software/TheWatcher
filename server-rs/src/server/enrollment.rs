@@ -192,13 +192,19 @@ impl Server {
 
         let enroll_now = now_ms();
         let raw_peer_address = peer_address_of(message);
-        let peer_address = if raw_peer_address.is_empty() {
-            "unknown".to_string()
-        } else {
-            raw_peer_address.clone()
-        };
         // Untrusted text until parsed: only a valid IP literal is stored.
         let peer_ip = parse_peer_ip(&raw_peer_address);
+        // The per-source limit counts requests per address. libzmq 4.3.5
+        // reports the peer's IP alone; keying on the parsed IP keeps the limit
+        // per address even with a port, which would make every connection a
+        // new source.
+        let peer_address = if !peer_ip.is_empty() {
+            peer_ip.clone()
+        } else if raw_peer_address.is_empty() {
+            "unknown".to_string()
+        } else {
+            raw_peer_address
+        };
 
         state
             .enrollment_last_request_ms

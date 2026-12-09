@@ -124,6 +124,15 @@ fn approve_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
     // step against other approvals and deletions (and the role check against
     // a role change).
     let (_change_guard, ()) = api.change_lock_authorized(|| require_global_operator(api, req))?;
+    // The record is read again under the lock: one deleted while this request
+    // waited, and enrolled again with another key, is approved with the key
+    // it holds now, and that is the key bound in ZAP.
+    let Some(pending) = api.store().get_agent(id)? else {
+        return Err(ApiError::not_found("agent not found"));
+    };
+    if pending.approved || pending.rejected {
+        return Err(ApiError::conflict("agent is not pending"));
+    }
     if !pending.curve_public_key_z85.is_empty() {
         for other in api.store().list_approved_agents()? {
             if other.agent_id != id && other.curve_public_key_z85 == pending.curve_public_key_z85 {
@@ -179,7 +188,7 @@ fn set_agent_groups(api: &Api, req: &Request, res: &mut Response) -> HandlerResu
         return Err(ApiError::not_found("agent not found"));
     }
     let body = parse_json_body(req)?;
-    let group_ids: Vec<i64> = json::get_at(&body, "group_ids")?;
+    let group_ids = parse_group_ids(json::at(&body, "group_ids")?)?;
     validation::require_valid(validation::check_count(
         "group_ids",
         group_ids.len(),
@@ -224,8 +233,11 @@ fn delete_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // leaves the agent and its key as they were.
     api.store().delete_agent(id)?;
     api.change_window("delete_agent", id);
-    api.zap().remove_key(&record.curve_public_key_z85);
-    log::debug!("Deleted agent key removed from ZAP id={id}");
+    // Only the agent the key is bound to owns it: a legacy record that shares
+    // an approved agent's key is deleted without revoking that agent.
+    if api.zap().remove_key_bound_to(&record.curve_public_key_z85, id) {
+        log::debug!("Deleted agent key removed from ZAP id={id}");
+    }
     ok(res)
 }
 

@@ -1468,14 +1468,28 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
         for job in ("prepare", "linux", "windows", "freebsd"):
             self.assertIn(job, needs.split("steps:")[0])
 
-    def test_when_a_third_party_action_is_used_then_it_is_pinned_to_a_full_commit_sha(self):
-        # A moving tag lets the action's owner change what runs with our token.
-        # GitHub's own actions/* are exempt, as in SonarCloud's rule S7637.
-        for action, ref in re.findall(r"uses:\s+([\w.-]+/[\w./-]+)@(\S+)", self.text):
-            if action.split("/")[0] in ("actions", "github"):
-                continue
-            with self.subTest(action=action):
-                self.assertRegex(ref, r"^[0-9a-f]{40}$")
+    def test_when_a_pull_request_changes_what_the_packages_are_built_from_then_the_release_build_runs(self):
+        # Otherwise a broken package first shows on the push to main, where it
+        # blocks publishing (docs/releases.md).
+        trigger = self.text.split("  pull_request:\n", 1)[1].split("  workflow_dispatch:", 1)[0]
+        for path in (
+            "meson.build",
+            "agent/**",
+            "common/**",
+            "subprojects/**",
+            "meson-build-bsd.sh",
+            "scripts/setup-build-env-bsd.sh",
+            "dashboard/**",
+            "agent-rs/**",
+            "server-rs/**",
+            "common-rs/**",
+            "Cargo.toml",
+            "Cargo.lock",
+            "packaging/**",
+            "scripts/release/**",
+        ):
+            with self.subTest(path=path):
+                self.assertIn(f"      - {path}\n", trigger)
 
     def test_when_the_windows_job_packages_then_it_bundles_the_msvc_runtime_from_the_toolchain(self):
         # The binaries are built with /MD, so they import vcruntime140.dll and
@@ -1511,6 +1525,84 @@ class GivenTheReleaseWorkflow(unittest.TestCase):
         self.assertTrue(installs)
         for line in installs:
             self.assertIn("--ignore-scripts", line)
+
+
+class GivenEveryWorkflow(unittest.TestCase):
+    """Properties every workflow under .github/workflows keeps, not only release.yml."""
+
+    WORKFLOWS = sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml"))
+
+    def test_when_a_third_party_action_is_used_then_it_is_pinned_to_a_full_commit_sha(self):
+        # A moving tag lets the action's owner change what runs with our token.
+        # GitHub's own actions/* are exempt, as in SonarCloud's rule S7637.
+        self.assertTrue(self.WORKFLOWS)
+        for workflow in self.WORKFLOWS:
+            text = workflow.read_text(encoding="utf-8")
+            for action, ref in re.findall(r"uses:\s+([\w.-]+/[\w./-]+)@(\S+)", text):
+                if action.split("/")[0] in ("actions", "github"):
+                    continue
+                with self.subTest(workflow=workflow.name, action=action):
+                    self.assertRegex(ref, r"^[0-9a-f]{40}$")
+
+    def test_when_meson_or_ninja_is_installed_with_pip_then_its_version_is_pinned(self):
+        # An unpinned build tool can change the build between two runs of the same commit.
+        installs = []
+        for workflow in self.WORKFLOWS:
+            for line in workflow.read_text(encoding="utf-8").splitlines():
+                if re.search(r"\bpip3?\"?\s+install\b", line):
+                    installs.append((workflow.name, line.strip()))
+        self.assertTrue(installs)
+        for name, line in installs:
+            for tool in re.findall(r"(?<![\w-])(meson|ninja)(?![\w-])(?!==)", line):
+                with self.subTest(workflow=name, line=line):
+                    self.fail(f"{tool} is installed without a pinned version")
+
+
+class GivenTheRustDependencyChecks(unittest.TestCase):
+    """The locked Rust crates are checked for advisories, licences and sources
+    on every CI run (weekly too), and Dependabot proposes their updates."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.ci = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        cls.deny = (REPO_ROOT / "deny.toml").read_text(encoding="utf-8")
+        cls.dependabot = (REPO_ROOT / ".github" / "dependabot.yml").read_text(encoding="utf-8")
+
+    def test_when_ci_runs_then_cargo_deny_checks_the_workspace(self):
+        self.assertRegex(self.ci, r"uses: EmbarkStudios/cargo-deny-action@[0-9a-f]{40}")
+
+    def test_when_ci_is_scheduled_then_new_advisories_are_found_without_a_code_change(self):
+        self.assertRegex(self.ci, r"(?m)^  schedule:\n    - cron: ")
+
+    def test_when_a_crate_has_an_advisory_or_is_yanked_then_the_check_fails(self):
+        self.assertIn("[advisories]", self.deny)
+        self.assertRegex(self.deny, r'(?m)^yanked = "deny"$')
+
+    def test_when_a_crate_comes_from_anywhere_but_crates_io_then_the_check_fails(self):
+        self.assertRegex(self.deny, r'(?m)^unknown-registry = "deny"$')
+        self.assertRegex(self.deny, r'(?m)^unknown-git = "deny"$')
+
+    def test_when_licences_are_checked_then_only_listed_permissive_ones_pass(self):
+        licenses = self.deny.split("[licenses]", 1)[1]
+        allow = re.search(r"(?ms)^allow = \[(.*?)\]", licenses).group(1)
+        names = re.findall(r'"([^"]+)"', allow)
+        self.assertIn("MIT", names)
+        self.assertIn("Apache-2.0", names)
+        for name in names:
+            with self.subTest(licence=name):
+                self.assertNotRegex(name, r"GPL|MPL|EUPL|SSPL")
+
+    def test_when_dependabot_runs_then_it_proposes_cargo_and_action_updates_weekly(self):
+        for ecosystem in ("cargo", "github-actions"):
+            with self.subTest(ecosystem=ecosystem):
+                block = self.dependabot.split(f"package-ecosystem: {ecosystem}\n", 1)[1]
+                block = block.split("package-ecosystem:", 1)[0]
+                self.assertIn("interval: weekly", block)
+
+    def test_when_ci_builds_the_linux_server_then_it_also_builds_it_without_postgresql(self):
+        # The default-feature Linux build docs/build-environment.md describes.
+        rust_linux = self.ci.split("\n  rust-linux:\n", 1)[1].split("\n  rust-windows:\n", 1)[0]
+        self.assertIn("cargo clippy -p thewatcher-server --all-targets --locked -- -D warnings", rust_linux)
 
 
 class GivenTheRustServerAndAgentInTheRelease(unittest.TestCase):

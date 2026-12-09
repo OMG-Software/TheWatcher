@@ -168,7 +168,8 @@ working document for audit, design review, and regression testing.
 ### Denial Of Service
 
 - Login failures are rate-limited per username (fixed window that resets on
-  expiry) and throttled per source IP across all usernames.
+  expiry) and throttled per source IP across all usernames. An IPv6 source
+  counts as its /64 network, since one host can use any address in it.
 - The client address used for throttling is taken from forwarding headers
   only when the TCP peer matches `TRUSTED_PROXIES` (addresses or CIDR ranges).
   Headers are parsed strictly; a malformed value goes to its own
@@ -334,8 +335,11 @@ working document for audit, design review, and regression testing.
 - Deleting an agent also deletes its silences, maintenance windows, runbooks and
   view references in one transaction, so a re-enrolled agent with the same id
   cannot inherit a silence that suppresses its alerts.
-- The API refuses request bodies over 100 MiB (413) and has no tighter global
-  limit; a fronting reverse proxy should set one. This is a residual risk.
+- The API refuses request bodies over 1 MiB (413) and bodies that have not
+  arrived within 30 seconds (408), and serves at most `4 * max(8, cores - 1)`
+  connections at once; more wait until one closes. A client that holds that many
+  connections open still delays everyone else until its 5 s timeouts end, so a
+  fronting reverse proxy should limit connections per client.
 - An hourly retention job prunes metrics, status history, handled alerts, log
   matches, expired silences and ended maintenance windows, independent of
   agent traffic, so a flapping indicator or noisy log watch cannot grow the
@@ -398,13 +402,15 @@ Alert and report webhook URLs are parsed by a shared validator. It accepts only
 plain `http://` URLs (the server's webhook client has no TLS and does not
 follow redirects) and rejects malformed
 authorities, userinfo, invalid ports, localhost, loopback, private, link-local,
-multicast, documentation, benchmark, and other non-public literal IP ranges.
+multicast, documentation (`3fff::/20` too), benchmark, IETF protocol assignments
+(`192.0.0.0/24`), Teredo (`2001::/32`), and other non-public literal IP ranges.
 IPv6 literals are parsed before range checks so alternate textual forms of the
 same restricted address are handled consistently.
 
 Webhook delivery runs on a separate worker thread with bounded queue (256), 2 s
-or 5 s timeouts and limited retries. One timeout covers resolving the host name
-and connecting to any of its addresses, so a slow resolver cannot hold the
+or 5 s timeouts and limited retries. One deadline covers resolving the host
+name, connecting to any of its addresses, sending and reading the answer, so a
+slow resolver or a receiver that answers one byte at a time cannot hold the
 worker, and at most 4 lookups the worker stopped waiting for run at once, so a
 resolver that never answers cannot pile up threads. The path is percent-encoded (control characters, CR and LF included)
 and the fragment dropped before it goes on the request line, so a stored URL
@@ -462,10 +468,11 @@ still worth doing when webhooks are enabled.
   the CURVE secret key in the config itself, so whoever can read the config can
   read it. The Linux packages print it to the terminal that ran the install, so
   a captured install transcript (a CI log, `script`, a provisioning tool's
-  output) holds it until that first sign-in changes it; the Windows setup log
-  never does. A database from an older release whose admin still has the
+  output) holds it until that first sign-in changes it, and on Debian and
+  Ubuntu apt keeps the package scripts' output in `/var/log/apt/term.log`, which
+  the `adm` group can read; the Windows setup log never does. A database from an older release whose admin still has the
   published `look_at_me` is still exposed: that password opens no session
-  either ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)), but
+  either ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)), but
   until it is changed anyone who reaches the API first can choose a new one.
 - A webhook reaches any public address. A receiver at a public address that
   relays requests into an internal network is outside the server's checks;

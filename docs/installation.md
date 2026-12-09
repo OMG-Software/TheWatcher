@@ -478,8 +478,9 @@ server config as an administrator and give it to every agent.
 shows a page after installing with the password for the first sign-in to the
 dashboard as `thewatcher`, selected so that Ctrl+C copies it. Until that
 sign-in replaces it, it is also in
-`C:\ProgramData\TheWatcher\initial-admin-password.txt`, which only SYSTEM and
-Administrators can read; the server deletes the file once the password has been
+`C:\ProgramData\TheWatcher\initial-admin-password.txt`, which only SYSTEM,
+Administrators and the file's owner (the account that installed the server)
+can read; the server deletes the file once the password has been
 changed. A silent install shows no pages, so read it from the file. An upgrade,
 or an install over a database that already exists, makes no new password and
 shows no page. The setup log names the file but never holds the password
@@ -522,7 +523,9 @@ problem; silent installs show nothing, so check the exit code.
 
 **Uninstall.** Settings, Apps, Installed apps. The service and the firewall rule
 are removed. `C:\ProgramData\TheWatcher` stays, so reinstalling keeps the same
-keys and agents do not have to enroll again. Delete it to start from nothing.
+keys and agents do not have to enroll again. So does
+`initial-admin-password.txt` if nobody has signed in yet, since its password
+still opens the database kept there. Delete the folder to start from nothing.
 
 **Upgrading from the old combined installer.** Earlier versions had one
 installer for both. Neither new installer reuses its identity, and both refuse

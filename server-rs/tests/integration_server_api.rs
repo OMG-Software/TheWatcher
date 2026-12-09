@@ -312,7 +312,7 @@ fn given_a_running_server_when_a_window_with_end_before_start_is_submitted_then_
 fn create_alice(fx: &ServerFixture) -> i64 {
     let result = create_user(
         fx,
-        &json!({ "username": "alice", "password": "s3cure!pw", "role": "group_viewer" }),
+        &json!({ "username": "alice", "password": "s3cure!password", "role": "group_viewer" }),
     );
     let user_id = int(&result, "user_id");
     assert!(user_id > 0);
@@ -336,7 +336,7 @@ fn given_a_created_group_viewer_when_alice_logs_in_with_her_initial_password_the
     create_alice(&fx);
 
     // WHEN alice can login with her initial password
-    let alice = client_as(&fx, "alice", "s3cure!pw");
+    let alice = client_as(&fx, "alice", "s3cure!password");
 
     // THEN a group viewer can read only visible user records
     let users = list_of(&alice, "/api/users");
@@ -352,12 +352,12 @@ fn given_a_created_user_when_the_admin_changes_her_password_then_the_old_passwor
     assert!(put_json_ok(
         &fx.client,
         &format!("/api/users/{user_id}/password"),
-        &json!({ "password": "n3wpassword!" })
+        &json!({ "password": "n3w-password-1!" })
     ));
 
     let mut alice = fx.anonymous_client();
-    assert!(!login_as(&mut alice, "alice", "s3cure!pw"));
-    assert!(login_as(&mut alice, "alice", "n3wpassword!"));
+    assert!(!login_as(&mut alice, "alice", "s3cure!password"));
+    assert!(login_as(&mut alice, "alice", "n3w-password-1!"));
 }
 
 #[test]
@@ -371,14 +371,14 @@ fn given_a_created_user_when_the_admin_disables_her_then_login_fails_and_re_enab
         .expect("the API answers");
     assert_eq!(disabled.status, 200);
     let mut alice = fx.anonymous_client();
-    assert!(!login_as(&mut alice, "alice", "s3cure!pw"));
+    assert!(!login_as(&mut alice, "alice", "s3cure!password"));
 
     let enabled = fx
         .client
         .put_json(&format!("/api/users/{user_id}/enable"), &[], "")
         .expect("the API answers");
     assert_eq!(enabled.status, 200);
-    assert!(login_as(&mut alice, "alice", "s3cure!pw"));
+    assert!(login_as(&mut alice, "alice", "s3cure!password"));
 }
 
 #[test]
@@ -399,7 +399,7 @@ fn given_a_running_server_when_the_admin_submits_a_user_with_an_invalid_role_the
     let result = post_json_ok(
         &fx.client,
         "/api/users",
-        &json!({ "username": "baduser", "password": "pw123", "role": "superadmin" }),
+        &json!({ "username": "baduser", "password": "pw123-long-enough", "role": "superadmin" }),
     );
 
     assert!(result.is_none());
@@ -412,7 +412,7 @@ fn given_a_running_server_when_the_admin_submits_a_user_with_an_empty_username_t
     let result = post_json_ok(
         &fx.client,
         "/api/users",
-        &json!({ "username": "", "password": "pw123" }),
+        &json!({ "username": "", "password": "pw123-long-enough" }),
     );
 
     assert!(result.is_none());
@@ -479,7 +479,7 @@ fn scoped_views() -> ScopedViews {
         &fx,
         &json!({
             "username": "ops_operator",
-            "password": "operatorpw!",
+            "password": "operator-password!",
             "role": "group_operator",
             "group_ids": [ops_group_id],
         }),
@@ -495,7 +495,7 @@ fn scoped_views() -> ScopedViews {
     };
     let ops_view_id = view("Ops view", ops_group_id);
     let db_view_id = view("DB view", db_group_id);
-    let ops = client_as(&fx, "ops_operator", "operatorpw!");
+    let ops = client_as(&fx, "ops_operator", "operator-password!");
     ScopedViews {
         _fx: fx,
         ops,
@@ -616,7 +616,7 @@ fn private_view_and_alice() -> (ServerFixture, HttpClient, i64) {
     let fx = admin_server();
     create_user(
         &fx,
-        &json!({ "username": "alice_view", "password": "alicepw!", "role": "group_viewer" }),
+        &json!({ "username": "alice_view", "password": "alice-password-1!", "role": "group_viewer" }),
     );
     let created = post_json_created(
         &fx.client,
@@ -625,7 +625,7 @@ fn private_view_and_alice() -> (ServerFixture, HttpClient, i64) {
     )
     .expect("the view is created");
     let view_id = int(&created, "view_id");
-    let alice = client_as(&fx, "alice_view", "alicepw!");
+    let alice = client_as(&fx, "alice_view", "alice-password-1!");
     (fx, alice, view_id)
 }
 
@@ -656,7 +656,7 @@ fn public_view_and_bob() -> (ServerFixture, HttpClient, i64) {
     let group_id = create_group(&fx, "shared-view-group");
     create_user(
         &fx,
-        &json!({ "username": "bob_view", "password": "bobpw!", "role": "group_viewer", "group_ids": [group_id] }),
+        &json!({ "username": "bob_view", "password": "bob-password-1!", "role": "group_viewer", "group_ids": [group_id] }),
     );
     let created = post_json_created(
         &fx.client,
@@ -665,7 +665,7 @@ fn public_view_and_bob() -> (ServerFixture, HttpClient, i64) {
     )
     .expect("the view is created");
     let view_id = int(&created, "view_id");
-    let bob = client_as(&fx, "bob_view", "bobpw!");
+    let bob = client_as(&fx, "bob_view", "bob-password-1!");
     (fx, bob, view_id)
 }
 
@@ -1143,9 +1143,9 @@ fn runbook_viewer() -> (ServerFixture, HttpClient) {
     let fx = admin_server();
     create_user(
         &fx,
-        &json!({ "username": "viewer_rb", "password": "viewerpw!", "role": "group_viewer" }),
+        &json!({ "username": "viewer_rb", "password": "viewer-password!", "role": "group_viewer" }),
     );
-    let viewer = client_as(&fx, "viewer_rb", "viewerpw!");
+    let viewer = client_as(&fx, "viewer_rb", "viewer-password!");
     (fx, viewer)
 }
 
@@ -1179,7 +1179,7 @@ fn given_a_group_admin_when_it_creates_or_deletes_global_runbooks_then_the_serve
         &fx,
         &json!({
             "username": "group_admin_rb",
-            "password": "adminpw!",
+            "password": "admin-password-1!",
             "role": "group_admin",
             "group_ids": [group_id],
         }),
@@ -1190,7 +1190,7 @@ fn given_a_group_admin_when_it_creates_or_deletes_global_runbooks_then_the_serve
         &json!({ "indicator": "cpu", "status": "red", "url": CPU_RUNBOOK_URL }),
     )
     .expect("the runbook is created");
-    let group_admin = client_as(&fx, "group_admin_rb", "adminpw!");
+    let group_admin = client_as(&fx, "group_admin_rb", "admin-password-1!");
 
     // WHEN a group admin tries to mutate global runbooks
     let create_reply = group_admin.post_json(

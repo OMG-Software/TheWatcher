@@ -66,6 +66,14 @@ fn create_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
         return Err(ApiError::bad_request("indicator must be 1 to 256 characters"));
     }
     rec.reason = json::value(&body, "reason", String::new())?;
+    // The id is checked before the scope lookup uses it: PostgreSQL cannot
+    // look up an id with a NUL byte, and every caller gets the same 400.
+    validation::require_valid(validation::check_text(
+        "agent_id",
+        &rec.agent_id,
+        limits::AGENT_ID_BYTES,
+        false,
+    ))?;
     require_silence_scope(api, &session, &rec.agent_id)?;
     api.check_body_agent(&rec.agent_id, true)?;
     validation::require_valid(validation::check_text(
@@ -105,7 +113,8 @@ fn create_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     rec.created_by = session.username.clone();
     let silence_id = api.store().create_silence(&rec)?;
     log::info!(
-        "Created silence silence_id={silence_id} agent_id={} indicator={} by={}",
+        // Quoted: these are the client's text and may hold spaces.
+        "Created silence silence_id={silence_id} agent_id={:?} indicator={:?} by={:?}",
         rec.agent_id,
         rec.indicator,
         session.username

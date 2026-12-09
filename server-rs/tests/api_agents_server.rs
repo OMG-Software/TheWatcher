@@ -12,7 +12,7 @@ mod support;
 
 use serde_json::{Value, json};
 use support::api::ApiFixture;
-use support::api_agents::{PersistedConnectivityApi, get, post, queued, sign_in_default_admin, stored_agent};
+use support::api_agents::{PersistedConnectivityApi, delete, get, post, queued, sign_in_default_admin, stored_agent};
 use tempfile::TempDir;
 use thewatcher::crypto::generate_curve_keypair;
 use thewatcher_server::store::{StatusHistoryRow, make_store};
@@ -73,6 +73,33 @@ fn given_an_approved_agent_holding_a_key_when_a_pending_agent_with_the_same_key_
     let duplicate = w.fx.store.get_agent("duplicate-agent").unwrap().unwrap();
     assert!(!duplicate.approved);
     assert_eq!(w.fx.zap.user_id_for_key(&w.shared), Some("original-agent".to_string()));
+}
+
+#[test]
+fn given_an_approved_agent_holding_a_key_when_a_pending_agent_with_the_same_key_is_deleted_then_the_key_stays_bound() {
+    // GIVEN an approved agent and a pending agent stored with the same key
+    let w = key_world();
+
+    // WHEN an admin deletes the pending duplicate
+    let res = delete(&w.fx, "/api/agents/duplicate-agent");
+
+    // THEN it is gone, and the approved agent keeps its key in ZAP
+    assert_eq!(res.status, 200);
+    assert!(w.fx.store.get_agent("duplicate-agent").unwrap().is_none());
+    assert_eq!(w.fx.zap.user_id_for_key(&w.shared), Some("original-agent".to_string()));
+}
+
+#[test]
+fn given_an_approved_agent_when_it_is_deleted_then_its_key_is_removed_from_zap() {
+    // GIVEN an approved agent bound in ZAP
+    let w = key_world();
+
+    // WHEN an admin deletes it
+    let res = delete(&w.fx, "/api/agents/original-agent");
+
+    // THEN its key no longer authenticates anyone
+    assert_eq!(res.status, 200);
+    assert!(!w.fx.zap.has_key(&w.shared));
 }
 
 #[test]

@@ -115,6 +115,7 @@ fn read_note(body: &Value) -> Result<String, ApiError> {
         };
         note = text.to_string();
     }
+    validation::require_valid(validation::check_no_nul("note", &note))?;
     truncate_utf8(&mut note, limits::NOTE_BYTES);
     Ok(note)
 }

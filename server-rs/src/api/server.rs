@@ -6,8 +6,11 @@
 //!   writes: a client that takes no response bytes for 5 seconds is cut off.
 //! - A connection serves at most 100 requests, then answers `Connection: close`;
 //!   kept-alive responses carry `Keep-Alive: timeout=5, max=100`.
-//! - The request line may be at most 8192 bytes (414 above), a body at most
-//!   100 MiB (413 above).
+//! - The request line may be at most 8192 bytes (414 above).
+//! - Two bounds are tighter than httplib's (docs/adr/0013): a body is at most
+//!   1 MiB (413 above; httplib allowed 100 MiB) and must arrive whole within
+//!   30 seconds (408 after), and the server serves as many connections at once
+//!   as httplib's pool had threads, leaving the rest waiting to be accepted.
 //! - A path no route matches is a 404 with no body, whatever the method; OPTIONS
 //!   is 204 for every path; HEAD runs the GET handler and drops the body.
 //! - Handlers are synchronous and run on the blocking pool, so the (blocking)
@@ -21,13 +24,13 @@ use std::time::Duration;
 
 use anyhow::Context;
 use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
+use hyper::body::{Buf, Bytes, Incoming};
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{StatusCode, server::conn::http1};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use super::request::{Request, split_target};
 use super::response::Response;
@@ -43,8 +46,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const KEEP_ALIVE_MAX_REQUESTS: usize = 100;
 /// The longest request target accepted.
 const MAX_TARGET_BYTES: usize = 8192;
-/// The largest request body accepted.
-const MAX_BODY_BYTES: u64 = 100 * 1024 * 1024;
+/// The largest request body accepted. httplib allowed 100 MiB, but every body
+/// is held in memory before its route runs, and no route needs more than a few
+/// hundred KiB (64 KiB of runbook text, escaped).
+const MAX_BODY_BYTES: u64 = 1024 * 1024;
+/// How long a whole body may take to arrive, however slowly its bytes come.
+const BODY_DEADLINE: Duration = Duration::from_secs(30);
 /// cpp-httplib's header limits: bytes per header line (with its CRLF) and header count.
 const HEADER_MAX_LENGTH: usize = 8192;
 const HEADER_MAX_COUNT: usize = 100;
@@ -63,6 +70,12 @@ const MAX_HEAD_BYTES: usize = MAX_TARGET_BYTES + 1024 + HEADER_MAX_COUNT * HEADE
 fn max_blocking_threads() -> usize {
     let cpus = std::thread::available_parallelism().map_or(0, usize::from);
     4 * std::cmp::max(8, cpus.saturating_sub(1))
+}
+
+/// Connections served at once: one per thread of httplib's pool at its largest,
+/// which served a connection per thread. Others wait in the listen backlog.
+fn max_connections() -> usize {
+    max_blocking_threads()
 }
 
 /// What every connection shares.
@@ -101,18 +114,31 @@ pub(crate) fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
-/// Accepts connections until told to stop.
+/// Accepts connections until told to stop, at most `max_connections()` open at
+/// once: a connection is accepted only when a slot is free.
 pub(crate) async fn accept_loop(
     listener: tokio::net::TcpListener,
     shared: Arc<Shared>,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let slots = Arc::new(Semaphore::new(max_connections()));
     loop {
+        let slot = tokio::select! {
+            _ = shutdown.changed() => return,
+            slot = Arc::clone(&slots).acquire_owned() => match slot {
+                Ok(slot) => slot,
+                Err(_) => return,
+            },
+        };
         tokio::select! {
             _ = shutdown.changed() => return,
             accepted = listener.accept() => match accepted {
                 Ok((stream, peer)) => {
-                    tokio::spawn(serve_connection(stream, peer, Arc::clone(&shared), shutdown.clone()));
+                    let connection = serve_connection(stream, peer, Arc::clone(&shared), shutdown.clone());
+                    tokio::spawn(async move {
+                        connection.await;
+                        drop(slot);
+                    });
                 }
                 Err(error) => {
                     log::warn!("Accepting an API connection failed: {error}");
@@ -160,24 +186,38 @@ async fn serve_connection(
     }
 }
 
-/// Reads a whole request body: 5 seconds per chunk, at most `MAX_BODY_BYTES`.
-async fn read_body(mut body: Incoming) -> Result<Vec<u8>, StatusCode> {
-    let mut out = Vec::new();
-    loop {
-        match tokio::time::timeout(READ_TIMEOUT, body.frame()).await {
-            Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
-            Ok(None) => return Ok(out),
-            Ok(Some(Err(_))) => return Err(StatusCode::BAD_REQUEST),
-            Ok(Some(Ok(frame))) => {
-                if let Ok(data) = frame.into_data() {
-                    if out.len() as u64 + data.len() as u64 > MAX_BODY_BYTES {
-                        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+/// Reads a whole request body: at most `limit` bytes (413 above), 5 seconds
+/// for each chunk and `deadline` for all of them (408 when either runs out).
+async fn read_body<B>(mut body: B, limit: u64, deadline: Duration) -> Result<Vec<u8>, StatusCode>
+where
+    B: hyper::body::Body + Unpin,
+{
+    let reading = async move {
+        let mut out = Vec::new();
+        loop {
+            match tokio::time::timeout(READ_TIMEOUT, body.frame()).await {
+                Err(_) => return Err(StatusCode::REQUEST_TIMEOUT),
+                Ok(None) => return Ok(out),
+                Ok(Some(Err(_))) => return Err(StatusCode::BAD_REQUEST),
+                Ok(Some(Ok(frame))) => {
+                    if let Ok(mut data) = frame.into_data() {
+                        if out.len() as u64 + data.remaining() as u64 > limit {
+                            return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                        }
+                        while data.has_remaining() {
+                            let chunk = data.chunk();
+                            let length = chunk.len();
+                            out.extend_from_slice(chunk);
+                            data.advance(length);
+                        }
                     }
-                    out.extend_from_slice(&data);
                 }
             }
         }
-    }
+    };
+    tokio::time::timeout(deadline, reading)
+        .await
+        .unwrap_or(Err(StatusCode::REQUEST_TIMEOUT))
 }
 
 async fn handle(
@@ -218,7 +258,7 @@ async fn handle(
     if declared.is_some_and(|length| length > MAX_BODY_BYTES) {
         return early(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    let body = match read_body(body).await {
+    let body = match read_body(body, MAX_BODY_BYTES, BODY_DEADLINE).await {
         Ok(body) => body,
         Err(status) => return early(status),
     };
@@ -293,4 +333,91 @@ fn to_hyper(response: Response, close: bool) -> hyper::Response<Full<Bytes>> {
     builder
         .body(Full::new(Bytes::from(response.body)))
         .unwrap_or_else(|_| hyper::Response::new(Full::new(Bytes::new())))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::convert::Infallible;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, ready};
+    use std::time::Duration;
+
+    use http_body_util::Full;
+    use hyper::StatusCode;
+    use hyper::body::{Body, Bytes, Frame};
+
+    use super::read_body;
+
+    /// A body that sends one byte every `interval`, `remaining` times.
+    struct Trickle {
+        interval: Duration,
+        remaining: usize,
+        sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    impl Body for Trickle {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+            if self.remaining == 0 {
+                return Poll::Ready(None);
+            }
+            let interval = self.interval;
+            let sleep = self.sleep.get_or_insert_with(|| Box::pin(tokio::time::sleep(interval)));
+            ready!(sleep.as_mut().poll(cx));
+            self.sleep = None;
+            self.remaining -= 1;
+            Poll::Ready(Some(Ok(Frame::data(Bytes::from_static(b"x")))))
+        }
+    }
+
+    #[tokio::test]
+    async fn given_a_body_that_keeps_trickling_when_the_body_deadline_passes_then_it_is_408() {
+        // GIVEN a body whose every byte arrives well within the per-read timeout,
+        // but which as a whole takes 5 seconds
+        let body = Trickle {
+            interval: Duration::from_millis(50),
+            remaining: 100,
+            sleep: None,
+        };
+
+        // WHEN it is read with a 300 ms deadline for the whole body
+        let read = read_body(body, 1024, Duration::from_millis(300)).await;
+
+        // THEN reading stops at the deadline with 408
+        assert_eq!(read, Err(StatusCode::REQUEST_TIMEOUT));
+    }
+
+    #[tokio::test]
+    async fn given_a_body_that_arrives_within_the_deadline_when_read_then_every_byte_is_returned() {
+        // GIVEN a body of 5 bytes, one every 10 ms
+        let body = Trickle {
+            interval: Duration::from_millis(10),
+            remaining: 5,
+            sleep: None,
+        };
+
+        // WHEN it is read with a deadline it meets
+        let read = read_body(body, 1024, Duration::from_secs(5)).await;
+
+        // THEN all of it is returned
+        assert_eq!(read, Ok(b"xxxxx".to_vec()));
+    }
+
+    #[tokio::test]
+    async fn given_a_body_over_the_limit_when_read_then_it_is_413() {
+        // GIVEN a body one byte over the limit
+        let body = Full::new(Bytes::from(vec![b'a'; 1025]));
+
+        // WHEN it is read with a 1024-byte limit
+        let read = read_body(body, 1024, Duration::from_secs(5)).await;
+
+        // THEN it is refused
+        assert_eq!(read, Err(StatusCode::PAYLOAD_TOO_LARGE));
+    }
 }

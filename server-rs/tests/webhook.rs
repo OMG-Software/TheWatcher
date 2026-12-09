@@ -1,7 +1,7 @@
 //! Webhook URL parsing accepts only public HTTP webhook targets (port of
 //! `server_tests/webhook_security_test.cpp`).
 
-use thewatcher_server::webhook::{WebhookTarget, parse_webhook_url};
+use thewatcher_server::webhook::{WebhookTarget, is_restricted_ip, parse_webhook_url};
 
 #[test]
 fn given_a_public_http_url_with_the_default_port_when_parsed_then_host_port_and_path_are_read() {
@@ -65,6 +65,55 @@ fn given_an_upper_case_host_when_parsed_then_it_is_lower_cased() {
         parse_webhook_url("http://Hooks.EXAMPLE.com/x").map(|t| t.host),
         Some("hooks.example.com".to_string())
     );
+}
+
+#[test]
+fn given_special_purpose_ranges_when_a_webhook_targets_or_resolves_to_them_then_each_is_restricted() {
+    // GIVEN addresses in 192.0.0.0/24 (IETF protocol assignments, DS-Lite),
+    // 2001::/32 (Teredo) and 3fff::/20 (documentation, RFC 9637)
+    let restricted = [
+        "192.0.0.1",
+        "192.0.0.170",
+        "192.0.0.255",
+        "2001::1",
+        "2001:0:ffff:ffff:ffff:ffff:ffff:ffff",
+        "3fff::1",
+        "3fff:fff:ffff::1",
+    ];
+
+    for address in restricted {
+        // WHEN a webhook URL names it, or a host name resolves to it
+        let url = if address.contains(':') {
+            format!("http://[{address}]/alert")
+        } else {
+            format!("http://{address}/alert")
+        };
+
+        // THEN the URL is refused and the resolved address is not connected to
+        assert!(parse_webhook_url(&url).is_none(), "{url}");
+        let ip: std::net::IpAddr = address.parse().unwrap();
+        assert!(is_restricted_ip(ip), "{address}");
+    }
+}
+
+#[test]
+fn given_addresses_next_to_the_special_purpose_ranges_when_checked_then_they_are_not_restricted() {
+    // GIVEN public addresses just outside 192.0.0.0/24, 2001::/32 and 3fff::/20
+    let public = [
+        "192.0.1.1",
+        "191.255.255.255",
+        "2001:1::1",
+        "2001:4860::1",
+        "3fff:1000::1",
+        "3ffe::1",
+    ];
+
+    // WHEN each is checked
+    // THEN none is restricted
+    for address in public {
+        let ip: std::net::IpAddr = address.parse().unwrap();
+        assert!(!is_restricted_ip(ip), "{address}");
+    }
 }
 
 #[test]

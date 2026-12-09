@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use support::api::now_ms;
 use support::server_fixture::ServerFixture;
 
-const PASSWORD: &str = "sc0pepw!";
+const PASSWORD: &str = "sc0pe-password-1!";
 
 struct ScopeFixture(ServerFixture);
 

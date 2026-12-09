@@ -21,9 +21,10 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use thewatcher::log_settings::LogLevel;
-use thewatcher::secure_file::{create_private_file_atomic, write_private_file_atomic};
+use thewatcher::secure_file::{create_private_file_atomic, remove_stale_temp_files, write_private_file_atomic};
 
 use crate::sodium;
 use crate::store::{INITIAL_ADMIN_PASSWORD_HASH_SETTING, Store, StoreResult};
@@ -205,9 +206,14 @@ pub fn delete(path: &Path) -> Result<bool, InitialPasswordError> {
 /// server sharing the database), or the file was written for another
 /// database. The recorded hash is forgotten once the password has changed.
 ///
+/// Temporary files a write of the password left beside `path` when it was
+/// stopped before renaming one into place are deleted too. Their password
+/// never reached an account: the file is written before the account is made.
+///
 /// Only store errors are returned. A file that cannot be read or deleted is
 /// logged: the account works without it.
 pub fn reconcile(store: &dyn Store, path: &Path) -> StoreResult<()> {
+    remove_unfinished_writes(path);
     let recorded = store.get_setting(INITIAL_ADMIN_PASSWORD_HASH_SETTING, "")?;
     let current = store
         .get_user_by_username(ADMIN_USERNAME)?
@@ -246,6 +252,26 @@ pub fn reconcile(store: &dyn Store, path: &Path) -> StoreResult<()> {
         Err(error) => log::warn!("{error}"),
     }
     Ok(())
+}
+
+/// A temporary file a write takes a moment to rename: one older than this was
+/// left by a write that stopped, not one still going on in another process.
+const UNFINISHED_WRITE_AGE: Duration = Duration::from_secs(60);
+
+/// Deletes the temporary files of writes of `path` that never finished.
+fn remove_unfinished_writes(path: &Path) {
+    match remove_stale_temp_files(path, UNFINISHED_WRITE_AGE) {
+        Ok(removed) => {
+            for file in removed {
+                notice(&format!(
+                    "Deleted {}: left by a write of {} that did not finish",
+                    file.display(),
+                    path.display()
+                ));
+            }
+        }
+        Err(error) => log::warn!("{error}"),
+    }
 }
 
 /// Deletes `path` once the built-in admin has replaced its first password at

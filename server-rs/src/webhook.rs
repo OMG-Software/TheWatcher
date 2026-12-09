@@ -125,6 +125,11 @@ fn is_restricted_ipv4(ip: [u8; 4]) -> bool {
     if ip[0] == 192 && ip[1] == 0 && ip[2] == 2 {
         return true;
     }
+    // 192.0.0.0/24: IETF protocol assignments (DS-Lite, NAT64 discovery and
+    // the like), never a public service.
+    if ip[0] == 192 && ip[1] == 0 && ip[2] == 0 {
+        return true;
+    }
     if ip[0] == 198 && ip[1] == 51 && ip[2] == 100 {
         return true;
     }
@@ -189,6 +194,14 @@ fn is_restricted_ipv6_bytes(bytes: &[u8; 16]) -> bool {
         && bytes[4] == 0x00
         && bytes[5] == 0x00
     {
+        return true;
+    }
+    // 2001::/32 (Teredo): a tunnel to an IPv4 address that cannot be checked.
+    if bytes[0] == 0x20 && bytes[1] == 0x01 && bytes[2] == 0x00 && bytes[3] == 0x00 {
+        return true;
+    }
+    // 3fff::/20 (documentation, RFC 9637), as 2001:db8::/32.
+    if bytes[0] == 0x3f && bytes[1] == 0xff && (bytes[2] & 0xf0) == 0x00 {
         return true;
     }
 
@@ -349,23 +362,23 @@ pub fn host_header_value(host: &str, port: u16) -> String {
 const MAX_STATUS_LINE_BYTES: usize = 8192;
 
 /// Resolves `host` and connects to the first of its permitted addresses that
-/// accepts, all within `timeout`: name resolution and every connection
-/// attempt share that one budget, so a slow resolver or a name with many
-/// unreachable addresses cannot hold the notification worker for longer than
-/// one attempt's timeout. cpp-httplib, as the C++ server built it, waited for
-/// the resolver without a limit and gave each address the whole timeout.
+/// accepts, all before `deadline`: name resolution and every connection
+/// attempt share the request's one budget, so a slow resolver or a name with
+/// many unreachable addresses cannot hold the notification worker for longer
+/// than one attempt's timeout. cpp-httplib, as the C++ server built it, waited
+/// for the resolver without a limit and gave each address the whole timeout.
 ///
 /// A name reaches only the addresses [`permitted_addresses`] keeps
 /// (ADR-0015), checked on the very addresses connected to, so a name that
 /// resolves differently from one lookup to the next cannot slip past. An IP
 /// literal is used as it is: [`parse_webhook_url`], which builds every target
 /// the server sends to, has already refused a restricted one.
-fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
-    let deadline = Instant::now() + timeout;
+fn connect(host: &str, port: u16, deadline: Instant) -> io::Result<TcpStream> {
     let addresses = match host.parse::<IpAddr>() {
         Ok(ip) => vec![SocketAddr::new(ip, port)],
         Err(_) => {
             let query = (host.to_string(), port);
+            let timeout = deadline.saturating_duration_since(Instant::now());
             let resolved = resolve_within(&LOOKUPS, timeout, move || {
                 query.to_socket_addrs().map(Iterator::collect)
             })?;
@@ -655,8 +668,30 @@ pub fn parse_status_line(line: &str) -> Option<i32> {
     }
 }
 
-fn read_status(stream: &mut TcpStream, deadline_per_read: Duration) -> Option<i32> {
-    stream.set_read_timeout(Some(deadline_per_read)).ok()?;
+/// The time left before `deadline`, or `None` once it has passed.
+fn time_left(deadline: Instant) -> Option<Duration> {
+    Some(deadline.saturating_duration_since(Instant::now())).filter(|left| !left.is_zero())
+}
+
+/// Writes all of `bytes` before `deadline`: each write may block only for the
+/// time that is left.
+fn write_before(stream: &mut TcpStream, mut bytes: &[u8], deadline: Instant) -> Option<()> {
+    while !bytes.is_empty() {
+        stream.set_write_timeout(Some(time_left(deadline)?)).ok()?;
+        match stream.write(bytes) {
+            Ok(0) => return None,
+            Ok(count) => bytes = &bytes[count..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(())
+}
+
+/// Reads the status line before `deadline`: each read may block only for the
+/// time that is left, so a receiver that sends a byte at a time cannot keep
+/// the request going.
+fn read_status(stream: &mut TcpStream, deadline: Instant) -> Option<i32> {
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 1024];
     // The status line is complete at the first LF; the rest of the response is
@@ -669,6 +704,7 @@ fn read_status(stream: &mut TcpStream, deadline_per_read: Duration) -> Option<i3
         if head.len() > MAX_STATUS_LINE_BYTES {
             return None;
         }
+        stream.set_read_timeout(Some(time_left(deadline)?)).ok()?;
         match stream.read(&mut chunk) {
             Ok(0) => return None,
             Ok(count) => head.extend_from_slice(&chunk[..count]),
@@ -681,14 +717,15 @@ fn read_status(stream: &mut TcpStream, deadline_per_read: Duration) -> Option<i3
 /// POSTs `body` as `application/json` to `target` and returns the HTTP status,
 /// or `None` when no valid response arrived (the name did not resolve, no
 /// connection, a timeout, a malformed status line). Redirects are not
-/// followed: a 3xx status is returned as it is. `timeout` bounds name
-/// resolution and connecting together, then each read and write, as
-/// `httplib::Client` bounded the connection and each read and write. The path
-/// goes on the request line through [`encode_request_target`].
+/// followed: a 3xx status is returned as it is. `timeout` bounds the whole
+/// request: name resolution, connecting, sending and reading the status line
+/// share it. `httplib::Client` bounded the connection and then each read and
+/// write on its own, so a receiver sending a byte at a time could hold it for
+/// as long as it liked. The path goes on the request line through
+/// [`encode_request_target`].
 pub fn post_json(target: &WebhookTarget, body: &str, timeout: Duration) -> Option<i32> {
-    let timeout = timeout.max(Duration::from_millis(1));
-    let mut stream = connect(&target.host, target.port, timeout).ok()?;
-    stream.set_write_timeout(Some(timeout)).ok()?;
+    let deadline = Instant::now() + timeout.max(Duration::from_millis(1));
+    let mut stream = connect(&target.host, target.port, deadline).ok()?;
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: {host}\r\nAccept: */*\r\nUser-Agent: TheWatcherServer\r\n\
          Content-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n",
@@ -696,10 +733,9 @@ pub fn post_json(target: &WebhookTarget, body: &str, timeout: Duration) -> Optio
         host = host_header_value(&target.host, target.port),
         length = body.len(),
     );
-    stream.write_all(request.as_bytes()).ok()?;
-    stream.write_all(body.as_bytes()).ok()?;
-    stream.flush().ok()?;
-    let status = read_status(&mut stream, timeout);
+    write_before(&mut stream, request.as_bytes(), deadline)?;
+    write_before(&mut stream, body.as_bytes(), deadline)?;
+    let status = read_status(&mut stream, deadline);
     // Best effort: the peer may already have closed the connection.
     let _ = stream.shutdown(std::net::Shutdown::Both);
     status
@@ -852,6 +888,69 @@ mod tests {
         }
         let resolved = resolve_within(&SLOTS, Duration::from_secs(5), || Ok(vec![socket("8.8.8.8:80")]));
         assert_eq!(resolved.expect("a slot is free"), vec![socket("8.8.8.8:80")]);
+    }
+
+    /// A receiver on loopback that reads the request, then sends `reply` one
+    /// byte every `interval`, for at most 10 seconds.
+    fn trickling_receiver(reply: &'static [u8], interval: Duration) -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a loopback port");
+        let port = listener.local_addr().expect("its address").port();
+        std::thread::spawn(move || {
+            let Ok((mut stream, _)) = listener.accept() else { return };
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let stop = Instant::now() + Duration::from_secs(10);
+            for byte in reply.iter().cycle() {
+                if Instant::now() > stop || stream.write_all(&[*byte]).is_err() {
+                    return;
+                }
+                std::thread::sleep(interval);
+            }
+        });
+        port
+    }
+
+    #[test]
+    fn given_a_receiver_that_trickles_its_status_line_when_posting_then_the_request_ends_at_the_timeout() {
+        // GIVEN a receiver that sends a status line that never ends, one byte
+        // every 100 ms: each read completes well within the timeout
+        let port = trickling_receiver(b"HTTP/1.1 200 OK", Duration::from_millis(100));
+        let target = WebhookTarget {
+            host: "127.0.0.1".to_string(),
+            port,
+            path: "/hook".to_string(),
+        };
+
+        // WHEN a webhook is posted to it with a 500 ms timeout
+        let (done, finished) = mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let _ = done.send(post_json(&target, "{}", Duration::from_millis(500)));
+        });
+
+        // THEN the request gives up once the 500 ms are spent, with no status
+        let status = finished
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the request ended within 3 seconds");
+        assert_eq!(status, None);
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn given_a_receiver_that_answers_within_the_timeout_when_posting_then_its_status_is_returned() {
+        // GIVEN a receiver that sends its status line a byte every millisecond
+        let port = trickling_receiver(b"HTTP/1.1 204 No Content\r\n\r\n", Duration::from_millis(1));
+        let target = WebhookTarget {
+            host: "127.0.0.1".to_string(),
+            port,
+            path: "/hook".to_string(),
+        };
+
+        // WHEN a webhook is posted to it with a 5 second timeout
+        let status = post_json(&target, "{}", Duration::from_secs(5));
+
+        // THEN the status is read
+        assert_eq!(status, Some(204));
     }
 
     fn socket(text: &str) -> SocketAddr {

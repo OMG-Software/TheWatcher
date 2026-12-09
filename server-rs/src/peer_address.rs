@@ -2,8 +2,9 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-/// Reduces a ZeroMQ "Peer-Address" message property ("ip:port" or
-/// "[ipv6]:port") to a bare IP literal. Returns an empty string for anything
+/// Reduces a ZeroMQ "Peer-Address" message property to a bare IP literal.
+/// libzmq 4.3.5 reports the IP alone ("192.0.2.7", "2001:db8::7"); "ip:port"
+/// and "[ipv6]:port" are accepted too, without the port. Returns an empty string for anything
 /// that is not a valid IPv4 or IPv6 address, so the result is safe to store,
 /// log and put in JSON without further escaping. An IPv6 zone ("%eth0") is
 /// dropped. The value is the address the server saw: behind a NAT or proxy it

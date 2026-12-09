@@ -81,9 +81,13 @@ limits, which the C++ server used: 5 second read, write and keep-alive timeouts,
 100 requests per connection, an 8192-byte request line (`414`) and header lines,
 at most 100 headers (101 to 200 are `400` and close; above 200, hyper refuses
 the head with `431` before reading it, see
-[Differences](#differences-from-the-c-server)), 100 MiB bodies (`413`), no
-`Server` header, and `Connection: close` on errors
-([REST API](api.md#requests-and-responses)).
+[Differences](#differences-from-the-c-server)), no `Server` header, and
+`Connection: close` on errors ([REST API](api.md#requests-and-responses)). It is
+tighter than httplib in two places
+([ADR-0013](adr/0013-the-rust-servers-rest-api-runs-on-hyper-with-cpp-httplibs-limits.md)):
+a body is at most 1 MiB (`413`; httplib allowed 100 MiB) and must arrive within
+30 seconds (`408`), and it serves at most as many connections at once as it has
+worker threads, where hyper alone would accept any number.
 
 Passwords are hashed with libsodium's `crypto_pwhash_str`, and session tokens and
 SHA-256 digests come from libsodium too, called through FFI exactly as the C++
@@ -196,7 +200,11 @@ bug.
 - **Store reads and NUL bytes.** A store read that fails is reported as an
   error (a `500` from the API) where the C++ server took it for "no rows", and
   a value with an interior NUL byte is refused instead of being cut short at
-  the NUL.
+  the NUL. Text an agent sends (a log match's line or path, a status message)
+  is the exception: a NUL in it is stored as U+FFFD, as an invalid UTF-8 byte
+  is, so a binary log line still raises its alert and keeps the text after the
+  NUL. PostgreSQL cannot store a NUL, and the C++ server kept the text up to
+  it.
 - **Command-line arguments that are not valid Unicode.** An argument that is
   not valid UTF-8 (on Windows, UTF-16 with an unpaired surrogate) is refused
   with `Argument is not valid Unicode: ...` and exit status 1. The C++ server
@@ -205,6 +213,11 @@ bug.
   different path. Each argument is read when the parser reaches it, so
   `--help` and `--version` still act when such an argument comes after them.
   The Rust agent does the same.
+- **Config files that are not UTF-8.** A config file with a byte that is not
+  valid UTF-8 is refused with an error naming the file and the byte's
+  position. The C++ server and agent took the bytes as they were; read as text
+  with the byte replaced, a `DB_PATH` would name a different file, and the
+  server would open a new, empty database. The Rust agent does the same.
 - **Deeply nested JSON.** A malformed request body gets nlohmann/json's error
   message word for word, a NUL byte after a document ends it, and a number too
   large for a double is the same `out_of_range.406` error, all as the C++
@@ -231,10 +244,30 @@ bug.
   Neither it nor `look_at_me` opens a session: a login with either is answered
   `403` with `password_change_required` until it is sent again with
   `new_password`, which replaces it
-  ([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). The C++ server
+  ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)). The C++ server
   signed in with `look_at_me`. The record of the generated password is a server
   setting, so the schema is unchanged and the C++ server can still open the
-  database.
+  database. `--init-config` writes the password before the config, so when it
+  fails it leaves neither, and the next install tries both again.
+- **New passwords.** A password being chosen (at sign-in with `new_password`,
+  for a new user, or as a change) must have at least 15 characters, must not
+  be `look_at_me` and must not be the password it replaces, or it is refused
+  with `400`. The C++ server took any password of 1 to 256 bytes. Existing
+  passwords still sign in
+  ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+- **Login throttle.** An IPv6 client is counted by its /64 network, not by its
+  address, in the per-address and per-address-and-account limits: one host can
+  use any address in its /64. The audit log still names the full address. The
+  C++ server counted each address.
+- **Whole numbers.** Retention days and the group ids of a new user or of an
+  agent's groups must be whole numbers: a fraction is `400`, and a value beyond
+  32 bits is out of range. nlohmann's conversion, which the C++ server used,
+  turned `1.9` into 1 and `4294967297` into 1, a one-day retention.
+- **Enrollment queue.** Each connection to the enrollment port may have 4
+  messages waiting to be read; libzmq's default of 1000, at up to 64 KiB each,
+  let any host that reached the port queue about 64 MB. libzmq stops reading a
+  connection whose queue is full, so a client that sends one request at a time,
+  as the agent does, never notices.
 - **Request checks.** `POST /api/login` from another origin is refused with
   `403`, as every other unsafe request was; the session cookie is found by its
   exact name, where the C++ server took any cookie whose name ended in
@@ -298,15 +331,22 @@ bug.
   network or `169.254.169.254` is not sent to (a warning names the host). The
   C++ server checked only how the host was written
   ([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)).
-- **Webhook timeouts.** Name resolution and connecting share one delivery
-  timeout. The C++ server waited for the resolver without a limit and gave
-  each resolved address the whole timeout. A lookup the delivery stopped
+- **Webhook timeouts.** One deadline covers the whole delivery: name
+  resolution, connecting, sending the request and reading the status line. The
+  C++ server waited for the resolver without a limit, gave each resolved
+  address the whole timeout, and applied the timeout again to each read, so a
+  receiver answering one byte at a time held the delivery thread. A lookup the delivery stopped
   waiting for keeps its thread until the resolver answers, and at most 4 run
   at once: while 4 are still waiting, a webhook to a host name fails at once
   with a warning.
 - **Logs.** Webhook URLs in log lines are masked to their scheme and host, as
   the API shows them to non-admins, and a `PASSWORD=` in a connection string,
-  or a URI whose scheme is in capitals, is redacted.
+  or a URI whose scheme is in capitals, is redacted. Every entry is one line: a
+  line break or other control character in a message is written as an escape
+  (`\n`, `\u{1b}`), and the usernames, silence indicators and request paths in
+  log lines are quoted, so text a client chose cannot pass for an entry or
+  field of its own, such as a forged `AUDIT` line. The C++ server wrote them as
+  they were. The agent's log does the same.
 - **Log file.** If the log file cannot be opened the server says so on the
   console and keeps running; the C++ server was silent.
 - **No FreeBSD (or other Unix) build.** See [Where it runs](#where-it-runs).

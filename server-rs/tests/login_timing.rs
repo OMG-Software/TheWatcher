@@ -62,7 +62,7 @@ fn fixture_with_disabled_user() -> (ApiFixture, HttpClient) {
     );
     let mut admin = HttpClient::new(fx.api.port());
     assert!(login_as_default_admin(&mut admin));
-    let body = json!({ "username": "sleeper", "password": "sleeper-pass", "role": "global_viewer" }).to_string();
+    let body = json!({ "username": "sleeper", "password": "sleeper-password", "role": "global_viewer" }).to_string();
     let created = admin.post_json("/api/users", &[], &body).expect("answer");
     assert_eq!(created.status, 200);
     let user_id = created.json()["user_id"].as_i64().expect("user_id");
@@ -97,5 +97,5 @@ fn given_a_disabled_username_when_logins_fail_then_they_take_a_comparable_time_t
     let known = median_ms(&anon, "thewatcher", "wrong-password", "198.51.100.");
 
     // THEN a disabled username takes a comparable time
-    assert!(median_ms(&anon, "sleeper", "sleeper-pass", "198.51.102.") > known * 0.5);
+    assert!(median_ms(&anon, "sleeper", "sleeper-password", "198.51.102.") > known * 0.5);
 }

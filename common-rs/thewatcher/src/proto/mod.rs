@@ -179,11 +179,11 @@ pub mod lossy {
     #[derive(Debug, Clone, PartialEq)]
     pub struct Decoded<T> {
         pub value: T,
-        /// True when at least one invalid byte was replaced with U+FFFD.
+        /// True when at least one invalid byte or NUL was replaced with U+FFFD.
         pub replaced: bool,
     }
 
-    /// [`super::unpack`], replacing invalid UTF-8 in every string.
+    /// [`super::unpack`], replacing invalid UTF-8 and NUL in every string.
     pub fn unpack<T: Wire>(bytes: &[u8]) -> Result<Decoded<T>, ProtoError> {
         let scope = LossyText::begin();
         let value = super::unpack(bytes)?;

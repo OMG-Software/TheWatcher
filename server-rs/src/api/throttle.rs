@@ -2,7 +2,9 @@
 //! `ApiServer::reserve_login_attempt` of `server/api.cpp`).
 
 use std::collections::HashMap;
+use std::net::Ipv6Addr;
 
+use super::proxy::parse_ip;
 use super::{Api, locked};
 
 const MAX_FAILURES: i32 = 5;
@@ -17,7 +19,26 @@ pub struct ThrottleDenial {
     pub retry_after: &'static str,
 }
 
+/// The source a credential check is counted against: the client's IPv4
+/// address, or the /64 network of its IPv6 address. A /64 is what one site or
+/// host is given, and any address in it can be used (privacy addresses rotate
+/// on their own), so one key per IPv6 address would give one client 2^64
+/// budgets and leave only the account-wide ceiling, which locks out the real
+/// user. A client that is not an address (`unknown`) is a key of its own.
+pub fn throttle_source(client: &str) -> String {
+    match parse_ip(client) {
+        Some(ip) if !ip.is_v4 => {
+            let mut network = ip.bytes;
+            network[8..].fill(0);
+            format!("{}/64", Ipv6Addr::from(network))
+        }
+        _ => client.to_string(),
+    }
+}
+
 /// RAII hold on one login attempt's slot in the three throttle counters.
+/// Its keys are the username, the source ([`throttle_source`] of the client)
+/// and the pair of the two.
 /// `arm` is called once the slot was counted (under the login lock). Dropping
 /// gives the slot back unless `keep` recorded a genuine credential failure, so
 /// a success or an error never consumes a slot and never touches other
@@ -26,7 +47,7 @@ pub struct LoginReservation<'a> {
     api: &'a Api,
     pair_key: String,
     username: String,
-    remote: String,
+    source: String,
     armed: bool,
     pair_window: i64,
     account_window: i64,
@@ -34,12 +55,14 @@ pub struct LoginReservation<'a> {
 }
 
 impl<'a> LoginReservation<'a> {
-    pub fn new(api: &'a Api, pair_key: &str, username: &str, remote: &str) -> Self {
+    /// A reservation for `username` signing in from the client address `client`.
+    pub fn new(api: &'a Api, username: &str, client: &str) -> Self {
+        let source = throttle_source(client);
         Self {
             api,
-            pair_key: pair_key.to_string(),
+            pair_key: format!("{source}|{username}"),
             username: username.to_string(),
-            remote: remote.to_string(),
+            source,
             armed: false,
             pair_window: 0,
             account_window: 0,
@@ -86,7 +109,7 @@ impl<'a> LoginReservation<'a> {
         };
         give_back(&mut state.failures, &self.pair_key, self.pair_window);
         give_back(&mut state.account_failures, &self.username, self.account_window);
-        give_back(&mut state.ip_failures, &self.remote, self.ip_window);
+        give_back(&mut state.ip_failures, &self.source, self.ip_window);
     }
 }
 
@@ -105,14 +128,10 @@ impl Api {
     /// more cheaply than a login can. On admission the slot is armed on
     /// `reservation`, which gives it back unless the caller `keep`s it as a
     /// genuine credential failure.
-    pub fn reserve_login_attempt(
-        &self,
-        reservation: &mut LoginReservation<'_>,
-        pair_key: &str,
-        username: &str,
-        remote: &str,
-        now: i64,
-    ) -> Option<ThrottleDenial> {
+    pub fn reserve_login_attempt(&self, reservation: &mut LoginReservation<'_>, now: i64) -> Option<ThrottleDenial> {
+        let pair_key = reservation.pair_key.as_str();
+        let username = reservation.username.as_str();
+        let source = reservation.source.as_str();
         let mut state = locked(&self.login);
 
         // Prune expired windows: an entry whose window has elapsed is removed,
@@ -134,7 +153,7 @@ impl Api {
         }
         // SEC-12: throttle by source IP across all usernames so a single host
         // cannot spray many accounts (or lock them out).
-        if count_of(&state.ip_failures, remote) >= MAX_IP_FAILURES {
+        if count_of(&state.ip_failures, source) >= MAX_IP_FAILURES {
             return Some(ThrottleDenial {
                 message: "too many login attempts from this address; try again later",
                 retry_after: "60",
@@ -159,7 +178,7 @@ impl Api {
         };
         let pair_window = reserve(&mut state.failures, pair_key);
         let account_window = reserve(&mut state.account_failures, username);
-        let ip_window = reserve(&mut state.ip_failures, remote);
+        let ip_window = reserve(&mut state.ip_failures, source);
         reservation.arm(pair_window, account_window, ip_window);
         None
     }

@@ -341,7 +341,7 @@ impl Api {
                     Ok(Err(error)) => error.write(&request, &mut response),
                     Err(_) => {
                         // Anything a handler does not catch becomes a generic JSON 500; the cause is logged.
-                        log::warn!("Unhandled panic in {} {}", request.method, request.path);
+                        log::warn!("Unhandled panic in {} {:?}", request.method, request.path);
                         response.set_error(500, "internal error");
                     }
                 }

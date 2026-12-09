@@ -227,7 +227,37 @@ impl LocalTime {
 
 /// One entry: `<timestamp>  <LEVEL>  <module>:  <message>` and a newline.
 pub fn format_entry(time: &LocalTime, level: LogLevel, module: &str, message: &str) -> String {
-    format!("{}  <{}>  {module}:  {message}\n", time.format(), level_tag(level))
+    format!(
+        "{}  <{}>  {}:  {}\n",
+        time.format(),
+        level_tag(level),
+        one_line(module),
+        one_line(message)
+    )
+}
+
+/// The text with every control character, and the Unicode line and paragraph
+/// separators, written as its Rust escape (`\n`, `\r`, `\u{1b}`), so that one
+/// entry is always one line. Messages often hold text a client chose (a
+/// request path, a username), and a line feed in it would start a line that
+/// looks like an entry of its own, such as a forged AUDIT line; an escape
+/// sequence would drive the terminal showing the console. Done here, for every
+/// entry, so no call site can forget it. Text with nothing to escape is not
+/// copied.
+fn one_line(text: &str) -> Cow<'_, str> {
+    let needs_escape = |c: char| c.is_control() || c == '\u{2028}' || c == '\u{2029}';
+    if !text.chars().any(needs_escape) {
+        return Cow::Borrowed(text);
+    }
+    let mut escaped = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if needs_escape(c) {
+            escaped.extend(c.escape_default());
+        } else {
+            escaped.push(c);
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 /// The text as it is written to the file: CR LF line ends on Windows.

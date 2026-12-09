@@ -15,7 +15,7 @@
 //! belongs to `app.rs`.
 
 use std::ffi::OsString;
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use thewatcher::crypto::CurveKeyPair;
@@ -23,7 +23,7 @@ use thewatcher::log_settings::LogSettings;
 use thewatcher::version::VERSION;
 use thewatcher_host::service_definition::{ServiceDefinition, StartType};
 
-use crate::config::{ServerConfig, ensure_private_directory, sqlite_database_exists};
+use crate::config::{ConfigError, ServerConfig, ensure_private_directory, sqlite_database_exists};
 use crate::initial_password;
 
 /// The service name used when `--service-name` is not given.
@@ -108,8 +108,9 @@ pub enum CliError {
     ConfigDirectory(String),
     /// `--init-config` could not create the config.
     CannotCreateConfig(String),
-    /// `--init-config` created the config but could not write the built-in
-    /// admin's first password beside it; the text names the file.
+    /// `--init-config` could not write the built-in admin's first password
+    /// beside the new config, so it wrote no config either; the text names the
+    /// file.
     CannotWriteInitialPassword(String),
     /// `--log-level` is not a level.
     InvalidLogLevel(String),
@@ -328,41 +329,70 @@ pub fn prepare_config_directory(config_path: &Path) -> Result<(), CliError> {
 /// the installer to show. Any file left there from before is replaced: it
 /// belonged to a database that is gone. The output names the file, never the
 /// password. When the database exists, its accounts keep their passwords and
-/// nothing is written.
+/// nothing is written. The password is written first, so when it cannot be
+/// there is no config either and the next run tries both again.
 pub fn init_config(config_path: &Path, database_path: Option<&str>) -> Result<String, CliError> {
-    let created = ServerConfig::create_installed_default(config_path, database_path.unwrap_or_default())
-        .map_err(|error| CliError::CannotCreateConfig(error.to_string()))?;
+    // The password is written before the config: a config is created only
+    // once, so one written without its password would leave an install that
+    // never shows one (the next run finds the config and stops there).
+    let mut database_line = String::new();
+    let created = ServerConfig::create_installed_default_with(
+        config_path,
+        database_path.unwrap_or_default(),
+        |config| -> Result<(), InitConfigError> {
+            // The database as the server will open it (the new config's path,
+            // already absolute). A given --db-path was checked already; the
+            // default one beside the config is checked here.
+            let database = Path::new(&config.db_path);
+            let exists = sqlite_database_exists(database)
+                .map_err(|error| CliError::CannotWriteInitialPassword(error.to_string()))?;
+            if exists {
+                database_line = format!(
+                    "The database {} already exists: its accounts keep their passwords\n",
+                    database.display()
+                );
+            } else {
+                let file = initial_password::path_beside_config(config_path);
+                initial_password::write_new(&file)
+                    .map_err(|error| CliError::CannotWriteInitialPassword(error.to_string()))?;
+                database_line = format!(
+                    "Wrote the password for the first sign-in as thewatcher to {}\n",
+                    file.display()
+                );
+            }
+            Ok(())
+        },
+    )
+    .map_err(|error| match error {
+        InitConfigError::Config(error) => CliError::CannotCreateConfig(error.to_string()),
+        InitConfigError::Step(error) => error,
+    })?;
     if !created {
         return Ok(format!(
             "Config already exists, left unchanged: {}\n",
             config_path.display()
         ));
     }
-    let mut output = format!("Created {}\n", config_path.display());
-    // The database as the server will open it: read back from the new config.
-    let config =
-        ServerConfig::load_or_create(config_path).map_err(|error| CliError::CannotCreateConfig(error.to_string()))?;
-    // A given --db-path was checked before the config was written; the default one beside the
-    // config is checked here.
-    let database = Path::new(&config.db_path);
-    let database_exists =
-        sqlite_database_exists(database).map_err(|error| CliError::CannotWriteInitialPassword(error.to_string()))?;
-    if database_exists {
-        let _ = writeln!(
-            output,
-            "The database {} already exists: its accounts keep their passwords",
-            database.display()
-        );
-    } else {
-        let file = initial_password::path_beside_config(config_path);
-        initial_password::write_new(&file).map_err(|error| CliError::CannotWriteInitialPassword(error.to_string()))?;
-        let _ = writeln!(
-            output,
-            "Wrote the password for the first sign-in as thewatcher to {}",
-            file.display()
-        );
+    Ok(format!("Created {}\n{database_line}", config_path.display()))
+}
+
+/// Why `--init-config` failed: creating the config, or the step done just
+/// before it is written.
+enum InitConfigError {
+    Config(ConfigError),
+    Step(CliError),
+}
+
+impl From<ConfigError> for InitConfigError {
+    fn from(error: ConfigError) -> Self {
+        Self::Config(error)
     }
-    Ok(output)
+}
+
+impl From<CliError> for InitConfigError {
+    fn from(error: CliError) -> Self {
+        Self::Step(error)
+    }
 }
 
 /// The log settings in force: `base` (the defaults, then the config's) with

@@ -4,6 +4,8 @@
 
 use thewatcher::limits::{COLLECTION_INTERVAL_RANGE, HEARTBEAT_INTERVAL_RANGE, PROCESS_LIMIT_RANGE};
 
+use crate::store::DEFAULT_ADMIN_PASSWORD;
+
 /// Input the client got wrong (answered 400 with its message), as opposed to
 /// a storage or runtime fault (answered 500 with a generic message).
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -23,6 +25,8 @@ pub mod limits {
     pub const INDICATOR_BYTES: usize = 256;
     pub const USERNAME_BYTES: usize = 64;
     pub const PASSWORD_BYTES: usize = 256;
+    /// The fewest characters (not bytes) a new password may have.
+    pub const MIN_PASSWORD_CHARS: usize = 15;
     /// Maintenance and silence reasons.
     pub const REASON_BYTES: usize = 1024;
     /// Alert notes, runbook notes, agent description.
@@ -133,6 +137,22 @@ pub fn check_length(field: &str, value: &str, max_bytes: usize, required: bool) 
         return Some(format!("{field} must be {max_bytes} bytes or fewer"));
     }
     None
+}
+
+/// An error message when `password` cannot be chosen as a new password:
+/// missing, over [`limits::PASSWORD_BYTES`], the published default, or fewer
+/// than [`limits::MIN_PASSWORD_CHARS`] characters. Characters are counted, not
+/// bytes, so a password in a script whose letters take two or three bytes
+/// needs as many letters as any other. Whether it differs from the password it
+/// replaces is for the caller, which knows that one. A stored password is
+/// never checked against these rules: one set before them still signs in.
+pub fn check_new_password(field: &str, password: &str) -> Option<String> {
+    check_length(field, password, limits::PASSWORD_BYTES, true)
+        .or_else(|| (password == DEFAULT_ADMIN_PASSWORD).then(|| format!("{field} must not be the default password")))
+        .or_else(|| {
+            (password.chars().count() < limits::MIN_PASSWORD_CHARS)
+                .then(|| format!("{field} must be at least {} characters", limits::MIN_PASSWORD_CHARS))
+        })
 }
 
 /// An error message when `value` contains a NUL byte, otherwise `None`.

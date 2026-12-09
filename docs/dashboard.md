@@ -15,8 +15,7 @@ Current capabilities:
   generated at installation, or an older release's published default) asks for
   a new password twice and signs in with it; the server opens no session for
   the first one
-  ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md),
-  [ADR-0014](adr/0014-the-default-password-opens-no-session.md));
+  ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md));
 - monitoring view of agent health and latest metrics;
 - approved-agent-only monitoring;
 - pending enrollment approval/rejection on the Agents page (each pending row

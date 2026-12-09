@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use support::api::HttpReply;
 use support::server_fixture::ServerFixture;
 
-const OPERATOR_PASSWORD: &str = "operatorpw!";
+const OPERATOR_PASSWORD: &str = "operator-password!";
 
 fn collector_config_body(logs: Value, cpu_readings: i64) -> Value {
     json!({

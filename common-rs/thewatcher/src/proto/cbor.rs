@@ -358,7 +358,10 @@ fn half_to_f64(bits: u16) -> f64 {
 /// are rejected. The C++ copies the bytes as they are; a Rust `String` cannot
 /// hold invalid UTF-8, so a string with invalid UTF-8 is an error, unless a
 /// [`LossyText`] scope is open on this thread: then every invalid byte becomes
-/// U+FFFD, as the C++ server's ingest sanitising does (issue #56).
+/// U+FFFD, as the C++ server's ingest sanitising does (issue #56), and so does
+/// every NUL. PostgreSQL cannot store a NUL in text, and the C++ server's
+/// stores cut the value at the first one; a replacement keeps the rest of a
+/// binary log line and lets both stores hold the same text.
 pub fn read_string(d: &mut Decoder<'_>) -> Result<String, ProtoError> {
     let head = peek(d)?;
     if head >> 5 != MAJOR_TEXT || head & 0x1F == 31 {
@@ -371,13 +374,18 @@ pub fn read_string(d: &mut Decoder<'_>) -> Result<String, ProtoError> {
             .map_err(|_| error("Invalid UTF-8 in CBOR string"));
     }
     let raw = read_definite_payload(d)?;
-    match std::str::from_utf8(raw) {
-        Ok(text) => Ok(text.to_owned()),
+    let text = match std::str::from_utf8(raw) {
+        Ok(text) => text.to_owned(),
         Err(_) => {
             LOSSY.with(|state| state.set(Some(true)));
-            Ok(replace_invalid_utf8(raw))
+            replace_invalid_utf8(raw)
         }
+    };
+    if text.contains('\0') {
+        LOSSY.with(|state| state.set(Some(true)));
+        return Ok(text.replace('\0', "\u{FFFD}"));
     }
+    Ok(text)
 }
 
 /// The bytes of a definite-length string item, without checking them, and

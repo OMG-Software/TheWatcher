@@ -60,6 +60,32 @@ fn given_a_logger_when_an_entry_is_written_then_the_line_has_the_cpp_layout() {
 }
 
 #[test]
+fn given_a_message_with_line_breaks_and_control_characters_when_written_then_it_stays_one_escaped_line() {
+    // GIVEN a logger with a log file
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (logger, console, path) = logger_with_file(dir.path());
+
+    // WHEN a message carries text a client chose: a line feed and a carriage
+    // return that would start a forged AUDIT line, a Unicode line separator,
+    // and a terminal escape sequence
+    logger.write(
+        LogLevel::Warning,
+        "api",
+        "GET /x\nAUDIT event=login outcome=success\r\u{2028}\u{1b}[31mred",
+    );
+
+    // THEN the entry is one line, with each of them escaped
+    let expected = concat!(
+        r"  <WARNING>  api:  GET /x\nAUDIT event=login outcome=success\r\u{2028}\u{1b}[31mred",
+        "\n"
+    );
+    for text in [read(&path), console.text()] {
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert!(text.ends_with(expected), "{text:?}");
+    }
+}
+
+#[test]
 fn given_every_level_when_written_then_each_has_its_upper_case_tag() {
     // GIVEN a logger that writes everything to the file
     let dir = tempfile::tempdir().expect("tempdir");

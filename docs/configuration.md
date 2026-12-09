@@ -5,7 +5,10 @@ line overrides, and every supported option.
 
 ## Server Config
 
-The server config is `KEY=VALUE` text (one option per line, `#` for comments).
+The server config is `KEY=VALUE` text (one option per line, `#` for comments),
+saved as UTF-8. A file with a byte that is not UTF-8 (one saved in a legacy
+code page, say) stops startup with an error that names the file: read with the
+byte replaced, a path in it would name a different file.
 
 Default paths:
 
@@ -168,7 +171,7 @@ dedicated dashboard controls exist.
 | `status_history_retention_days` | `90` | Status history older than this is deleted, except the newest row per indicator (1-3650). |
 | `alerts_retention_days` | `90` | Acknowledged or deleted alerts older than this are deleted; open alerts are kept. Also applies to expired silences and ended maintenance windows (1-3650). |
 | `log_matches_retention_days` | `30` | Log matches older than this are deleted (1-3650). |
-| `notifications.webhook_url` | empty | Optional HTTP webhook URL. The server posts alert JSON when an alert is generated. `http://` URLs are supported by the current build. Localhost, private, link-local, multicast, documentation, benchmark, malformed authority, userinfo, and invalid-port targets are rejected before sending. A host name is reached only through the addresses it resolves to outside those ranges; one that resolves only to restricted addresses is not sent to, and a warning names it ([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)). Delivery runs on a background worker with a 2 second timeout and up to 3 attempts; only a 2xx response counts as delivered. Only a global admin can read or change this URL and `reports.webhook_url` through the API; global operators see them masked (`https://host/…`). |
+| `notifications.webhook_url` | empty | Optional HTTP webhook URL. The server posts alert JSON when an alert is generated. `http://` URLs are supported by the current build. Localhost, private, link-local, multicast, documentation, benchmark, IETF protocol assignment (`192.0.0.0/24`), Teredo (`2001::/32`), malformed authority, userinfo, and invalid-port targets are rejected before sending. A host name is reached only through the addresses it resolves to outside those ranges; one that resolves only to restricted addresses is not sent to, and a warning names it ([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)). Delivery runs on a background worker with a 2 second timeout and up to 3 attempts; only a 2xx response counts as delivered. Only a global admin can read or change this URL and `reports.webhook_url` through the API; global operators see them masked (`https://host/…`). |
 | `reports.enabled`, `reports.webhook_url`, `reports.schedule`, `reports.hour`, `reports.day_of_week`, `reports.last_sent_ms` | disabled | Scheduled fleet digest. See [Scheduled reports](architecture.md#scheduled-reports). |
 
 ## Per-Agent Collector Configuration
@@ -289,12 +292,13 @@ only, like the config itself:
   `password_change_required` and asks for a new password, which then signs in.
 - **It is deleted once it has been changed**, by that sign-in. At startup the
   server also deletes a file whose password is not the one the built-in admin
-  still has.
+  still has, and any `initial-admin-password.txt.tmp.*` file older than a
+  minute that a write of the file left when it was stopped part way.
 
 A database from an older release whose admin still has the published default
 password `look_at_me` keeps it, and that password opens no session either: the
 first sign-in with it asks for a new one
-([ADR-0014](adr/0014-the-default-password-opens-no-session.md)). This holds for any account given
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)). This holds for any account given
 that password.
 
 Passwords are stored as libsodium password hashes, not plaintext. Sessions are
@@ -338,7 +342,8 @@ maintenance windows and silences are global-account-only operations.
 
 ## Agent Config
 
-The agent config is `KEY=VALUE` text (one option per line, `#` for comments).
+The agent config is `KEY=VALUE` text (one option per line, `#` for comments),
+saved as UTF-8; the Rust agent refuses a file that is not, as the server does.
 JSON agent configs are no longer supported as of 0.3.0; delete any old
 `agent.json` and let the agent create `TheWatcherAgent.conf` on first run.
 
@@ -550,7 +555,9 @@ TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.con
   and show it at the end of the install. When the database exists (a file with
   something in it), its accounts keep their passwords and nothing is written. An
   empty file counts as no database: SQLite makes a new one in it
-  ([Authentication And RBAC](#authentication-and-rbac)).
+  ([Authentication And RBAC](#authentication-and-rbac)). The password is
+  written before the config, so if it cannot be written there is no config
+  either, and running the command again tries both.
 - **Agent.** `--server-host` is required: a host name, an IPv4 address or a
   bracketed IPv6 address (`[2001:db8::10]`), without spaces. A port or a `tcp://`
   prefix is accepted and ignored, as for `THEWATCHER_SERVER`: the agent always

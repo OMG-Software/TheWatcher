@@ -231,3 +231,84 @@ fn given_an_admin_when_a_collector_config_without_nul_bytes_is_saved_then_it_is_
         1
     );
 }
+
+#[test]
+fn given_an_open_alert_when_it_is_acknowledged_with_a_nul_byte_in_the_note_then_it_is_400_and_unacknowledged() {
+    // GIVEN an admin and an open alert
+    let fx = admin_with_agent();
+    let alert = support::api_config::add_alert(fx.store.as_ref(), "a1", 1);
+
+    // WHEN it is acknowledged, alone and in bulk, with a NUL byte in the note
+    let single = fx.request(
+        "POST",
+        &format!("/api/alerts/{alert}/ack"),
+        "admin",
+        Some(&json!({ "note": "seen\u{0}fixed" })),
+    );
+    let bulk = fx.request(
+        "POST",
+        "/api/alerts/bulk-ack",
+        "admin",
+        Some(&json!({ "alert_ids": [alert], "note": "seen\u{0}fixed" })),
+    );
+
+    // THEN both are 400 naming the note, and the alert stays open
+    assert_eq!(single.status, 400);
+    assert_eq!(single.body["error"], "note must not contain NUL characters");
+    assert_eq!(bulk.status, 400);
+    assert_eq!(bulk.body["error"], "note must not contain NUL characters");
+    assert_eq!(fx.store.get_alert(alert).unwrap().unwrap().acknowledged_at, 0);
+}
+
+/// An operator limited to one group, and an agent "a1" outside it. The scope
+/// check looks the agent's groups up in the store, which PostgreSQL cannot do
+/// for an id with a NUL byte (500); the id must be refused before that.
+fn group_operator() -> ApiFixture {
+    let fx = ApiFixture::new();
+    let ops = fx.add_group("ops");
+    let other = fx.add_group("other");
+    fx.add_user("op", "group_operator", &[ops]);
+    fx.add_agent("a1", true, &[other]);
+    fx
+}
+
+#[test]
+fn given_a_group_operator_when_a_maintenance_window_names_an_agent_id_with_a_nul_byte_then_it_is_400_before_any_lookup()
+{
+    // GIVEN an operator limited to one group
+    let fx = group_operator();
+    let start = now_ms();
+
+    // WHEN they create a maintenance window for an agent id holding a NUL byte
+    let reply = fx.request(
+        "POST",
+        "/api/maintenance-windows",
+        "op",
+        Some(&json!({ "agent_id": "a1\u{0}x", "start_ms": start, "end_ms": start + HOUR_MS })),
+    );
+
+    // THEN it is 400 naming the field, as for any other caller, not a scope
+    // answer, and nothing is stored
+    assert_eq!(reply.status, 400);
+    assert_eq!(reply.body["error"], "agent_id must not contain NUL characters");
+    assert!(fx.store.list_maintenance_windows().unwrap().is_empty());
+}
+
+#[test]
+fn given_a_group_operator_when_a_silence_names_an_agent_id_with_a_nul_byte_then_it_is_400_before_any_lookup() {
+    // GIVEN an operator limited to one group
+    let fx = group_operator();
+
+    // WHEN they create a silence for an agent id holding a NUL byte
+    let reply = fx.request(
+        "POST",
+        "/api/silences",
+        "op",
+        Some(&json!({ "agent_id": "a1\u{0}x", "until_ms": now_ms() + HOUR_MS })),
+    );
+
+    // THEN it is 400 naming the field, and nothing is stored
+    assert_eq!(reply.status, 400);
+    assert_eq!(reply.body["error"], "agent_id must not contain NUL characters");
+    assert!(fx.store.list_silences().unwrap().is_empty());
+}

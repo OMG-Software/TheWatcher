@@ -738,7 +738,7 @@ fn given_an_existing_user_and_group_when_they_are_created_again_then_each_is_a_4
     // GIVEN an existing user and group
     let mut fx = ApiFixture::new();
     sign_in_default_admin(&mut fx);
-    let user_body = json!({ "username": "dup", "password": "pw" });
+    let user_body = json!({ "username": "dup", "password": "a-long-enough-password" });
     let group_body = json!({ "name": "ops" });
     assert_eq!(post(&fx, "/api/users", &user_body).status, 200);
     assert_eq!(post(&fx, "/api/groups", &group_body).status, 200);
@@ -785,11 +785,15 @@ fn given_an_admin_and_no_other_users_when_a_body_or_path_names_an_unknown_user_o
     // WHEN enabling and setting a password for an unknown user, and creating a user in an unknown group
     let results = [
         put(&fx, "/api/users/12345/enable", &json!({})),
-        put(&fx, "/api/users/12345/password", &json!({ "password": "pw" })),
+        put(
+            &fx,
+            "/api/users/12345/password",
+            &json!({ "password": "a-long-enough-password" }),
+        ),
         post(
             &fx,
             "/api/users",
-            &json!({ "username": "bob", "password": "pw", "group_ids": [777] }),
+            &json!({ "username": "bob", "password": "a-long-enough-password", "group_ids": [777] }),
         ),
     ];
 
@@ -798,6 +802,34 @@ fn given_an_admin_and_no_other_users_when_a_body_or_path_names_an_unknown_user_o
         assert_eq!(res.status, 404);
         assert!(is_error_body(res));
     }
+}
+
+#[test]
+fn given_an_admin_when_group_ids_hold_a_fraction_then_creating_a_user_or_setting_agent_groups_is_400() {
+    // GIVEN an admin session, an agent and a group
+    let mut fx = ApiFixture::new();
+    fx.store.upsert_agent(&online_agent("a1")).unwrap();
+    let group = fx.add_group("ops");
+    sign_in_default_admin(&mut fx);
+
+    // WHEN group_ids holds the group's id plus 0.9, which a lax conversion
+    // makes that group
+    #[allow(clippy::cast_precision_loss)]
+    let fraction = group as f64 + 0.9;
+    let user = post(
+        &fx,
+        "/api/users",
+        &json!({ "username": "bob", "password": "a long enough password", "group_ids": [fraction] }),
+    );
+    let agent = post(&fx, "/api/agents/a1/groups", &json!({ "group_ids": [fraction] }));
+
+    // THEN both are 400 and nothing changes
+    assert_eq!(user.status, 400);
+    assert_eq!(user.json()["error"], "group_ids must be an array of group ids");
+    assert!(fx.store.get_user_by_username("bob").unwrap().is_none());
+    assert_eq!(agent.status, 400);
+    assert_eq!(agent.json()["error"], "group_ids must be an array of group ids");
+    assert!(fx.store.get_agent_groups("a1").unwrap().is_empty());
 }
 
 store_scenarios! {

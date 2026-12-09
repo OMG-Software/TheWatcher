@@ -429,6 +429,44 @@ fn given_a_global_admin_when_a_retention_setting_is_out_of_range_then_it_is_a_ge
 }
 
 #[test]
+fn given_a_global_admin_when_a_retention_setting_is_an_integer_past_32_bits_then_it_is_out_of_range_not_wrapped() {
+    // GIVEN a global admin
+    let fx = admin_fixture();
+
+    // WHEN a retention setting is 2^32 + 1, which a 32-bit conversion turns into 1
+    let res = fx.request(
+        "PUT",
+        "/api/settings",
+        "admin",
+        Some(&json!({ "alerts_retention_days": 4_294_967_297_i64 })),
+    );
+
+    // THEN it is out of range like any other value past 3650, and nothing is
+    // stored: a one-day retention would delete the history
+    assert_eq!(res.status, 500);
+    assert_eq!(setting(&fx, "alerts_retention_days", "unset"), "unset");
+}
+
+#[test]
+fn given_a_global_admin_when_a_retention_setting_is_fractional_then_it_is_400_and_nothing_is_stored() {
+    // GIVEN a global admin
+    let fx = admin_fixture();
+
+    // WHEN each retention setting carries 1.9
+    for field in [
+        "status_history_retention_days",
+        "alerts_retention_days",
+        "log_matches_retention_days",
+    ] {
+        let res = fx.request("PUT", "/api/settings", "admin", Some(&json!({ field: 1.9 })));
+
+        // THEN it is 400, not a retention of one day
+        assert_eq!(res.status, 400, "{field}");
+        assert_eq!(setting(&fx, field, "unset"), "unset", "{field}");
+    }
+}
+
+#[test]
 fn given_a_global_admin_when_a_setting_has_the_wrong_type_then_it_is_400() {
     // GIVEN a global admin
     let fx = admin_fixture();

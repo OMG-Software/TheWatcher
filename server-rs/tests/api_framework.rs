@@ -238,6 +238,139 @@ fn given_an_encoded_path_when_requested_then_it_is_decoded_before_routing() {
     assert_eq!(reply.status, 401);
 }
 
+/// The largest body the API reads (docs/adr/0013).
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
+#[test]
+fn given_a_declared_body_over_1_mib_when_its_head_is_sent_then_it_is_413_without_waiting_for_the_body() {
+    // GIVEN a running server
+    let fx = ApiFixture::new();
+    let mut stream = TcpStream::connect(("127.0.0.1", fx.api.port())).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+
+    // WHEN a request declares one byte more than 1 MiB and sends none of it
+    let head = format!(
+        "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        MAX_BODY_BYTES + 1
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+
+    // THEN it is refused with 413 at once, not after the 5-second read timeout
+    let (head, _) = read_response(&mut stream).expect("a response within 3 seconds");
+    assert!(head.starts_with("HTTP/1.1 413"), "{head}");
+}
+
+#[test]
+fn given_a_chunked_body_over_1_mib_when_it_is_sent_then_it_is_413() {
+    // GIVEN a running server
+    let fx = ApiFixture::new();
+    let mut stream = TcpStream::connect(("127.0.0.1", fx.api.port())).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+
+    // WHEN a chunked body without a declared length grows past 1 MiB
+    stream
+        .write_all(b"POST /api/login HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n")
+        .unwrap();
+    let chunk = vec![b' '; 64 * 1024];
+    for _ in 0..(MAX_BODY_BYTES / chunk.len() + 1) {
+        let mut framed = format!("{:x}\r\n", chunk.len()).into_bytes();
+        framed.extend_from_slice(&chunk);
+        framed.extend_from_slice(b"\r\n");
+        if stream.write_all(&framed).is_err() {
+            break; // the server may close once it has refused the body
+        }
+    }
+    let _ = stream.write_all(b"0\r\n\r\n");
+
+    // THEN it is refused with 413
+    let (head, _) = read_response(&mut stream).expect("a response");
+    assert!(head.starts_with("HTTP/1.1 413"), "{head}");
+}
+
+#[test]
+fn given_a_body_of_exactly_1_mib_when_it_is_sent_then_it_reaches_the_route() {
+    // GIVEN a running server
+    let fx = ApiFixture::new();
+
+    // WHEN a login body is exactly 1 MiB: an empty object padded with spaces
+    let body = format!("{}{{}}", " ".repeat(MAX_BODY_BYTES - 2));
+    let reply = fx.client.post_json("/api/login", &[], &body).unwrap();
+
+    // THEN the route reads it and answers that the username is missing
+    assert_eq!(reply.status, 400);
+    assert_eq!(
+        reply.text(),
+        r#"{"error":"[json.exception.out_of_range.403] key 'username' not found"}"#
+    );
+}
+
+#[test]
+fn given_a_large_run_of_whitespace_before_bad_json_when_posted_then_the_error_shows_only_a_short_tail() {
+    // GIVEN a running server
+    let fx = ApiFixture::new();
+
+    // WHEN a login body is half a mebibyte of line breaks and then a stray letter
+    let body = format!("{}x", "\n".repeat(512 * 1024));
+    let reply = fx.client.post_json("/api/login", &[], &body).unwrap();
+
+    // THEN it is 400 with nlohmann's message, showing only the end of what was read
+    assert_eq!(reply.status, 400);
+    let error = reply.json()["error"].as_str().unwrap_or_default().to_string();
+    assert!(
+        error.starts_with("[json.exception.parse_error.101] parse error at line 524289, column 1: syntax error while parsing value - invalid literal; last read: '..."),
+        "{}",
+        &error[..error.len().min(300)]
+    );
+    assert!(
+        error.ends_with("<U+000A><U+000A>x'"),
+        "the message does not end with what was read last"
+    );
+    assert!(error.len() < 2048, "the message is {} bytes long", error.len());
+}
+
+/// The API's connection limit: cpp-httplib's pool at its largest
+/// (4 * max(8, cores - 1)), which serves one connection per thread.
+fn connection_limit() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(0, usize::from);
+    4 * std::cmp::max(8, cpus.saturating_sub(1))
+}
+
+#[test]
+fn given_every_connection_slot_held_when_another_client_sends_a_request_then_it_is_served_once_a_slot_frees() {
+    // GIVEN clients holding as many open connections as the server serves at once
+    let fx = ApiFixture::new();
+    let mut held: Vec<TcpStream> = (0..connection_limit())
+        .map(|_| TcpStream::connect(("127.0.0.1", fx.api.port())).unwrap())
+        .collect();
+    // Each held connection has started a request, so none is idle.
+    for stream in &mut held {
+        stream
+            .write_all(b"GET /api/session HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .unwrap();
+    }
+
+    // WHEN one more client sends a whole request
+    let mut extra = TcpStream::connect(("127.0.0.1", fx.api.port())).unwrap();
+    extra
+        .write_all(b"GET /api/session HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+        .unwrap();
+
+    // THEN it is not served while every slot is held
+    extra.set_read_timeout(Some(Duration::from_millis(1500))).unwrap();
+    let mut byte = [0u8; 1];
+    let early = extra.read(&mut byte);
+    assert!(
+        matches!(&early, Err(error) if matches!(error.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)),
+        "the request was answered while every connection slot was held: {early:?}"
+    );
+
+    // AND it is served once one held connection closes
+    drop(held.pop());
+    extra.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let (head, _) = read_response(&mut extra).expect("a response once a slot is free");
+    assert!(head.starts_with("HTTP/1.1 401"), "{head}");
+}
+
 /// Reads one response from a kept-alive connection (Content-Length framing).
 fn read_response(stream: &mut TcpStream) -> Option<(String, Vec<u8>)> {
     let mut raw = Vec::new();

@@ -12,8 +12,8 @@ Download URLs are stable because asset names carry no version:
 https://github.com/OMG-Software/TheWatcher/releases/download/latest/<asset>
 ```
 
-The version is in the package metadata (`0.10.2` plus the workflow run number
-as the package release, `0.10.2_<run>` on FreeBSD, so a newer build always
+The version is in the package metadata (`0.12.0` plus the workflow run number
+as the package release, `0.12.0_<run>` on FreeBSD, so a newer build always
 upgrades an older one) and in the release notes.
 
 ## Assets
@@ -288,11 +288,13 @@ check the file with `gh release verify-asset is-<major>_<minor>_<patch>
 innosetup-<version>-x64.exe --repo jrsoftware/issrc` first. Then compile both
 installers (`docs/installation.md#windows-exe-installers`) before pushing.
 
-Third-party actions (`ilammy/msvc-dev-cmd`, `vmactions/freebsd-vm`) are pinned
-to a full commit SHA with the release tag in a trailing comment, so their
-owners cannot change what runs with the workflow's token. To update one,
-resolve the new tag to its commit and replace both. Downloads use HTTPS only,
-and the dashboard is installed with `npm ci --ignore-scripts`. The tests in
+Third-party actions (`ilammy/msvc-dev-cmd`, `vmactions/freebsd-vm`, and in CI
+`EmbarkStudios/cargo-deny-action`) are pinned to a full commit SHA with the
+release tag in a trailing comment, in every workflow, so their owners cannot
+change what runs with the workflow's token. To update one, resolve the new tag
+to its commit and replace both; Dependabot proposes such updates weekly. Meson
+and Ninja are installed at pinned versions. Downloads use HTTPS only, and the
+dashboard is installed with `npm ci --ignore-scripts`. The tests in
 `release_tool_test.py` fail if any of these regress.
 
 ## Checking changes locally
@@ -306,5 +308,7 @@ The Rust workspace is checked by the Rust CI jobs
 ([Build Environment](build-environment.md#ci-jobs-for-rust)).
 
 The container, nfpm and FreeBSD steps only run on GitHub. A pull request that
-changes the release machinery runs the whole build (without publishing) for
+changes the release machinery, or what the packages are built from (the
+version in `meson.build`, the Rust workspace, the C++ agent and its
+subprojects, the dashboard), runs the whole build (without publishing) for
 that reason.

@@ -55,6 +55,14 @@ fn create_window(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
         reason: json::value(&body, "reason", String::new())?,
         ..MaintenanceWindowRecord::default()
     };
+    // The id is checked before the scope lookup uses it: PostgreSQL cannot
+    // look up an id with a NUL byte, and every caller gets the same 400.
+    validation::require_valid(validation::check_text(
+        "agent_id",
+        &record.agent_id,
+        limits::AGENT_ID_BYTES,
+        false,
+    ))?;
     require_window_scope(api, &session, &record.agent_id)?;
     api.check_body_agent(&record.agent_id, true)?;
     validation::require_valid(validation::check_text(

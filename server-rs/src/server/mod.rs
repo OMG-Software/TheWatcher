@@ -29,8 +29,8 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use thewatcher::crypto::z85_decode;
 use thewatcher_host::zmq_settings::{
-    DATA_PLANE_MAX_MESSAGE_BYTES, ENROLL_MAX_MESSAGE_BYTES, ENROLL_SEND_TIMEOUT_MS, HANDSHAKE_IVL_MS,
-    apply_connection_liveness, retry_on_eintr,
+    DATA_PLANE_MAX_MESSAGE_BYTES, ENROLL_MAX_MESSAGE_BYTES, ENROLL_RECEIVE_HWM, ENROLL_SEND_TIMEOUT_MS,
+    HANDSHAKE_IVL_MS, apply_connection_liveness, retry_on_eintr,
 };
 
 use crate::alert_pipeline::AlertPipeline;
@@ -356,19 +356,6 @@ impl Server {
         Ok(router)
     }
 
-    fn enrollment_socket(&self) -> anyhow::Result<zmq::Socket> {
-        // REP: plain-text enrollment handshake (no CURVE)
-        let enroll = self.ctx.socket(zmq::REP)?;
-        enroll.set_linger(0)?;
-        // SEC-02: enrollment frames are tiny; 64 KiB is a generous ceiling. The
-        // handshake and send timeouts keep unauthenticated peers from stalling
-        // the single data-plane thread.
-        enroll.set_maxmsgsize(ENROLL_MAX_MESSAGE_BYTES)?;
-        enroll.set_handshake_ivl(HANDSHAKE_IVL_MS)?;
-        enroll.set_sndtimeo(ENROLL_SEND_TIMEOUT_MS)?;
-        Ok(enroll)
-    }
-
     fn bound_endpoint(socket: &zmq::Socket) -> anyhow::Result<String> {
         socket
             .get_last_endpoint()?
@@ -382,7 +369,7 @@ impl Server {
         let router_endpoint = Self::bound_endpoint(&router)?;
         log::info!("ROUTER bound to {router_endpoint}");
 
-        let enroll = self.enrollment_socket()?;
+        let enroll = enrollment_socket(&self.ctx)?;
         enroll.bind(&self.config.enrollment_address)?;
         let enrollment_endpoint = Self::bound_endpoint(&enroll)?;
         log::info!("Enrollment REP bound to {enrollment_endpoint}");
@@ -604,8 +591,45 @@ impl Server {
     }
 }
 
+/// The enrollment socket: REP, plain text (no CURVE), reachable by anyone.
+fn enrollment_socket(ctx: &zmq::Context) -> anyhow::Result<zmq::Socket> {
+    let enroll = ctx.socket(zmq::REP)?;
+    enroll.set_linger(0)?;
+    // SEC-02: enrollment frames are tiny; 64 KiB is a generous ceiling, and
+    // each peer may queue only a few. The handshake and send timeouts keep
+    // unauthenticated peers from stalling the single data-plane thread.
+    enroll.set_maxmsgsize(ENROLL_MAX_MESSAGE_BYTES)?;
+    enroll.set_rcvhwm(ENROLL_RECEIVE_HWM)?;
+    enroll.set_handshake_ivl(HANDSHAKE_IVL_MS)?;
+    enroll.set_sndtimeo(ENROLL_SEND_TIMEOUT_MS)?;
+    Ok(enroll)
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use thewatcher_host::zmq_settings::{ENROLL_MAX_MESSAGE_BYTES, ENROLL_RECEIVE_HWM};
+
+    use super::enrollment_socket;
+
+    #[test]
+    fn given_the_enrollment_socket_when_it_is_made_then_it_queues_few_messages_per_peer() {
+        // GIVEN a ZeroMQ context
+        let ctx = zmq::Context::new();
+
+        // WHEN the unauthenticated enrollment socket is made
+        let socket = enrollment_socket(&ctx).expect("an enrollment socket");
+
+        // THEN each peer may queue only a few messages, not libzmq's default
+        // 1000 of up to 64 KiB each, and each message stays within its limit
+        let receive_hwm = socket.get_rcvhwm().unwrap();
+        assert_eq!(receive_hwm, ENROLL_RECEIVE_HWM);
+        assert!(receive_hwm <= 4, "{receive_hwm} messages may queue per peer");
+        assert_eq!(socket.get_maxmsgsize().unwrap(), ENROLL_MAX_MESSAGE_BYTES);
     }
 }

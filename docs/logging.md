@@ -212,3 +212,10 @@ U+0085, U+2028 and U+2029, and invalid UTF-8 bytes become `?`, and the text is
 cut to 64 bytes without splitting a character. A host cannot start a fake log
 line or inject terminal escapes. New code that logs peer-supplied text must
 use the same function.
+
+The log writer is a second line of defence: every entry is written as one
+line, with any control character or Unicode line separator left in its module
+or message written as an escape (`\n`, `\r`, `\u{1b}`, `\u{2028}`). Text that
+a client chose and that is logged without the sanitiser, such as a request
+path or a silence's indicator, is also quoted in the message, so it cannot
+pass for a field of its own. The agent's log is written the same way.

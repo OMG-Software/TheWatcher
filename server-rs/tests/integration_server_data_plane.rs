@@ -200,6 +200,37 @@ fn given_an_approved_agent_when_it_sends_a_log_match_frame_then_an_alert_is_rais
     assert!(found, "{alerts}");
 }
 
+#[test]
+fn given_an_approved_agent_when_it_sends_a_log_match_with_nul_bytes_then_it_is_stored_with_replacements_and_alerts() {
+    // GIVEN a CURVE server with an approved agent connected through a stub peer
+    let (fx, peer) = connected_agent();
+
+    // WHEN the agent sends a LOG_MATCH whose path and line hold NUL bytes
+    let matched = LogMatch {
+        indicator_name: "app-errors".to_string(),
+        path: "/var/log/a\u{0}b.log".to_string(),
+        matched_line: "ERROR bin\u{0}ary".to_string(),
+        severity: "red".to_string(),
+    };
+    peer.send("dp-agent", FrameType::LogMatch, proto::pack(&matched));
+
+    // THEN the match is stored with U+FFFD in place of each NUL, as PostgreSQL
+    // can hold it too
+    assert!(eventually(|| fx.log_matches("dp-agent").len() == 1, WAIT, POLL));
+    let stored = &fx.log_matches("dp-agent")[0];
+    assert_eq!(stored["matched_line"], "ERROR bin\u{FFFD}ary", "{stored}");
+    assert_eq!(stored["path"], "/var/log/a\u{FFFD}b.log", "{stored}");
+
+    // AND the alert is raised on its indicator
+    let alerts = get_json(&fx.client, "/api/alerts").expect("the alerts listing");
+    let found = alerts
+        .as_array()
+        .expect("an array")
+        .iter()
+        .any(|alert| alert["agent_id"] == "dp-agent" && alert["indicator"] == "app-errors");
+    assert!(found, "{alerts}");
+}
+
 /// Waits for the command the server sends to the peer.
 fn receive_command(peer: &AgentPeer) -> CommandMessage {
     let command = peer.receive(Duration::from_secs(3)).expect("a command frame");

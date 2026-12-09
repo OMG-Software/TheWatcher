@@ -259,6 +259,30 @@ fn given_an_approved_agent_when_it_re_enrolls_then_the_reply_is_approved_and_las
     assert_eq!(fx.error(), None);
 }
 
+// ── The per-source rate limit is per address, not per connection ─────────────
+
+#[test]
+fn given_an_enrollment_from_one_address_when_another_agent_id_enrolls_from_it_within_a_second_then_it_is_rate_limited()
+{
+    // GIVEN a running server that has just answered an enrollment from 127.0.0.1
+    let fx = EnrollmentFixture::start("");
+    let first = fx.enroll(&valid_request("source-first", &keys().public_key_z85));
+    assert_eq!(first.message, "pending approval");
+
+    // WHEN another agent id enrolls from the same address on a new connection
+    // (a new source port) within the per-source second
+    let second = fx.enroll(&valid_request("source-second", &keys().public_key_z85));
+
+    // THEN it is rate-limited and no record is created for it
+    assert_eq!(second.message, "rate limited");
+    assert!(!fx.pending_contains("source-second"));
+
+    // AND once the second has passed, it is accepted
+    wait_out_rate_limit(SOURCE_WINDOW);
+    let later = fx.enroll(&valid_request("source-second", &keys().public_key_z85));
+    assert_eq!(later.message, "pending approval");
+}
+
 // ── Enrollment refuses a public key that another agent already holds ─────────
 
 #[test]

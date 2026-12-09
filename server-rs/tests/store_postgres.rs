@@ -24,8 +24,8 @@ use thewatcher_server::session_token::{SESSION_TOKENS_HASHED_SETTING, hash_sessi
 use thewatcher_server::store::postgres::PostgresStore;
 use thewatcher_server::store::postgres::raii::Connection;
 use thewatcher_server::store::{
-    AgentConfigUpdate, AgentRecord, AlertCursor, AlertQuery, AlertRecord, Backend, MetricsRow, PasswordChangeStatus,
-    SessionRecord, Store, StoreError, Synchronized, UserScope, ViewRecord, WallClock,
+    AgentConfigUpdate, AgentRecord, AlertCursor, AlertQuery, AlertRecord, Backend, LogMatchRecord, MetricsRow,
+    PasswordChangeStatus, SessionRecord, Store, StoreError, Synchronized, UserScope, ViewRecord, WallClock,
 };
 
 /// A PostgreSQL test needs a schema of its own; without a server it skips.
@@ -725,6 +725,41 @@ fn store_with_open_cpu_alert(schema: &TestSchema) -> (PostgresStore, i64) {
     };
     let id = store.insert_alert(&alert).unwrap();
     (store, id)
+}
+
+#[test]
+fn given_a_log_match_with_nul_bytes_from_an_agent_when_the_server_decodes_and_stores_it_then_postgresql_holds_it() {
+    let schema = schema_or_skip!();
+    // GIVEN a log match an agent sent with NUL bytes in its path and line,
+    // decoded the way the server's ingest decodes it
+    let sent = thewatcher::proto::LogMatch {
+        indicator_name: "app-errors".to_string(),
+        path: "/var/log/a\u{0}b.log".to_string(),
+        matched_line: "ERROR bin\u{0}ary".to_string(),
+        severity: "red".to_string(),
+    };
+    let decoded = thewatcher::proto::lossy::unpack::<thewatcher::proto::LogMatch>(&thewatcher::proto::pack(&sent))
+        .expect("the server decodes it")
+        .value;
+    let mut store = open(&schema);
+
+    // WHEN it is stored, as the data plane stores it before raising its alert
+    let stored = store.insert_log_match(&LogMatchRecord {
+        agent_id: "a1".to_string(),
+        indicator_name: decoded.indicator_name,
+        path: decoded.path,
+        matched_line: decoded.matched_line,
+        severity: decoded.severity,
+        created_at: 1,
+        ..LogMatchRecord::default()
+    });
+
+    // THEN PostgreSQL accepts it, with U+FFFD where each NUL was
+    assert!(stored.is_ok(), "{stored:?}");
+    let matches = store.list_log_matches("a1", 10).unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].matched_line, "ERROR bin\u{FFFD}ary");
+    assert_eq!(matches[0].path, "/var/log/a\u{FFFD}b.log");
 }
 
 #[test]

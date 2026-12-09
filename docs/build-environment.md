@@ -217,6 +217,12 @@ which stays in the Meson build. See [Rolling release](releases.md),
   without TLS (see [below](#postgresql-support-in-the-server)).
 - **Cargo.lock.** Commit it and build with `--locked`, as CI and the release
   do, so a build uses exactly the recorded dependency versions.
+- **Dependency checks.** CI runs [cargo-deny](https://embarkstudios.github.io/cargo-deny/)
+  with `deny.toml` on every push and pull request, and weekly: a locked crate
+  with a RustSec advisory or a yanked version, a licence not listed there, or a
+  crate from anywhere but crates.io fails it. Dependabot
+  (`.github/dependabot.yml`) proposes crate and GitHub Action updates weekly.
+  Run the same check locally with `cargo deny --all-features check`.
 
 Build and test from the repository root:
 
@@ -225,6 +231,7 @@ cargo build --release --locked          # target/release/TheWatcherServer, TheWa
 cargo test --workspace --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo deny --all-features check         # needs cargo-deny installed
 ```
 
 ### PostgreSQL support in the server
@@ -271,7 +278,8 @@ CI (`.github/workflows/ci.yml`) has these Rust jobs:
 - `rust-linux` (`Rust (ubuntu-24.04, PostgreSQL)`): formatting, clippy and the
   whole workspace's tests with the `postgres` feature, against a PostgreSQL 16
   service container; `THEWATCHER_REQUIRE_POSTGRES=1` makes an unreachable
-  service fail the job instead of skipping the PostgreSQL tests. It then runs
+  service fail the job instead of skipping the PostgreSQL tests. It also lints
+  the server without the `postgres` feature, the default Linux build. It then runs
   the Rust agent's end-to-end test against the server binary it just built, and
   checks that the server reports the project version and that `--init-config`
   writes a first config and leaves it on a rerun.
@@ -280,6 +288,10 @@ CI (`.github/workflows/ci.yml`) has these Rust jobs:
 - `rust-msrv` (`Rust (minimum supported Rust version)`):
   `cargo +<rust-version> check --workspace --locked --features
   thewatcher-server/postgres` on Ubuntu with the declared minimum.
+- `rust-dependencies` (`Rust dependencies (cargo-deny)`): `cargo deny
+  --all-features check` against `deny.toml` (advisories and yanked crates,
+  licences, sources), so the weekly scheduled run finds an advisory published
+  since the last change.
 - `cpp-agent-e2e` (`C++ agent against the Rust server`): runs the Meson-built
   C++ agent (archived by the `Linux` job) against the Rust server
   (`server-rs/tests/e2e_cpp_agent.rs`), which keeps FreeBSD's agent covered

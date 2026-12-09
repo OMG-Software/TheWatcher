@@ -53,6 +53,23 @@ describe('GIVEN a new server whose admin still has the password generated at ins
     expect(screen.getByRole('status')).not.toHaveTextContent(/default/i);
     expect(onLogin).not.toHaveBeenCalled();
   });
+
+  it('WHEN a new password is asked for THEN the form says it needs at least 15 characters', async () => {
+    new FakeApi()
+      .on('POST /api/login', () => ({
+        status: 403,
+        body: { error: 'the initial password must be changed: sign in again with new_password', password_change_required: true },
+      }))
+      .install();
+    render(<LoginPage onLogin={vi.fn()} />);
+
+    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'thewatcher' } });
+    fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'k7mx-q2pa-9fhr-bt3e-wn6c-ydz4' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    await screen.findByLabelText('New password');
+    expect(screen.getByRole('status')).toHaveTextContent(/at least 15 characters/i);
+  });
 });
 
 describe('GIVEN an account that still has the default password', () => {

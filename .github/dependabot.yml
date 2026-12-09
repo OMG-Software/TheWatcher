@@ -1,0 +1,24 @@
+# Dependabot checks weekly for newer versions of the locked Rust crates and of
+# the GitHub Actions, and opens a pull request for each update it finds (patch
+# releases of crates together). Each pull request runs CI, cargo-deny included.
+# Actions are pinned to commits; Dependabot moves the pin and its version
+# comment together. Security updates outside this schedule are a repository
+# setting (Dependabot security updates), not part of this file.
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      # Patch releases of every crate in one pull request.
+      cargo-patch:
+        update-types:
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5

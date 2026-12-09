@@ -344,6 +344,25 @@ fn given_a_line_above_the_supported_size_when_loaded_then_the_parser_rejects_it(
 }
 
 #[test]
+fn given_a_database_path_that_is_not_utf8_when_loaded_then_the_config_is_refused_naming_the_file() {
+    // GIVEN an existing server config whose DB_PATH holds a Latin-1 byte (0xE9, "é")
+    let dir = scratch();
+    let path = dir.path().join("server.conf");
+    fs::write(&path, b"DB_PATH=/srv/caf\xe9/thewatcher.db\n").expect("write");
+
+    // WHEN the config is loaded
+    let result = ServerConfig::load_or_create(&path);
+
+    // THEN it is refused, naming the file: with the byte replaced, the server
+    // would open or create a different, empty database
+    let Err(ConfigError::Invalid(message)) = &result else {
+        panic!("expected Invalid, got {result:?}");
+    };
+    assert!(message.contains("is not valid UTF-8"), "{message}");
+    assert!(message.contains(&path.display().to_string()), "{message}");
+}
+
+#[test]
 fn given_a_file_above_the_supported_size_when_loaded_then_the_parser_rejects_it() {
     // GIVEN an existing server config file above the supported size
     let dir = scratch();

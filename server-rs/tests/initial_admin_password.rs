@@ -185,7 +185,7 @@ fn given_a_new_server_when_someone_signs_in_as_the_admin_with_the_published_pass
     // WHEN someone signs in as the admin with the published default password, choosing a new one
     let reply = sign_in(
         &fx,
-        &json!({ "username": "thewatcher", "password": DEFAULT_ADMIN_PASSWORD, "new_password": "taken-over" }),
+        &json!({ "username": "thewatcher", "password": DEFAULT_ADMIN_PASSWORD, "new_password": "taken-over-by-someone" }),
     );
 
     // THEN it fails like a wrong password and the admin keeps its own
@@ -222,7 +222,7 @@ fn given_the_initial_password_when_the_new_one_is_the_same_then_it_is_refused_an
     assert_eq!(reply.status, 400, "{}", reply.text());
     assert_eq!(
         reply.json()["error"],
-        json!("new_password must differ from the initial password")
+        json!("new_password must differ from the current password")
     );
     assert!(!reply.has_header("Set-Cookie"));
     assert_eq!(initial_sign_in(&fx, None).status, 403);
@@ -512,6 +512,58 @@ fn given_a_directory_at_the_database_path_when_init_config_runs_then_it_is_refus
     );
     assert!(!config.exists(), "a config was written for a database that cannot open");
     assert!(!file.exists(), "a password was written");
+}
+
+#[test]
+fn given_a_temp_file_left_by_a_password_write_that_died_when_the_server_starts_then_it_is_deleted() {
+    // GIVEN the password file's directory holding a temp file an hour old: a
+    // write of a first password that stopped before it was renamed into place
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let (_config, file) = config_and_password_file(dir.path());
+    let orphan = dir
+        .path()
+        .join(format!("{}.tmp.00000000deadbeef", initial_password::FILE_NAME));
+    fs::write(&orphan, "abcdefghijkmnpqrstuvwxyz\n").unwrap();
+    let handle = fs::File::options().write(true).open(&orphan).unwrap();
+    handle
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+    drop(handle);
+    let store = make_store("sqlite", ":memory:", &initial_admin_password).expect("open store");
+
+    // WHEN the server reconciles the file at start
+    initial_password::reconcile(&*store, &file).expect("reconcile");
+
+    // THEN the temp file is gone
+    assert!(!orphan.exists(), "the half-written password file was left");
+}
+
+#[test]
+fn given_the_first_password_cannot_be_written_when_init_config_runs_then_no_config_is_left_and_a_rerun_writes_both() {
+    // GIVEN no config, and a directory where the first password file goes, so
+    // that writing the password fails
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let (config, file) = config_and_password_file(dir.path());
+    fs::create_dir(&file).unwrap();
+
+    // WHEN --init-config runs
+    let error = cli::init_config(&config, None).expect_err("the password cannot be written");
+
+    // THEN it fails without leaving a config behind: a config alone would make
+    // the next install skip --init-config, and no password would be shown
+    assert!(
+        error.message().contains(&file.display().to_string()),
+        "{}",
+        error.message()
+    );
+    assert!(!config.exists(), "a config was left without a first password");
+
+    // AND once the obstacle is gone, a second run writes the config and the password
+    fs::remove_dir(&file).unwrap();
+    let output = cli::init_config(&config, None).expect("the second run succeeds");
+    assert!(config.is_file());
+    assert!(file.is_file());
+    assert!(output.contains(&file.display().to_string()), "{output}");
 }
 
 #[test]

@@ -170,6 +170,23 @@ impl ZapHandler {
         log::debug!("ZAP key removed approved_key_count={}", keys.approved.len());
     }
 
+    /// Removes `z85_key` only while it is bound to `agent_id`, and says whether
+    /// it was. A record that merely shares the key (a legacy duplicate that was
+    /// never approved) does not own it, so deleting that record must not cut
+    /// off the approved agent the key is bound to.
+    pub fn remove_key_bound_to(&self, z85_key: &str, agent_id: &str) -> bool {
+        let mut keys = self.inner.keys.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let bound = keys
+            .approved
+            .get(z85_key)
+            .is_some_and(|binding| binding.agent_id == agent_id);
+        if bound {
+            keys.approved.remove(z85_key);
+            log::debug!("ZAP key removed approved_key_count={}", keys.approved.len());
+        }
+        bound
+    }
+
     pub fn has_key(&self, z85_key: &str) -> bool {
         let keys = self.inner.keys.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         keys.approved.contains_key(z85_key)

@@ -26,7 +26,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Linux builds enable it and Windows builds do not, as before. Passwords,
   hashes and tokens use libsodium as before
   ([ADR-0012](docs/adr/0012-the-rust-server-uses-libsodium-for-passwords-hashes-and-tokens.md)).
-  The REST API runs on hyper with cpp-httplib's timeouts and limits
+  The REST API runs on hyper with cpp-httplib's timeouts and limits, tighter
+  in a few places listed below
   ([ADR-0013](docs/adr/0013-the-rust-servers-rest-api-runs-on-hyper-with-cpp-httplibs-limits.md)).
   The C++ server's tests are ported scenario by scenario (GIVEN/WHEN/THEN),
   including the role-by-route authorization matrix (#71); end-to-end tests run
@@ -37,7 +38,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     replacement is refused instead of being stored over the limit.
   - A store read that fails is reported as an error where the C++ took it for
     "no rows", and a value with an interior NUL is refused instead of being
-    cut short.
+    cut short. Text an agent sends (a log line, a path, a status message) keeps
+    a NUL as U+FFFD instead, so a binary log line still raises its alert.
   - The scheduled report orders agents that tie in a top-5 list by agent id.
   - A malformed stored `agents.operator_disconnected` value is read as empty,
     but a store error reading it stops the server from starting, where the C++
@@ -48,7 +50,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     database does not exist yet (a `--db-path` naming a directory is refused),
     and a server that creates its database with no such file writes one there
     itself, created only if absent so that servers sharing the file agree on
-    it; the output and the log name the file, never the password. The Linux server
+    it; the output and the log name the file, never the password.
+    `--init-config` writes the password before the config, so a failure leaves
+    neither and a rerun writes both, and the server deletes the temporary files
+    of a password write that was stopped part way. The Linux server
     packages print it in a banner after all of their setup's other messages,
     even when a later step failed, and the Windows server installer shows it, selected
     for copying, on a page of its own after installing. The file is owner-only
@@ -109,8 +114,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     readings or settings cannot turn red into green or panic.
   - PostgreSQL BYTEA values are decoded with libpq's `PQunescapeBytea`, so
     metrics read correctly under `bytea_output=escape` too.
-  - Name resolution and connecting share the webhook delivery timeout; the C++
-    server waited for the resolver without a limit. At most 4 webhook name
+  - One deadline covers a whole webhook delivery, from name resolution to the
+    status line; the C++ server waited for the resolver without a limit and
+    gave each address, and each read, the whole timeout, so a receiver
+    answering a byte at a time held the delivery thread. Webhooks also refuse
+    `192.0.0.0/24`, Teredo (`2001::/32`) and the `3fff::/20` documentation
+    range, as literals and as resolved addresses. At most 4 webhook name
     lookups run at once, so a resolver that never answers cannot pile up
     threads: while 4 are waiting, a webhook to a host name fails at once.
   - Webhook URLs are masked in log lines, and `PASSWORD=` in a PostgreSQL
@@ -120,6 +129,27 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     started, instead of accepting webhooks that would never be sent.
   - A request with more than 200 headers, or a header block larger than
     cpp-httplib ever accepted, is answered 431 where the C++ server answered 400.
+  - A request body is at most 1 MiB (413; cpp-httplib allowed 100 MiB) and must
+    arrive within 30 seconds (408), and the API serves as many connections at
+    once as it has worker threads, as httplib's pool did; the rest wait.
+  - A password being chosen (at sign-in with `new_password`, for a new user, or
+    as a change, one's own or another user's) must have at least 15
+    characters, must not be `look_at_me` and must not be the password it
+    replaces, or it is refused with 400; the C++ server took any password of 1
+    to 256 bytes. Existing passwords still sign in, and the dashboard says what
+    a new password needs
+    ([ADR-0016](docs/adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
+  - The login throttle counts an IPv6 client by its /64 network, since one host
+    can use any address in it; the audit log still names the full address.
+  - Retention days and the group ids of a new user or of an agent's groups must
+    be whole numbers: a fraction is 400, and a value beyond 32 bits is out of
+    range, where nlohmann's conversion turned `4294967297` days into 1.
+  - Each connection to the enrollment port may have 4 messages waiting instead
+    of libzmq's default of 1000, so a host that reaches the port cannot queue
+    about 64 MB; libzmq stops reading such a connection and loses nothing.
+  - A config file that is not valid UTF-8 is refused with an error naming the
+    file, by the server and the agent, rather than read with the byte replaced,
+    which could have pointed `DB_PATH` at a new, empty database.
   - A malformed JSON body gets nlohmann/json's error message word for word,
     and a NUL byte after a document ends it, as in the C++ server; a document
     nested 128 levels deep or more is refused (nlohmann had no limit), so no
@@ -130,6 +160,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     act when such an argument comes after them.
   - A log file that cannot be opened is reported on the console at startup;
     the C++ server carried on silently.
+  - Every log entry is one line: control characters in a message are escaped
+    (`\n`, `\u{1b}`) and usernames, silence indicators and request paths are
+    quoted, so text a client chose cannot forge an entry such as an `AUDIT`
+    line. The agent's log does the same.
 - The Rust code is laid out like the C++ code: the agent in `agent-rs/`, the
   server in `server-rs/`, and what both use in `common-rs/`: the `thewatcher`
   library, the new `thewatcher-host` crate (signals, Windows service, service
@@ -142,7 +176,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `rust-msrv`; both platform jobs run the Rust agent against the Rust server
   and check the server's `--version` and `--init-config`. `cpp-agent-e2e` runs
   the Meson-built C++ agent against the Rust server. The Meson jobs build and
-  test only the C++ agent.
+  test only the C++ agent. `rust-dependencies` runs cargo-deny (`deny.toml`) on
+  every change and weekly, failing on a RustSec advisory, a yanked crate, a
+  licence outside the allowlist or a source other than crates.io, and
+  Dependabot proposes Cargo and GitHub Action updates weekly. Every third-party
+  action in every workflow is pinned to a commit, and Meson and Ninja to a
+  version. A pull request that changes what the packages are built from runs
+  the release build. The Windows installer job checks that a first install
+  leaves the first admin password in a file only SYSTEM, Administrators and its
+  owner can open, and that an upgrade and an uninstall keep it.
 - The PostgreSQL tests have no default local database: they run when
   `THEWATCHER_POSTGRES_TEST_DSN` is set and skip otherwise (docs/development.md).
 

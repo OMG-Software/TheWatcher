@@ -72,7 +72,7 @@ fn create_group(admin: &HttpClient, name: &str) -> i64 {
 fn create_user(admin: &HttpClient, name: &str, role: &str, groups: &[i64]) -> i64 {
     let body = json!({
         "username": name,
-        "password": format!("pw-{name}"),
+        "password": format!("password-for-{name}"),
         "role": role,
         "group_ids": groups,
     });
@@ -523,7 +523,7 @@ fn dave() -> Dave {
     let fx = ApiFixture::new();
     let admin = admin_client(&fx);
     let user = create_user(&admin, "dave", "global_operator", &[]);
-    let dave = sign_in(&fx, "dave", "pw-dave");
+    let dave = sign_in(&fx, "dave", "password-for-dave");
     assert_eq!(session_role(&dave), "global_operator");
     Dave {
         _fx: fx,
@@ -573,7 +573,7 @@ fn boss() -> Boss {
     let in_b = create_user(&admin, "in-b", "group_viewer", &[group_b]);
     let in_both = create_user(&admin, "in-both", "group_viewer", &[group_a, group_b]);
     let global = create_user(&admin, "global-op", "global_operator", &[group_a]);
-    let boss = sign_in(&fx, "boss-a", "pw-boss-a");
+    let boss = sign_in(&fx, "boss-a", "password-for-boss-a");
     Boss {
         fx,
         boss,
@@ -687,7 +687,7 @@ fn given_a_group_admin_when_they_act_on_users_beyond_their_groups_then_all_are_r
 fn given_a_user_who_is_not_an_admin_when_they_try_to_edit_anyone_then_every_request_is_refused() {
     let b = boss();
     // WHEN a user who is not an admin tries to edit anyone
-    let viewer = sign_in(&b.fx, "in-both", "pw-in-both");
+    let viewer = sign_in(&b.fx, "in-both", "password-for-in-both");
     // THEN every request is refused
     assert_eq!(put_user(&viewer, b.in_a, &json!({ "role": "group_operator" })), 403);
     assert_eq!(put_action(&viewer, b.in_a, "disable"), 403);
@@ -741,7 +741,7 @@ fn given_a_second_global_admin_when_the_first_leaves_then_the_survivor_is_protec
     let second = create_user(&s.admin, "second", "global_admin", &[]);
     // THEN the first can leave, and the survivor is then protected
     assert_eq!(put_user(&s.admin, s.sole_id, &json!({ "role": "global_viewer" })), 200);
-    let survivor = sign_in(&s.fx, "second", "pw-second");
+    let survivor = sign_in(&s.fx, "second", "password-for-second");
     assert_eq!(delete_user(&survivor, second), 409);
 }
 
@@ -983,7 +983,9 @@ fn given_a_membership_table_that_fails_when_a_user_is_created_in_a_group_then_it
         "POST",
         "/api/users",
         "admin",
-        Some(&json!({ "username": "half", "password": "half-pass-1", "role": "group_viewer", "group_ids": [group] })),
+        Some(
+            &json!({ "username": "half", "password": "half-password-1", "role": "group_viewer", "group_ids": [group] }),
+        ),
     );
 
     // THEN the request fails and the user was not created without its groups

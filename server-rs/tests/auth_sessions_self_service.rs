@@ -303,10 +303,10 @@ fn given_an_admin_reset_landing_mid_request_when_the_change_is_submitted_then_it
         })
     };
     let admin = fx.login_default_admin();
-    let id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
+    let id = fx.create_user(&admin, "carol", "carol-password-1", "global_viewer");
     carol_id.store(id, Ordering::SeqCst);
-    let carol_a = fx.login("carol", "carol-pass-1");
-    let carol_b = fx.login("carol", "carol-pass-1");
+    let carol_a = fx.login("carol", "carol-password-1");
+    let carol_b = fx.login("carol", "carol-password-1");
     let admin_chosen = hash_for("admin-chosen");
     *reset_hash.lock().unwrap_or_else(|p| p.into_inner()) = admin_chosen.clone();
     armed.store(true, Ordering::SeqCst);
@@ -317,7 +317,7 @@ fn given_an_admin_reset_landing_mid_request_when_the_change_is_submitted_then_it
         .put_json(
             &format!("/api/users/{id}/password"),
             &[("Cookie", &carol_a)],
-            r#"{"password":"carol-pass-new","current_password":"carol-pass-1"}"#,
+            r#"{"password":"carol-password-new","current_password":"carol-password-1"}"#,
         )
         .unwrap();
 
@@ -383,9 +383,9 @@ fn hank() -> Hank {
         })
     };
     let admin = fx.login_default_admin();
-    let id = fx.create_user(&admin, "hank", "hank-pass-1", "global_viewer");
+    let id = fx.create_user(&admin, "hank", "hank-password-1", "global_viewer");
     hank_id.store(id, Ordering::SeqCst);
-    let cookie = fx.login("hank", "hank-pass-1");
+    let cookie = fx.login("hank", "hank-password-1");
     assert!(!cookie.is_empty());
     *hank_token.lock().unwrap_or_else(|p| p.into_inner()) = cookie[cookie.find('=').unwrap() + 1..].to_string();
     let old_hash = fx.store.get_user_by_username("hank").unwrap().unwrap().password_hash;
@@ -406,7 +406,7 @@ impl Hank {
             .put_json(
                 &format!("/api/users/{}/password", self.id),
                 &[("Cookie", &self.cookie)],
-                r#"{"password":"hank-pass-new","current_password":"hank-pass-1"}"#,
+                r#"{"password":"hank-password-new","current_password":"hank-password-1"}"#,
             )
             .unwrap()
             .status
@@ -460,8 +460,8 @@ fn given_the_account_disabled_and_enabled_mid_request_when_the_change_is_sent_th
     assert_eq!(status, 401);
     assert_eq!(h.stored_hash(), h.old_hash);
     assert_eq!(h.fx.session_status(&h.cookie), 401);
-    assert!(!h.fx.login("hank", "hank-pass-1").is_empty());
-    assert!(h.fx.login("hank", "hank-pass-new").is_empty());
+    assert!(!h.fx.login("hank", "hank-password-1").is_empty());
+    assert!(h.fx.login("hank", "hank-password-new").is_empty());
 }
 
 #[test]
@@ -475,8 +475,8 @@ fn given_the_requesting_session_expiring_mid_request_when_the_change_is_sent_the
     // THEN the change is refused with 401: the old password still signs in and the new one does not
     assert_eq!(status, 401);
     assert_eq!(h.stored_hash(), h.old_hash);
-    assert!(!h.fx.login("hank", "hank-pass-1").is_empty());
-    assert!(h.fx.login("hank", "hank-pass-new").is_empty());
+    assert!(!h.fx.login("hank", "hank-password-1").is_empty());
+    assert!(h.fx.login("hank", "hank-password-new").is_empty());
 }
 
 #[test]
@@ -488,7 +488,7 @@ fn given_nothing_happening_to_the_account_when_the_change_is_sent_then_it_succee
     // THEN the change succeeds and the session that made it is kept
     assert_eq!(status, 200);
     assert_eq!(h.fx.session_status(&h.cookie), 200);
-    assert!(!h.fx.login("hank", "hank-pass-new").is_empty());
+    assert!(!h.fx.login("hank", "hank-password-new").is_empty());
 }
 
 // ── Enabling a user ──────────────────────────────────────────────────────────
@@ -585,11 +585,11 @@ fn given_a_disabled_user_the_admin_enables_when_the_enable_is_repeated_over_http
     // GIVEN a disabled user the admin enables, who then signs in
     let fx = ApiFixture::new();
     let admin = fx.login_default_admin();
-    let user_id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
+    let user_id = fx.create_user(&admin, "carol", "carol-password-1", "global_viewer");
     let path = format!("/api/users/{user_id}");
     assert_eq!(fx.put(&admin, &format!("{path}/disable"), ""), 200);
     assert_eq!(fx.put(&admin, &format!("{path}/enable"), ""), 200);
-    let carol = fx.login("carol", "carol-pass-1");
+    let carol = fx.login("carol", "carol-password-1");
     assert!(!carol.is_empty());
 
     // WHEN the admin repeats the enable
@@ -608,14 +608,14 @@ fn given_a_wrong_current_password_when_sent_then_only_the_password_change_failur
     let log = CapturedLog::new();
     let fx = ApiFixture::new();
     let admin = fx.login_default_admin();
-    let carol_id = fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
-    let carol = fx.login("carol", "carol-pass-1");
+    let carol_id = fx.create_user(&admin, "carol", "carol-password-1", "global_viewer");
+    let carol = fx.login("carol", "carol-password-1");
 
     // WHEN the user sends a wrong current password
     let status = fx.put(
         &carol,
         &format!("/api/users/{carol_id}/password"),
-        r#"{"password":"carol-pass-new","current_password":"wrong"}"#,
+        r#"{"password":"carol-password-new","current_password":"wrong"}"#,
     );
     assert_eq!(status, 403);
     log.settle();
@@ -632,8 +632,8 @@ fn given_a_user_when_they_change_the_admin_password_then_the_authorization_denia
     let log = CapturedLog::new();
     let fx = ApiFixture::new();
     let admin = fx.login_default_admin();
-    fx.create_user(&admin, "carol", "carol-pass-1", "global_viewer");
-    let carol = fx.login("carol", "carol-pass-1");
+    fx.create_user(&admin, "carol", "carol-password-1", "global_viewer");
+    let carol = fx.login("carol", "carol-password-1");
 
     // WHEN the user tries to change the admin password
     let status = fx.put(

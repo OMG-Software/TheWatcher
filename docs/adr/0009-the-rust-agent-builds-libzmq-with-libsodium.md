@@ -30,7 +30,7 @@ What was checked on 2026-12-08 for the Rust agent:
 
 ## Decision
 
-- `agent-rs/vendor/zmq-sys` is a copy of `zmq-sys` 0.12.0 whose source is
+- `common-rs/vendor/zmq-sys` (first `agent-rs/vendor/zmq-sys`) is a copy of `zmq-sys` 0.12.0 whose source is
   unchanged and whose build script gives `zeromq-src` 0.3.6 the libsodium of
   `libsodium-sys-stable`. The workspace's `[patch.crates-io]` puts it in place of
   the published `zmq-sys`. The build script also works around the wrong MSVC

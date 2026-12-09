@@ -440,7 +440,7 @@ fn is_not_found(error: &std::io::Error) -> bool {
 }
 
 fn read_key_value_file(path: &Path) -> Result<HashMap<String, String>, ConfigError> {
-    let text = read_limited(path)?;
+    let text = read_config_text(path)?;
     let mut values = HashMap::new();
     for line in text.split('\n') {
         if line.len() > MAX_CONFIG_LINE_BYTES {
@@ -458,9 +458,12 @@ fn read_key_value_file(path: &Path) -> Result<HashMap<String, String>, ConfigErr
     Ok(values)
 }
 
-/// The file's text, refusing anything above `MAX_CONFIG_FILE_BYTES`. Bytes
-/// that are not UTF-8 are replaced, as the values could not be used anyway.
-fn read_limited(path: &Path) -> Result<String, ConfigError> {
+/// The text of the config file at `path`, for the agent's and the server's
+/// loaders. A file over 1 MiB, or one that cannot be read, is `Io`; a file
+/// that is not UTF-8 is `Invalid`, naming the file. It is refused rather than
+/// read with its bad bytes replaced: a replaced byte in a path names a
+/// different file (a new, empty database), and in a password a different one.
+pub fn read_config_text(path: &Path) -> Result<String, ConfigError> {
     let too_large = || ConfigError::Io(format!("Config file is too large: {}", path.display()));
     let file = fs::File::open(path).map_err(|_| ConfigError::Io(format!("Cannot open {}", path.display())))?;
     if file.metadata().is_ok_and(|m| m.len() > MAX_CONFIG_FILE_BYTES) {
@@ -474,7 +477,13 @@ fn read_limited(path: &Path) -> Result<String, ConfigError> {
     if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
         return Err(too_large());
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    String::from_utf8(bytes).map_err(|error| {
+        ConfigError::Invalid(format!(
+            "{} is not valid UTF-8 (byte {} of the file): save it as UTF-8",
+            path.display(),
+            error.utf8_error().valid_up_to() + 1
+        ))
+    })
 }
 
 /// Extracts the host from "host", "host:port", "tcp://host:port" or the IPv6

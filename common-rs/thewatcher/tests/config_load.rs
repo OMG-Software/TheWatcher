@@ -722,6 +722,23 @@ fn given_a_file_above_1_mib_when_loaded_then_it_is_rejected() {
 }
 
 #[test]
+fn given_a_file_that_is_not_utf8_when_loaded_then_it_is_refused_naming_the_file() {
+    // GIVEN a config whose LOG_FILE holds a Latin-1 byte (0xE9, "é")
+    let dir = TempDir::new().expect("tempdir");
+    let path = dir.path().join("c.conf");
+    fs::write(&path, b"LOG_FILE=/var/log/caf\xe9/agent.log\n").expect("write fixture");
+
+    // WHEN loaded
+    let error = load(&path).expect_err("must fail");
+
+    // THEN it is refused, naming the file, rather than read with the byte
+    // replaced: the replaced path would be a different file
+    assert!(matches!(error, ConfigError::Invalid(_)), "{error:?}");
+    assert!(error.to_string().contains("is not valid UTF-8"), "{error}");
+    assert!(error.to_string().contains(&path.display().to_string()), "{error}");
+}
+
+#[test]
 fn given_a_file_of_exactly_1_mib_when_loaded_then_it_is_accepted() {
     // GIVEN 1024 comment lines of 1024 bytes each
     let dir = TempDir::new().expect("tempdir");

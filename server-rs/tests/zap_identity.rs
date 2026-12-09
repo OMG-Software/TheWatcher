@@ -77,6 +77,34 @@ fn given_a_bound_key_when_removed_and_approved_again_then_it_gets_a_new_generati
 }
 
 #[test]
+fn given_a_key_bound_to_one_agent_when_it_is_removed_for_another_then_it_stays_bound() {
+    // GIVEN a key bound to agent-alpha
+    let (_ctx, zap) = handler();
+    zap.add_key(KEY_A, "agent-alpha");
+
+    // WHEN it is removed as the key of agent-beta, a record that shares it
+    let removed = zap.remove_key_bound_to(KEY_A, "agent-beta");
+
+    // THEN nothing is removed: agent-alpha keeps its key
+    assert!(!removed);
+    assert_eq!(zap.user_id_for_key(KEY_A), Some("agent-alpha".to_string()));
+}
+
+#[test]
+fn given_a_key_bound_to_an_agent_when_it_is_removed_for_that_agent_then_it_is_gone() {
+    // GIVEN a key bound to agent-alpha
+    let (_ctx, zap) = handler();
+    zap.add_key(KEY_A, "agent-alpha");
+
+    // WHEN it is removed as agent-alpha's key
+    let removed = zap.remove_key_bound_to(KEY_A, "agent-alpha");
+
+    // THEN it is removed
+    assert!(removed);
+    assert!(!zap.has_key(KEY_A));
+}
+
+#[test]
 fn given_a_bound_key_when_removed_then_the_binding_disappears() {
     // GIVEN a key bound to agent-alpha
     let (_ctx, zap) = handler();
