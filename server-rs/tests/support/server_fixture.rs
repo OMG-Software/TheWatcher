@@ -10,9 +10,16 @@ use thewatcher::crypto::generate_curve_keypair;
 use thewatcher_server::config::ServerConfig;
 
 use super::api::{HttpClient, HttpReply, login_as, login_as_default_admin};
-use super::enrollment_client::{encode_enrollment, exchange_enrollment, make_enroll_request};
+use super::enrollment_client::{encode_enrollment, exchange_enrollment_within, make_enroll_request};
 use super::server_runner::ServerRunner;
 use super::timing::eventually;
+
+/// How long the enrollment helpers wait for the server's reply. Every caller
+/// expects one, so a reply returns at once and only a broken server waits
+/// this long; it is generous because a loaded CI runner has taken over 2
+/// seconds to store an enrollment. Tests that expect no reply call the
+/// enrollment client with their own, shorter timeout.
+const ENROLLMENT_REPLY_TIMEOUT_MS: i32 = 10_000;
 
 #[derive(Debug, Clone, Default)]
 pub struct ServerFixtureOptions {
@@ -144,7 +151,12 @@ impl ServerFixture {
     pub fn enroll_agent(&self, agent_id: &str, hostname: &str) -> bool {
         let keys = generate_curve_keypair().expect("generate the agent keys");
         let request = make_enroll_request(agent_id, &keys.public_key_z85, hostname);
-        exchange_enrollment(&self.runner.config.enrollment_address, &encode_enrollment(&request)).is_some()
+        exchange_enrollment_within(
+            &self.runner.config.enrollment_address,
+            &encode_enrollment(&request),
+            ENROLLMENT_REPLY_TIMEOUT_MS,
+        )
+        .is_some()
     }
 
     /// Enrolls `agent_id` and approves it with `approve_body` (JSON).
@@ -250,7 +262,12 @@ impl ServerFixture {
     /// Enrolls `agent_id` over the enrollment socket with a given key (no CURVE there by design).
     pub fn enroll_with_key(&self, agent_id: &str, public_key_z85: &str) -> bool {
         let request = make_enroll_request(agent_id, public_key_z85, "identity-test-host");
-        exchange_enrollment(&self.runner.config.enrollment_address, &encode_enrollment(&request)).is_some()
+        exchange_enrollment_within(
+            &self.runner.config.enrollment_address,
+            &encode_enrollment(&request),
+            ENROLLMENT_REPLY_TIMEOUT_MS,
+        )
+        .is_some()
     }
 
     /// Enrolls `agent_id` with `keys` and approves it (no groups), asserting both worked.
