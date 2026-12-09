@@ -143,7 +143,7 @@ jobs:
           path: subprojects/packagecache
           key: meson-wrap-release-${{ hashFiles('subprojects/*.wrap') }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dashboard-dist
           path: dashboard/dist
@@ -298,7 +298,7 @@ jobs:
             ~/.cargo/git/db
           key: cargo-release-windows-${{ hashFiles('Cargo.lock') }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dashboard-dist
           path: dashboard/dist
@@ -585,7 +585,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           merge-multiple: true
