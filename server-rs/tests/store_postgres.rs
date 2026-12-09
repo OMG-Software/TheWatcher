@@ -730,8 +730,8 @@ fn store_with_open_cpu_alert(schema: &TestSchema) -> (PostgresStore, i64) {
 #[test]
 fn given_a_log_match_with_nul_bytes_from_an_agent_when_the_server_decodes_and_stores_it_then_postgresql_holds_it() {
     let schema = schema_or_skip!();
-    // GIVEN a log match an agent sent with NUL bytes in its path and line,
-    // decoded the way the server's ingest decodes it
+    // GIVEN a stored agent, and a log match it sent with NUL bytes in its path
+    // and line, decoded the way the server's ingest decodes it
     let sent = thewatcher::proto::LogMatch {
         indicator_name: "app-errors".to_string(),
         path: "/var/log/a\u{0}b.log".to_string(),
@@ -742,6 +742,7 @@ fn given_a_log_match_with_nul_bytes_from_an_agent_when_the_server_decodes_and_st
         .expect("the server decodes it")
         .value;
     let mut store = open(&schema);
+    store.upsert_agent(&make_agent("a1")).unwrap();
 
     // WHEN it is stored, as the data plane stores it before raising its alert
     let stored = store.insert_log_match(&LogMatchRecord {
