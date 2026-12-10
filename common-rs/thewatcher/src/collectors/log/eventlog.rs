@@ -10,7 +10,9 @@
 //! Log service restarted) is opened again after it, even when it failed
 //! before reading its first event. A channel that is empty when the watch
 //! starts has nothing to bookmark; it is opened again from its oldest event,
-//! every one of which is newer than the watch.
+//! every one of which is newer than the watch. When the newest event cannot
+//! be found, the watch does not start without a boundary: it tries again on
+//! the next tick.
 //!
 //! Each event is matched as one line:
 //! `[<level>] <event id> <provider>: <message>`, the message formatted from
@@ -31,9 +33,9 @@ use windows_sys::Win32::System::EventLog::{
     EVT_HANDLE, EVT_VARIANT, EvtClose, EvtCreateBookmark, EvtCreateRenderContext, EvtFormatMessage,
     EvtFormatMessageEvent, EvtNext, EvtOpenPublisherMetadata, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection,
     EvtRender, EvtRenderContextSystem, EvtRenderEventValues, EvtRenderEventXml, EvtSubscribe,
-    EvtSubscribeStartAfterBookmark, EvtSubscribeStartAtOldestRecord, EvtSubscribeToFutureEvents, EvtSystemEventID,
-    EvtSystemKeywords, EvtSystemLevel, EvtSystemProviderName, EvtUpdateBookmark, EvtVarTypeByte, EvtVarTypeHexInt64,
-    EvtVarTypeString, EvtVarTypeUInt16,
+    EvtSubscribeStartAfterBookmark, EvtSubscribeStartAtOldestRecord, EvtSystemEventID, EvtSystemKeywords,
+    EvtSystemLevel, EvtSystemProviderName, EvtUpdateBookmark, EvtVarTypeByte, EvtVarTypeHexInt64, EvtVarTypeString,
+    EvtVarTypeUInt16,
 };
 use windows_sys::Win32::System::Threading::CreateEventW;
 
@@ -99,17 +101,19 @@ struct Subscription {
     _signal: OwnedHandle,
 }
 
-/// Where a subscription without a bookmark starts.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Unmarked {
-    /// At events written from now on.
-    Future,
-    /// At the oldest event in the channel.
-    Oldest,
+/// A new bookmark at `event`.
+fn bookmark_at(event: &EvtHandle) -> Result<EvtHandle, String> {
+    // SAFETY: no XML: a new, empty bookmark.
+    let bookmark = EvtHandle::new(unsafe { EvtCreateBookmark(null()) }).ok_or_else(|| os_error_text(last_error()))?;
+    // SAFETY: both handles are open.
+    if unsafe { EvtUpdateBookmark(bookmark.0, event.0) } == 0 {
+        return Err(os_error_text(last_error()));
+    }
+    Ok(bookmark)
 }
 
-/// The newest event in `channel`; `None` when it has none.
-fn newest_event(channel: &str) -> Result<Option<EvtHandle>, String> {
+/// A bookmark at the newest event in `channel`; `None` when it has none.
+fn bookmark_newest(channel: &str) -> Result<Option<EvtHandle>, String> {
     let path = wide(channel);
     // SAFETY: the local session, a NUL-terminated channel name, and no query
     // (every event), newest first.
@@ -127,12 +131,17 @@ fn newest_event(channel: &str) -> Result<Option<EvtHandle>, String> {
             Err(os_error_text(error))
         };
     }
-    Ok(EvtHandle::new(event))
+    let Some(event) = EvtHandle::new(event) else {
+        return Ok(None);
+    };
+    // Bookmarked while `query` is open: closing a query also closes the
+    // events it returned (EvtClose). `event` is dropped before `query`.
+    bookmark_at(&event).map(Some)
 }
 
-/// Subscribes to `channel`: after `bookmark` when there is one, otherwise
-/// where `unmarked` says.
-fn subscribe(channel: &str, bookmark: Option<&EvtHandle>, unmarked: Unmarked) -> Result<Subscription, String> {
+/// Subscribes to `channel`: after `bookmark` when there is one, otherwise at
+/// its oldest event (the channel was empty when the watch started).
+fn subscribe(channel: &str, bookmark: Option<&EvtHandle>) -> Result<Subscription, String> {
     // SAFETY: default security, no name; a manual-reset event, initially signalled.
     let event = unsafe { CreateEventW(null(), 1, 1, null()) };
     if event.is_null() {
@@ -141,10 +150,9 @@ fn subscribe(channel: &str, bookmark: Option<&EvtHandle>, unmarked: Unmarked) ->
     // SAFETY: `event` is a new handle that nothing else owns.
     let signal = unsafe { OwnedHandle::from_raw_handle(event) };
     let channel = wide(channel);
-    let (flags, bookmark) = match (bookmark, unmarked) {
-        (Some(bookmark), _) => (EvtSubscribeStartAfterBookmark, bookmark.0),
-        (None, Unmarked::Future) => (EvtSubscribeToFutureEvents, 0),
-        (None, Unmarked::Oldest) => (EvtSubscribeStartAtOldestRecord, 0),
+    let (flags, bookmark) = match bookmark {
+        Some(bookmark) => (EvtSubscribeStartAfterBookmark, bookmark.0),
+        None => (EvtSubscribeStartAtOldestRecord, 0),
     };
     // SAFETY: the local session; `signal` and `bookmark` are open handles and
     // `channel` is NUL-terminated. No query selects every event, and no
@@ -302,11 +310,10 @@ pub(super) struct EventLogWatch {
     /// tick subscribes again after `bookmark`).
     subscription: Option<Subscription>,
     /// The last event read; before the first, the newest event when the watch
-    /// started.
+    /// started. `None` once started only when the channel was empty then.
     bookmark: Option<EvtHandle>,
-    /// Where a subscription starts while there is no bookmark; `None` until
-    /// the watch first subscribes.
-    unmarked: Option<Unmarked>,
+    /// True once the watch has found where the channel ended when it started.
+    started: bool,
     render_context: Option<EvtHandle>,
     /// Message metadata by provider; `None` for a provider that is not installed.
     publishers: HashMap<String, Option<EvtHandle>>,
@@ -329,7 +336,7 @@ impl EventLogWatch {
             queued: VecDeque::new(),
             subscription: None,
             bookmark: None,
-            unmarked: None,
+            started: false,
             render_context: None,
             publishers: HashMap::new(),
         }
@@ -339,16 +346,23 @@ impl EventLogWatch {
     /// first tick only subscribes, so a new watch starts at the newest event.
     pub(super) fn poll(&mut self, config: &LogMonitorConfig, location: &str, pending: &mut Vec<LogMatch>) {
         if self.subscription.is_none() {
-            let starting = self.unmarked.is_none();
-            let unmarked = match self.unmarked {
-                Some(unmarked) => unmarked,
-                None => {
-                    let unmarked = self.mark_start();
-                    self.unmarked = Some(unmarked);
-                    unmarked
+            let starting = !self.started;
+            if starting {
+                match bookmark_newest(&self.channel) {
+                    Ok(bookmark) => {
+                        self.bookmark = bookmark;
+                        self.started = true;
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "LogCollector cannot find the newest Event Log event channel={} error={error}; trying again",
+                            self.channel
+                        );
+                        return;
+                    }
                 }
-            };
-            match subscribe(&self.channel, self.bookmark.as_ref(), unmarked) {
+            }
+            match subscribe(&self.channel, self.bookmark.as_ref()) {
                 Ok(subscription) => self.subscription = Some(subscription),
                 Err(error) => {
                     log::warn!(
@@ -371,26 +385,6 @@ impl EventLogWatch {
             // takes them again.
             self.queued.clear();
             self.subscription = None;
-        }
-    }
-
-    /// Bookmarks the channel's newest event, where a new watch starts, and
-    /// says where a subscription starts while nothing is bookmarked.
-    fn mark_start(&mut self) -> Unmarked {
-        match newest_event(&self.channel) {
-            Ok(Some(event)) => {
-                self.remember(&event);
-                Unmarked::Future
-            }
-            // Every event the channel gets is newer than the watch.
-            Ok(None) => Unmarked::Oldest,
-            Err(error) => {
-                log::debug!(
-                    "LogCollector cannot find the newest Event Log event channel={} error={error}",
-                    self.channel
-                );
-                Unmarked::Future
-            }
         }
     }
 
@@ -446,21 +440,23 @@ impl EventLogWatch {
         Ok(returned)
     }
 
-    /// Moves the bookmark to `event`.
+    /// Moves the bookmark to `event`. When it cannot, the bookmark stays
+    /// where it was, so a new subscription reads some events again rather
+    /// than skip any.
     fn remember(&mut self, event: &EvtHandle) {
-        if self.bookmark.is_none() {
-            // SAFETY: no XML: a new, empty bookmark.
-            self.bookmark = EvtHandle::new(unsafe { EvtCreateBookmark(null()) });
-        }
-        if let Some(bookmark) = &self.bookmark {
+        let moved = match self.bookmark.as_ref() {
             // SAFETY: both handles are open.
-            if unsafe { EvtUpdateBookmark(bookmark.0, event.0) } == 0 {
-                log::debug!(
-                    "LogCollector cannot update the Event Log bookmark channel={} error={}",
-                    self.channel,
-                    os_error_text(last_error())
-                );
-            }
+            Some(bookmark) => match unsafe { EvtUpdateBookmark(bookmark.0, event.0) } {
+                0 => Err(os_error_text(last_error())),
+                _ => Ok(()),
+            },
+            None => bookmark_at(event).map(|bookmark| self.bookmark = Some(bookmark)),
+        };
+        if let Err(error) = moved {
+            log::debug!(
+                "LogCollector cannot update the Event Log bookmark channel={} error={error}",
+                self.channel
+            );
         }
     }
 
@@ -578,6 +574,72 @@ unsafe fn wide_c_string(text: *const u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::EventLog::{
+        DeregisterEventSource, EVENTLOG_WARNING_TYPE, RegisterEventSourceW, ReportEventW,
+    };
+
+    /// Writes a warning to the Application log under an unregistered source,
+    /// as the integration tests do.
+    fn report(text: &str) {
+        let source = wide("TheWatcherAgentTest");
+        // SAFETY: the local computer and a NUL-terminated source name.
+        let log = unsafe { RegisterEventSourceW(null(), source.as_ptr()) };
+        assert!(!log.is_null(), "RegisterEventSourceW failed");
+        let text = wide(text);
+        let strings = [text.as_ptr()];
+        // SAFETY: an open event source and one NUL-terminated string; no SID, no data.
+        let written = unsafe {
+            ReportEventW(
+                log,
+                EVENTLOG_WARNING_TYPE,
+                0,
+                4400,
+                null_mut(),
+                1,
+                0,
+                strings.as_ptr(),
+                null(),
+            )
+        };
+        // SAFETY: the handle RegisterEventSourceW returned, closed once.
+        unsafe { DeregisterEventSource(log) };
+        assert!(written != 0, "ReportEventW failed");
+    }
+
+    #[test]
+    fn given_a_subscription_lost_before_its_first_event_when_opened_again_then_events_written_meanwhile_are_read() {
+        // GIVEN a watch on the Application channel that has subscribed but read nothing
+        let token = format!("twtest-recover-{}-{:?}", std::process::id(), Instant::now());
+        let config = LogMonitorConfig {
+            pattern: regex::escape(&token),
+            indicator_name: "recover".to_string(),
+            severity: "amber".to_string(),
+            source: "eventlog".to_string(),
+            target: "Application".to_string(),
+            ..LogMonitorConfig::default()
+        };
+        let regex = Regex::new(&config.pattern).expect("pattern");
+        let mut watch = EventLogWatch::new("Application".to_string(), regex);
+        let mut pending = Vec::new();
+        watch.poll(&config, "eventlog:Application", &mut pending);
+        assert!(watch.subscription.is_some() && watch.bookmark.is_some());
+
+        // WHEN the subscription is lost, as after a read error, and an event is
+        // written before it is opened again
+        watch.queued.clear();
+        watch.subscription = None;
+        report(&format!("written while unsubscribed {token}"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pending.is_empty() && Instant::now() < deadline {
+            watch.poll(&config, "eventlog:Application", &mut pending);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
+        // THEN the new subscription starts where the watch started, so it reads the event
+        assert_eq!(pending.len(), 1, "{pending:?}");
+        assert!(pending[0].matched_line.contains(&token));
+    }
 
     fn values(level: Option<u8>, keywords: u64) -> SystemValues {
         SystemValues {
