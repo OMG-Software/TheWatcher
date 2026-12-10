@@ -607,6 +607,43 @@ mod tests {
         assert!(written != 0, "ReportEventW failed");
     }
 
+    /// The first event `results` (a query or subscription) gives; `None` when
+    /// it gives none within a few seconds.
+    fn first_event(results: &EvtHandle) -> Option<EvtHandle> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let mut event: EVT_HANDLE = 0;
+            let mut returned = 0u32;
+            // SAFETY: an open query or subscription and room for one handle;
+            // waits up to 100 ms.
+            if unsafe { EvtNext(results.0, 1, &mut event, 100, 0, &mut returned) } != 0 {
+                return EvtHandle::new(event);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn given_no_bookmark_when_subscribed_then_the_first_event_is_the_oldest_in_the_channel() {
+        // GIVEN the oldest event in the Application channel (which has at least one)
+        report("twtest-oldest: so the channel is not empty");
+        let path = wide("Application");
+        // SAFETY: the local session, a NUL-terminated channel name, every event, oldest first.
+        let query = EvtHandle::new(unsafe { EvtQuery(0, path.as_ptr(), null(), EvtQueryChannelPath) }).expect("query");
+        let oldest = first_event(&query).expect("the oldest event");
+        // Rendered while `query` is open: closing it closes its events.
+        let oldest = render_xml(&oldest).expect("its XML");
+
+        // WHEN subscribed without a bookmark, as a watch whose channel was
+        // empty when it started is subscribed again after an error
+        let subscription = subscribe("Application", None).expect("subscribe");
+        let first = first_event(&subscription.handle).expect("an event");
+
+        // THEN the subscription starts at the oldest event: every event in the
+        // channel, all of them written since such a watch started, is read
+        assert_eq!(render_xml(&first), Some(oldest));
+    }
+
     #[test]
     fn given_a_subscription_lost_before_its_first_event_when_opened_again_then_events_written_meanwhile_are_read() {
         // GIVEN a watch on the Application channel that has subscribed but read nothing

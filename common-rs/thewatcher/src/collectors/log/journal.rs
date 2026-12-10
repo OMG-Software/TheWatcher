@@ -219,6 +219,16 @@ enum Start<'a> {
 impl Journal {
     /// Opens the local journal filtered to `unit`, placed at `start`.
     fn open(lib: &'static Libsystemd, unit: &str, start: Start<'_>) -> Result<Self, String> {
+        Self::open_matching(lib, start, |journal| journal.add_unit_matches(unit))
+    }
+
+    /// Opens the local journal filtered by the matches `add_matches` adds,
+    /// placed at `start`.
+    fn open_matching(
+        lib: &'static Libsystemd,
+        start: Start<'_>,
+        add_matches: impl FnOnce(&Self) -> Result<(), String>,
+    ) -> Result<Self, String> {
         let mut raw: *mut SdJournal = std::ptr::null_mut();
         // SAFETY: `raw` is a valid place for the new journal pointer.
         let result = unsafe { (lib.open)(&mut raw, SD_JOURNAL_LOCAL_ONLY) };
@@ -231,7 +241,7 @@ impl Journal {
             handle,
             thread: std::thread::current().id(),
         };
-        journal.add_unit_matches(unit)?;
+        add_matches(&journal)?;
         // Sets up inotify, so `process` sees the files journald adds as it rotates.
         // SAFETY: an open journal.
         journal.check("sd_journal_get_fd", unsafe { (lib.get_fd)(journal.raw()) })?;
@@ -590,9 +600,61 @@ mod tests {
 
     /// Logs a warning from this process, as `tests/collectors_log_journal.rs` does.
     fn log_warning(message: &str) {
+        log_as("thewatcher-test", message);
+    }
+
+    /// Logs a warning from this process under the syslog identifier `identifier`.
+    fn log_as(identifier: &str, message: &str) {
         use std::io::Write;
         let mut stream = std::os::unix::net::UnixStream::connect(STDOUT_SOCKET).expect("connect to journald");
-        write!(stream, "thewatcher-test\n\n4\n0\n0\n0\n0\n{message}\n").expect("write to journald");
+        write!(stream, "{identifier}\n\n4\n0\n0\n0\n0\n{message}\n").expect("write to journald");
+    }
+
+    #[test]
+    fn given_a_match_with_no_history_when_several_entries_arrive_then_each_is_read_in_order() {
+        if !std::path::Path::new(STDOUT_SOCKET).exists() {
+            eprintln!("SKIPPED: no journald here; the journal scenario cannot run here");
+            return;
+        }
+        let Ok(lib) = libsystemd() else {
+            eprintln!("SKIPPED: no libsystemd here; the journal scenario cannot run here");
+            return;
+        };
+        // GIVEN a journal opened as a new watch opens one, on a match nothing
+        // has ever been logged under: a fresh syslog identifier
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let identifier = format!("twtest-empty-{}-{nanos}", std::process::id());
+        let field = format!("SYSLOG_IDENTIFIER={identifier}");
+        let journal = match Journal::open_matching(lib, Start::Newest, |journal| journal.add_match(&field)) {
+            Ok(journal) => journal,
+            Err(error) => {
+                eprintln!("SKIPPED: {error}; the journal scenario cannot run here");
+                return;
+            }
+        };
+        assert!(
+            journal.cursor().is_none(),
+            "a match with no history leaves the journal on no entry"
+        );
+
+        // WHEN three entries arrive under it
+        for n in 1..=3 {
+            log_as(&identifier, &format!("entry {n}"));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut texts = Vec::new();
+        while texts.len() < 3 && std::time::Instant::now() < deadline {
+            journal.process().expect("process");
+            while journal.next().expect("next") {
+                texts.extend(journal.current_text());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        // THEN all three are read, in order: from the tail, `next` would give only the newest
+        assert_eq!(texts, [1, 2, 3].map(|n| format!("[warning] {identifier}: entry {n}")));
     }
 
     /// Polls until `pending` holds `count` matches or a few seconds pass.
