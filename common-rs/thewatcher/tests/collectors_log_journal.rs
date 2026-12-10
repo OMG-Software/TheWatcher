@@ -1,7 +1,8 @@
 //! Journal monitors reading the real systemd journal (Linux). Each test logs
-//! through `systemd-cat`, whose entries journald files under the unit this
-//! test process runs in, and watches that unit. Each uses its own unique
-//! token, so tests running at the same time do not disturb each other.
+//! from this process through journald's stdout socket, so journald files its
+//! entries under the unit this test process runs in, and watches that unit.
+//! Each uses its own unique token, so tests running at the same time do not
+//! disturb each other.
 //!
 //! A host without a readable system journal (a container, no systemd, a user
 //! outside the systemd-journal group) cannot run them: each test then says why
@@ -10,6 +11,9 @@
 
 mod collectors_log_support;
 
+use std::io::Write;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -17,6 +21,13 @@ use collectors_log_support::*;
 use thewatcher::collector_config::LogMonitorConfig;
 use thewatcher::collectors::log::{LogAllowlist, LogCollector};
 use thewatcher::proto::LogMatch;
+
+/// journald's socket for stream logging, as `systemd-cat` and service stdout use it.
+const STDOUT_SOCKET: &str = "/run/systemd/journal/stdout";
+
+/// syslog priorities, as the stream header gives them.
+const ERR: u8 = 3;
+const WARNING: u8 = 4;
 
 /// The unit journald files this process's entries under: the first unit in
 /// its cgroup path that is not a slice, as journald's `cg_path_get_unit` reads it.
@@ -40,8 +51,8 @@ fn cannot_run() -> Option<String> {
         Ok(_) => return Some("the system journal is not readable by this user".to_string()),
         Err(error) => return Some(format!("journalctl cannot run ({error})")),
     }
-    if Command::new("systemd-cat").arg("--help").output().is_err() {
-        return Some("systemd-cat is not installed".to_string());
+    if !Path::new(STDOUT_SOCKET).exists() {
+        return Some(format!("{STDOUT_SOCKET} does not exist"));
     }
     if own_unit().is_none() {
         return Some("this process is not in a systemd unit".to_string());
@@ -66,13 +77,45 @@ fn token(name: &str) -> String {
     format!("twtest-{name}-{}-{nanos}", std::process::id())
 }
 
-/// Logs `message` at `priority` under the identifier `thewatcher-test`.
-fn log_entry(priority: &str, message: &str) {
-    let status = Command::new("systemd-cat")
-        .args(["-t", "thewatcher-test", "-p", priority, "echo", message])
-        .status()
-        .expect("run systemd-cat");
-    assert!(status.success(), "systemd-cat failed");
+/// Logs `message` at `priority` under the identifier `thewatcher-test`, from
+/// this process. journald reads which unit sent a line from `/proc` when the
+/// line arrives, so the sender must still be running: `systemd-cat echo`
+/// exits at once, and its entries then often carry no unit at all.
+fn log_entry(priority: u8, message: &str) {
+    let mut stream = UnixStream::connect(STDOUT_SOCKET).expect("connect to journald");
+    // The header sd_journal_stream_fd writes: identifier, unit id (left empty:
+    // journald takes it only from root), priority, level prefix, and forwarding
+    // to syslog, kmsg and the console. Then one entry per line.
+    write!(stream, "thewatcher-test\n\n{priority}\n0\n0\n0\n0\n{message}\n").expect("write to journald");
+}
+
+/// What the journal holds for `token`, for a failure message: each entry as
+/// journald filed it, with the unit and cgroup it recorded.
+fn journal_record(token: &str) -> String {
+    let output = Command::new("journalctl")
+        .args([
+            "--system",
+            "-t",
+            "thewatcher-test",
+            "-n",
+            "200",
+            "-o",
+            "json",
+            "--output-fields=MESSAGE,PRIORITY,_SYSTEMD_UNIT,_SYSTEMD_CGROUP,_PID",
+        ])
+        .stdin(Stdio::null())
+        .output();
+    match output {
+        Ok(output) => {
+            let entries: Vec<_> = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .filter(|line| line.contains(token))
+                .map(str::to_string)
+                .collect();
+            format!("this process's unit is {:?}; the journal holds {entries:?}", own_unit())
+        }
+        Err(error) => format!("journalctl cannot run ({error})"),
+    }
 }
 
 fn unit_watch(unit: &str, pattern: &str) -> LogMonitorConfig {
@@ -127,11 +170,11 @@ fn given_a_journal_monitor_when_its_unit_logs_a_matching_entry_then_it_is_report
     let mut collector = opened(&unit, &unit, &token);
 
     // WHEN the unit logs an error carrying the token
-    log_entry("err", &format!("disk failure {token}"));
+    log_entry(ERR, &format!("disk failure {token}"));
     let matches = tick_until(&mut collector, &token);
 
     // THEN it is reported once, led by its priority and identifier
-    assert_eq!(matches.len(), 1, "{matches:?}");
+    assert_eq!(matches.len(), 1, "{matches:?}; {}", journal_record(&token));
     assert_eq!(
         matches[0].matched_line,
         format!("[err] thewatcher-test: disk failure {token}")
@@ -147,17 +190,22 @@ fn given_a_journal_monitor_when_it_starts_then_entries_written_before_it_are_not
     // GIVEN an entry logged before the monitor exists
     let unit = own_unit().expect("checked above");
     let token = token("history");
-    log_entry("warning", &format!("old {token}"));
+    log_entry(WARNING, &format!("old {token}"));
     std::thread::sleep(Duration::from_millis(500));
 
     // WHEN the monitor starts and a later entry follows
     let mut collector = opened(&unit, &unit, &token);
-    log_entry("warning", &format!("new {token}"));
+    log_entry(WARNING, &format!("new {token}"));
     let matches = tick_until(&mut collector, &format!("new {token}"));
 
     // THEN only the later entry is reported
     let texts: Vec<_> = matches.iter().map(|m| m.matched_line.as_str()).collect();
-    assert_eq!(texts, [format!("[warning] thewatcher-test: new {token}")]);
+    assert_eq!(
+        texts,
+        [format!("[warning] thewatcher-test: new {token}")],
+        "{}",
+        journal_record(&token)
+    );
 }
 
 #[test]
@@ -169,7 +217,7 @@ fn given_a_journal_monitor_on_a_unit_outside_the_allowlist_when_it_logs_then_not
     let mut collector = opened("thewatcher-not-this-one.service", &unit, &token);
 
     // WHEN the unit logs a matching entry
-    log_entry("err", &format!("secret {token}"));
+    log_entry(ERR, &format!("secret {token}"));
     std::thread::sleep(Duration::from_millis(500));
 
     // THEN nothing is read from the journal
@@ -177,17 +225,28 @@ fn given_a_journal_monitor_on_a_unit_outside_the_allowlist_when_it_logs_then_not
 }
 
 #[test]
-fn given_a_journal_monitor_on_another_unit_when_this_unit_logs_then_nothing_is_reported() {
+fn given_monitors_on_this_unit_and_another_when_this_unit_logs_then_only_its_own_monitor_reports() {
     require_journal!();
-    // GIVEN a monitor on another (allowlisted) unit
+    // GIVEN monitors on this process's unit and on another unit, both allowed
+    let unit = own_unit().expect("checked above");
     let token = token("other");
     let other = "thewatcher-not-this-one.service";
-    let mut collector = opened(other, other, &token);
+    let mut collector = LogCollector::new();
+    collector.set_allowlist(LogAllowlist {
+        journal_units: vec![unit.clone(), other.to_string()],
+        ..LogAllowlist::default()
+    });
+    collector.set_configs(vec![unit_watch(&unit, &token), unit_watch(other, &token)]);
+    assert!(
+        tick_and_take(&mut collector).is_empty(),
+        "the first tick only opens the journals"
+    );
 
     // WHEN this process's unit logs a matching entry
-    log_entry("err", &format!("elsewhere {token}"));
-    std::thread::sleep(Duration::from_millis(500));
+    log_entry(ERR, &format!("elsewhere {token}"));
+    let matches = tick_until(&mut collector, &token);
 
-    // THEN the entry is not the other unit's, so nothing is reported
-    assert!(tick_and_take(&mut collector).is_empty());
+    // THEN only the monitor on this unit reports it
+    let locations: Vec<_> = matches.iter().map(|m| m.path.as_str()).collect();
+    assert_eq!(locations, [format!("journal:{unit}")], "{}", journal_record(&token));
 }
