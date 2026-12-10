@@ -31,7 +31,7 @@ use std::thread::ThreadId;
 
 use regex::bytes::Regex;
 
-use super::{EntryBudget, emit_if_match, entry_line};
+use super::{EntryBudget, MAX_LINE_LEN, emit_if_match, entry_line};
 use crate::collector_config::LogMonitorConfig;
 use crate::proto::LogMatch;
 
@@ -196,11 +196,13 @@ struct Journal {
     thread: ThreadId,
 }
 
-// SAFETY: sd-journal(3) lets an `sd_journal` be used by one thread only, the
-// one that opened it, for its whole life. The log collector is owned by the
-// collection thread (issue #87), which opens, reads and closes every journal;
-// `Send` is needed only because `Collector: Send`. `raw` checks the thread in
-// debug builds.
+// SAFETY: sd-journal(3) lets an `sd_journal` be used, and closed, only by the
+// thread that opened it. Moving a `Journal` to another thread is still safe,
+// because nothing there passes it to libsystemd: `JournalWatch::poll` opens a
+// new journal rather than use one opened on another thread, and `Drop` leaves
+// such a journal open rather than close it. Both checks run in release builds.
+// (The agent never moves one: its collection thread owns every collector,
+// issue #87, and `Send` is needed only because `Collector: Send`.)
 unsafe impl Send for Journal {}
 
 /// Where an opened journal is placed: its `next` returns the first entry the
@@ -324,10 +326,15 @@ impl Journal {
         Some(cursor)
     }
 
+    /// True on the thread that opened the journal, the only one libsystemd
+    /// lets use or close it.
+    fn on_its_thread(&self) -> bool {
+        std::thread::current().id() == self.thread
+    }
+
     fn raw(&self) -> *mut SdJournal {
-        debug_assert_eq!(
-            std::thread::current().id(),
-            self.thread,
+        debug_assert!(
+            self.on_its_thread(),
             "an sd_journal is used only by the thread that opened it"
         );
         self.handle.as_ptr()
@@ -400,7 +407,8 @@ impl Journal {
             .map(|moved| moved > 0)
     }
 
-    /// The value of `field` in the current entry; `None` when the entry has none.
+    /// The value of `field` in the current entry, cut as [`field_value`] cuts
+    /// it; `None` when the entry has none.
     fn field(&self, name: &CStr) -> Option<Vec<u8>> {
         let mut data: *const c_void = std::ptr::null();
         let mut length = 0usize;
@@ -413,7 +421,7 @@ impl Journal {
         // SAFETY: on success `data` points at `length` bytes ("FIELD=value"),
         // valid until the journal moves; they are copied at once.
         let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) };
-        bytes.get(name.to_bytes().len() + 1..).map(<[u8]>::to_vec)
+        field_value(bytes, name).map(<[u8]>::to_vec)
     }
 
     /// The current entry as the line its pattern is matched against; `None`
@@ -428,10 +436,27 @@ impl Journal {
 
 impl Drop for Journal {
     fn drop(&mut self) {
-        // SAFETY: the journal is open and owned here alone, so it is closed once.
-        // (Not through `raw`: its debug check must not panic in a drop.)
-        unsafe { (self.lib.close)(self.handle.as_ptr()) };
+        if !self.on_its_thread() {
+            // Closing it here would use it from another thread. Its files stay
+            // open until the agent exits; only a collector moved between
+            // threads gets here, and the agent moves none.
+            log::warn!("LogCollector leaves a journal open: it was opened on another thread");
+            return;
+        }
+        // SAFETY: the journal is open, on the thread that opened it, and
+        // owned here alone, so it is closed once.
+        unsafe { (self.lib.close)(self.raw()) };
     }
+}
+
+/// The value in `data` ("NAME=value"), cut to [`MAX_LINE_LEN`] bytes: the
+/// longest line a pattern is matched against, and so the most of an entry a
+/// tick's byte budget counts. libsystemd's data threshold (64 KiB by default)
+/// is only a hint, and it may return a field whole, so a message of many
+/// megabytes would otherwise be copied whole.
+fn field_value<'a>(data: &'a [u8], name: &CStr) -> Option<&'a [u8]> {
+    let value = data.get(name.to_bytes().len() + 1..)?;
+    Some(&value[..value.len().min(MAX_LINE_LEN)])
 }
 
 /// One journal monitor: its unit, compiled pattern and open journal.
@@ -472,6 +497,15 @@ impl JournalWatch {
     /// first tick only opens the journal, so a new watch starts after the
     /// newest entry.
     pub(super) fn poll(&mut self, config: &LogMonitorConfig, location: &str, pending: &mut Vec<LogMatch>) {
+        if self.journal.as_ref().is_some_and(|journal| !journal.on_its_thread()) {
+            // libsystemd lets only the thread that opened a journal use it:
+            // open another here, after the last entry read.
+            log::warn!(
+                "LogCollector journal unit={} was opened on another thread; opening it again",
+                self.unit
+            );
+            self.journal = None;
+        }
         let Some(journal) = &self.journal else {
             let start = match (&self.cursor, self.started) {
                 (Some(cursor), _) => Start::After(cursor),
@@ -608,6 +642,68 @@ mod tests {
         use std::io::Write;
         let mut stream = std::os::unix::net::UnixStream::connect(STDOUT_SOCKET).expect("connect to journald");
         write!(stream, "{identifier}\n\n4\n0\n0\n0\n0\n{message}\n").expect("write to journald");
+    }
+
+    #[test]
+    fn given_a_field_when_its_value_is_taken_then_it_is_cut_to_the_line_limit() {
+        // GIVEN a short field, one of the line limit and one far beyond it
+        let short = b"MESSAGE=hello".to_vec();
+        let at_limit = [b"MESSAGE=".as_slice(), &vec![b'a'; MAX_LINE_LEN]].concat();
+        let huge = [b"MESSAGE=".as_slice(), &vec![b'a'; 4 * 1024 * 1024]].concat();
+
+        // WHEN their values are taken
+        // THEN the name is dropped and nothing beyond the limit is kept
+        assert_eq!(field_value(&short, c"MESSAGE"), Some(b"hello".as_slice()));
+        assert_eq!(field_value(&at_limit, c"MESSAGE").map(<[u8]>::len), Some(MAX_LINE_LEN));
+        assert_eq!(field_value(&huge, c"MESSAGE").map(<[u8]>::len), Some(MAX_LINE_LEN));
+        // AND data too short to hold the name has no value
+        assert_eq!(field_value(b"MESS", c"MESSAGE"), None);
+    }
+
+    #[test]
+    fn given_a_watch_moved_to_another_thread_when_polled_there_then_it_reads_with_a_journal_of_its_own() {
+        let Some(unit) = own_unit().filter(|_| std::path::Path::new(STDOUT_SOCKET).exists()) else {
+            eprintln!("SKIPPED: not in a systemd unit with journald; the journal scenario cannot run here");
+            return;
+        };
+        // GIVEN a watch that opened its journal on this thread
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let token = format!("twtest-moved-{}-{nanos}", std::process::id());
+        let config = LogMonitorConfig {
+            pattern: token.clone(),
+            indicator_name: "moved".to_string(),
+            severity: "amber".to_string(),
+            source: "journal".to_string(),
+            target: unit.clone(),
+            ..LogMonitorConfig::default()
+        };
+        let mut watch = JournalWatch::new(unit, Regex::new(&token).expect("pattern"));
+        watch.poll(&config, "journal:test", &mut Vec::new());
+        if watch.journal.is_none() {
+            eprintln!("SKIPPED: the journal is not readable here; the journal scenario cannot run here");
+            return;
+        }
+
+        // WHEN an entry is written and the watch is polled on another thread
+        log_warning(&format!("moved {token}"));
+        let (pending, own_journal) = std::thread::spawn(move || {
+            let mut pending = Vec::new();
+            poll_until(&mut watch, &config, &mut pending, 1);
+            let own_journal = watch.journal.as_ref().is_some_and(Journal::on_its_thread);
+            (pending, own_journal)
+        })
+        .join()
+        .expect("the other thread");
+
+        // THEN it reads there with a journal that thread opened, from where it had got to
+        assert!(
+            own_journal,
+            "the journal opened on the first thread is not used on the other"
+        );
+        let lines: Vec<_> = pending.iter().map(|m| m.matched_line.as_str()).collect();
+        assert_eq!(lines, [format!("[warning] thewatcher-test: moved {token}")]);
     }
 
     #[test]
