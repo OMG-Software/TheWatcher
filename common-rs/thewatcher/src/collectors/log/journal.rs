@@ -7,10 +7,14 @@
 //! warning.
 //!
 //! Each watch opens the local journal, as `journalctl` does, and filters it
-//! to one unit the way `journalctl -u` filters it: the unit's own messages, its core dumps and
-//! what systemd itself logs about it. A new watch starts after the newest
-//! entry, so switching a monitor on does not replay history, and each tick
-//! reads the entries that arrived since. The journal follows rotation itself:
+//! to one unit the way `journalctl -u` filters it: the unit's own messages,
+//! its core dumps and what systemd itself logs about it. A new watch starts
+//! after the newest entry, so switching a monitor on does not replay history,
+//! and each tick reads the entries that arrived since. The watch keeps the
+//! cursor of the last entry it read, so a journal opened again after an error
+//! goes on from there rather than from the newest entry; a watch on a unit
+//! that had no entries when it started goes on from the first. The journal
+//! follows rotation itself:
 //! `sd_journal_get_fd` sets up inotify on the journal directories and
 //! `sd_journal_process` picks up the files journald added.
 //!
@@ -20,7 +24,7 @@
 //! `SYSLOG_IDENTIFIER` (else `_COMM`), so `journalctl` and the monitor read
 //! alike.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::NonNull;
 use std::sync::OnceLock;
 use std::thread::ThreadId;
@@ -54,6 +58,9 @@ type AddMatchFn = unsafe extern "C" fn(*mut SdJournal, *const c_void, usize) -> 
 type GetDataFn = unsafe extern "C" fn(*mut SdJournal, *const c_char, *mut *const c_void, *mut usize) -> c_int;
 /// The many calls that take only the journal and return a count or `-errno`.
 type JournalFn = unsafe extern "C" fn(*mut SdJournal) -> c_int;
+type GetCursorFn = unsafe extern "C" fn(*mut SdJournal, *mut *mut c_char) -> c_int;
+/// `sd_journal_seek_cursor` and `sd_journal_test_cursor`.
+type CursorFn = unsafe extern "C" fn(*mut SdJournal, *const c_char) -> c_int;
 
 /// The libsystemd functions the journal source calls.
 struct Libsystemd {
@@ -68,6 +75,9 @@ struct Libsystemd {
     get_data: GetDataFn,
     get_fd: JournalFn,
     process: JournalFn,
+    get_cursor: GetCursorFn,
+    seek_cursor: CursorFn,
+    test_cursor: CursorFn,
     /// Since systemd 229; without them an unreadable journal is not told apart
     /// from a quiet one.
     has_runtime_files: Option<JournalFn>,
@@ -136,6 +146,9 @@ fn load() -> Result<Libsystemd, String> {
             get_data: required::<GetDataFn>(handle, c"sd_journal_get_data")?,
             get_fd: required::<JournalFn>(handle, c"sd_journal_get_fd")?,
             process: required::<JournalFn>(handle, c"sd_journal_process")?,
+            get_cursor: required::<GetCursorFn>(handle, c"sd_journal_get_cursor")?,
+            seek_cursor: required::<CursorFn>(handle, c"sd_journal_seek_cursor")?,
+            test_cursor: required::<CursorFn>(handle, c"sd_journal_test_cursor")?,
             has_runtime_files: symbol::<JournalFn>(handle, c"sd_journal_has_runtime_files"),
             has_persistent_files: symbol::<JournalFn>(handle, c"sd_journal_has_persistent_files"),
         })
@@ -190,10 +203,22 @@ struct Journal {
 // debug builds.
 unsafe impl Send for Journal {}
 
+/// Where an opened journal is placed: its `next` returns the first entry the
+/// watch has not read.
+#[derive(Clone, Copy, Debug)]
+enum Start<'a> {
+    /// After the newest entry, so a new watch does not replay history.
+    Newest,
+    /// Before the first entry: the unit had none when the watch started, so
+    /// every entry is newer than the watch.
+    Head,
+    /// After the entry `cursor` names, the last one the watch read.
+    After(&'a CStr),
+}
+
 impl Journal {
-    /// Opens the local journal filtered to `unit`, positioned after its newest
-    /// entry.
-    fn open(lib: &'static Libsystemd, unit: &str) -> Result<Self, String> {
+    /// Opens the local journal filtered to `unit`, placed at `start`.
+    fn open(lib: &'static Libsystemd, unit: &str, start: Start<'_>) -> Result<Self, String> {
         let mut raw: *mut SdJournal = std::ptr::null_mut();
         // SAFETY: `raw` is a valid place for the new journal pointer.
         let result = unsafe { (lib.open)(&mut raw, SD_JOURNAL_LOCAL_ONLY) };
@@ -213,20 +238,80 @@ impl Journal {
         if !journal.has_files() {
             return Err("no journal files are readable; add the agent's user to the systemd-journal group".to_string());
         }
-        // SAFETY: an open journal.
-        journal.check("sd_journal_seek_tail", unsafe { (lib.seek_tail)(journal.raw()) })?;
-        // Step back onto the newest entry, so `next` returns the first one written after it.
-        // SAFETY: an open journal.
-        let found = journal.check("sd_journal_previous", unsafe { (lib.previous)(journal.raw()) })?;
-        if found == 0 {
-            // The unit has no entry yet. From the tail, `next` would then
-            // return only the newest of the entries that arrive, skipping the
-            // rest; from the head of what matches (nothing so far) it returns
-            // each of them in turn.
-            // SAFETY: an open journal.
-            journal.check("sd_journal_seek_head", unsafe { (lib.seek_head)(journal.raw()) })?;
+        match start {
+            Start::Newest => {
+                // SAFETY: an open journal.
+                journal.check("sd_journal_seek_tail", unsafe { (lib.seek_tail)(journal.raw()) })?;
+                // Step back onto the newest entry, so `next` returns the first one written after it.
+                if !journal.previous()? {
+                    // The unit has no entry yet. From the tail, `next` would
+                    // then return only the newest of the entries that arrive,
+                    // skipping the rest; from the head of what matches
+                    // (nothing so far) it returns each of them in turn.
+                    journal.seek_head()?;
+                }
+            }
+            Start::Head => journal.seek_head()?,
+            Start::After(cursor) => journal.seek_after(cursor)?,
         }
         Ok(journal)
+    }
+
+    fn seek_head(&self) -> Result<(), String> {
+        // SAFETY: an open journal.
+        self.check("sd_journal_seek_head", unsafe { (self.lib.seek_head)(self.raw()) })
+            .map(drop)
+    }
+
+    /// Moves to the previous entry; false at the start.
+    fn previous(&self) -> Result<bool, String> {
+        // SAFETY: an open journal.
+        self.check("sd_journal_previous", unsafe { (self.lib.previous)(self.raw()) })
+            .map(|moved| moved > 0)
+    }
+
+    /// Places the journal so `next` returns the first entry after the one
+    /// `cursor` names, whether or not that entry is still in the journal.
+    fn seek_after(&self, cursor: &CStr) -> Result<(), String> {
+        // SAFETY: an open journal and a NUL-terminated cursor.
+        self.check("sd_journal_seek_cursor", unsafe {
+            (self.lib.seek_cursor)(self.raw(), cursor.as_ptr())
+        })?;
+        // `next` lands on the cursor's entry, or, when it has gone (vacuumed),
+        // on the first entry after where it was.
+        if !self.next()? {
+            // Nothing there yet: the next entry to arrive is unread.
+            return Ok(());
+        }
+        // SAFETY: an open journal on an entry, and a NUL-terminated cursor.
+        let on_cursor = self.check("sd_journal_test_cursor", unsafe {
+            (self.lib.test_cursor)(self.raw(), cursor.as_ptr())
+        })? > 0;
+        if on_cursor {
+            // On the entry read last: `next` goes on from it.
+            return Ok(());
+        }
+        // On an entry not read yet: step back, so `next` returns it.
+        if !self.previous()? {
+            self.seek_head()?;
+        }
+        Ok(())
+    }
+
+    /// The cursor of the current entry; `None` when the journal is not on one.
+    fn cursor(&self) -> Option<CString> {
+        let mut raw: *mut c_char = std::ptr::null_mut();
+        // SAFETY: an open journal and a valid place for the new string.
+        let result = unsafe { (self.lib.get_cursor)(self.raw(), &mut raw) };
+        if result < 0 || raw.is_null() {
+            return None;
+        }
+        // SAFETY: on success `raw` is a NUL-terminated string; it is copied here.
+        let cursor = unsafe { CStr::from_ptr(raw) }.to_owned();
+        // SAFETY: libsystemd allocated `raw` with malloc and gave it to the
+        // caller to free; it is freed once, after the copy.
+        unsafe { libc::free(raw.cast()) };
+        Some(cursor)
     }
 
     fn raw(&self) -> *mut SdJournal {
@@ -344,8 +429,13 @@ pub(super) struct JournalWatch {
     unit: String,
     regex: Regex,
     /// `None` until the first tick, and again after an error (the next tick
-    /// opens the journal again, after its newest entry).
+    /// opens the journal again, after `cursor`).
     journal: Option<Journal>,
+    /// The last entry read; before the first, the newest entry when the
+    /// watch started. `None` once started only when the unit had none then.
+    cursor: Option<CString>,
+    /// True once the journal has been opened.
+    started: bool,
 }
 
 impl std::fmt::Debug for JournalWatch {
@@ -363,6 +453,8 @@ impl JournalWatch {
             unit,
             regex,
             journal: None,
+            cursor: None,
+            started: false,
         }
     }
 
@@ -371,16 +463,29 @@ impl JournalWatch {
     /// newest entry.
     pub(super) fn poll(&mut self, config: &LogMonitorConfig, location: &str, pending: &mut Vec<LogMatch>) {
         let Some(journal) = &self.journal else {
+            let start = match (&self.cursor, self.started) {
+                (Some(cursor), _) => Start::After(cursor),
+                (None, true) => Start::Head,
+                (None, false) => Start::Newest,
+            };
             let opened = libsystemd()
                 .map_err(str::to_string)
-                .and_then(|lib| Journal::open(lib, &self.unit));
+                .and_then(|lib| Journal::open(lib, &self.unit, start));
             match opened {
-                Ok(journal) => self.journal = Some(journal),
+                Ok(journal) => {
+                    // On the entry it starts after, if any: the place to go on
+                    // from should the journal fail before reading one.
+                    if let Some(cursor) = journal.cursor() {
+                        self.cursor = Some(cursor);
+                    }
+                    self.started = true;
+                    self.journal = Some(journal);
+                }
                 Err(error) => log::warn!("LogCollector cannot read the journal unit={} error={error}", self.unit),
             }
             return;
         };
-        if let Err(error) = read(journal, &self.regex, config, location, pending) {
+        if let Err(error) = read(journal, &self.regex, config, location, pending, &mut self.cursor) {
             log::warn!(
                 "LogCollector journal read failed unit={} error={error}; opening it again",
                 self.unit
@@ -391,17 +496,28 @@ impl JournalWatch {
 }
 
 /// Reads entries until the journal has no more or the tick's budget is spent.
-/// `next` moves one entry at a time, so an entry not read stays for the next tick.
+/// `next` moves one entry at a time, so an entry not read stays for the next
+/// tick. `cursor` is moved to the last entry read, even when reading fails.
 fn read(
     journal: &Journal,
     regex: &Regex,
     config: &LogMonitorConfig,
     location: &str,
     pending: &mut Vec<LogMatch>,
+    cursor: &mut Option<CString>,
 ) -> Result<(), String> {
     journal.process()?;
     let mut budget = EntryBudget::new();
-    while budget.entries_left() > 0 && journal.next()? {
+    let mut moved = false;
+    let result = loop {
+        if budget.entries_left() == 0 {
+            break Ok(());
+        }
+        match journal.next() {
+            Ok(true) => moved = true,
+            Ok(false) => break Ok(()),
+            Err(error) => break Err(error),
+        }
         let Some(text) = journal.current_text() else {
             budget.record(0, false);
             continue;
@@ -411,8 +527,11 @@ fn read(
         // The bytes read, not the folded line: a message of mostly white space
         // folds to little but still cost its whole length to copy.
         budget.record(text.len(), matched);
+    };
+    if moved && let Some(last) = journal.cursor() {
+        *cursor = Some(last);
     }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -454,5 +573,82 @@ mod tests {
         );
         assert_eq!(entry_text(Some(b"9"), Some(b"app"), b"odd"), "[info] app: odd");
         assert_eq!(entry_text(None, None, b"bad \xff byte"), "[info] bad \u{fffd} byte");
+    }
+
+    /// The unit journald files this process's entries under, as
+    /// `tests/collectors_log_journal.rs` finds it.
+    fn own_unit() -> Option<String> {
+        let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+        let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
+        path.split('/')
+            .filter(|part| !part.is_empty() && !part.ends_with(".slice"))
+            .find(|part| part.ends_with(".service") || part.ends_with(".scope"))
+            .map(str::to_string)
+    }
+
+    const STDOUT_SOCKET: &str = "/run/systemd/journal/stdout";
+
+    /// Logs a warning from this process, as `tests/collectors_log_journal.rs` does.
+    fn log_warning(message: &str) {
+        use std::io::Write;
+        let mut stream = std::os::unix::net::UnixStream::connect(STDOUT_SOCKET).expect("connect to journald");
+        write!(stream, "thewatcher-test\n\n4\n0\n0\n0\n0\n{message}\n").expect("write to journald");
+    }
+
+    /// Polls until `pending` holds `count` matches or a few seconds pass.
+    fn poll_until(watch: &mut JournalWatch, config: &LogMonitorConfig, pending: &mut Vec<LogMatch>, count: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while pending.len() < count && std::time::Instant::now() < deadline {
+            watch.poll(config, "journal:test", pending);
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    fn given_a_watch_whose_journal_failed_when_opened_again_then_entries_written_meanwhile_are_read() {
+        let Some(unit) = own_unit().filter(|_| std::path::Path::new(STDOUT_SOCKET).exists()) else {
+            eprintln!("SKIPPED: not in a systemd unit with journald; the journal scenario cannot run here");
+            return;
+        };
+        // GIVEN a watch on this process's unit that has opened its journal
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let token = format!("twtest-reopen-{}-{nanos}", std::process::id());
+        let config = LogMonitorConfig {
+            pattern: token.clone(),
+            indicator_name: "reopen".to_string(),
+            severity: "amber".to_string(),
+            source: "journal".to_string(),
+            target: unit.clone(),
+            ..LogMonitorConfig::default()
+        };
+        let mut watch = JournalWatch::new(unit, Regex::new(&token).expect("pattern"));
+        let mut pending = Vec::new();
+        watch.poll(&config, "journal:test", &mut pending);
+        if watch.journal.is_none() {
+            eprintln!("SKIPPED: the journal is not readable here; the journal scenario cannot run here");
+            return;
+        }
+
+        // WHEN the journal fails before an entry is read and one is written
+        // before it is opened again
+        watch.journal = None;
+        log_warning(&format!("first {token}"));
+        poll_until(&mut watch, &config, &mut pending, 1);
+        // AND it fails again after reading that one, and another is written meanwhile
+        watch.journal = None;
+        log_warning(&format!("second {token}"));
+        poll_until(&mut watch, &config, &mut pending, 2);
+
+        // THEN both are read, once each and in order
+        let lines: Vec<_> = pending.iter().map(|m| m.matched_line.as_str()).collect();
+        assert_eq!(
+            lines,
+            [
+                format!("[warning] thewatcher-test: first {token}"),
+                format!("[warning] thewatcher-test: second {token}"),
+            ]
+        );
     }
 }
