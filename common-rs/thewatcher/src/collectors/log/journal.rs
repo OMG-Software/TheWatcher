@@ -6,8 +6,8 @@
 //! many containers), and only its journal monitors are skipped there, with a
 //! warning.
 //!
-//! Each watch opens the system journal filtered to one unit the way
-//! `journalctl -u` filters it: the unit's own messages, its core dumps and
+//! Each watch opens the local journal, as `journalctl` does, and filters it
+//! to one unit the way `journalctl -u` filters it: the unit's own messages, its core dumps and
 //! what systemd itself logs about it. A new watch starts after the newest
 //! entry, so switching a monitor on does not replay history, and each tick
 //! reads the entries that arrived since. The journal follows rotation itself:
@@ -31,8 +31,13 @@ use super::{EntryBudget, emit_if_match, entry_line};
 use crate::collector_config::LogMonitorConfig;
 use crate::proto::LogMatch;
 
+/// This machine's journal files only, as `journalctl` opens them by default.
+/// Not `SD_JOURNAL_SYSTEM` too: with a persistent journal, journald files the
+/// entries of a process running as a regular user (UID 1000 and up, such as a
+/// service with `User=` an ordinary account) in that user's own
+/// `user-<uid>.journal` (`SplitMode=uid`), which `SD_JOURNAL_SYSTEM` leaves
+/// out. The unit match and the allowlist decide what is read.
 const SD_JOURNAL_LOCAL_ONLY: c_int = 1 << 0;
-const SD_JOURNAL_SYSTEM: c_int = 1 << 2;
 
 /// `MESSAGE_ID` of the entry systemd-coredump writes for a crash.
 const COREDUMP_MESSAGE_ID: &str = "fc2e22bc6ee647b6b90729ab34a250b1";
@@ -186,12 +191,12 @@ struct Journal {
 unsafe impl Send for Journal {}
 
 impl Journal {
-    /// Opens the local system journal filtered to `unit`, positioned after its
-    /// newest entry.
+    /// Opens the local journal filtered to `unit`, positioned after its newest
+    /// entry.
     fn open(lib: &'static Libsystemd, unit: &str) -> Result<Self, String> {
         let mut raw: *mut SdJournal = std::ptr::null_mut();
         // SAFETY: `raw` is a valid place for the new journal pointer.
-        let result = unsafe { (lib.open)(&mut raw, SD_JOURNAL_LOCAL_ONLY | SD_JOURNAL_SYSTEM) };
+        let result = unsafe { (lib.open)(&mut raw, SD_JOURNAL_LOCAL_ONLY) };
         let handle = NonNull::new(raw)
             .filter(|_| result >= 0)
             .ok_or_else(|| format!("sd_journal_open failed: {}", errno_text(result)))?;

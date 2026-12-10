@@ -288,8 +288,9 @@ when you approve it, so those lines do not belong in the file. Other options
 If you need the agent to watch log files, set `LOG_ALLOWED_DIRS` in the unit
 (see below); without it log monitoring of files is disabled. To watch the
 systemd journal, set `LOG_ALLOWED_JOURNAL_UNITS` to the units it may read and
-add the `systemd-journal` group, which lets the agent's user read the system
-journal; without them journal monitoring is disabled. See
+add the `systemd-journal` group, which lets the agent's user read the journal,
+including the files of services that run as an ordinary user; without them
+journal monitoring is disabled. See
 [Configuration](configuration.md#journal-and-event-log-monitors).
 
 ### 3.3 Create the systemd unit

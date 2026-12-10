@@ -1,6 +1,9 @@
 //! Journal monitors reading the real systemd journal (Linux). Each test logs
 //! from this process through journald's stdout socket, so journald files its
 //! entries under the unit this test process runs in, and watches that unit.
+//! A test runner usually runs as a regular user, so with a persistent journal
+//! its entries land in that user's own journal file, not the system's: the
+//! monitor must read both, as `journalctl -u` does.
 //! Each uses its own unique token, so tests running at the same time do not
 //! disturb each other.
 //!
@@ -90,11 +93,11 @@ fn log_entry(priority: u8, message: &str) {
 }
 
 /// What the journal holds for `token`, for a failure message: each entry as
-/// journald filed it, with the unit and cgroup it recorded.
+/// journald filed it, with the unit and cgroup it recorded. All local journal
+/// files are searched, the user's own included.
 fn journal_record(token: &str) -> String {
     let output = Command::new("journalctl")
         .args([
-            "--system",
             "-t",
             "thewatcher-test",
             "-n",
