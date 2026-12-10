@@ -5,6 +5,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <array>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -12,19 +13,90 @@
 #include <string>
 #include <thread>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 using namespace std::chrono_literals;
 using thewatcher::test::eventually;
 
 namespace
 {
 
+// A log file open for reading that does not stop SingleLog rotating it. On
+// Windows that takes sharing delete as well as read and write, as the agent's
+// log collector does for the files it watches: std::ifstream shares only read
+// and write there, so a rotation that overlapped one of these tests' reads
+// could not remove or rename the live file, and SingleLog then kept appending
+// past its limit, as it is designed to when a rotation fails.
+#ifdef _WIN32
+class LogReader
+{
+public:
+    explicit LogReader(const std::filesystem::path& path)
+        : handle_(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr))
+    {
+    }
+
+    ~LogReader()
+    {
+        if (is_open())
+            CloseHandle(handle_);
+    }
+
+    LogReader(const LogReader&) = delete;
+    LogReader& operator=(const LogReader&) = delete;
+
+    bool is_open() const
+    {
+        return handle_ != INVALID_HANDLE_VALUE;
+    }
+
+    // The file from where the last read stopped to its end.
+    std::string read_to_end()
+    {
+        std::string content;
+        std::array<char, 4096> buffer{};
+        DWORD read = 0;
+        while (is_open() && ReadFile(handle_, buffer.data(), static_cast<DWORD>(buffer.size()), &read, nullptr) &&
+               read > 0)
+            content.append(buffer.data(), read);
+        return content;
+    }
+
+private:
+    HANDLE handle_;
+};
+#else
+class LogReader
+{
+public:
+    explicit LogReader(const std::filesystem::path& path)
+        : input_(path, std::ios::binary)
+    {
+    }
+
+    bool is_open() const
+    {
+        return input_.is_open();
+    }
+
+    // The file from where the last read stopped to its end.
+    std::string read_to_end()
+    {
+        return std::string((std::istreambuf_iterator<char>(input_)), std::istreambuf_iterator<char>());
+    }
+
+private:
+    std::ifstream input_;
+};
+#endif
+
 bool file_contains(const std::filesystem::path& path, const std::string& needle)
 {
-    std::ifstream input(path);
-    if (!input)
-        return false;
-    const std::string content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    return content.find(needle) != std::string::npos;
+    LogReader reader(path);
+    return reader.is_open() && reader.read_to_end().find(needle) != std::string::npos;
 }
 
 // Starts from a clean `path` and routes the logger's file output (all
@@ -205,6 +277,47 @@ SCENARIO("SingleLog without a backup count discards rotated content")
     }
 }
 
+SCENARIO("SingleLog rotates a log file that a reader has open")
+{
+    GIVEN("a log limited to 1000 bytes with no backups")
+    {
+        const auto path = thewatcher::test::process_temp_dir().path() / "thewatcher-singlelog-openreader-test.log";
+        std::error_code ec;
+        use_log_file(path);
+        auto& logger = thewatcher::logging::SingleLog::GetInstance();
+        logger.SetLogRotation(1000, 0);
+        LOG_NOTICE("openreader first entry");
+        REQUIRE(eventually(
+            [&] {
+                return file_contains(path, "openreader first entry");
+            },
+            2s, 20ms));
+
+        WHEN("more than the limit is written while the test holds the file open")
+        {
+            LogReader reader(path);
+            REQUIRE(reader.is_open());
+            const std::string filler(80, 'w');
+            for (int i = 0; i < 30; ++i)
+                LOG_NOTICE("openreader probe " + std::to_string(i) + " " + filler);
+
+            THEN("the rotation still starts a new file, which stays within the limit")
+            {
+                REQUIRE(eventually(
+                    [&] {
+                        return file_contains(path, "openreader probe 29");
+                    },
+                    2s, 20ms));
+                REQUIRE_FALSE(file_contains(path, "Log rotation failed"));
+                REQUIRE(std::filesystem::file_size(path) <= 1000);
+            }
+        }
+
+        logger.SetLogRotation(0, 0);
+        std::filesystem::remove(path, ec);
+    }
+}
+
 SCENARIO("LogSettings parses and validates operator supplied values")
 {
     GIVEN("default settings")
@@ -329,5 +442,55 @@ SCENARIO("SingleLog keeps the live log when a rotation cannot move it aside")
         logger.SetLogRotation(0, 0);
         std::filesystem::remove_all(blocker, ec);
         std::filesystem::remove(path, ec);
+    }
+}
+
+SCENARIO("SingleLog rotates a new log file at its own limit after a rotation failed on the old one")
+{
+    GIVEN("a log limited to 600 bytes whose rotation failed, as its first backup name is a non-empty directory")
+    {
+        const auto old_path = thewatcher::test::process_temp_dir().path() / "thewatcher-singlelog-retry-old-test.log";
+        const auto new_path = thewatcher::test::process_temp_dir().path() / "thewatcher-singlelog-retry-new-test.log";
+        std::error_code ec;
+        use_log_file(old_path);
+        const auto blocker = std::filesystem::path(old_path.string() + ".1");
+        std::filesystem::remove_all(blocker, ec);
+        std::filesystem::create_directories(blocker / "inner");
+        auto& logger = thewatcher::logging::SingleLog::GetInstance();
+        logger.SetLogRotation(600, 1);
+        const std::string filler(80, 'v');
+        for (int i = 0; i < 10; ++i)
+            LOG_NOTICE("retry old probe " + std::to_string(i) + " " + filler);
+        REQUIRE(eventually(
+            [&] {
+                return file_contains(old_path, "retry old probe 9");
+            },
+            2s, 20ms));
+        REQUIRE(file_contains(old_path, "Log rotation failed"));
+
+        WHEN("the logger moves to a new file with the same limit and more than the limit is written there")
+        {
+            use_log_file(new_path);
+            logger.SetLogRotation(600, 1);
+            for (int i = 0; i < 10; ++i)
+                LOG_NOTICE("retry new probe " + std::to_string(i) + " " + filler);
+
+            THEN("the new file rotates when it reaches its limit, not the old file's retry point")
+            {
+                REQUIRE(eventually(
+                    [&] {
+                        return file_contains(new_path, "retry new probe 9");
+                    },
+                    2s, 20ms));
+                REQUIRE(std::filesystem::exists(new_path.string() + ".1"));
+                REQUIRE(std::filesystem::file_size(new_path) <= 600);
+            }
+        }
+
+        logger.SetLogRotation(0, 0);
+        std::filesystem::remove_all(blocker, ec);
+        std::filesystem::remove(old_path, ec);
+        std::filesystem::remove(new_path, ec);
+        std::filesystem::remove(new_path.string() + ".1", ec);
     }
 }

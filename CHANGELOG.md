@@ -5,6 +5,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The C++ agent's log rotation. After a rotation failed (for example while
+  another program had the log open on Windows), the agent waited until the
+  file grew by a further size limit before trying again, and it kept that
+  point after the limit or the log file changed. Changing either now resets
+  it, so the limit the config file sets at startup applies from the next
+  write.
+
 ## [0.12.0] - 2026-12-08
 
 ### Changed
