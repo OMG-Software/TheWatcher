@@ -16,11 +16,13 @@ ExecStart=/usr/bin/TheWatcherAgent --config /etc/thewatcher-agent/TheWatcherAgen
 Restart=on-failure
 RestartSec=5
 
-# Optional: let the log monitor read these directories. The user also needs read
-# access to the files themselves (for example SupplementaryGroups=adm). Put
+# Optional: let the log monitor read these directories and journal units. The
+# user also needs read access: to the files themselves (for example
+# SupplementaryGroups=adm) and, for the journal, the systemd-journal group. Put
 # overrides in `systemctl edit thewatcher-agent`, not in this file.
 #Environment=LOG_ALLOWED_DIRS=/var/log
-#SupplementaryGroups=adm
+#Environment=LOG_ALLOWED_JOURNAL_UNITS=nginx.service,sshd.service
+#SupplementaryGroups=adm systemd-journal
 
 # Hardening: the agent writes only its own config directory (its log file is
 # beside the config; it rewrites the config after enrollment).

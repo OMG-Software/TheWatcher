@@ -9,7 +9,7 @@ mod support;
 
 use serde_json::{Value, json};
 use support::api::HttpReply;
-use support::server_fixture::ServerFixture;
+use support::server_fixture::{ServerFixture, find_agent};
 
 const OPERATOR_PASSWORD: &str = "operator-password!";
 
@@ -141,6 +141,86 @@ fn given_an_approved_agent_when_the_admin_submits_an_ordinary_pattern_with_two_w
     let mut entry = valid_log_entry();
     entry["pattern"] = json!("ERROR.*disk.*full");
     assert_eq!(post_logs(&fx, "cfg-sec-agent", json!([entry])), 200);
+}
+
+// ── Journal and Event Log monitors ───────────────────────────────────────────
+
+fn source_entry(source: &str, target: &str) -> Value {
+    json!({
+        "path": "",
+        "pattern": "failed",
+        "indicator_name": "log:src",
+        "severity": "amber",
+        "source": source,
+        "target": target,
+    })
+}
+
+#[test]
+fn given_an_approved_agent_when_the_admin_submits_a_journal_and_an_event_log_monitor_then_both_are_accepted_and_stored()
+{
+    // GIVEN an approved agent
+    let fx = with_approved_agent("cfg-sec-agent");
+
+    // WHEN the admin submits a journal monitor and an Event Log monitor
+    let logs = json!([
+        source_entry("journal", "nginx.service"),
+        source_entry("eventlog", "Microsoft-Windows-Sysmon/Operational")
+    ]);
+    let reply = post_collector_config(&fx, "cfg-sec-agent", logs, 1);
+
+    // THEN they are accepted, with their source and target kept
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    let agent = find_agent(&fx.client, "cfg-sec-agent").expect("the agent is listed");
+    let stored = &agent["collector_config"]["logs"];
+    assert_eq!(stored[0]["source"], "journal");
+    assert_eq!(stored[0]["target"], "nginx.service");
+    assert_eq!(stored[1]["source"], "eventlog");
+    assert_eq!(stored[1]["target"], "Microsoft-Windows-Sysmon/Operational");
+}
+
+#[test]
+fn given_an_approved_agent_when_the_admin_submits_log_monitors_that_misuse_source_path_or_target_then_each_is_rejected_with_the_reason()
+ {
+    let fx = with_approved_agent("cfg-sec-agent");
+    let mut journal_with_path = source_entry("journal", "nginx.service");
+    journal_with_path["path"] = json!("/var/log/syslog");
+    let mut file_with_target = valid_log_entry();
+    file_with_target["target"] = json!("System");
+
+    let cases = [
+        (source_entry("syslog", "x"), "log source must be"),
+        (journal_with_path, "log path must be empty"),
+        (file_with_target, "log target rejected"),
+        (source_entry("journal", ""), "log target rejected"),
+        (source_entry("journal", "../../etc/shadow"), "log target rejected"),
+        (
+            source_entry("eventlog", r"C:\Windows\System32\winevt\Logs\Security.evtx"),
+            "log target rejected",
+        ),
+        (source_entry("eventlog", ""), "log target rejected"),
+    ];
+    for (entry, reason) in cases {
+        // WHEN the admin submits the entry
+        let reply = post_collector_config(&fx, "cfg-sec-agent", json!([entry.clone()]), 1);
+
+        // THEN it is rejected with 400 and says why
+        assert_eq!(reply.status, 400, "{entry}");
+        assert!(reply.text().contains(reason), "{entry}: {}", reply.text());
+    }
+}
+
+#[test]
+fn given_a_group_operator_when_it_submits_a_journal_monitor_then_the_server_rejects_it_with_403() {
+    // GIVEN a group operator: a journal or Event Log monitor surfaces system
+    // logs on the dashboard just as a file monitor does
+    let fx = operator_session("cfg-sec-agent-2", "log_op");
+
+    // WHEN / THEN it may not add one
+    assert_eq!(
+        post_logs(&fx, "cfg-sec-agent-2", json!([source_entry("journal", "sshd.service")])),
+        403
+    );
 }
 
 // ── Non-admin operators ──────────────────────────────────────────────────────

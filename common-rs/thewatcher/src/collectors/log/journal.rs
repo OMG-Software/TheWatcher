@@ -1,0 +1,429 @@
+//! The systemd journal as a log-monitor source (Linux).
+//!
+//! The agent reads the journal through libsystemd's `sd_journal_*` API, loaded
+//! with `dlopen` the first time a journal monitor runs rather than linked
+//! (ADR-0017): the agent still starts where there is no libsystemd (Alpine,
+//! many containers), and only its journal monitors are skipped there, with a
+//! warning.
+//!
+//! Each watch opens the system journal filtered to one unit the way
+//! `journalctl -u` filters it: the unit's own messages, its core dumps and
+//! what systemd itself logs about it. A new watch starts after the newest
+//! entry, so switching a monitor on does not replay history, and each tick
+//! reads the entries that arrived since. The journal follows rotation itself:
+//! `sd_journal_get_fd` sets up inotify on the journal directories and
+//! `sd_journal_process` picks up the files journald added.
+//!
+//! Each entry is matched as one line: `[<priority>] <identifier>: <message>`,
+//! with the priority as syslog names it (`err`, `warning`, ...) and the
+//! identifier from `SYSLOG_IDENTIFIER` (else `_COMM`), so `journalctl` and the
+//! monitor read alike.
+
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ptr::NonNull;
+use std::sync::OnceLock;
+use std::thread::ThreadId;
+
+use regex::bytes::Regex;
+
+use super::{EntryBudget, emit_if_match, entry_line};
+use crate::collector_config::LogMonitorConfig;
+use crate::proto::LogMatch;
+
+const SD_JOURNAL_LOCAL_ONLY: c_int = 1 << 0;
+const SD_JOURNAL_SYSTEM: c_int = 1 << 2;
+
+/// `MESSAGE_ID` of the entry systemd-coredump writes for a crash.
+const COREDUMP_MESSAGE_ID: &str = "fc2e22bc6ee647b6b90729ab34a250b1";
+
+/// An `sd_journal`, which only libsystemd looks inside.
+#[repr(C)]
+struct SdJournal {
+    _private: [u8; 0],
+}
+
+type OpenFn = unsafe extern "C" fn(*mut *mut SdJournal, c_int) -> c_int;
+type CloseFn = unsafe extern "C" fn(*mut SdJournal);
+type AddMatchFn = unsafe extern "C" fn(*mut SdJournal, *const c_void, usize) -> c_int;
+type GetDataFn = unsafe extern "C" fn(*mut SdJournal, *const c_char, *mut *const c_void, *mut usize) -> c_int;
+/// The many calls that take only the journal and return a count or `-errno`.
+type JournalFn = unsafe extern "C" fn(*mut SdJournal) -> c_int;
+
+/// The libsystemd functions the journal source calls.
+struct Libsystemd {
+    open: OpenFn,
+    close: CloseFn,
+    add_match: AddMatchFn,
+    add_disjunction: JournalFn,
+    seek_tail: JournalFn,
+    previous: JournalFn,
+    next: JournalFn,
+    get_data: GetDataFn,
+    get_fd: JournalFn,
+    process: JournalFn,
+    /// Since systemd 229; without them an unreadable journal is not told apart
+    /// from a quiet one.
+    has_runtime_files: Option<JournalFn>,
+    has_persistent_files: Option<JournalFn>,
+}
+
+/// libsystemd, loaded the first time it is needed and kept for the life of the
+/// process; the error says why it could not be loaded.
+fn libsystemd() -> Result<&'static Libsystemd, &'static str> {
+    static LIBRARY: OnceLock<Result<Libsystemd, String>> = OnceLock::new();
+    LIBRARY.get_or_init(load).as_ref().map_err(String::as_str)
+}
+
+fn dl_error() -> String {
+    // SAFETY: dlerror returns null or a NUL-terminated message that stays
+    // valid until the next dl call on this thread; it is copied at once.
+    let message = unsafe { libc::dlerror() };
+    if message.is_null() {
+        return "unknown error".to_string();
+    }
+    // SAFETY: non-null, so a NUL-terminated string (see above).
+    unsafe { CStr::from_ptr(message) }.to_string_lossy().into_owned()
+}
+
+/// The function `name` in the library `handle`, or `None` when it has none.
+///
+/// # Safety
+/// `handle` comes from `dlopen`, and `F` is the function pointer type of the C
+/// function `name`.
+unsafe fn symbol<F: Copy>(handle: *mut c_void, name: &CStr) -> Option<F> {
+    const { assert!(size_of::<F>() == size_of::<*mut c_void>()) };
+    // SAFETY: `handle` is a loaded library and `name` is NUL-terminated.
+    let address = unsafe { libc::dlsym(handle, name.as_ptr()) };
+    // SAFETY: a non-null address is the function `name`, of type `F` (the caller's promise).
+    (!address.is_null()).then(|| unsafe { std::mem::transmute_copy::<*mut c_void, F>(&address) })
+}
+
+/// As [`symbol`], for a function the journal source cannot do without.
+///
+/// # Safety
+/// As for [`symbol`].
+unsafe fn required<F: Copy>(handle: *mut c_void, name: &CStr) -> Result<F, String> {
+    // SAFETY: passed on from the caller.
+    unsafe { symbol(handle, name) }.ok_or_else(|| format!("libsystemd.so.0 has no {}", name.to_string_lossy()))
+}
+
+fn load() -> Result<Libsystemd, String> {
+    // SAFETY: a NUL-terminated library name. The library is never closed: its
+    // functions are kept in a static for the life of the process.
+    let handle = unsafe { libc::dlopen(c"libsystemd.so.0".as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        return Err(format!("cannot load libsystemd.so.0: {}", dl_error()));
+    }
+    // SAFETY: each type is the C signature of the function named with it, as
+    // sd-journal(3) and its pages declare them.
+    unsafe {
+        Ok(Libsystemd {
+            open: required::<OpenFn>(handle, c"sd_journal_open")?,
+            close: required::<CloseFn>(handle, c"sd_journal_close")?,
+            add_match: required::<AddMatchFn>(handle, c"sd_journal_add_match")?,
+            add_disjunction: required::<JournalFn>(handle, c"sd_journal_add_disjunction")?,
+            seek_tail: required::<JournalFn>(handle, c"sd_journal_seek_tail")?,
+            previous: required::<JournalFn>(handle, c"sd_journal_previous")?,
+            next: required::<JournalFn>(handle, c"sd_journal_next")?,
+            get_data: required::<GetDataFn>(handle, c"sd_journal_get_data")?,
+            get_fd: required::<JournalFn>(handle, c"sd_journal_get_fd")?,
+            process: required::<JournalFn>(handle, c"sd_journal_process")?,
+            has_runtime_files: symbol::<JournalFn>(handle, c"sd_journal_has_runtime_files"),
+            has_persistent_files: symbol::<JournalFn>(handle, c"sd_journal_has_persistent_files"),
+        })
+    }
+}
+
+/// The text of a `-errno` libsystemd result.
+fn errno_text(result: c_int) -> String {
+    std::io::Error::from_raw_os_error(result.saturating_neg()).to_string()
+}
+
+/// The syslog name of a journal `PRIORITY` value.
+fn priority_name(priority: &[u8]) -> Option<&'static str> {
+    const NAMES: [&str; 8] = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"];
+    match priority {
+        [digit @ b'0'..=b'7'] => NAMES.get(usize::from(digit - b'0')).copied(),
+        _ => None,
+    }
+}
+
+/// The line an entry is matched as.
+fn entry_text(priority: Option<&[u8]>, identifier: Option<&[u8]>, message: &[u8]) -> String {
+    let mut text = String::new();
+    if let Some(name) = priority.and_then(priority_name) {
+        text.push('[');
+        text.push_str(name);
+        text.push_str("] ");
+    }
+    if let Some(identifier) = identifier.filter(|identifier| !identifier.is_empty()) {
+        text.push_str(&String::from_utf8_lossy(identifier));
+        text.push_str(": ");
+    }
+    text.push_str(&String::from_utf8_lossy(message));
+    text
+}
+
+/// An open journal, closed when dropped.
+struct Journal {
+    lib: &'static Libsystemd,
+    handle: NonNull<SdJournal>,
+    /// The thread that opened it: libsystemd allows no other to use it.
+    thread: ThreadId,
+}
+
+// SAFETY: sd-journal(3) lets an `sd_journal` be used by one thread only, the
+// one that opened it, for its whole life. The log collector is owned by the
+// collection thread (issue #87), which opens, reads and closes every journal;
+// `Send` is needed only because `Collector: Send`. `raw` checks the thread in
+// debug builds.
+unsafe impl Send for Journal {}
+
+impl Journal {
+    /// Opens the local system journal filtered to `unit`, positioned after its
+    /// newest entry.
+    fn open(lib: &'static Libsystemd, unit: &str) -> Result<Self, String> {
+        let mut raw: *mut SdJournal = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid place for the new journal pointer.
+        let result = unsafe { (lib.open)(&mut raw, SD_JOURNAL_LOCAL_ONLY | SD_JOURNAL_SYSTEM) };
+        let handle = NonNull::new(raw)
+            .filter(|_| result >= 0)
+            .ok_or_else(|| format!("sd_journal_open failed: {}", errno_text(result)))?;
+        // From here the journal closes itself on every early return.
+        let journal = Self {
+            lib,
+            handle,
+            thread: std::thread::current().id(),
+        };
+        journal.add_unit_matches(unit)?;
+        // Sets up inotify, so `process` sees the files journald adds as it rotates.
+        // SAFETY: an open journal.
+        journal.check("sd_journal_get_fd", unsafe { (lib.get_fd)(journal.raw()) })?;
+        if !journal.has_files() {
+            return Err("no journal files are readable; add the agent's user to the systemd-journal group".to_string());
+        }
+        // SAFETY: an open journal.
+        journal.check("sd_journal_seek_tail", unsafe { (lib.seek_tail)(journal.raw()) })?;
+        // Step back onto the newest entry, so `next` returns the first one written after it.
+        // SAFETY: an open journal.
+        journal.check("sd_journal_previous", unsafe { (lib.previous)(journal.raw()) })?;
+        Ok(journal)
+    }
+
+    fn raw(&self) -> *mut SdJournal {
+        debug_assert_eq!(
+            std::thread::current().id(),
+            self.thread,
+            "an sd_journal is used only by the thread that opened it"
+        );
+        self.handle.as_ptr()
+    }
+
+    fn check(&self, call: &str, result: c_int) -> Result<c_int, String> {
+        if result < 0 {
+            Err(format!("{call} failed: {}", errno_text(result)))
+        } else {
+            Ok(result)
+        }
+    }
+
+    /// False when libsystemd says it opened no journal file: the agent's user
+    /// may read none. True when this libsystemd cannot say.
+    fn has_files(&self) -> bool {
+        let (Some(runtime), Some(persistent)) = (self.lib.has_runtime_files, self.lib.has_persistent_files) else {
+            return true;
+        };
+        // SAFETY: an open journal.
+        unsafe { runtime(self.raw()) > 0 || persistent(self.raw()) > 0 }
+    }
+
+    fn add_match(&self, field_and_value: &str) -> Result<(), String> {
+        // SAFETY: an open journal and `len` bytes of "FIELD=value" (no NUL needed).
+        let result =
+            unsafe { (self.lib.add_match)(self.raw(), field_and_value.as_ptr().cast(), field_and_value.len()) };
+        self.check("sd_journal_add_match", result).map(drop)
+    }
+
+    fn add_disjunction(&self) -> Result<(), String> {
+        // SAFETY: an open journal.
+        self.check("sd_journal_add_disjunction", unsafe {
+            (self.lib.add_disjunction)(self.raw())
+        })
+        .map(drop)
+    }
+
+    /// The matches `journalctl -u` uses (`add_matches_for_unit`): matches on
+    /// different fields are ANDed, and a disjunction starts an OR'd group.
+    fn add_unit_matches(&self, unit: &str) -> Result<(), String> {
+        // The unit's own processes.
+        self.add_match(&format!("_SYSTEMD_UNIT={unit}"))?;
+        // Its core dumps.
+        self.add_disjunction()?;
+        self.add_match(&format!("MESSAGE_ID={COREDUMP_MESSAGE_ID}"))?;
+        self.add_match("_UID=0")?;
+        self.add_match(&format!("COREDUMP_UNIT={unit}"))?;
+        // What systemd logs about it ("Started ...", "Failed with result ...").
+        self.add_disjunction()?;
+        self.add_match("_PID=1")?;
+        self.add_match(&format!("UNIT={unit}"))?;
+        // What other root daemons log about it.
+        self.add_disjunction()?;
+        self.add_match("_UID=0")?;
+        self.add_match(&format!("OBJECT_SYSTEMD_UNIT={unit}"))
+    }
+
+    /// Takes in the changes inotify reported (new and rotated files).
+    fn process(&self) -> Result<(), String> {
+        // SAFETY: an open journal; its inotify descriptor is non-blocking.
+        self.check("sd_journal_process", unsafe { (self.lib.process)(self.raw()) })
+            .map(drop)
+    }
+
+    /// Moves to the next entry; false at the end.
+    fn next(&self) -> Result<bool, String> {
+        // SAFETY: an open journal.
+        self.check("sd_journal_next", unsafe { (self.lib.next)(self.raw()) })
+            .map(|moved| moved > 0)
+    }
+
+    /// The value of `field` in the current entry; `None` when the entry has none.
+    fn field(&self, name: &CStr) -> Option<Vec<u8>> {
+        let mut data: *const c_void = std::ptr::null();
+        let mut length = 0usize;
+        // SAFETY: an open journal on an entry, a NUL-terminated field name and
+        // valid places for the result.
+        let result = unsafe { (self.lib.get_data)(self.raw(), name.as_ptr(), &mut data, &mut length) };
+        if result < 0 || data.is_null() {
+            return None;
+        }
+        // SAFETY: on success `data` points at `length` bytes ("FIELD=value"),
+        // valid until the journal moves; they are copied at once.
+        let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) };
+        bytes.get(name.to_bytes().len() + 1..).map(<[u8]>::to_vec)
+    }
+
+    /// The current entry as the line its pattern is matched against; `None`
+    /// for an entry without a message.
+    fn current_text(&self) -> Option<String> {
+        let message = self.field(c"MESSAGE")?;
+        let priority = self.field(c"PRIORITY");
+        let identifier = self.field(c"SYSLOG_IDENTIFIER").or_else(|| self.field(c"_COMM"));
+        Some(entry_text(priority.as_deref(), identifier.as_deref(), &message))
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        // SAFETY: the journal is open and owned here alone, so it is closed once.
+        // (Not through `raw`: its debug check must not panic in a drop.)
+        unsafe { (self.lib.close)(self.handle.as_ptr()) };
+    }
+}
+
+/// One journal monitor: its unit, compiled pattern and open journal.
+pub(super) struct JournalWatch {
+    unit: String,
+    regex: Regex,
+    /// `None` until the first tick, and again after an error (the next tick
+    /// opens the journal again, after its newest entry).
+    journal: Option<Journal>,
+}
+
+impl std::fmt::Debug for JournalWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JournalWatch")
+            .field("unit", &self.unit)
+            .field("open", &self.journal.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl JournalWatch {
+    pub(super) fn new(unit: String, regex: Regex) -> Self {
+        Self {
+            unit,
+            regex,
+            journal: None,
+        }
+    }
+
+    /// Queues the matches among the entries written since the last tick. The
+    /// first tick only opens the journal, so a new watch starts after the
+    /// newest entry.
+    pub(super) fn poll(&mut self, config: &LogMonitorConfig, location: &str, pending: &mut Vec<LogMatch>) {
+        let Some(journal) = &self.journal else {
+            let opened = libsystemd()
+                .map_err(str::to_string)
+                .and_then(|lib| Journal::open(lib, &self.unit));
+            match opened {
+                Ok(journal) => self.journal = Some(journal),
+                Err(error) => log::warn!("LogCollector cannot read the journal unit={} error={error}", self.unit),
+            }
+            return;
+        };
+        if let Err(error) = read(journal, &self.regex, config, location, pending) {
+            log::warn!(
+                "LogCollector journal read failed unit={} error={error}; opening it again",
+                self.unit
+            );
+            self.journal = None;
+        }
+    }
+}
+
+/// Reads entries until the journal has no more or the tick's budget is spent.
+/// `next` moves one entry at a time, so an entry not read stays for the next tick.
+fn read(
+    journal: &Journal,
+    regex: &Regex,
+    config: &LogMonitorConfig,
+    location: &str,
+    pending: &mut Vec<LogMatch>,
+) -> Result<(), String> {
+    journal.process()?;
+    let mut budget = EntryBudget::new();
+    while budget.entries_left() > 0 && journal.next()? {
+        let Some(text) = journal.current_text() else {
+            budget.record(0, false);
+            continue;
+        };
+        let line = entry_line(&text);
+        let matched = emit_if_match(line.as_bytes(), regex, config, location, pending);
+        budget.record(line.len(), matched);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_journal_priorities_when_named_then_they_read_as_syslog_names_them() {
+        assert_eq!(priority_name(b"0"), Some("emerg"));
+        assert_eq!(priority_name(b"3"), Some("err"));
+        assert_eq!(priority_name(b"4"), Some("warning"));
+        assert_eq!(priority_name(b"7"), Some("debug"));
+        assert_eq!(priority_name(b"8"), None);
+        assert_eq!(priority_name(b"03"), None);
+        assert_eq!(priority_name(b""), None);
+    }
+
+    #[test]
+    fn given_entry_fields_when_its_text_is_built_then_priority_and_identifier_lead_the_message() {
+        // GIVEN entries with and without a priority and identifier
+        // WHEN their text is built
+        // THEN it reads as journalctl shows the entry, with the priority first
+        assert_eq!(
+            entry_text(Some(b"3"), Some(b"nginx"), b"open() \"/x\" failed"),
+            "[err] nginx: open() \"/x\" failed"
+        );
+        assert_eq!(
+            entry_text(None, Some(b"systemd"), b"Started nginx.service."),
+            "systemd: Started nginx.service."
+        );
+        assert_eq!(entry_text(Some(b"6"), None, b"hello"), "[info] hello");
+        assert_eq!(entry_text(None, Some(b""), b"bare"), "bare");
+        assert_eq!(entry_text(None, None, b"bad \xff byte"), "bad \u{fffd} byte");
+    }
+}

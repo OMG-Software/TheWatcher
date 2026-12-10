@@ -5,6 +5,7 @@ use std::io::Write;
 
 use thewatcher::collector_config::{CollectorConfig, LogMonitorConfig};
 use thewatcher::collectors::Collector;
+use thewatcher::collectors::log::LogAllowlist;
 use thewatcher::metrics::SystemMetrics;
 use thewatcher_agent::collector_set::CollectorSet;
 
@@ -15,7 +16,7 @@ fn log_monitor(path: &std::path::Path) -> CollectorConfig {
             pattern: "ERROR".to_string(),
             indicator_name: "errors".to_string(),
             severity: "red".to_string(),
-            enabled: true,
+            ..LogMonitorConfig::default()
         }],
         ..CollectorConfig::default()
     }
@@ -24,7 +25,7 @@ fn log_monitor(path: &std::path::Path) -> CollectorConfig {
 #[test]
 fn given_a_collector_set_when_visited_then_every_collector_is_seen_in_collection_order() {
     // GIVEN a collector set
-    let mut set = CollectorSet::new(5, Vec::new());
+    let mut set = CollectorSet::new(5, LogAllowlist::default());
 
     // WHEN it is visited
     let mut names = Vec::new();
@@ -40,7 +41,13 @@ fn given_a_server_pushed_log_monitor_when_applied_then_the_log_collector_reports
     let dir = tempfile::tempdir().expect("temp dir");
     let log_path = dir.path().join("app.log");
     fs::write(&log_path, "old ERROR line\n").expect("write log");
-    let mut set = CollectorSet::new(5, vec![dir.path().to_path_buf()]);
+    let mut set = CollectorSet::new(
+        5,
+        LogAllowlist {
+            dirs: vec![dir.path().to_path_buf()],
+            ..LogAllowlist::default()
+        },
+    );
 
     // WHEN the server's monitor is applied, a line is appended and the log collector ticks
     set.apply(&log_monitor(&log_path));
@@ -63,7 +70,7 @@ fn given_no_allowlist_when_a_log_monitor_is_applied_then_nothing_is_read() {
     let dir = tempfile::tempdir().expect("temp dir");
     let log_path = dir.path().join("app.log");
     fs::write(&log_path, "").expect("write log");
-    let mut set = CollectorSet::new(5, Vec::new());
+    let mut set = CollectorSet::new(5, LogAllowlist::default());
 
     // WHEN a monitor for the file is applied and an error line is appended
     set.apply(&log_monitor(&log_path));
@@ -78,7 +85,7 @@ fn given_no_allowlist_when_a_log_monitor_is_applied_then_nothing_is_read() {
 #[test]
 fn given_a_process_limit_when_it_is_changed_then_the_next_snapshot_honours_it() {
     // GIVEN a set reporting up to 1000 processes
-    let mut set = CollectorSet::new(1000, Vec::new());
+    let mut set = CollectorSet::new(1000, LogAllowlist::default());
     let mut wide = SystemMetrics::default();
     set.process_mut().update(&mut wide).expect("process table is readable");
 

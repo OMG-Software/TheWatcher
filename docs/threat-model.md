@@ -107,9 +107,10 @@ working document for audit, design review, and regression testing.
   control characters, Unicode line separators and invalid bytes with `?` and
   truncates, so an agent cannot forge log lines or inject terminal escapes.
   retention pruning run on the server's receive clock.
-- Log-monitor paths and patterns are validated server-side, restricted to
-  global admins, and enforced against an agent-local `LOG_ALLOWED_DIRS`
-  allowlist the server cannot change.
+- Log-monitor paths, journal units, Event Log channels and patterns are
+  validated server-side, restricted to global admins, and enforced against
+  agent-local allowlists the server cannot change (`LOG_ALLOWED_DIRS`,
+  `LOG_ALLOWED_JOURNAL_UNITS`, `LOG_ALLOWED_EVENT_CHANNELS`).
 - Store integrity: group membership saves are transactional, so a failed save
   cannot leave an agent or user with no groups (which would hide the agent
   from, or lock out, group-scoped users). A database read error is an
@@ -361,9 +362,15 @@ working document for audit, design review, and regression testing.
   rendered, so a `javascript:` URL in an old database is neither sent to webhook
   receivers nor shown as a link. Residual risk: a link may point to any http(s)
   site an authorised operator chooses.
-- Log-monitor paths make an agent read local files and surface their contents
-  on the dashboard, so configuring them requires `global_admin`; the agent
-  additionally only reads regular files inside its local `LOG_ALLOWED_DIRS`.
+- Log monitors make an agent read local files, journal units or Event Log
+  channels and surface their contents on the dashboard, so configuring them
+  requires `global_admin`; the agent additionally only reads regular files
+  inside its local `LOG_ALLOWED_DIRS`, units in `LOG_ALLOWED_JOURNAL_UNITS` and
+  channels in `LOG_ALLOWED_EVENT_CHANNELS`. A unit or channel name is checked
+  against a fixed character set on both sides, so it cannot name a file
+  (an `.evtx` path) or widen the journal match. The Windows agent runs as
+  LocalSystem and can read the Security channel, which holds account names
+  and addresses: it is read only when the operator allowlists it.
 - A log-monitor pattern that backtracks exponentially (`(a+)+$`, `(a|aa)*c`,
   `.*.*.*z`) would block the agent collection thread while it holds the
   collector lock (#169). `common/log_pattern.hpp` refuses back-references,
@@ -479,8 +486,12 @@ still worth doing when webhooks are enabled.
   egress filtering at the network layer covers that.
 - Agent compromise can still produce false local metrics for that host. The
   server authenticates the agent identity, not the truth of host telemetry.
-- Log monitoring is disabled until the operator sets `LOG_ALLOWED_DIRS` on the
-  agent; hardlinks to files outside the allowlist cannot be detected.
+- Log monitoring of files, the journal and the Event Log is disabled until the
+  operator sets `LOG_ALLOWED_DIRS`, `LOG_ALLOWED_JOURNAL_UNITS` or
+  `LOG_ALLOWED_EVENT_CHANNELS` on the agent; hardlinks to files outside the
+  allowlist cannot be detected. A journal monitor also reads what systemd and
+  other root daemons log about its unit (as `journalctl -u` does), which may
+  name other units.
 - Windows installs made before 0.8.0 keep the old config-directory ACL (Users:
   modify) until the 0.8.0 installer is re-run.
 - With `ZMQ_ROUTER_HANDOVER`, an approved agent that sets another agent's

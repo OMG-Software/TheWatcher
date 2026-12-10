@@ -2,6 +2,7 @@ import React from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { setAgentCollectorConfig } from '../api';
 import { buildCollectorDraft } from '../collectorDraft';
+import { LOG_SOURCES, logLocation, logSourceOf, logSourceOption, withLogLocation, withLogSource } from '../logSources';
 import { ActionError } from './ActionError';
 import { ActionButton } from './ActionButton';
 import { AgentIdentity } from './AgentIdentity';
@@ -9,7 +10,7 @@ import { ColumnHeading, MBPS_COLUMNS, MetricRow, MetricTable, PERCENT_COLUMNS } 
 import { NumberField } from './Field';
 import { Modal } from './Modal';
 import { ActionFailureContext, type RunAction } from '../hooks/useRunAction';
-import type { AgentCollectorConfigUpdate, CollectorConfig, DashboardAgent, DiskMonitorConfig, GroupRecord, LogMonitorConfig, NetworkInterfaceConfig, ProcessWatchConfig } from '../models';
+import type { AgentCollectorConfigUpdate, CollectorConfig, DashboardAgent, DiskMonitorConfig, GroupRecord, LogMonitorConfig, LogSource, NetworkInterfaceConfig, ProcessWatchConfig } from '../models';
 import { DEFAULT_ANOMALY_CONFIG, DEFAULT_PERCENT_THRESHOLDS } from '../status';
 
 export function AgentConfigModal({
@@ -296,7 +297,7 @@ export function AgentConfigModal({
                 onClick={() =>
                   updateConfig((config) => ({
                     ...config,
-                    logs: [...(config.logs ?? []), { path: '', pattern: '', indicator_name: '', severity: 'red', enabled: true }],
+                    logs: [...(config.logs ?? []), { path: '', pattern: '', indicator_name: '', severity: 'red', enabled: true, source: 'file', target: '' }],
                   }))
                 }
               />
@@ -305,7 +306,11 @@ export function AgentConfigModal({
               <div className="config-table log-columns">
                 <div className="config-table-head">
                   <ColumnHeading help="Untick to turn this watch off without deleting it." label="Enabled" />
-                  <ColumnHeading help="Absolute path to the log file the agent should scan." label="Log file path" />
+                  <ColumnHeading help="Where the agent reads entries from: a log file, the systemd journal on Linux, or a Windows Event Log channel." label="Source" />
+                  <ColumnHeading
+                    help="File: the absolute path of the log file. Journal: the systemd unit, such as nginx.service. Event Log: the channel as Event Viewer names it, such as System. The agent reads only what its own allowlist names."
+                    label="Log"
+                  />
                   <ColumnHeading help="Regular expression pattern that identifies matching log lines." label="Match pattern" />
                   <ColumnHeading help="Dashboard indicator name to use when this log pattern matches." label="Indicator name" />
                   <ColumnHeading help="Alert severity raised when this log pattern matches." label="Severity" />
@@ -316,7 +321,17 @@ export function AgentConfigModal({
                     <span className="config-table-check">
                       <input aria-label="Enabled" type="checkbox" checked={log.enabled} onChange={(event) => updateLog(index, (current) => ({ ...current, enabled: event.target.checked }))} />
                     </span>
-                    <input aria-label="Log file path" value={log.path} placeholder="/var/log/syslog" onChange={(event) => updateLog(index, (current) => ({ ...current, path: event.target.value }))} />
+                    <select aria-label="Log source" value={logSourceOf(log)} onChange={(event) => updateLog(index, (current) => withLogSource(current, event.target.value as LogSource))}>
+                      {LOG_SOURCES.map((option) => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                    <input
+                      aria-label={logSourceOption(log).locationLabel}
+                      value={logLocation(log)}
+                      placeholder={logSourceOption(log).placeholder}
+                      onChange={(event) => updateLog(index, (current) => withLogLocation(current, event.target.value))}
+                    />
                     <input aria-label="Log match pattern" value={log.pattern} placeholder="regex pattern" onChange={(event) => updateLog(index, (current) => ({ ...current, pattern: event.target.value }))} />
                     <input aria-label="Log indicator name" value={log.indicator_name} placeholder="indicator name" onChange={(event) => updateLog(index, (current) => ({ ...current, indicator_name: event.target.value }))} />
                     <select aria-label="Log severity" value={log.severity} onChange={(event) => updateLog(index, (current) => ({ ...current, severity: event.target.value as LogMonitorConfig['severity'] }))}>

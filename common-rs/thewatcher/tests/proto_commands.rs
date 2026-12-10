@@ -6,8 +6,8 @@ mod proto_common;
 
 use proto_common::*;
 use thewatcher::collector_config::{
-    AnomalyConfig, CollectorConfig, DiskMonitorConfig, LogMonitorConfig, NetworkInterfaceConfig, NetworkThresholds,
-    PercentThresholds, ProcessWatchConfig,
+    AnomalyConfig, CollectorConfig, DiskMonitorConfig, LogMonitorConfig, LogSource, NetworkInterfaceConfig,
+    NetworkThresholds, PercentThresholds, ProcessWatchConfig,
 };
 use thewatcher::commands::{
     AckMessage, CommandMessage, CommandType, ConfigUpdate, SetIntervalArgs, SetProcessLimitArgs,
@@ -301,6 +301,8 @@ fn log_cfg() -> LogMonitorConfig {
         indicator_name: "errors".to_string(),
         severity: "amber".to_string(),
         enabled: false,
+        source: "journal".to_string(),
+        target: "nginx.service".to_string(),
     }
 }
 
@@ -379,10 +381,11 @@ fn given_a_collector_config_when_encoded_then_it_is_the_fourteen_element_libcbor
 }
 
 #[test]
-fn given_a_log_monitor_when_encoded_then_the_field_order_is_path_pattern_indicator_severity_enabled() {
+fn given_a_log_monitor_when_encoded_then_the_field_order_is_path_pattern_indicator_severity_enabled_source_target() {
     // GIVEN a log monitor
     // WHEN it is encoded
-    // THEN the array is in the order the server expects
+    // THEN the array is in the order the server expects, source and target last
+    // so that agents reading only the first five elements still decode it
     assert_eq!(
         pack(&log_cfg()),
         array(&[
@@ -390,9 +393,57 @@ fn given_a_log_monitor_when_encoded_then_the_field_order_is_path_pattern_indicat
             text("(?i)error|fail\u{e9}"),
             text("errors"),
             text("amber"),
-            boolean(false)
+            boolean(false),
+            text("journal"),
+            text("nginx.service")
         ])
     );
+}
+
+#[test]
+fn given_a_five_element_log_monitor_from_an_older_server_when_unpacked_then_it_is_a_file_monitor() {
+    // GIVEN a log monitor as servers before journal and Event Log support sent it
+    let five = array(&[
+        text("/var/log/syslog"),
+        text("ERROR"),
+        text("errors"),
+        text("red"),
+        boolean(true),
+    ]);
+
+    // WHEN it is unpacked
+    let decoded: LogMonitorConfig = unpack(&five).unwrap();
+
+    // THEN it reads a file and names no target
+    assert_eq!(decoded.source, "file");
+    assert_eq!(decoded.log_source(), Some(LogSource::File));
+    assert_eq!(decoded.target, "");
+    assert_eq!(decoded.path, "/var/log/syslog");
+}
+
+#[test]
+fn given_a_log_monitor_with_a_source_this_build_does_not_know_when_unpacked_then_it_decodes_with_no_known_source() {
+    // GIVEN a log monitor from a newer server, with a source added after this
+    // build and one more element after it
+    let future = array(&[
+        text(""),
+        text("ERROR"),
+        text("errors"),
+        text("red"),
+        boolean(true),
+        text("carrier-pigeon"),
+        text("loft-3"),
+        uint(42),
+    ]);
+
+    // WHEN it is unpacked
+    let decoded: LogMonitorConfig = unpack(&future).unwrap();
+
+    // THEN it still decodes, so the rest of the collector config is kept, and
+    // the agent can tell that it does not know the source
+    assert_eq!(decoded.source, "carrier-pigeon");
+    assert_eq!(decoded.target, "loft-3");
+    assert_eq!(decoded.log_source(), None);
 }
 
 /// The first ten elements of a collector config, in wire order.
@@ -496,6 +547,8 @@ fn given_a_collector_config_with_extra_trailing_elements_when_unpacked_then_they
             text("i"),
             text("red"),
             boolean(true),
+            text("file"),
+            text(""),
             uint(1),
         ])]),
         array(&[uint(1), array(&[uint(2)])]),

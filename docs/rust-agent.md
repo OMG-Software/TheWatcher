@@ -180,6 +180,10 @@ differs is a bug.
 
 ### Log monitoring
 
+- **Journal and Event Log.** Only the Rust agent reads journal and Event Log
+  monitors ([Configuration](configuration.md#journal-and-event-log-monitors)).
+  The C++ agent skips them, as it skips any monitor without a file path, and
+  the server always sends them without one.
 - **Regex engine.** Patterns are compiled with the Rust `regex` crate instead
   of C++ `std::regex` (ECMAScript). The `regex` crate runs in linear time, so a
   pattern cannot backtrack exponentially. The structural check from #169

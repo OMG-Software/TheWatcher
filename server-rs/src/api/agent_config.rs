@@ -4,7 +4,8 @@
 //! [`crate::webhook`], where the logging code can use it too).
 
 use serde_json::{Value, json};
-use thewatcher::collector_config::{CollectorConfig, NetworkThresholds, PercentThresholds};
+use thewatcher::collector_config::{CollectorConfig, LogSource, NetworkThresholds, PercentThresholds};
+use thewatcher::log_target::check_log_target;
 
 use crate::json::{self, ToJson};
 use crate::sodium;
@@ -57,8 +58,10 @@ pub fn validate_network_thresholds(thresholds: &NetworkThresholds, label: &str) 
 }
 
 /// Rejects an invalid collector config with a 400. Checks thresholds, reading
-/// counts and required names. SEC-10: log monitors need a path (<= 4096
-/// chars), a pattern (<= 256), an indicator name (<= 64) and a severity of
+/// counts and required names. SEC-10: log monitors need a known source; a
+/// file monitor a path (<= 4096 chars) and no target, a journal or Event Log
+/// monitor a valid unit or channel name in target and no path; and every
+/// monitor a pattern (<= 256), an indicator name (<= 64) and a severity of
 /// yellow, amber or red.
 pub fn validate_collector_config(config: &CollectorConfig) -> Result<(), ApiError> {
     validate_percent_thresholds(&config.cpu, "cpu")?;
@@ -115,17 +118,40 @@ pub fn validate_collector_config(config: &CollectorConfig) -> Result<(), ApiErro
             )));
         }
     }
-    // SEC-10: log-monitor entries name files the agent will read whose
-    // contents then surface on the dashboard: validate them strictly.
+    // SEC-10: log-monitor entries name files, journal units and Event Log
+    // channels the agent will read whose contents then surface on the
+    // dashboard: validate them strictly.
     for log in &config.logs {
         no_nul("log path", &log.path)?;
         no_nul("log pattern", &log.pattern)?;
         no_nul("log indicator_name", &log.indicator_name)?;
-        if log.path.is_empty() {
-            return Err(invalid("log path is required".to_string()));
+        no_nul("log source", &log.source)?;
+        no_nul("log target", &log.target)?;
+        let Some(source) = log.log_source() else {
+            return Err(invalid("log source must be file, journal, or eventlog".to_string()));
+        };
+        if source == LogSource::File {
+            if log.path.is_empty() {
+                return Err(invalid("log path is required".to_string()));
+            }
+            if log.path.len() > 4096 {
+                return Err(invalid("log path is too long".to_string()));
+            }
+        } else if !log.path.is_empty() {
+            // Agents that predate `source` skip a monitor with an empty path;
+            // given a path they would tail it as a file instead.
+            return Err(invalid(format!(
+                "log path must be empty for a {} monitor; name the {} in target",
+                source.as_str(),
+                if source == LogSource::Journal {
+                    "unit"
+                } else {
+                    "channel"
+                }
+            )));
         }
-        if log.path.len() > 4096 {
-            return Err(invalid("log path is too long".to_string()));
+        if let Some(reason) = check_log_target(source, &log.target) {
+            return Err(invalid(format!("log target rejected: {reason}")));
         }
         if log.pattern.is_empty() || log.pattern.len() > 256 {
             return Err(invalid("log pattern must be 1-256 characters".to_string()));

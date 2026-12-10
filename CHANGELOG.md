@@ -5,6 +5,38 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+
+- Log monitors can read the systemd journal on Linux and Windows Event Log
+  channels, as well as files. A monitor has a `source` (`file`, `journal` or
+  `eventlog`); a journal monitor names a unit and reads what `journalctl -u`
+  shows for it, and an Event Log monitor names a channel such as `System` or
+  `Microsoft-Windows-Sysmon/Operational`. Each entry is matched as one line,
+  `[err] nginx: ...` or `[Error] 7031 Service Control Manager: ...`, so a
+  pattern can match on the priority, level or event id. The dashboard's Log
+  Watches table has a Source column. As with files, a new monitor starts at
+  the newest entry, and matches are capped per tick.
+- Agent allowlists `LOG_ALLOWED_JOURNAL_UNITS` and `LOG_ALLOWED_EVENT_CHANNELS`
+  (comma separated), beside `LOG_ALLOWED_DIRS`. Each source stays disabled
+  until its allowlist is set, and the server cannot change them. The Linux
+  agent needs the `systemd-journal` group to read the journal; the unit file
+  shows how to add it.
+- The Linux agent loads libsystemd when the first journal monitor runs, so it
+  still starts where there is none, and only its journal monitors are skipped
+  ([ADR-0017](docs/adr/0017-the-agent-loads-libsystemd-at-runtime-to-read-the-journal.md)).
+
+### Changed
+
+- `LogMonitorConfig` on the wire has two more elements, `source` and `target`.
+  Older agents and the C++ agent (FreeBSD) read the first five and skip
+  journal and Event Log monitors, which the server sends with an empty path;
+  an older server's five-element monitor is a file monitor. The REST API
+  refuses a journal or Event Log monitor with a path, a file monitor with a
+  target, an unknown source and a unit or channel name outside the allowed
+  characters (`400`).
+- The agent's warning for a log source whose allowlist is unset now names the
+  source: `Log monitoring of files disabled: LOG_ALLOWED_DIRS is not configured`.
+
 ## [0.12.0] - 2026-12-08
 
 ### Changed

@@ -329,7 +329,9 @@ json_struct!(LogMonitorConfig {
     pattern: plain,
     indicator_name: plain,
     severity: plain,
-    enabled: plain
+    enabled: plain,
+    source: plain,
+    target: plain
 });
 json_struct!(CollectorConfig {
     cpu: nested,
@@ -545,6 +547,42 @@ mod tests {
         let back: CollectorConfig = get(&config.to_json()).unwrap();
         // THEN nothing is lost
         assert_eq!(back, config);
+    }
+
+    #[test]
+    fn given_a_stored_log_monitor_from_before_journal_support_when_read_then_it_is_a_file_monitor() {
+        // GIVEN a log monitor stored without source and target
+        let stored = serde_json::json!({
+            "path": "/var/log/app.log",
+            "pattern": "ERROR",
+            "indicator_name": "App",
+            "severity": "red",
+            "enabled": true
+        });
+        // WHEN it is read
+        let config: LogMonitorConfig = get(&stored).unwrap();
+        // THEN it reads a file and names no target
+        assert_eq!(config.source, "file");
+        assert_eq!(config.target, "");
+        assert_eq!(config.path, "/var/log/app.log");
+    }
+
+    #[test]
+    fn given_a_journal_monitor_when_written_then_source_and_target_are_in_the_json() {
+        // GIVEN a journal monitor
+        let config = LogMonitorConfig {
+            pattern: "failed".into(),
+            indicator_name: "nginx".into(),
+            source: "journal".into(),
+            target: "nginx.service".into(),
+            ..LogMonitorConfig::default()
+        };
+        // WHEN it is written
+        let json = config.to_json();
+        // THEN the API sees its source and unit, and an empty path
+        assert_eq!(json["source"], "journal");
+        assert_eq!(json["target"], "nginx.service");
+        assert_eq!(json["path"], "");
     }
 
     #[test]
