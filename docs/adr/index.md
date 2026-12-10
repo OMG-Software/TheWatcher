@@ -30,3 +30,9 @@ records disagree.
 | [0015](0015-webhooks-never-reach-restricted-addresses-by-name.md) | Webhooks never reach restricted addresses by name | Accepted | 2026-12-09 |
 | [0016](0016-the-first-admin-password-is-generated-and-shown-at-install.md) | The first admin password is generated and shown at install | Accepted | 2026-12-09 |
 | [0017](0017-the-agent-loads-libsystemd-at-runtime-to-read-the-journal.md) | The agent loads libsystemd at runtime to read the journal | Accepted | 2026-12-10 |
+| [0018](0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md) | The server is multi-tenant, with a global tenant over the others | Accepted | 2026-12-10 |
+| [0019](0019-permissions-come-from-three-built-in-groups-in-each-tenant.md) | Permissions come from three built-in groups in each tenant | Accepted | 2026-12-10 |
+| [0020](0020-users-sign-in-with-an-email-address.md) | Users sign in with an email address | Accepted | 2026-12-10 |
+| [0021](0021-each-tenant-enrolls-agents-with-its-own-token.md) | Each tenant enrolls agents with its own token | Accepted | 2026-12-10 |
+| [0022](0022-tenants-share-the-servers-one-curve-key.md) | Tenants share the server's one CURVE key | Accepted | 2026-12-10 |
+| [0023](0023-the-multi-tenant-release-starts-from-an-empty-database.md) | The multi-tenant release starts from an empty database | Accepted | 2026-12-10 |
