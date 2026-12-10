@@ -463,8 +463,10 @@ A log monitor has a source: a file (the default), the journal or the Event
 Log. A journal monitor names a systemd unit and reads what `journalctl -u
 <unit>` shows: the unit's own messages, its core dumps and what systemd logs
 about it (`Started ...`, `Failed with result ...`). An Event Log monitor names
-a channel. Like a file monitor, a new monitor starts at the newest entry, so
-switching one on does not raise alerts for history.
+an Admin or Operational channel; Analytic and Debug channels cannot be
+watched, because Windows offers no subscription to them. Like a file monitor,
+a new monitor starts at the newest entry, so switching one on does not raise
+alerts for history.
 
 Each entry is matched as one line, so a pattern can anchor on its first part:
 
@@ -474,8 +476,9 @@ Each entry is matched as one line, so a pattern can anchor on its first part:
 | Event Log | `[<level>] <event id> <provider>: <message>` | `[Error] 7031 Service Control Manager: The Spooler service terminated unexpectedly. ...` |
 
 The journal priority is the syslog name (`emerg`, `alert`, `crit`, `err`,
-`warning`, `notice`, `info`, `debug`) and is left out when an entry has none;
-the identifier is `SYSLOG_IDENTIFIER`, else the process name. The Event Log
+`warning`, `notice`, `info`, `debug`); an entry without one reads as `info`,
+as `journalctl` shows it. The identifier is `SYSLOG_IDENTIFIER`, else the
+process name. The Event Log
 level is `Critical`, `Error`, `Warning`, `Information` or `Verbose`, and
 Security events read `Audit Success` or `Audit Failure`. The message is the
 one Event Viewer shows; when Windows cannot format it (the provider's message

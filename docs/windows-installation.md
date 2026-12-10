@@ -225,7 +225,10 @@ Restart-Service TheWatcherAgent
 
 The agent service runs as LocalSystem, which can read every channel, Security
 included. Matched events appear on the dashboard, so allow only the channels
-whose contents may be shown there. See
+whose contents may be shown there. Admin and Operational channels can be
+watched; Analytic and Debug channels cannot, even as LocalSystem, because
+Windows offers no subscription to them (Event Viewer lists a channel's type
+in its properties). See
 [Configuration](configuration.md#journal-and-event-log-monitors).
 
 ### Approve the agent

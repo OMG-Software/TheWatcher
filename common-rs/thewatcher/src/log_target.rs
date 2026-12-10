@@ -48,8 +48,9 @@ pub fn check_log_target(source: LogSource, target: &str) -> Option<&'static str>
         LogSource::Journal => {
             if target.is_empty() {
                 Some("a journal monitor needs a unit name")
-            } else if target.len() > MAX_JOURNAL_UNIT_LEN {
-                Some("the unit name is longer than 255 characters")
+            } else if target.len() + missing_type_len(target) > MAX_JOURNAL_UNIT_LEN {
+                // The name systemd sees is the completed one (`journal_unit_name`).
+                Some("the unit name, with .service added when it has no type, is longer than 255 characters")
             } else if !target.bytes().all(is_unit_name_byte) {
                 Some("a unit name may contain only letters, digits and : - _ . \\ @")
             } else if target.starts_with('.') || target.starts_with('-') {
@@ -78,14 +79,23 @@ pub fn check_log_target(source: LogSource, target: &str) -> Option<&'static str>
 /// `nginx` is `nginx.service`, and a name that already ends in a unit type
 /// (`cron.service`, `session-3.scope`) is unchanged.
 pub fn journal_unit_name(target: &str) -> String {
+    if missing_type_len(target) == 0 {
+        target.to_string()
+    } else {
+        format!("{target}{SERVICE_SUFFIX}")
+    }
+}
+
+/// What `journal_unit_name` appends to `target`: `.service`, unless it ends in
+/// a unit type already.
+const SERVICE_SUFFIX: &str = ".service";
+
+/// The length `journal_unit_name` adds to `target`.
+fn missing_type_len(target: &str) -> usize {
     let has_type = target
         .rsplit_once('.')
         .is_some_and(|(stem, suffix)| !stem.is_empty() && UNIT_TYPES.contains(&suffix));
-    if has_type {
-        target.to_string()
-    } else {
-        format!("{target}.service")
-    }
+    if has_type { 0 } else { SERVICE_SUFFIX.len() }
 }
 
 /// True when two Event Log channel names name the same channel: Windows
@@ -123,8 +133,14 @@ mod tests {
         ] {
             assert!(check_log_target(LogSource::Journal, bad).is_some(), "{bad}");
         }
-        assert!(check_log_target(LogSource::Journal, &"a".repeat(256)).is_some());
-        assert_eq!(check_log_target(LogSource::Journal, &"a".repeat(255)), None);
+        // The limit is on the completed name: a bare name gets ".service" (8 more).
+        let typed = format!("{}.service", "a".repeat(247));
+        assert_eq!(typed.len(), 255);
+        assert_eq!(check_log_target(LogSource::Journal, &typed), None);
+        assert!(check_log_target(LogSource::Journal, &format!("a{typed}")).is_some());
+        assert_eq!(check_log_target(LogSource::Journal, &"a".repeat(247)), None);
+        assert!(check_log_target(LogSource::Journal, &"a".repeat(248)).is_some());
+        assert!(check_log_target(LogSource::Journal, &"a".repeat(255)).is_some());
     }
 
     #[test]

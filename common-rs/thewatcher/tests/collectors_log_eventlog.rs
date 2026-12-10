@@ -208,3 +208,43 @@ fn given_a_channel_that_does_not_exist_when_ticked_then_nothing_is_reported_and_
     assert_eq!(matches.len(), 1, "{matches:?}");
     assert_eq!(matches[0].indicator_name, "app");
 }
+
+#[test]
+fn given_more_event_bytes_than_a_tick_reads_when_ticked_then_each_tick_stays_in_budget_and_none_are_lost() {
+    // GIVEN a monitor, and 100 matching events of about 14 KB each: a full
+    // batch of 64 is under the 1 MiB a watch reads per tick, so a tick takes
+    // a second batch and crosses the limit inside it
+    const EVENTS: usize = 100;
+    const BYTES_PER_TICK: usize = 1024 * 1024;
+    const LINE_LIMIT: usize = 64 * 1024;
+    let token = token("budget");
+    let mut collector = subscribed(&["Application"], vec![application_watch(&token, "big")]);
+    let padding = "x".repeat(14_000);
+    for n in 0..EVENTS {
+        report(EVENTLOG_WARNING_TYPE, 4300, &format!("{token} #{n:03}# {padding}"));
+    }
+    // Delivery is asynchronous: let every event reach the subscription first,
+    // so the first tick has more waiting than its budget.
+    std::thread::sleep(Duration::from_secs(2));
+
+    // WHEN the collector ticks until every event has been reported
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut ticks: Vec<Vec<LogMatch>> = Vec::new();
+    while Instant::now() < deadline && ticks.iter().map(Vec::len).sum::<usize>() < EVENTS {
+        ticks.push(tick_and_take(&mut collector));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    // THEN no tick read more than its budget (plus the one event that crossed it)
+    for tick in &ticks {
+        let bytes: usize = tick.iter().map(|m| m.matched_line.len()).sum();
+        assert!(bytes <= BYTES_PER_TICK + LINE_LIMIT, "one tick read {bytes} bytes");
+    }
+    // AND every event was reported once, in order: none was lost between ticks
+    let numbers: Vec<usize> = ticks
+        .iter()
+        .flatten()
+        .filter_map(|m| m.matched_line.split('#').nth(1)?.parse().ok())
+        .collect();
+    assert_eq!(numbers, (0..EVENTS).collect::<Vec<_>>());
+}

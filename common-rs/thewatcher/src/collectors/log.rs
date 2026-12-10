@@ -746,11 +746,12 @@ fn entry_line(text: &str) -> String {
         let run_start = line.len();
         let mut has_break = false;
         let mut next = Some(c);
+        // The whole run is read, so a run past the limit still folds; only
+        // what can fit is kept.
         while let Some(space) = next {
             has_break |= matches!(space, '\n' | '\r');
-            line.push(space);
-            if line.len() > MAX_LINE_LEN {
-                break;
+            if line.len() <= MAX_LINE_LEN {
+                line.push(space);
             }
             next = chars.next_if(|c| c.is_whitespace());
         }
@@ -998,20 +999,12 @@ impl LogCollector {
             self.forget(&key);
             return;
         }
-        let (allowed, variable) = match source {
-            LogSource::Journal => {
-                let unit = journal_unit_name(&config.target);
-                (self.allowed_journal_units.contains(&unit), "LOG_ALLOWED_JOURNAL_UNITS")
-            }
-            LogSource::EventLog => (
-                self.allowed_event_channels
-                    .iter()
-                    .any(|channel| same_event_channel(channel, &config.target)),
-                "LOG_ALLOWED_EVENT_CHANNELS",
-            ),
-            LogSource::File => (false, "LOG_ALLOWED_DIRS"),
-        };
-        if !allowed {
+        if !self.allowlisted(source, &config.target) {
+            let variable = match source {
+                LogSource::Journal => "LOG_ALLOWED_JOURNAL_UNITS",
+                LogSource::EventLog => "LOG_ALLOWED_EVENT_CHANNELS",
+                LogSource::File => "LOG_ALLOWED_DIRS",
+            };
             log::warn!("LogCollector path={location} is not in {variable}");
             self.forget(&key);
             return;
@@ -1037,6 +1030,20 @@ impl LogCollector {
             }
             // Not reached: `runnable_sources` leaves out what this platform lacks.
             _ => {}
+        }
+    }
+
+    /// True when the journal unit or Event Log channel `target` is in its
+    /// allowlist. Units compare completed (`sshd` is `sshd.service`, on both
+    /// sides) and channels without regard to case. Files have their own check.
+    fn allowlisted(&self, source: LogSource, target: &str) -> bool {
+        match source {
+            LogSource::Journal => self.allowed_journal_units.contains(&journal_unit_name(target)),
+            LogSource::EventLog => self
+                .allowed_event_channels
+                .iter()
+                .any(|channel| same_event_channel(channel, target)),
+            LogSource::File => false,
         }
     }
 
@@ -1204,6 +1211,27 @@ mod entry_tests {
     use super::*;
 
     #[test]
+    fn given_allowlists_with_bare_unit_names_when_targets_are_checked_then_units_compare_completed() {
+        // GIVEN allowlists as the docs show them: a unit with and one without its type
+        let mut collector = LogCollector::new();
+        collector.set_allowed_journal_units(vec!["nginx.service".to_string(), "sshd".to_string()]);
+        collector.set_allowed_event_channels(vec!["System".to_string()]);
+
+        // WHEN targets are checked
+        // THEN a unit is allowed by either spelling, on either side
+        for unit in ["sshd", "sshd.service", "nginx", "nginx.service"] {
+            assert!(collector.allowlisted(LogSource::Journal, unit), "{unit}");
+        }
+        assert!(!collector.allowlisted(LogSource::Journal, "sshd.socket"));
+        assert!(!collector.allowlisted(LogSource::Journal, "cron"));
+        // AND a channel by any case, but no other channel
+        assert!(collector.allowlisted(LogSource::EventLog, "system"));
+        assert!(!collector.allowlisted(LogSource::EventLog, "Security"));
+        // AND files never by these lists
+        assert!(!collector.allowlisted(LogSource::File, "sshd"));
+    }
+
+    #[test]
     fn given_a_multi_line_message_when_made_an_entry_line_then_each_line_break_run_becomes_one_space() {
         // GIVEN a message laid out over several lines, as Security events are
         let message = "An account failed to log on.\r\n\r\nSubject:\r\n\tSecurity ID:\t\tS-1-5-18\r\n";
@@ -1217,6 +1245,16 @@ mod entry_tests {
         assert_eq!(entry_line("one\ntwo\rthree"), "one two three");
         assert_eq!(entry_line("plain  text"), "plain  text");
         assert_eq!(entry_line(""), "");
+    }
+
+    #[test]
+    fn given_a_line_break_run_that_crosses_the_line_limit_when_made_an_entry_line_then_it_still_folds_to_one_space() {
+        // GIVEN a message whose line break is followed by more white space than a line holds
+        let message = format!("err\n{}NEEDLE", " ".repeat(MAX_LINE_LEN + 100));
+
+        // WHEN it is made an entry line
+        // THEN the whole run folds, so what follows it is still matched
+        assert_eq!(entry_line(&message), "err NEEDLE");
     }
 
     #[test]

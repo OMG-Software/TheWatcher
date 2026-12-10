@@ -15,9 +15,10 @@
 //! `sd_journal_process` picks up the files journald added.
 //!
 //! Each entry is matched as one line: `[<priority>] <identifier>: <message>`,
-//! with the priority as syslog names it (`err`, `warning`, ...) and the
-//! identifier from `SYSLOG_IDENTIFIER` (else `_COMM`), so `journalctl` and the
-//! monitor read alike.
+//! with the priority as syslog names it (`err`, `warning`, ...; `info` for an
+//! entry without one, as `journalctl` shows it) and the identifier from
+//! `SYSLOG_IDENTIFIER` (else `_COMM`), so `journalctl` and the monitor read
+//! alike.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr::NonNull;
@@ -55,6 +56,7 @@ struct Libsystemd {
     close: CloseFn,
     add_match: AddMatchFn,
     add_disjunction: JournalFn,
+    seek_head: JournalFn,
     seek_tail: JournalFn,
     previous: JournalFn,
     next: JournalFn,
@@ -122,6 +124,7 @@ fn load() -> Result<Libsystemd, String> {
             close: required::<CloseFn>(handle, c"sd_journal_close")?,
             add_match: required::<AddMatchFn>(handle, c"sd_journal_add_match")?,
             add_disjunction: required::<JournalFn>(handle, c"sd_journal_add_disjunction")?,
+            seek_head: required::<JournalFn>(handle, c"sd_journal_seek_head")?,
             seek_tail: required::<JournalFn>(handle, c"sd_journal_seek_tail")?,
             previous: required::<JournalFn>(handle, c"sd_journal_previous")?,
             next: required::<JournalFn>(handle, c"sd_journal_next")?,
@@ -139,6 +142,10 @@ fn errno_text(result: c_int) -> String {
     std::io::Error::from_raw_os_error(result.saturating_neg()).to_string()
 }
 
+/// The priority name of an entry with no `PRIORITY`, or one that is not 0-7:
+/// `journalctl` shows such an entry as `info` (`LOG_INFO` in logs-show.c).
+const DEFAULT_PRIORITY: &str = "info";
+
 /// The syslog name of a journal `PRIORITY` value.
 fn priority_name(priority: &[u8]) -> Option<&'static str> {
     const NAMES: [&str; 8] = ["emerg", "alert", "crit", "err", "warning", "notice", "info", "debug"];
@@ -148,14 +155,13 @@ fn priority_name(priority: &[u8]) -> Option<&'static str> {
     }
 }
 
-/// The line an entry is matched as.
+/// The line an entry is matched as. It always starts with a priority, so a
+/// pattern can anchor on one.
 fn entry_text(priority: Option<&[u8]>, identifier: Option<&[u8]>, message: &[u8]) -> String {
-    let mut text = String::new();
-    if let Some(name) = priority.and_then(priority_name) {
-        text.push('[');
-        text.push_str(name);
-        text.push_str("] ");
-    }
+    let mut text = String::with_capacity(message.len() + 32);
+    text.push('[');
+    text.push_str(priority.and_then(priority_name).unwrap_or(DEFAULT_PRIORITY));
+    text.push_str("] ");
     if let Some(identifier) = identifier.filter(|identifier| !identifier.is_empty()) {
         text.push_str(&String::from_utf8_lossy(identifier));
         text.push_str(": ");
@@ -206,7 +212,15 @@ impl Journal {
         journal.check("sd_journal_seek_tail", unsafe { (lib.seek_tail)(journal.raw()) })?;
         // Step back onto the newest entry, so `next` returns the first one written after it.
         // SAFETY: an open journal.
-        journal.check("sd_journal_previous", unsafe { (lib.previous)(journal.raw()) })?;
+        let found = journal.check("sd_journal_previous", unsafe { (lib.previous)(journal.raw()) })?;
+        if found == 0 {
+            // The unit has no entry yet. From the tail, `next` would then
+            // return only the newest of the entries that arrive, skipping the
+            // rest; from the head of what matches (nothing so far) it returns
+            // each of them in turn.
+            // SAFETY: an open journal.
+            journal.check("sd_journal_seek_head", unsafe { (lib.seek_head)(journal.raw()) })?;
+        }
         Ok(journal)
     }
 
@@ -389,7 +403,9 @@ fn read(
         };
         let line = entry_line(&text);
         let matched = emit_if_match(line.as_bytes(), regex, config, location, pending);
-        budget.record(line.len(), matched);
+        // The bytes read, not the folded line: a message of mostly white space
+        // folds to little but still cost its whole length to copy.
+        budget.record(text.len(), matched);
     }
     Ok(())
 }
@@ -418,12 +434,20 @@ mod tests {
             entry_text(Some(b"3"), Some(b"nginx"), b"open() \"/x\" failed"),
             "[err] nginx: open() \"/x\" failed"
         );
+        assert_eq!(entry_text(Some(b"6"), None, b"hello"), "[info] hello");
+        assert_eq!(entry_text(Some(b"4"), Some(b""), b"bare"), "[warning] bare");
+    }
+
+    #[test]
+    fn given_an_entry_without_a_valid_priority_when_its_text_is_built_then_it_reads_as_info() {
+        // GIVEN entries with no PRIORITY field, or one outside 0-7
+        // WHEN their text is built
+        // THEN each still leads with a priority, info, as journalctl shows them
         assert_eq!(
             entry_text(None, Some(b"systemd"), b"Started nginx.service."),
-            "systemd: Started nginx.service."
+            "[info] systemd: Started nginx.service."
         );
-        assert_eq!(entry_text(Some(b"6"), None, b"hello"), "[info] hello");
-        assert_eq!(entry_text(None, Some(b""), b"bare"), "bare");
-        assert_eq!(entry_text(None, None, b"bad \xff byte"), "bad \u{fffd} byte");
+        assert_eq!(entry_text(Some(b"9"), Some(b"app"), b"odd"), "[info] app: odd");
+        assert_eq!(entry_text(None, None, b"bad \xff byte"), "[info] bad \u{fffd} byte");
     }
 }

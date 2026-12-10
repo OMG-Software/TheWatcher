@@ -4,10 +4,13 @@
 //! signal event and no callback) and takes the events that arrived since the
 //! last tick with `EvtNext`, without waiting: the collection thread polls, as
 //! it does for files, and no thread of Windows' calls into the agent. A new
-//! watch subscribes to future events only, so switching a monitor on does not
-//! replay the channel's history. A bookmark follows the last event read, so a
-//! subscription that fails (the Event Log service restarted) is opened again
-//! after it rather than at the newest event.
+//! watch bookmarks the channel's newest event and subscribes after it, so
+//! switching a monitor on does not replay the channel's history. The bookmark
+//! then follows the last event read, so a subscription that fails (the Event
+//! Log service restarted) is opened again after it, even when it failed
+//! before reading its first event. A channel that is empty when the watch
+//! starts has nothing to bookmark; it is opened again from its oldest event,
+//! every one of which is newer than the watch.
 //!
 //! Each event is matched as one line:
 //! `[<level>] <event id> <provider>: <message>`, the message formatted from
@@ -15,7 +18,7 @@
 //! format it (the provider's message file is not installed), the event's XML
 //! stands in for the message.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
@@ -26,8 +29,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::EventLog::{
     EVT_HANDLE, EVT_VARIANT, EvtClose, EvtCreateBookmark, EvtCreateRenderContext, EvtFormatMessage,
-    EvtFormatMessageEvent, EvtNext, EvtOpenPublisherMetadata, EvtRender, EvtRenderContextSystem, EvtRenderEventValues,
-    EvtRenderEventXml, EvtSubscribe, EvtSubscribeStartAfterBookmark, EvtSubscribeToFutureEvents, EvtSystemEventID,
+    EvtFormatMessageEvent, EvtNext, EvtOpenPublisherMetadata, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection,
+    EvtRender, EvtRenderContextSystem, EvtRenderEventValues, EvtRenderEventXml, EvtSubscribe,
+    EvtSubscribeStartAfterBookmark, EvtSubscribeStartAtOldestRecord, EvtSubscribeToFutureEvents, EvtSystemEventID,
     EvtSystemKeywords, EvtSystemLevel, EvtSystemProviderName, EvtUpdateBookmark, EvtVarTypeByte, EvtVarTypeHexInt64,
     EvtVarTypeString, EvtVarTypeUInt16,
 };
@@ -75,7 +79,9 @@ struct EvtHandle(EVT_HANDLE);
 
 impl EvtHandle {
     fn new(raw: EVT_HANDLE) -> Option<Self> {
-        (raw != 0).then_some(Self(raw))
+        // Not `then_some(Self(raw))`: that would make, and drop, `Self(0)`, and
+        // `EvtClose(0)` would overwrite the last error a caller is about to read.
+        if raw == 0 { None } else { Some(Self(raw)) }
     }
 }
 
@@ -93,9 +99,40 @@ struct Subscription {
     _signal: OwnedHandle,
 }
 
-/// Subscribes to `channel`: after `bookmark` when there is one, otherwise to
-/// events written from now on.
-fn subscribe(channel: &str, bookmark: Option<&EvtHandle>) -> Result<Subscription, String> {
+/// Where a subscription without a bookmark starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Unmarked {
+    /// At events written from now on.
+    Future,
+    /// At the oldest event in the channel.
+    Oldest,
+}
+
+/// The newest event in `channel`; `None` when it has none.
+fn newest_event(channel: &str) -> Result<Option<EvtHandle>, String> {
+    let path = wide(channel);
+    // SAFETY: the local session, a NUL-terminated channel name, and no query
+    // (every event), newest first.
+    let query =
+        EvtHandle::new(unsafe { EvtQuery(0, path.as_ptr(), null(), EvtQueryChannelPath | EvtQueryReverseDirection) })
+            .ok_or_else(|| os_error_text(last_error()))?;
+    let mut event: EVT_HANDLE = 0;
+    let mut returned = 0u32;
+    // SAFETY: an open query and room for one handle; a zero timeout returns at once.
+    if unsafe { EvtNext(query.0, 1, &mut event, 0, 0, &mut returned) } == 0 {
+        let error = last_error();
+        return if error == ERROR_NO_MORE_ITEMS {
+            Ok(None)
+        } else {
+            Err(os_error_text(error))
+        };
+    }
+    Ok(EvtHandle::new(event))
+}
+
+/// Subscribes to `channel`: after `bookmark` when there is one, otherwise
+/// where `unmarked` says.
+fn subscribe(channel: &str, bookmark: Option<&EvtHandle>, unmarked: Unmarked) -> Result<Subscription, String> {
     // SAFETY: default security, no name; a manual-reset event, initially signalled.
     let event = unsafe { CreateEventW(null(), 1, 1, null()) };
     if event.is_null() {
@@ -104,9 +141,10 @@ fn subscribe(channel: &str, bookmark: Option<&EvtHandle>) -> Result<Subscription
     // SAFETY: `event` is a new handle that nothing else owns.
     let signal = unsafe { OwnedHandle::from_raw_handle(event) };
     let channel = wide(channel);
-    let (flags, bookmark) = match bookmark {
-        Some(bookmark) => (EvtSubscribeStartAfterBookmark, bookmark.0),
-        None => (EvtSubscribeToFutureEvents, 0),
+    let (flags, bookmark) = match (bookmark, unmarked) {
+        (Some(bookmark), _) => (EvtSubscribeStartAfterBookmark, bookmark.0),
+        (None, Unmarked::Future) => (EvtSubscribeToFutureEvents, 0),
+        (None, Unmarked::Oldest) => (EvtSubscribeStartAtOldestRecord, 0),
     };
     // SAFETY: the local session; `signal` and `bookmark` are open handles and
     // `channel` is NUL-terminated. No query selects every event, and no
@@ -256,11 +294,19 @@ fn open_publisher(provider: &str) -> Option<EvtHandle> {
 pub(super) struct EventLogWatch {
     channel: String,
     regex: Regex,
+    /// Events taken from the subscription that the tick's budget left unread;
+    /// the next tick reads them first. Declared before the subscription, so
+    /// they close first.
+    queued: VecDeque<EvtHandle>,
     /// `None` until the first tick, and again after a read error (the next
     /// tick subscribes again after `bookmark`).
     subscription: Option<Subscription>,
-    /// The last event read.
+    /// The last event read; before the first, the newest event when the watch
+    /// started.
     bookmark: Option<EvtHandle>,
+    /// Where a subscription starts while there is no bookmark; `None` until
+    /// the watch first subscribes.
+    unmarked: Option<Unmarked>,
     render_context: Option<EvtHandle>,
     /// Message metadata by provider; `None` for a provider that is not installed.
     publishers: HashMap<String, Option<EvtHandle>>,
@@ -280,8 +326,10 @@ impl EventLogWatch {
         Self {
             channel,
             regex,
+            queued: VecDeque::new(),
             subscription: None,
             bookmark: None,
+            unmarked: None,
             render_context: None,
             publishers: HashMap::new(),
         }
@@ -291,8 +339,16 @@ impl EventLogWatch {
     /// first tick only subscribes, so a new watch starts at the newest event.
     pub(super) fn poll(&mut self, config: &LogMonitorConfig, location: &str, pending: &mut Vec<LogMatch>) {
         if self.subscription.is_none() {
-            let resuming = self.bookmark.is_some();
-            match subscribe(&self.channel, self.bookmark.as_ref()) {
+            let starting = self.unmarked.is_none();
+            let unmarked = match self.unmarked {
+                Some(unmarked) => unmarked,
+                None => {
+                    let unmarked = self.mark_start();
+                    self.unmarked = Some(unmarked);
+                    unmarked
+                }
+            };
+            match subscribe(&self.channel, self.bookmark.as_ref(), unmarked) {
                 Ok(subscription) => self.subscription = Some(subscription),
                 Err(error) => {
                     log::warn!(
@@ -302,7 +358,7 @@ impl EventLogWatch {
                     return;
                 }
             }
-            if !resuming {
+            if starting {
                 return;
             }
         }
@@ -311,52 +367,83 @@ impl EventLogWatch {
                 "LogCollector Event Log read failed channel={} error={error}; subscribing again",
                 self.channel
             );
+            // Not read, so the bookmark is before them: the new subscription
+            // takes them again.
+            self.queued.clear();
             self.subscription = None;
         }
     }
 
+    /// Bookmarks the channel's newest event, where a new watch starts, and
+    /// says where a subscription starts while nothing is bookmarked.
+    fn mark_start(&mut self) -> Unmarked {
+        match newest_event(&self.channel) {
+            Ok(Some(event)) => {
+                self.remember(&event);
+                Unmarked::Future
+            }
+            // Every event the channel gets is newer than the watch.
+            Ok(None) => Unmarked::Oldest,
+            Err(error) => {
+                log::debug!(
+                    "LogCollector cannot find the newest Event Log event channel={} error={error}",
+                    self.channel
+                );
+                Unmarked::Future
+            }
+        }
+    }
+
     /// Reads events until the subscription has no more or the tick's budget is
-    /// spent. It asks for no more events than the budget has room for, so
-    /// every event taken is processed.
+    /// spent. The budget is checked before each event; events taken from the
+    /// subscription but not read wait in `queued` for the next tick.
     fn read(&mut self, config: &LogMonitorConfig, location: &str, pending: &mut Vec<LogMatch>) -> Result<(), String> {
         let mut budget = EntryBudget::new();
         loop {
-            let want = budget.entries_left().min(BATCH);
-            let Some(subscription) = self.subscription.as_ref().map(|s| s.handle.0) else {
-                return Ok(());
-            };
-            if want == 0 {
-                return Ok(());
-            }
-            let mut raw = [0 as EVT_HANDLE; BATCH];
-            let mut returned = 0u32;
-            // SAFETY: an open subscription; `raw` has room for `want` (<= BATCH)
-            // handles; a zero timeout returns at once.
-            let ok = unsafe { EvtNext(subscription, want as u32, raw.as_mut_ptr(), 0, 0, &mut returned) };
-            if ok == 0 {
-                let error = last_error();
-                return if matches!(error, ERROR_NO_MORE_ITEMS | ERROR_TIMEOUT) {
-                    Ok(())
-                } else {
-                    Err(os_error_text(error))
+            while budget.entries_left() > 0 {
+                let Some(event) = self.queued.pop_front() else {
+                    break;
                 };
-            }
-            let returned = (returned as usize).min(want);
-            // Owned before any is read, so every handle is closed.
-            let events: Vec<EvtHandle> = raw[..returned]
-                .iter()
-                .filter_map(|&event| EvtHandle::new(event))
-                .collect();
-            for event in &events {
-                self.remember(event);
-                let line = entry_line(&self.event_text(event));
+                self.remember(&event);
+                let text = self.event_text(&event);
+                let line = entry_line(&text);
                 let matched = emit_if_match(line.as_bytes(), &self.regex, config, location, pending);
-                budget.record(line.len(), matched);
+                // The bytes read, not the folded line: a message of mostly
+                // white space folds to little but still cost its whole length.
+                budget.record(text.len(), matched);
             }
-            if returned < want {
+            let want = budget.entries_left().min(BATCH);
+            if want == 0 || self.take(want)? == 0 {
                 return Ok(());
             }
         }
+    }
+
+    /// Takes up to `want` (at most `BATCH`) events from the subscription into
+    /// `queued`; 0 when it has none for now.
+    fn take(&mut self, want: usize) -> Result<usize, String> {
+        let Some(subscription) = self.subscription.as_ref().map(|s| s.handle.0) else {
+            return Ok(0);
+        };
+        let want = want.min(BATCH);
+        let mut raw = [0 as EVT_HANDLE; BATCH];
+        let mut returned = 0u32;
+        // SAFETY: an open subscription; `raw` has room for `want` (<= BATCH)
+        // handles; a zero timeout returns at once.
+        let ok = unsafe { EvtNext(subscription, want as u32, raw.as_mut_ptr(), 0, 0, &mut returned) };
+        if ok == 0 {
+            let error = last_error();
+            return if matches!(error, ERROR_NO_MORE_ITEMS | ERROR_TIMEOUT) {
+                Ok(0)
+            } else {
+                Err(os_error_text(error))
+            };
+        }
+        let returned = (returned as usize).min(want);
+        // Owned at once, so every handle is closed whether it is read or not.
+        self.queued
+            .extend(raw[..returned].iter().filter_map(|&event| EvtHandle::new(event)));
+        Ok(returned)
     }
 
     /// Moves the bookmark to `event`.

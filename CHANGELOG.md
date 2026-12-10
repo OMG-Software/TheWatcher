@@ -10,8 +10,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Log monitors can read the systemd journal on Linux and Windows Event Log
   channels, as well as files. A monitor has a `source` (`file`, `journal` or
   `eventlog`); a journal monitor names a unit and reads what `journalctl -u`
-  shows for it, and an Event Log monitor names a channel such as `System` or
-  `Microsoft-Windows-Sysmon/Operational`. Each entry is matched as one line,
+  shows for it, and an Event Log monitor names an Admin or Operational
+  channel such as `System` or `Microsoft-Windows-Sysmon/Operational`. Each entry is matched as one line,
   `[err] nginx: ...` or `[Error] 7031 Service Control Manager: ...`, so a
   pattern can match on the priority, level or event id. The dashboard's Log
   Watches table has a Source column. As with files, a new monitor starts at
