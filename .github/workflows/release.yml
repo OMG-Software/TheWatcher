@@ -138,12 +138,12 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Cache Meson subproject downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: subprojects/packagecache
           key: meson-wrap-release-${{ hashFiles('subprojects/*.wrap') }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dashboard-dist
           path: dashboard/dist
@@ -284,13 +284,13 @@ jobs:
           pip install --only-binary :all: meson==1.11.1 ninja==1.13.2
 
       - name: Cache Meson subproject downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: subprojects/packagecache
           key: meson-wrap-release-windows-${{ hashFiles('subprojects/*.wrap') }}
 
       - name: Cache Cargo downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -298,7 +298,7 @@ jobs:
             ~/.cargo/git/db
           key: cargo-release-windows-${{ hashFiles('Cargo.lock') }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dashboard-dist
           path: dashboard/dist
@@ -532,7 +532,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Cache Meson subproject downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: subprojects/packagecache
           key: meson-wrap-release-freebsd-${{ hashFiles('subprojects/*.wrap') }}
@@ -585,7 +585,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: release-*
           merge-multiple: true

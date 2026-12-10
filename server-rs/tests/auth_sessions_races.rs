@@ -451,22 +451,26 @@ fn given_the_wall_clock_jumping_a_day_ahead_and_an_hour_behind_when_purges_are_r
 #[test]
 fn given_a_request_whose_purge_waits_for_another_writer_when_the_session_expires_meanwhile_then_the_lookup_refuses_it()
 {
-    // GIVEN an API server over a synchronized file-backed store and a session that expires in under a second
+    // GIVEN an API server over a synchronized file-backed store and a session that expires in two seconds
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("expiry.db").to_string_lossy().into_owned();
-    let purge_reached_store = Arc::new(AtomicBool::new(false));
-    let observer_flag = Arc::clone(&purge_reached_store);
+    // When the purge took the store's lock (0 until then). Its cutoff was read before that.
+    let purge_reached_at = Arc::new(AtomicI64::new(0));
+    let observer_time = Arc::clone(&purge_reached_at);
     let synchronized = Synchronized::with_lock_observer(
         SqliteStore::open(&path, &crate::support::initial_admin_password).unwrap(),
         Box::new(move |method, event| {
             if event == LockEvent::Acquired && method == "delete_expired_sessions" {
-                observer_flag.store(true, Ordering::SeqCst);
+                observer_time.store(now_ms(), Ordering::SeqCst);
             }
         }),
     );
     let fx = ApiFixture::with_store(Arc::new(synchronized), |_| {});
     let admin_id = fx.store.get_user_by_username("thewatcher").unwrap().unwrap().user_id;
-    let expires_at = now_ms() + 600;
+    // Long enough for the request to read its purge cutoff before the session
+    // expires on a loaded runner (600 ms was not enough on windows-latest), and
+    // short enough that the held purge stays well inside SQLite's 5 s busy timeout.
+    let expires_at = now_ms() + 2_000;
     fx.store
         .create_session(&make_session("short-lived", admin_id, expires_at))
         .unwrap();
@@ -481,7 +485,7 @@ fn given_a_request_whose_purge_waits_for_another_writer_when_the_session_expires
             let reply = fx.client.get("/api/session", &[("Cookie", "tw_session=short-lived")]);
             status.store(reply.map_or(-1, |reply| i32::from(reply.status)), Ordering::SeqCst);
         });
-        let purge_reached = poll(|| purge_reached_store.load(Ordering::SeqCst), Duration::from_secs(5));
+        let purge_reached = poll(|| purge_reached_at.load(Ordering::SeqCst) != 0, Duration::from_secs(5));
         let expired_while_held = poll(|| now_ms() > expires_at + 50, Duration::from_secs(5));
         let request_waiting = status.load(Ordering::SeqCst) == 0;
         writer.exec("ROLLBACK;");
@@ -491,6 +495,10 @@ fn given_a_request_whose_purge_waits_for_another_writer_when_the_session_expires
 
     // THEN the purge's earlier cutoff kept the row, but the lookup refuses the expired session
     assert!(purge_reached);
+    assert!(
+        purge_reached_at.load(Ordering::SeqCst) < expires_at,
+        "the purge read its cutoff after the session expired, so the scenario did not happen"
+    );
     assert!(expired_while_held);
     assert!(request_waiting);
     assert_eq!(sessions_left, 1);
