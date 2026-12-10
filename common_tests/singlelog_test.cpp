@@ -445,45 +445,73 @@ SCENARIO("SingleLog keeps the live log when a rotation cannot move it aside")
     }
 }
 
-SCENARIO("SingleLog rotates a new log file at its own limit after a rotation failed on the old one")
+SCENARIO("SingleLog drops a failed rotation's retry point when the log file or its limit changes")
 {
-    GIVEN("a log limited to 600 bytes whose rotation failed, as its first backup name is a non-empty directory")
+    GIVEN(
+        "a log limited to 600 bytes whose rotation has just failed, as its first backup name is a non-empty directory")
     {
         const auto old_path = thewatcher::test::process_temp_dir().path() / "thewatcher-singlelog-retry-old-test.log";
         const auto new_path = thewatcher::test::process_temp_dir().path() / "thewatcher-singlelog-retry-new-test.log";
         std::error_code ec;
         use_log_file(old_path);
+        std::filesystem::remove(new_path, ec);
+        std::filesystem::remove(new_path.string() + ".1", ec);
         const auto blocker = std::filesystem::path(old_path.string() + ".1");
         std::filesystem::remove_all(blocker, ec);
         std::filesystem::create_directories(blocker / "inner");
         auto& logger = thewatcher::logging::SingleLog::GetInstance();
         logger.SetLogRotation(600, 1);
         const std::string filler(80, 'v');
-        for (int i = 0; i < 10; ++i)
-            LOG_NOTICE("retry old probe " + std::to_string(i) + " " + filler);
-        REQUIRE(eventually(
-            [&] {
-                return file_contains(old_path, "retry old probe 9");
-            },
-            2s, 20ms));
-        REQUIRE(file_contains(old_path, "Log rotation failed"));
-
-        WHEN("the logger moves to a new file with the same limit and more than the limit is written there")
+        // Stop at the first failure: SingleLog then waits for a further 600
+        // bytes before it tries again, so each case below has that much room
+        // in which only the reset it tests can make the file rotate.
+        bool failed = false;
+        for (int i = 0; i < 20 && !failed; ++i)
         {
-            use_log_file(new_path);
-            logger.SetLogRotation(600, 1);
-            for (int i = 0; i < 10; ++i)
+            const std::string entry = "retry old probe " + std::to_string(i) + " ";
+            LOG_NOTICE(entry + filler);
+            REQUIRE(eventually(
+                [&] {
+                    return file_contains(old_path, entry);
+                },
+                2s, 20ms));
+            failed = file_contains(old_path, "Log rotation failed");
+        }
+        REQUIRE(failed);
+
+        WHEN("only the log file changes, to a new one, and a little more than the limit is written there")
+        {
+            logger.SetLogFilePath(new_path.string());
+            for (int i = 0; i < 6; ++i)
                 LOG_NOTICE("retry new probe " + std::to_string(i) + " " + filler);
 
-            THEN("the new file rotates when it reaches its limit, not the old file's retry point")
+            THEN("the new file rotates at the limit, not at the old file's retry point")
             {
                 REQUIRE(eventually(
                     [&] {
-                        return file_contains(new_path, "retry new probe 9");
+                        return file_contains(new_path, "retry new probe 5");
                     },
                     2s, 20ms));
-                REQUIRE(std::filesystem::exists(new_path.string() + ".1"));
+                REQUIRE(std::filesystem::is_regular_file(new_path.string() + ".1"));
                 REQUIRE(std::filesystem::file_size(new_path) <= 600);
+            }
+        }
+
+        WHEN("only the limit changes, the backup name is freed, and one more entry is written")
+        {
+            std::filesystem::remove_all(blocker, ec);
+            logger.SetLogRotation(700, 1);
+            LOG_NOTICE("retry limit probe " + filler);
+
+            THEN("the file rotates at once, not at the retry point set under the old limit")
+            {
+                REQUIRE(eventually(
+                    [&] {
+                        return file_contains(old_path, "retry limit probe");
+                    },
+                    2s, 20ms));
+                REQUIRE(std::filesystem::is_regular_file(blocker));
+                REQUIRE(std::filesystem::file_size(old_path) <= 700);
             }
         }
 
