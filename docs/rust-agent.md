@@ -143,8 +143,9 @@ The release workflow builds the packaged agent with the toolchain pinned by
 - **Live collector tests** read the machine the tests run on (its CPUs, disks,
   interfaces and the test process itself), as the C++ tests do.
 - **End-to-end test** (`agent/tests/e2e_server.rs`). It starts the Rust
-  server binary (CURVE keys, an enrollment token, a fresh SQLite database) and the
-  Rust `TheWatcherAgent` binary. It approves the enrollment through the REST
+  server binary (CURVE keys, a fresh SQLite database), reads the global tenant's
+  token with `--print-enrollment-token`, and starts the
+  Rust `TheWatcherAgent` binary with it. It approves the enrollment through the REST
   API and checks that metrics arrive and that the server key and its
   fingerprint are pinned in the agent's config. A second scenario sends a
   disconnect through the REST API and checks that the agent exits with status

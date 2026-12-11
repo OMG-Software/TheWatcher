@@ -13,8 +13,10 @@ use support::enrollment_client::{
 use support::server_runner::{ServerRunner, make_in_memory_server_config};
 use thewatcher::proto::{self, EnrollRequest, EnrollResponse};
 
-fn valid_request(agent_id: &str) -> EnrollRequest {
-    make_enroll_request(agent_id, PLACEHOLDER_KEY, "transport-test-host")
+/// A well-formed request; `token` is the global tenant's when the test needs
+/// it accepted, empty when the request never reaches the token check.
+fn valid_request(agent_id: &str, token: &str) -> EnrollRequest {
+    make_enroll_request(agent_id, PLACEHOLDER_KEY, "transport-test-host", token)
 }
 
 fn running_server() -> ServerRunner {
@@ -42,7 +44,7 @@ fn connect_dealer(endpoint: &str) -> Dealer {
 fn require_valid_enrollment_answered(runner: &ServerRunner, agent_id: &str) {
     let response = send_enrollment(
         &runner.config.enrollment_address,
-        &encode_enrollment(&valid_request(agent_id)),
+        &encode_enrollment(&valid_request(agent_id, &runner.enrollment_token())),
     )
     .expect("the server answers a valid enrollment");
     assert!(!response.approved);
@@ -54,7 +56,7 @@ fn require_valid_enrollment_answered(runner: &ServerRunner, agent_id: &str) {
 /// whose payload has two parts. REP delivers both parts to the application
 /// with rcvmore set, the exact shape that used to crash the C++ server.
 fn send_delimited_multipart(dealer: &Dealer, agent_id: &str) {
-    let encoded = encode_enrollment(&valid_request(agent_id));
+    let encoded = encode_enrollment(&valid_request(agent_id, ""));
     dealer.socket.send(&[][..], zmq::SNDMORE).expect("send the delimiter");
     dealer
         .socket
@@ -113,7 +115,7 @@ fn given_a_delimited_multipart_enrollment_message_when_a_valid_enrollment_follow
 /// malformed envelope and rolls it back at the socket layer. The server never
 /// sees a request; the pin is that it stays healthy anyway.
 fn send_without_delimiter(dealer: &Dealer) {
-    let encoded = encode_enrollment(&valid_request("no-delim-agent"));
+    let encoded = encode_enrollment(&valid_request("no-delim-agent", ""));
     dealer
         .socket
         .send(&encoded[..], zmq::SNDMORE)
@@ -182,7 +184,7 @@ fn given_an_enrollment_message_far_larger_than_the_size_cap_when_a_valid_enrollm
     // WHEN a valid enrollment follows
     let reply = send_enrollment(
         &runner.config.enrollment_address,
-        &encode_enrollment(&valid_for("valid-agent", PLACEHOLDER_KEY)),
+        &encode_enrollment(&valid_for("valid-agent", PLACEHOLDER_KEY, &runner.enrollment_token())),
     );
 
     // THEN it is still answered

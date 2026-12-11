@@ -7,8 +7,9 @@
 ; root and the configuration directory under {commonappdata}\TheWatcher.
 ;
 ; Installing sets the service up, so there are no manual steps afterwards:
-;   server  creates its config (CURVE key pair, API on loopback, enrollment
-;           token), registers the service with restart-on-failure, opens
+;   server  creates its config (CURVE key pair, API on loopback; each tenant's
+;           enrollment token is in the database), registers the service with
+;           restart-on-failure, opens
 ;           TCP 5555 and 5556 for the agents on the Domain and Private firewall
 ;           profiles (first install only), and starts it.
 ;   agent   asks for the server address and enrollment token on a wizard page, or
@@ -626,9 +627,8 @@ begin
     RunChecked(ExpandConstant('{sys}\sc.exe'), 'config TheWatcherAgent start= demand',
                'set the agent service to start manually');
     PostInstallNote := 'The agent service is installed but not started, because no server address was given.' + #13#10 +
-                       'To finish, run the installer again with /SERVER=YOUR_SERVER (and the ENROLLMENT_TOKEN environment variable set to the server''s token, if it has one), or run as Administrator:' + #13#10 +
-                       '"' + Exe + '" --init-config --config "' + Conf + '" --server-host YOUR_SERVER' + #13#10 +
-                       '(if the server has an enrollment token, add --enrollment-token YOUR_TOKEN to that command)' + #13#10 +
+                       'To finish, run the installer again with /SERVER=YOUR_SERVER and the ENROLLMENT_TOKEN environment variable set to the enrollment token of the agent''s tenant (its admins see it on the dashboard''s Agents page), or run as Administrator:' + #13#10 +
+                       '"' + Exe + '" --init-config --config "' + Conf + '" --server-host YOUR_SERVER --enrollment-token YOUR_TOKEN' + #13#10 +
                        'sc.exe config TheWatcherAgent start= auto' + #13#10 +
                        'sc.exe start TheWatcherAgent';
   end;
@@ -888,7 +888,7 @@ end;
 
 // The commands that finish a service whose setup stopped after it was registered. The start
 // comes last and is said to need the config: a service started without one writes its own,
-// with the API on every interface and no enrollment token.
+// with the API on every interface.
 function RecoveryCommands(const Name, Conf: String): String;
 begin
   Result := 'sc.exe failure ' + Name + ' reset= 86400 actions= restart/5000/restart/5000/restart/30000' + #13#10 +
@@ -935,8 +935,7 @@ begin
     begin
       if not FileExists(ExpandConstant('{commonappdata}\TheWatcher\TheWatcherAgent.conf')) then
         Msg := Msg + #13#10 +
-               ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --init-config --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf" --server-host YOUR_SERVER') + #13#10 +
-               '(if the server has an enrollment token, add --enrollment-token YOUR_TOKEN to that command)';
+               ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --init-config --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf" --server-host YOUR_SERVER --enrollment-token YOUR_TOKEN');
       if not ServiceExists('TheWatcherAgent') then
         Msg := Msg + #13#10 +
                ExpandConstant('"{app}\agent\TheWatcherAgent.exe" --install-service --config "{commonappdata}\TheWatcher\TheWatcherAgent.conf"');
@@ -1132,11 +1131,12 @@ begin
   if InstallsAgent then
   begin
     AgentPage := CreateInputQueryPage(wpSelectDir, 'Server connection', 'Where is the TheWatcher server?',
-      'Enter the host name or IP address of the TheWatcher server this agent reports to. ' +
-      'The agent uses TCP ports 5555 and 5556 on it. Leave the address empty to set the agent up later: ' +
+      'Enter the host name or IP address of the TheWatcher server this agent reports to, and the enrollment ' +
+      'token of the tenant it joins: its admins see it on the dashboard''s Agents page. ' +
+      'The agent uses TCP ports 5555 and 5556 on the server. Leave the address empty to set the agent up later: ' +
       'the service is then installed but not started.');
     AgentPage.Add('Server host name or IP address:', False);
-    AgentPage.Add('Enrollment token (only if the server sets one):', False);
+    AgentPage.Add('Enrollment token:', False);
     AgentPage.Values[0] := AgentHost;
     AgentPage.Values[1] := AgentToken;
   end;

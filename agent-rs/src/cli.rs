@@ -237,7 +237,8 @@ Options:\n\
 \x20                   --server-host. An existing config is never changed.\n\
 \x20 --server-host <h> With --init-config: host name or IP address of the server\n\
 \x20                   (the agent uses ports 5555 and 5556 on it)\n\
-\x20 --enrollment-token <t> With --init-config: the server's ENROLLMENT_TOKEN\n\
+\x20 --enrollment-token <t> With --init-config: the enrollment token of the tenant\n\
+\x20                   to join (an admin sees it on the dashboard's Agents page)\n\
 \x20 --service         Run under Windows Service Control Manager\n\
 \x20 --service-name <n> Service name (default: TheWatcherAgent)\n\
 \x20 --install-service Install the Windows service and exit\n\

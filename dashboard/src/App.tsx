@@ -31,6 +31,7 @@ import {
   canChangeLogMonitors,
   canDeleteAgents,
   canEditWebhooks,
+  canManageEnrollmentToken,
   canOperate,
   canSwitchTenant,
   canUseControlPanel,
@@ -309,6 +310,7 @@ function Dashboard({ chrome, initialView, session, workingIn }: { chrome: Chrome
             operator={operator}
             pending={operator ? pending : []}
             pendingLoadFailed={Boolean(sectionErrors.pending)}
+            showEnrollmentToken={canManageEnrollmentToken(session.level)}
             showPending={operator}
             runAction={runAction}
           />

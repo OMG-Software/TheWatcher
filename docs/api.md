@@ -223,7 +223,8 @@ A user's level changes only through group membership. `POST /api/groups` and
 
 "Agent access" means the agent must be one of the caller's tenant (see
 Levels and tenants): `404` when it does not exist, `403` when it is another
-tenant's. In this release every enrolled agent joins the global tenant.
+tenant's. An agent joins the tenant whose enrollment token it sends (see
+[Enrollment token](#enrollment-token)).
 
 | Route | Level | Request | Response and errors |
 | --- | --- | --- | --- |
@@ -248,6 +249,19 @@ tenant's. In this release every enrolled agent joins the global tenant.
 | `GET /api/agents/:id/history` | viewer, agent access | `?limit=` | Array of status transitions `{id, agent_id, indicator, old_status, new_status, message, created_at}`. |
 | `GET /api/agents/:id/log-matches` | viewer, agent access | `?limit=` | Array of `{match_id, agent_id, indicator_name, path, matched_line, severity, created_at}`. `path` is the file for a file monitor, `journal:<unit>` for a journal monitor and `eventlog:<channel>` for an Event Log monitor. |
 | `GET /api/uptime/:id` | viewer, agent access | `?days=` | `{agent_id, days, uptime_percent, actual_samples, expected_samples}`. |
+
+## Enrollment token
+
+Each tenant has one enrollment token: 48 hexadecimal characters. A new agent
+enrolls into the tenant whose token it sends
+([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)). Both
+routes act in the caller's tenant, so a global admin names another tenant with
+`X-TheWatcher-Tenant`. The answers carry `Cache-Control: no-store`.
+
+| Route | Level | Request | Response and errors |
+| --- | --- | --- | --- |
+| `GET /api/enrollment-token` | admin | none | `{token, created_at}`. `403` for a viewer or operator, `401` without a session. |
+| `POST /api/enrollment-token` | admin | none | Replaces the token at once and answers the new `{token, created_at}`. New agents must use it; agents already approved keep working. Audited as `enrollment_token_regenerate`, never with the token. `403` and `401` as above. |
 
 ## Metrics
 

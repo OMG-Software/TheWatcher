@@ -181,6 +181,13 @@ export interface SessionInfo {
   global: boolean;
 }
 
+/** The enrollment token of the tenant a session acts in (`/api/enrollment-token`, ADR-0021). */
+export interface EnrollmentToken {
+  token: string;
+  /** When it was made, in milliseconds since the epoch. */
+  created_at: number;
+}
+
 /** A tenant, as `GET /api/tenants` lists it. */
 export interface TenantRecord {
   tenant_id: number;

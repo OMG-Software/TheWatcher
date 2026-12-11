@@ -928,7 +928,12 @@ fn enroll_pending(fx: &ServerFixture, agent_id: &str) -> thewatcher::proto::Enro
     let keys = generate_curve_keypair().expect("agent keys");
     let reply = enroll(
         &fx.runner.config.enrollment_address,
-        &make_enroll_request(agent_id, &keys.public_key_z85, "integration-host"),
+        &make_enroll_request(
+            agent_id,
+            &keys.public_key_z85,
+            "integration-host",
+            &fx.runner.enrollment_token(),
+        ),
     )
     .expect("the server answers the enrollment");
     assert!(eventually(

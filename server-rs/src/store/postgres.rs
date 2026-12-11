@@ -26,11 +26,12 @@ use crate::json::{self, ToJson};
 use crate::session_token::{hash_kept_session_token, hash_session_token};
 use crate::sodium;
 use crate::store::{
-    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, BUILT_IN_TENANT, Backend, GroupRecord,
-    IndicatorStatusRow, InitialAdminPassword, LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow,
-    NAME_TAKEN, NewTenant, ONLY_GROUP, OUT_OF_SCOPE, PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus,
-    PendingStatusRecord, RunbookRecord, SessionRecord, SilenceRecord, StatusHistoryRow, StoreError, StoreResult,
-    TENANT_IN_USE, TenantRecord, UserRecord, ViewRecord, WallClock,
+    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, BUILT_IN_TENANT, Backend,
+    EnrollmentTenant, EnrollmentToken, ExistingSchema, GroupRecord, IndicatorStatusRow, InitialAdminPassword,
+    LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, NAME_TAKEN, NewTenant, ONLY_GROUP, OUT_OF_SCOPE,
+    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, SessionRecord,
+    SilenceRecord, StatusHistoryRow, StoreError, StoreResult, TENANT_IN_USE, TenantRecord, UNSET_DATABASE, UserRecord,
+    ViewRecord, WallClock, enrollment_token_hash, new_enrollment_token,
 };
 use crate::view_config::remove_agent_from_view_config;
 use raii::{Connection, PgResult, StatementHook, Transaction};
@@ -364,9 +365,10 @@ const LAST_ADMIN_CHECK: &str = "SELECT 1 FROM users u JOIN user_groups ug ON ug.
     (SELECT COUNT(*) FROM user_groups m JOIN users mu ON mu.user_id=m.user_id \
     WHERE m.group_id=g.group_id AND mu.disabled=FALSE) <= 1;";
 
-/// Creates a tenant and its three groups; the caller owns the transaction.
-/// `tenant_id` fixes the id (the global tenant's); `None` lets the database
-/// choose. Returns `None`, creating nothing, when the name is taken.
+/// Creates a tenant, its three groups and its enrollment token (ADR-0021); the
+/// caller owns the transaction. `tenant_id` fixes the id (the global
+/// tenant's); `None` lets the database choose. Returns `None`, creating
+/// nothing, when the name is taken.
 pub(crate) fn create_tenant_rows(
     conn: &mut Connection,
     tenant_id: Option<i64>,
@@ -377,18 +379,21 @@ pub(crate) fn create_tenant_rows(
     // ON CONFLICT DO NOTHING returns no row when the name exists, so one
     // statement decides who inserted, even when two connections race on a name:
     // the second waits for the first's transaction and then finds the name taken.
+    let (token, token_hash) = new_enrollment_token()?;
     let res = match tenant_id {
         Some(tenant_id) => conn.exec_params(
             "create_tenant",
-            "INSERT INTO tenants(tenant_id,name,is_global,created_at) VALUES($1,$2,$3::boolean,$4) \
-             ON CONFLICT(name) DO NOTHING RETURNING tenant_id;",
-            params![tenant_id, name, is_global, created_at],
+            "INSERT INTO tenants(tenant_id,name,is_global,created_at,\
+             enrollment_token,enrollment_token_hash,enrollment_token_created_at) \
+             VALUES($1,$2,$3::boolean,$4,$5,$6,$4) ON CONFLICT(name) DO NOTHING RETURNING tenant_id;",
+            params![tenant_id, name, is_global, created_at, token, token_hash],
         )?,
         None => conn.exec_params(
             "create_tenant",
-            "INSERT INTO tenants(name,is_global,created_at) VALUES($1,$2::boolean,$3) \
-             ON CONFLICT(name) DO NOTHING RETURNING tenant_id;",
-            params![name, is_global, created_at],
+            "INSERT INTO tenants(name,is_global,created_at,\
+             enrollment_token,enrollment_token_hash,enrollment_token_created_at) \
+             VALUES($1,$2::boolean,$3,$4,$5,$3) ON CONFLICT(name) DO NOTHING RETURNING tenant_id;",
+            params![name, is_global, created_at, token, token_hash],
         )?,
     };
     if res.rows() == 0 {
@@ -665,6 +670,19 @@ impl PostgresStore {
         Ok(Self { conn })
     }
 
+    /// Connects to a database a server has set up, to read it: no table or
+    /// row is created and nothing is migrated. One with no tables
+    /// ([`UNSET_DATABASE`]) and one this build refuses (ADR-0023) are errors.
+    pub fn open_existing(dsn: &str) -> anyhow::Result<Self> {
+        let mut conn = Connection::open(dsn)?;
+        sodium::init().map_err(|_| anyhow::anyhow!("libsodium initialization failed"))?;
+        if schema::existing_schema(&mut conn)? == ExistingSchema::Empty {
+            anyhow::bail!(UNSET_DATABASE);
+        }
+        log::debug!("Opened the existing PostgreSQL store dsn={}", redact_dsn(dsn));
+        Ok(Self { conn })
+    }
+
     /// Process ID of the server backend serving this store's connection
     /// (PQbackendPID). For diagnostics and for tests that must name exactly
     /// which backend is waiting on a lock (pg_blocking_pids). Not part of Store.
@@ -684,76 +702,82 @@ impl Drop for PostgresStore {
     }
 }
 
+/// Inserts or updates the agent record `rec`: the body of `Backend::upsert_agent`, on `conn`, so a
+/// transaction can run it too (`Backend::upsert_pending_agent`).
+fn upsert_agent_on(conn: &mut Connection, rec: &AgentRecord) -> StoreResult<()> {
+    let cfg_json = json::dump(&rec.collector_config.to_json());
+    conn.exec_params(
+        "upsert_agent",
+        r"
+    INSERT INTO agents(agent_id,hostname,platform,curve_public_key_z85,approved,rejected,connected,
+        maintenance,maintenance_reason,maintenance_until,collection_interval,process_limit,
+        first_seen,last_seen,cpu_warning_pct_of_avg,cpu_degraded_pct_of_avg,cpu_critical_pct_of_avg,
+        memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,
+        disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,
+        network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,
+        collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address,tenant_id)
+    VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7::boolean,$8::boolean,$9,$10,$11,$12,$13,$14,
+           $15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
+    -- tenant_id is set once, when the agent enrolls (ADR-0021).
+    ON CONFLICT(agent_id) DO UPDATE SET
+        hostname=EXCLUDED.hostname,
+        platform=EXCLUDED.platform,
+        curve_public_key_z85=EXCLUDED.curve_public_key_z85,
+        connected=EXCLUDED.connected,
+        maintenance=EXCLUDED.maintenance,
+        maintenance_reason=EXCLUDED.maintenance_reason,
+        maintenance_until=EXCLUDED.maintenance_until,
+        collection_interval=EXCLUDED.collection_interval,
+        process_limit=EXCLUDED.process_limit,
+        collector_config_json=EXCLUDED.collector_config_json,
+        heartbeat_interval=EXCLUDED.heartbeat_interval,
+        runbook_markdown=EXCLUDED.runbook_markdown,
+        ip_address=CASE WHEN EXCLUDED.ip_address<>'' THEN EXCLUDED.ip_address ELSE agents.ip_address END,
+        last_seen=EXCLUDED.last_seen;
+",
+        params![
+            rec.agent_id,
+            rec.hostname,
+            rec.platform,
+            rec.curve_public_key_z85,
+            rec.approved,
+            rec.rejected,
+            rec.connected,
+            rec.maintenance,
+            rec.maintenance_reason,
+            rec.maintenance_until,
+            rec.collection_interval,
+            rec.process_limit,
+            rec.first_seen,
+            rec.last_seen,
+            rec.cpu_warning_pct_of_avg,
+            rec.cpu_degraded_pct_of_avg,
+            rec.cpu_critical_pct_of_avg,
+            rec.memory_warning_pct_of_avg,
+            rec.memory_degraded_pct_of_avg,
+            rec.memory_critical_pct_of_avg,
+            rec.disk_warning_pct_of_avg,
+            rec.disk_degraded_pct_of_avg,
+            rec.disk_critical_pct_of_avg,
+            rec.network_warning_pct_of_avg,
+            rec.network_degraded_pct_of_avg,
+            rec.network_critical_pct_of_avg,
+            cfg_json,
+            rec.description,
+            rec.heartbeat_interval,
+            rec.runbook_markdown,
+            rec.ip_address,
+            rec.tenant_id,
+        ],
+    )?;
+    Ok(())
+}
+
 impl Backend for PostgresStore {
     // ── Agents ──────────────────────────────────────────────────────────────
 
     fn upsert_agent(&mut self, rec: &AgentRecord) -> StoreResult<()> {
-        let cfg_json = json::dump(&rec.collector_config.to_json());
-        self.conn.exec_params(
-            "upsert_agent",
-            r"
-        INSERT INTO agents(agent_id,hostname,platform,curve_public_key_z85,approved,rejected,connected,
-            maintenance,maintenance_reason,maintenance_until,collection_interval,process_limit,
-            first_seen,last_seen,cpu_warning_pct_of_avg,cpu_degraded_pct_of_avg,cpu_critical_pct_of_avg,
-            memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,
-            disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,
-            network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,
-            collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address,tenant_id)
-        VALUES($1,$2,$3,$4,$5::boolean,$6::boolean,$7::boolean,$8::boolean,$9,$10,$11,$12,$13,$14,
-               $15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32)
-        -- tenant_id is set once, when the agent enrolls (ADR-0021).
-        ON CONFLICT(agent_id) DO UPDATE SET
-            hostname=EXCLUDED.hostname,
-            platform=EXCLUDED.platform,
-            curve_public_key_z85=EXCLUDED.curve_public_key_z85,
-            connected=EXCLUDED.connected,
-            maintenance=EXCLUDED.maintenance,
-            maintenance_reason=EXCLUDED.maintenance_reason,
-            maintenance_until=EXCLUDED.maintenance_until,
-            collection_interval=EXCLUDED.collection_interval,
-            process_limit=EXCLUDED.process_limit,
-            collector_config_json=EXCLUDED.collector_config_json,
-            heartbeat_interval=EXCLUDED.heartbeat_interval,
-            runbook_markdown=EXCLUDED.runbook_markdown,
-            ip_address=CASE WHEN EXCLUDED.ip_address<>'' THEN EXCLUDED.ip_address ELSE agents.ip_address END,
-            last_seen=EXCLUDED.last_seen;
-    ",
-            params![
-                rec.agent_id,
-                rec.hostname,
-                rec.platform,
-                rec.curve_public_key_z85,
-                rec.approved,
-                rec.rejected,
-                rec.connected,
-                rec.maintenance,
-                rec.maintenance_reason,
-                rec.maintenance_until,
-                rec.collection_interval,
-                rec.process_limit,
-                rec.first_seen,
-                rec.last_seen,
-                rec.cpu_warning_pct_of_avg,
-                rec.cpu_degraded_pct_of_avg,
-                rec.cpu_critical_pct_of_avg,
-                rec.memory_warning_pct_of_avg,
-                rec.memory_degraded_pct_of_avg,
-                rec.memory_critical_pct_of_avg,
-                rec.disk_warning_pct_of_avg,
-                rec.disk_degraded_pct_of_avg,
-                rec.disk_critical_pct_of_avg,
-                rec.network_warning_pct_of_avg,
-                rec.network_degraded_pct_of_avg,
-                rec.network_critical_pct_of_avg,
-                cfg_json,
-                rec.description,
-                rec.heartbeat_interval,
-                rec.runbook_markdown,
-                rec.ip_address,
-                rec.tenant_id,
-            ],
-        )?;
-        Ok(())
+        upsert_agent_on(&mut self.conn, rec)
     }
 
     fn get_agent(&mut self, agent_id: &str) -> StoreResult<Option<AgentRecord>> {
@@ -790,6 +814,15 @@ impl Backend for PostgresStore {
             &format!("{AGENT_SELECT} WHERE approved=FALSE AND rejected=FALSE ORDER BY first_seen DESC,agent_id;"),
         )?;
         collect(&res, row_to_agent)
+    }
+
+    fn count_pending_agents(&mut self, tenant_id: i64) -> StoreResult<i64> {
+        let res = self.conn.exec_params(
+            "count_pending_agents",
+            "SELECT COUNT(*) FROM agents WHERE tenant_id=$1 AND approved=FALSE AND rejected=FALSE;",
+            params![tenant_id],
+        )?;
+        res.int64(0, 0)
     }
 
     fn approve_agent(&mut self, agent_id: &str) -> StoreResult<()> {
@@ -1115,6 +1148,67 @@ impl Backend for PostgresStore {
             Err(StoreError::UniqueViolation(_)) => Ok(NAME_TAKEN),
             Err(error) => Err(error),
         }
+    }
+
+    fn get_enrollment_token(&mut self, tenant_id: i64) -> StoreResult<Option<EnrollmentToken>> {
+        let res = self.conn.exec_params(
+            "get_enrollment_token",
+            "SELECT enrollment_token,enrollment_token_created_at FROM tenants WHERE tenant_id=$1;",
+            params![tenant_id],
+        )?;
+        if res.rows() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(EnrollmentToken {
+            token: res.text(0, 0),
+            created_at: res.int64(0, 1)?,
+        }))
+    }
+
+    fn replace_enrollment_token(&mut self, tenant_id: i64, created_at: i64) -> StoreResult<Option<EnrollmentToken>> {
+        let (token, token_hash) = new_enrollment_token()?;
+        let res = self.conn.exec_params(
+            "replace_enrollment_token",
+            "UPDATE tenants SET enrollment_token=$1,enrollment_token_hash=$2,enrollment_token_created_at=$3 \
+             WHERE tenant_id=$4 RETURNING tenant_id;",
+            params![token.as_str(), token_hash, created_at, tenant_id],
+        )?;
+        Ok((res.rows() > 0).then_some(EnrollmentToken { token, created_at }))
+    }
+
+    fn upsert_pending_agent(&mut self, rec: &AgentRecord, token: &str) -> StoreResult<bool> {
+        let token_hash = enrollment_token_hash(token)?;
+        let mut tx = Transaction::begin(&mut self.conn)?;
+        // FOR SHARE conflicts with the UPDATE that replaces the token or
+        // suspends the tenant: that one commits first, and the row read again
+        // no longer matches, or it waits for this transaction.
+        let current = tx.exec_params(
+            "upsert_pending_agent tenant",
+            "SELECT 1 FROM tenants WHERE tenant_id=$1 AND enrollment_token_hash=$2 AND NOT suspended FOR SHARE;",
+            params![rec.tenant_id, token_hash],
+        )?;
+        if current.rows() == 0 {
+            return Ok(false);
+        }
+        upsert_agent_on(&mut tx, rec)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    fn find_enrollment_tenant(&mut self, token: &str) -> StoreResult<Option<EnrollmentTenant>> {
+        let token_hash = enrollment_token_hash(token)?;
+        let res = self.conn.exec_params(
+            "find_enrollment_tenant",
+            "SELECT tenant_id,suspended FROM tenants WHERE enrollment_token_hash=$1;",
+            params![token_hash],
+        )?;
+        if res.rows() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(EnrollmentTenant {
+            tenant_id: res.int64(0, 0)?,
+            suspended: res.boolean(0, 1),
+        }))
     }
 
     fn set_tenant_suspended(&mut self, tenant_id: i64, suspended: bool) -> StoreResult<i32> {

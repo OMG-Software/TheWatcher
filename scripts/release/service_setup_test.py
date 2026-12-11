@@ -944,7 +944,9 @@ class GivenAnAgentInstalledWithoutAServerAddress(HostCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         # The manual alternative needs its own line for the token: the helper command above it
         # already names the variable, so a bare containment check would pass without it.
-        self.assertRegex(result.stdout + result.stderr, r"or create [^\n]*\n[^\n]*ENROLLMENT_TOKEN=YOUR_TOKEN if the server has an enrollment token")
+        self.assertRegex(result.stdout + result.stderr, r"or create [^\n]*\n[^\n]*ENROLLMENT_TOKEN=YOUR_TOKEN, and run:")
+        # Every tenant has a token, and the message says where its admins find it (ADR-0021).
+        self.assertIn("the dashboard's Agents page", result.stdout + result.stderr)
 
 
 @needs_posix_shell

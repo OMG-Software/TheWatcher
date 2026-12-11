@@ -14,8 +14,33 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (id 1, "Global") holds the built-in admin `thewatcher` and is the only one
   whose operators and admins read and change the server settings
   ([ADR-0018](docs/adr/0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md)).
-  In this release every enrolled agent joins the global tenant; per-tenant
-  enrollment tokens come later.
+- **Each tenant enrolls agents with its own token**
+  ([ADR-0021](docs/adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
+  Every tenant has one token (48 hexadecimal characters) in the database, the
+  global tenant's made with the database, and the token in a request decides
+  which tenant a new agent joins. A request with no token, an unknown token
+  or a suspended tenant's token is refused as `invalid enrollment token`, and
+  no setting turns the check off; a token regenerated, or a tenant suspended,
+  while a request is under way creates nothing. An approved agent presenting its approved
+  key is answered approved whatever token it sends, so regenerating a token
+  does not cut off running agents; while its tenant is suspended it is told
+  to wait, and keeps asking. A pending or rejected agent asking with another
+  tenant's token is refused with a message saying it must be deleted in its
+  own tenant first; records never move between tenants. Each tenant holds up
+  to 1,000 pending agents, which was the limit for the whole server.
+- `GET /api/enrollment-token` answers the acting tenant's `{token,
+  created_at}` and `POST /api/enrollment-token` replaces it and answers the
+  new one, for the tenant's admins and global admins working in it. Both are
+  `Cache-Control: no-store`; the replacement is audited as
+  `enrollment_token_regenerate`, without the token.
+- The dashboard's Agents page has an Enrollment token panel above Pending
+  Enrollments, for admins: the token is masked until Show, Copy puts it on the
+  clipboard, and Regenerate asks first.
+- `TheWatcherServer --print-enrollment-token [--config <path>]` prints the
+  global tenant's token from the database and exits, for headless installs;
+  run it as the service account. It creates nothing: without a config, or
+  before the server has set its database up, it fails and says so. The
+  release smoke tests and the agent's end-to-end test read the token with it.
 - A user of the global tenant works in another tenant by naming it in the
   `X-TheWatcher-Tenant` request header: lists and changes then cover that
   tenant, at the user's own level, and the audit line ends in `tenant=<id>`.
@@ -146,6 +171,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Removed
 
+- The server config's `ENROLLMENT_TOKEN`, and the token `--init-config`
+  wrote into it (ADR-0021). A config that still sets it starts, with a warning
+  that says where each tenant's token is now; the value is ignored. Agents
+  keep their own `ENROLLMENT_TOKEN` and `--enrollment-token`, which now carry
+  their tenant's token, and the installers' messages and the Windows wizard
+  say where to find it instead of calling it optional.
 - The six roles (`global_admin`, `global_operator`, `global_viewer`,
   `group_admin`, `group_operator`, `group_viewer`) and the older names
   `admin`, `operator` and `viewer` as roles.

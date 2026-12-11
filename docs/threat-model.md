@@ -43,8 +43,10 @@ working document for audit, design review, and regression testing.
   closed: an approved reply must carry a key plus matching fingerprint, a
   reply contradicting a configured server key is rejected, and connecting
   without CURVE requires the explicit `--insecure` / `ALLOW_INSECURE=1`
-  opt-in. An optional pre-shared `ENROLLMENT_TOKEN` on the server makes the
-  enrollment endpoint unforgeable by arbitrary hosts. The reply is also
+  opt-in. Every new enrollment must carry its tenant's enrollment token, kept in
+  the database; a request with none, an unknown one or a suspended tenant's is
+  refused, and no setting turns the check off, so arbitrary hosts cannot create
+  pending records. The reply is also
   untrusted text that is saved to the agent config: the server key must be
   exactly 40 Z85 characters decoding to a 32-byte key before it is used or
   stored, and a malformed or unreadable reply is dropped and retried on a new
@@ -65,7 +67,7 @@ working document for audit, design review, and regression testing.
   cannot submit frames, ACK commands, or fetch config under another agent's
   id, and command ACKs are accepted only from the agent a command targeted.
 - Enrollment spoofing is limited by manual approval, server-key pinning, an
-  optional pre-shared enrollment token, strict field validation, and an
+  the per-tenant enrollment token, strict field validation, and an
   immutable first-seen public key for pending records. First approval still
   relies on administrator judgment.
 - Suspending a tenant cuts it off at once: its users' sessions are deleted in
@@ -330,7 +332,12 @@ working document for audit, design review, and regression testing.
   allocate from them; a malformed multipart enrollment request is drained and
   answered instead of wedging or crashing the REP state machine.
 - Enrollment is rate-limited per agent_id and per source address with
-  pruned tracking maps, and the pending-approval queue is size-capped.
+  pruned tracking maps, and the pending-approval queue is size-capped per
+  tenant. Only a request that authenticated (by its approved key or a valid
+  tenant token) counts toward the limits, so unauthenticated junk cannot lock
+  out real agents sharing its address or naming their ids; the price is two
+  indexed reads per refused request
+  ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
 - Approval and revocation are enforced per frame: rejected or deleted agents
   stop contributing data on their live session without waiting for a
   reconnect.
@@ -488,8 +495,11 @@ still worth doing when webhooks are enabled.
   limits, and external exposure; [Reverse Proxy](reverse-proxy.md) has complete
   nginx, Apache httpd, Caddy and IIS configurations.
 - Initial enrollment is trust-on-first-use. Operators must verify pending agent
-  identity before approval; with `ENROLLMENT_TOKEN` unset, any reachable host
-  can create pending records (bounded by rate limits and the queue cap).
+  identity before approval; a host that holds a tenant's enrollment token can
+  create pending records in that tenant (bounded by rate limits and the
+  1,000-record queue cap per tenant). Anyone who can read the database can read
+  every tenant's token and do the same, but cannot approve them. A leaked token
+  is replaced by regenerating it; agents already approved keep working.
 - An attacker who can reach the login endpoint can repeatedly lock a single
   login out for 15 minutes at a time; per-source-IP throttling slows this
   but cannot prevent it from a distributed position.
@@ -507,10 +517,16 @@ still worth doing when webhooks are enabled.
 - A tenant's users can learn that an agent name or a numeric id exists in
   another tenant (403 rather than 404), though not read or change it; see
   Information Disclosure.
-- Every enrolled agent joins the global tenant in this release, and only the
-  global tenant's operators approve it; per-tenant enrollment tokens
-  ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)) come
-  later.
+- A new agent joins the tenant whose enrollment token it sends
+  ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)), and
+  that tenant's operators and admins, or the global tenant's, approve it. The
+  token is one per tenant and is not tied to a host: a host that has it can ask
+  to enroll, and manual approval is what stops it. A record never moves to
+  another tenant; a pending or rejected agent that asks with another tenant's
+  token is refused. A regenerated token stops enrolling at once: the pending
+  record is written only if the token is still the tenant's in the same
+  transaction, so a request that looked the old token up just before creates
+  nothing.
 - The agent IP address shown on the dashboard is the peer address the server
   saw (ZeroMQ `Peer-Address`). Behind a NAT or proxy it is that device's
   address, and an agent can be reached from several addresses over time (the

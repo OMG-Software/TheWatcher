@@ -319,9 +319,17 @@ alerts of their own tenant's agents only.
 
 ### Agents
 
-The Agents view starts with Pending Enrollments for operators and admins, then
-shows Agent Management below it. In this release every enrolling agent joins
-the global tenant, so pending enrollments appear to the global tenant's users.
+The Agents view starts with the Enrollment token panel for admins, then Pending
+Enrollments for operators and admins, then shows Agent Management below it.
+Pending enrollments appear to the tenant whose token the agent sent.
+
+The Enrollment token panel shows the tenant's token to its admins, and to
+global admins working in that tenant through the tenant picker. The token is
+masked until **Show**. **Copy** puts it on the clipboard. **Regenerate** asks
+for a confirmation, then replaces the token at once: new agents must use the
+new one, and agents already approved keep working. Give the token to the agents
+of this tenant as their `ENROLLMENT_TOKEN`
+([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
 
 Pending enrollment rows show unapproved agents awaiting approval. Approve sends
 no body: the agent joins the tenant it enrolled into. Reject marks the
@@ -618,6 +626,7 @@ The dashboard consumes:
 | `GET /api/agents` | Approved agent identity, connection, maintenance, settings, timestamps, the `ip_address` the server saw, and `indicator_status` (the status engine's latest status per indicator, the newest row per indicator however long ago it changed, read for all agents in
 one query). |
 | `GET /api/pending-enrollments` | The tenant's pending enrollment records (with `ip_address`); shown to operators and admins. |
+| `GET /api/enrollment-token`, `POST /api/enrollment-token` | The tenant's enrollment token and `created_at` (admins), and regenerating it; shown in the Enrollment token panel. |
 | `GET /api/metrics` | Latest metrics snapshot per agent. |
 | `GET /api/groups` | List the tenant's three groups (names for the Users page). |
 | `POST /api/groups/:id/members`, `DELETE /api/groups/:id/members/:user_id` | Put a user in a group or take them out of one (`addGroupMember`, `removeGroupMember` in `api.ts`; no page uses them yet). |

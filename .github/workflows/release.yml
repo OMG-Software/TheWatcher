@@ -425,7 +425,11 @@ jobs:
           Assert-That ((Get-Service TheWatcherServer).Status -eq 'Running') 'the server service is running after a first install'
           $server = Config-Lines 'TheWatcherServer.conf'
           Assert-That ($server -contains 'API_HOST=127.0.0.1') 'the server API listens on loopback only'
-          Assert-That (($server | Where-Object { $_ -match '^ENROLLMENT_TOKEN=[0-9a-f]{48}$' }).Count -eq 1) 'the server config has a generated enrollment token'
+          # Each tenant's enrollment token is in the database the running server made (ADR-0021).
+          Assert-That (($server | Where-Object { $_ -match '^ENROLLMENT_TOKEN=' }).Count -eq 0) 'the server config sets no enrollment token'
+          $serverExe = Join-Path $env:ProgramFiles 'TheWatcher\server\TheWatcherServer.exe'
+          $printed = & $serverExe --print-enrollment-token
+          Assert-That ($LASTEXITCODE -eq 0 -and "$printed" -match '^[0-9a-f]{48}$') 'the server prints the global tenant''s enrollment token'
           Assert-That (($server | Where-Object { $_ -match '^SERVER_SECRET_KEY=.{40}$' }).Count -eq 1) 'the server config has a CURVE secret key'
           Assert-That ((sc.exe qfailure TheWatcherServer | Out-String) -match 'RESTART') 'the server service restarts on failure'
 

@@ -25,11 +25,12 @@ use self::rows::{
 };
 use self::rows::{flag, int, text};
 use super::{
-    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, BUILT_IN_TENANT, Backend, GroupRecord,
-    IndicatorStatusRow, InitialAdminPassword, LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow,
-    NAME_TAKEN, NewTenant, ONLY_GROUP, OUT_OF_SCOPE, PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus,
-    PendingStatusRecord, RunbookRecord, SessionRecord, SilenceRecord, StatusHistoryRow, StoreError, StoreResult,
-    TENANT_IN_USE, TenantRecord, UserRecord, ViewRecord, WallClock,
+    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, BUILT_IN_TENANT, Backend,
+    EnrollmentTenant, EnrollmentToken, ExistingSchema, GroupRecord, IndicatorStatusRow, InitialAdminPassword,
+    LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, NAME_TAKEN, NewTenant, ONLY_GROUP, OUT_OF_SCOPE,
+    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, SessionRecord,
+    SilenceRecord, StatusHistoryRow, StoreError, StoreResult, TENANT_IN_USE, TenantRecord, UNSET_DATABASE, UserRecord,
+    ViewRecord, WallClock, enrollment_token_hash, new_enrollment_token,
 };
 use crate::access::{Level, login_key};
 use crate::indicators;
@@ -327,9 +328,10 @@ fn insert_alert_row(conn: &Connection, alert: &AlertRecord) -> StoreResult<i64> 
     Ok(conn.last_insert_rowid())
 }
 
-/// Creates a tenant and its three groups; the caller owns the transaction.
-/// `tenant_id` fixes the id (the global tenant's); `None` lets the database
-/// choose. Returns `None`, creating nothing, when the name is taken.
+/// Creates a tenant, its three groups and its enrollment token (ADR-0021); the
+/// caller owns the transaction. `tenant_id` fixes the id (the global
+/// tenant's); `None` lets the database choose. Returns `None`, creating
+/// nothing, when the name is taken.
 pub(super) fn create_tenant_rows(
     conn: &Connection,
     tenant_id: Option<i64>,
@@ -337,13 +339,15 @@ pub(super) fn create_tenant_rows(
     is_global: bool,
     created_at: i64,
 ) -> StoreResult<Option<i64>> {
+    let (token, token_hash) = new_enrollment_token()?;
     // RETURNING answers for this statement alone (last_insert_rowid would not
     // tell a skipped insert from a made one).
     let Some(tenant_id) = first(
         conn,
-        "INSERT INTO tenants(tenant_id,name,is_global,created_at) VALUES(?,?,?,?) \
+        "INSERT INTO tenants(tenant_id,name,is_global,created_at,\
+         enrollment_token,enrollment_token_hash,enrollment_token_created_at) VALUES(?,?,?,?,?,?,?) \
          ON CONFLICT(name) DO NOTHING RETURNING tenant_id;",
-        params![tenant_id, name, is_global, created_at],
+        params![tenant_id, name, is_global, created_at, token, token_hash, created_at],
         "step create_tenant",
         |row| int(row, 0),
     )?
@@ -497,81 +501,106 @@ impl SqliteStore {
         store.bootstrap_defaults(initial_admin_password)?;
         Ok(store)
     }
+
+    /// Opens the database at `path` that a server has set up, to read it: no
+    /// file, table or row is created, and no pragma is written. A missing
+    /// file, one with no tables ([`UNSET_DATABASE`]) and one this build
+    /// refuses (ADR-0023) are errors.
+    pub fn open_existing(path: &str) -> anyhow::Result<SqliteStore> {
+        // No SQLITE_OPEN_CREATE: a missing file is an error, not a new database.
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)
+            .map_err(|error| anyhow::anyhow!("Cannot open the database {path}: {error}"))?;
+        conn.busy_timeout(BUSY_TIMEOUT)
+            .map_err(|error| anyhow::anyhow!("sqlite3_busy_timeout: {error}"))?;
+        sodium::init().map_err(|_| anyhow::anyhow!("libsodium initialization failed"))?;
+        if schema::existing_schema(&conn)? == ExistingSchema::Empty {
+            anyhow::bail!(UNSET_DATABASE);
+        }
+        log::debug!("Opened the existing SQLite store path={path}");
+        Ok(SqliteStore { conn })
+    }
 }
 
-impl Backend for SqliteStore {
-    fn upsert_agent(&mut self, rec: &AgentRecord) -> StoreResult<()> {
-        log::trace!(
-            "Upserting agent id={} approved={} rejected={} connected={} maintenance={} interval={} process_limit={}",
+/// Inserts or updates the agent record `rec`: the body of `Backend::upsert_agent`, on `conn`, so a
+/// transaction can run it too (`Backend::upsert_pending_agent`).
+fn upsert_agent_on(conn: &Connection, rec: &AgentRecord) -> StoreResult<()> {
+    log::trace!(
+        "Upserting agent id={} approved={} rejected={} connected={} maintenance={} interval={} process_limit={}",
+        rec.agent_id,
+        rec.approved,
+        rec.rejected,
+        rec.connected,
+        rec.maintenance,
+        rec.collection_interval,
+        rec.process_limit
+    );
+    let sql = "
+    INSERT INTO agents(agent_id,hostname,platform,curve_public_key_z85,approved,rejected,connected,maintenance,maintenance_reason,maintenance_until,collection_interval,process_limit,first_seen,last_seen,cpu_warning_pct_of_avg,cpu_degraded_pct_of_avg,cpu_critical_pct_of_avg,memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address,tenant_id)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+    -- tenant_id is set once, when the agent enrolls (ADR-0021).
+    ON CONFLICT(agent_id) DO UPDATE SET
+        hostname=excluded.hostname,
+        platform=excluded.platform,
+        curve_public_key_z85=excluded.curve_public_key_z85,
+        connected=excluded.connected,
+        maintenance=excluded.maintenance,
+        maintenance_reason=excluded.maintenance_reason,
+        maintenance_until=excluded.maintenance_until,
+        collection_interval=excluded.collection_interval,
+        process_limit=excluded.process_limit,
+        collector_config_json=excluded.collector_config_json,
+        heartbeat_interval=excluded.heartbeat_interval,
+        runbook_markdown=excluded.runbook_markdown,
+        -- An update that carries no address keeps the last known one.
+        ip_address=CASE WHEN excluded.ip_address<>'' THEN excluded.ip_address ELSE agents.ip_address END,
+        last_seen=excluded.last_seen;
+";
+    run(
+        conn,
+        sql,
+        params![
             rec.agent_id,
+            rec.hostname,
+            rec.platform,
+            rec.curve_public_key_z85,
             rec.approved,
             rec.rejected,
             rec.connected,
             rec.maintenance,
+            rec.maintenance_reason,
+            rec.maintenance_until,
             rec.collection_interval,
-            rec.process_limit
-        );
-        let sql = "
-        INSERT INTO agents(agent_id,hostname,platform,curve_public_key_z85,approved,rejected,connected,maintenance,maintenance_reason,maintenance_until,collection_interval,process_limit,first_seen,last_seen,cpu_warning_pct_of_avg,cpu_degraded_pct_of_avg,cpu_critical_pct_of_avg,memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address,tenant_id)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-        -- tenant_id is set once, when the agent enrolls (ADR-0021).
-        ON CONFLICT(agent_id) DO UPDATE SET
-            hostname=excluded.hostname,
-            platform=excluded.platform,
-            curve_public_key_z85=excluded.curve_public_key_z85,
-            connected=excluded.connected,
-            maintenance=excluded.maintenance,
-            maintenance_reason=excluded.maintenance_reason,
-            maintenance_until=excluded.maintenance_until,
-            collection_interval=excluded.collection_interval,
-            process_limit=excluded.process_limit,
-            collector_config_json=excluded.collector_config_json,
-            heartbeat_interval=excluded.heartbeat_interval,
-            runbook_markdown=excluded.runbook_markdown,
-            -- An update that carries no address keeps the last known one.
-            ip_address=CASE WHEN excluded.ip_address<>'' THEN excluded.ip_address ELSE agents.ip_address END,
-            last_seen=excluded.last_seen;
-    ";
-        run(
-            &self.conn,
-            sql,
-            params![
-                rec.agent_id,
-                rec.hostname,
-                rec.platform,
-                rec.curve_public_key_z85,
-                rec.approved,
-                rec.rejected,
-                rec.connected,
-                rec.maintenance,
-                rec.maintenance_reason,
-                rec.maintenance_until,
-                rec.collection_interval,
-                rec.process_limit,
-                rec.first_seen,
-                rec.last_seen,
-                rec.cpu_warning_pct_of_avg,
-                rec.cpu_degraded_pct_of_avg,
-                rec.cpu_critical_pct_of_avg,
-                rec.memory_warning_pct_of_avg,
-                rec.memory_degraded_pct_of_avg,
-                rec.memory_critical_pct_of_avg,
-                rec.disk_warning_pct_of_avg,
-                rec.disk_degraded_pct_of_avg,
-                rec.disk_critical_pct_of_avg,
-                rec.network_warning_pct_of_avg,
-                rec.network_degraded_pct_of_avg,
-                rec.network_critical_pct_of_avg,
-                collector_config_json(&rec.collector_config),
-                rec.description,
-                rec.heartbeat_interval,
-                rec.runbook_markdown,
-                rec.ip_address,
-                rec.tenant_id,
-            ],
-            "step upsert_agent",
-        )
-        .map(|_| ())
+            rec.process_limit,
+            rec.first_seen,
+            rec.last_seen,
+            rec.cpu_warning_pct_of_avg,
+            rec.cpu_degraded_pct_of_avg,
+            rec.cpu_critical_pct_of_avg,
+            rec.memory_warning_pct_of_avg,
+            rec.memory_degraded_pct_of_avg,
+            rec.memory_critical_pct_of_avg,
+            rec.disk_warning_pct_of_avg,
+            rec.disk_degraded_pct_of_avg,
+            rec.disk_critical_pct_of_avg,
+            rec.network_warning_pct_of_avg,
+            rec.network_degraded_pct_of_avg,
+            rec.network_critical_pct_of_avg,
+            collector_config_json(&rec.collector_config),
+            rec.description,
+            rec.heartbeat_interval,
+            rec.runbook_markdown,
+            rec.ip_address,
+            rec.tenant_id,
+        ],
+        "step upsert_agent",
+    )
+    .map(|_| ())
+}
+
+impl Backend for SqliteStore {
+    fn upsert_agent(&mut self, rec: &AgentRecord) -> StoreResult<()> {
+        upsert_agent_on(&self.conn, rec)
     }
 
     fn get_agent(&mut self, agent_id: &str) -> StoreResult<Option<AgentRecord>> {
@@ -596,6 +625,17 @@ impl Backend for SqliteStore {
             "SELECT {AGENT_COLUMNS} FROM agents WHERE approved=0 AND rejected=0 ORDER BY first_seen DESC,agent_id;"
         );
         all(&self.conn, &sql, [], "list_pending_agents", row_to_agent)
+    }
+
+    fn count_pending_agents(&mut self, tenant_id: i64) -> StoreResult<i64> {
+        first(
+            &self.conn,
+            "SELECT COUNT(*) FROM agents WHERE tenant_id=? AND approved=0 AND rejected=0;",
+            params![tenant_id],
+            "count_pending_agents",
+            |row| int(row, 0),
+        )
+        .map(Option::unwrap_or_default)
     }
 
     fn approve_agent(&mut self, agent_id: &str) -> StoreResult<()> {
@@ -906,6 +946,69 @@ impl Backend for SqliteStore {
             )?;
             Ok((1, true))
         })
+    }
+
+    fn get_enrollment_token(&mut self, tenant_id: i64) -> StoreResult<Option<EnrollmentToken>> {
+        first(
+            &self.conn,
+            "SELECT enrollment_token,enrollment_token_created_at FROM tenants WHERE tenant_id=?;",
+            params![tenant_id],
+            "get_enrollment_token",
+            |row| {
+                Ok(EnrollmentToken {
+                    token: text(row, 0)?,
+                    created_at: int(row, 1)?,
+                })
+            },
+        )
+    }
+
+    fn replace_enrollment_token(&mut self, tenant_id: i64, created_at: i64) -> StoreResult<Option<EnrollmentToken>> {
+        let (token, token_hash) = new_enrollment_token()?;
+        let changed = run(
+            &self.conn,
+            "UPDATE tenants SET enrollment_token=?,enrollment_token_hash=?,enrollment_token_created_at=? \
+             WHERE tenant_id=?;",
+            params![token, token_hash, created_at, tenant_id],
+            "replace_enrollment_token",
+        )?;
+        Ok((changed > 0).then_some(EnrollmentToken { token, created_at }))
+    }
+
+    fn upsert_pending_agent(&mut self, rec: &AgentRecord, token: &str) -> StoreResult<bool> {
+        let token_hash = enrollment_token_hash(token)?;
+        // An immediate transaction: no replacement or suspension can commit
+        // between the check and the write.
+        in_tx(&mut self.conn, true, |c| {
+            let current = first(
+                c,
+                "SELECT 1 FROM tenants WHERE tenant_id=? AND enrollment_token_hash=? AND suspended=0;",
+                params![rec.tenant_id, token_hash],
+                "upsert_pending_agent tenant",
+                |_| Ok(()),
+            )?;
+            if current.is_none() {
+                return Ok((false, false));
+            }
+            upsert_agent_on(c, rec)?;
+            Ok((true, true))
+        })
+    }
+
+    fn find_enrollment_tenant(&mut self, token: &str) -> StoreResult<Option<EnrollmentTenant>> {
+        let token_hash = enrollment_token_hash(token)?;
+        first(
+            &self.conn,
+            "SELECT tenant_id,suspended FROM tenants WHERE enrollment_token_hash=?;",
+            params![token_hash],
+            "find_enrollment_tenant",
+            |row| {
+                Ok(EnrollmentTenant {
+                    tenant_id: int(row, 0)?,
+                    suspended: flag(row, 1)?,
+                })
+            },
+        )
     }
 
     fn set_tenant_suspended(&mut self, tenant_id: i64, suspended: bool) -> StoreResult<i32> {
