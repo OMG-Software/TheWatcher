@@ -1,13 +1,11 @@
 //! The agent's collectors, owned by the collection thread alone (port of
 //! `agent/collector_set.hpp`, issue #87).
 
-use std::path::PathBuf;
-
 use thewatcher::collector_config::CollectorConfig;
 use thewatcher::collectors::Collector;
 use thewatcher::collectors::cpu::CpuCollector;
 use thewatcher::collectors::disk::DiskCollector;
-use thewatcher::collectors::log::LogCollector;
+use thewatcher::collectors::log::{LogAllowlist, LogCollector};
 use thewatcher::collectors::memory::MemoryCollector;
 use thewatcher::collectors::network::NetworkCollector;
 use thewatcher::collectors::process::ProcessCollector;
@@ -25,11 +23,11 @@ pub struct CollectorSet {
 }
 
 impl CollectorSet {
-    /// `log_allowed_dirs` is the SEC-10 allowlist; an empty list keeps log
-    /// monitoring fail-closed.
-    pub fn new(process_limit: i32, log_allowed_dirs: Vec<PathBuf>) -> Self {
+    /// `log_allowlist` holds the SEC-10 allowlists; an empty list keeps its
+    /// log source (files, journal units, Event Log channels) fail-closed.
+    pub fn new(process_limit: i32, log_allowlist: LogAllowlist) -> Self {
         let mut log = LogCollector::new();
-        log.set_allowed_dirs(log_allowed_dirs);
+        log.set_allowlist(log_allowlist);
         Self {
             cpu: CpuCollector::new(),
             memory: MemoryCollector::new(),

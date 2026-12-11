@@ -114,7 +114,47 @@ impl Default for ProcessWatchConfig {
     }
 }
 
-/// A log file the agent tails, with the regex that raises a `LOG_MATCH`.
+/// Where a log monitor reads its entries from: the `source` of a
+/// [`LogMonitorConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogSource {
+    /// A text file, named by `path`.
+    File,
+    /// The systemd journal (Linux), filtered to the unit named by `target`.
+    Journal,
+    /// A Windows Event Log channel, named by `target`.
+    EventLog,
+}
+
+impl LogSource {
+    /// Every source, in the order the dashboard offers them.
+    pub const ALL: [Self; 3] = [Self::File, Self::Journal, Self::EventLog];
+
+    /// The name on the wire and in the REST API.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Journal => "journal",
+            Self::EventLog => "eventlog",
+        }
+    }
+
+    /// The source a wire or API name stands for; `None` for a name this build
+    /// does not know.
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|source| source.as_str() == name)
+    }
+}
+
+/// A log the agent watches, with the regex that raises a `LOG_MATCH`.
+///
+/// A file monitor names its file in `path` and leaves `target` empty. A
+/// journal or Event Log monitor names its unit or channel in `target` and
+/// leaves `path` empty: agents that predate `source` (and the C++ agent) skip a
+/// monitor with an empty path, so they ignore these monitors instead of
+/// taking a unit or channel name for a file. `source` stays a string so a
+/// source added later is skipped by this build, not a decode error that loses
+/// the whole config.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LogMonitorConfig {
     pub path: String,
@@ -123,6 +163,10 @@ pub struct LogMonitorConfig {
     /// "yellow", "amber" or "red".
     pub severity: String,
     pub enabled: bool,
+    /// "file", "journal" or "eventlog" ([`LogSource`]).
+    pub source: String,
+    /// The journal unit or Event Log channel; empty for a file.
+    pub target: String,
 }
 
 impl Default for LogMonitorConfig {
@@ -133,7 +177,16 @@ impl Default for LogMonitorConfig {
             indicator_name: String::new(),
             severity: "red".to_string(),
             enabled: true,
+            source: LogSource::File.as_str().to_string(),
+            target: String::new(),
         }
+    }
+}
+
+impl LogMonitorConfig {
+    /// The source this monitor reads; `None` when this build does not know it.
+    pub fn log_source(&self) -> Option<LogSource> {
+        LogSource::parse(&self.source)
     }
 }
 
@@ -329,14 +382,19 @@ impl Wire for ProcessWatchConfig {
 
 impl Wire for LogMonitorConfig {
     fn encode(&self, out: &mut Vec<u8>) {
-        put_array(out, 5);
+        put_array(out, 7);
         put_string(out, &self.path);
         put_string(out, &self.pattern);
         put_string(out, &self.indicator_name);
         put_string(out, &self.severity);
         put_bool(out, self.enabled);
+        put_string(out, &self.source);
+        put_string(out, &self.target);
     }
 
+    /// `source` and `target` are elements 6 and 7; older servers send five
+    /// elements, which is a file monitor. Older agents read the first five and
+    /// skip the rest.
     fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
         let mut seq = Seq::open(d, 5, "Invalid LogMonitorConfig CBOR payload")?;
         let path = seq.field(d, read_string)?;
@@ -344,6 +402,9 @@ impl Wire for LogMonitorConfig {
         let indicator_name = seq.field(d, read_string)?;
         let severity = seq.field(d, read_string)?;
         let enabled = seq.field(d, read_bool)?;
+        let defaults = Self::default();
+        let source = seq.optional(d, read_string)?.unwrap_or(defaults.source);
+        let target = seq.optional(d, read_string)?.unwrap_or(defaults.target);
         seq.finish(d)?;
         Ok(Self {
             path,
@@ -351,6 +412,8 @@ impl Wire for LogMonitorConfig {
             indicator_name,
             severity,
             enabled,
+            source,
+            target,
         })
     }
 }

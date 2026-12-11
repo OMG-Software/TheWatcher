@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use thewatcher::collector_config::CollectorConfig;
-use thewatcher::collectors::log::parse_log_allowed_dirs_from_env;
+use thewatcher::collectors::log::LogAllowlist;
 use thewatcher::metrics::SystemMetrics;
 use thewatcher::outbox::FramePriority;
 use thewatcher::proto::{FrameType, pack};
@@ -21,10 +21,7 @@ use crate::collector_set::CollectorSet;
 const IDLE_SLICE: Duration = Duration::from_millis(250);
 
 fn new_collectors(shared: &Shared) -> CollectorSet {
-    CollectorSet::new(
-        shared.process_limit.load(Ordering::SeqCst),
-        parse_log_allowed_dirs_from_env(),
-    )
+    CollectorSet::new(shared.process_limit.load(Ordering::SeqCst), LogAllowlist::from_env())
 }
 
 pub(super) fn run(shared: &Arc<Shared>) {
@@ -76,7 +73,7 @@ pub(super) fn run(shared: &Arc<Shared>) {
     }
 }
 
-/// Collects one snapshot and queues it, then polls the log files and queues
+/// Collects one snapshot and queues it, then polls the log monitors and queues
 /// any `LOG_MATCH` frames. A collector that fails is logged and skipped; the
 /// others still report.
 fn collect_and_send(shared: &Shared, collectors: &mut CollectorSet) {

@@ -213,12 +213,23 @@ log level, explicit endpoints) are in
 [Configuration](configuration.md#agent-config).
 
 If you need the agent to watch log files, give the **service** the allowed
-directories (separated by `;`); without this, log monitoring is disabled:
+directories (separated by `;`); to watch the Windows Event Log, give it the
+allowed channels (separated by `,`, named as Event Viewer names them). Without
+these, monitoring of files and of the Event Log is disabled. Each string in
+the value is one variable:
 
 ```powershell
-Set-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\TheWatcherAgent -Name Environment -Type MultiString -Value 'LOG_ALLOWED_DIRS=C:\inetpub\logs;D:\app\logs'
+Set-ItemProperty HKLM:\SYSTEM\CurrentControlSet\Services\TheWatcherAgent -Name Environment -Type MultiString -Value @('LOG_ALLOWED_DIRS=C:\inetpub\logs;D:\app\logs', 'LOG_ALLOWED_EVENT_CHANNELS=System,Application')
 Restart-Service TheWatcherAgent
 ```
+
+The agent service runs as LocalSystem, which can read every channel, Security
+included. Matched events appear on the dashboard, so allow only the channels
+whose contents may be shown there. Admin and Operational channels can be
+watched; Analytic and Debug channels cannot, even as LocalSystem, because
+Windows offers no subscription to them (Event Viewer lists a channel's type
+in its properties). See
+[Configuration](configuration.md#journal-and-event-log-monitors).
 
 ### Approve the agent
 

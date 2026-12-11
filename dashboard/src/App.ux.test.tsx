@@ -280,6 +280,39 @@ describe('GIVEN the threshold tables in the Configure dialog (settings alignment
   });
 });
 
+describe('GIVEN the Log Watches table in the Configure dialog', () => {
+  it('WHEN a watch is switched to the journal and named THEN it is saved with its unit in target and no path', async () => {
+    const api = new FakeApi('global_admin');
+    await openDashboard(api);
+    goTo('Agents');
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
+
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Log Watch' }));
+    fireEvent.change(within(dialog()).getByLabelText('Log source'), { target: { value: 'journal' } });
+    fireEvent.change(within(dialog()).getByLabelText('Journal unit'), { target: { value: 'nginx.service' } });
+    fireEvent.change(within(dialog()).getByLabelText('Log match pattern'), { target: { value: 'failed' } });
+    fireEvent.change(within(dialog()).getByLabelText('Log indicator name'), { target: { value: 'nginx' } });
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/collector_config')).toBe(1));
+    const sent = api.calls.find((call) => call.path === '/api/agents/agent-1/collector_config')?.body as { collector_config: { logs: Record<string, unknown>[] } };
+    expect(sent.collector_config.logs).toEqual([
+      { path: '', pattern: 'failed', indicator_name: 'nginx', severity: 'red', enabled: true, source: 'journal', target: 'nginx.service' },
+    ]);
+  });
+
+  it('WHEN an agent has a file watch saved before sources existed THEN it shows as a file watch with its path', async () => {
+    const legacy = { path: '/var/log/syslog', pattern: 'error', indicator_name: 'syslog', severity: 'red', enabled: true };
+    const api = new FakeApi('global_admin').on('GET /api/agents', ok([{ ...agentRecord('agent-1', 'web-01'), collector_config: { logs: [legacy] } }]));
+    await openDashboard(api);
+    goTo('Agents');
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
+
+    expect(within(dialog()).getByLabelText('Log source')).toHaveValue('file');
+    expect(within(dialog()).getByLabelText('Log file path')).toHaveValue('/var/log/syslog');
+  });
+});
+
 describe('GIVEN the forms above the lists (page alignment)', () => {
   it('WHEN a maintenance window is filled in by its captions THEN it is scheduled with those values', async () => {
     const api = new FakeApi('global_admin').on('POST /api/maintenance-windows', ok({ window_id: 1 }));

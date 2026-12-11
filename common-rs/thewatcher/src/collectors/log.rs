@@ -1,7 +1,12 @@
-//! Log file tailing with regex matches sent as `LOG_MATCH` frames (port of
-//! `agent/collectors/log_collector.*`). SEC-10: only files under the
-//! agent-local `LOG_ALLOWED_DIRS` allowlist are read; an empty allowlist
-//! disables log monitoring (fail closed).
+//! Log monitoring with regex matches sent as `LOG_MATCH` frames: log file
+//! tailing (port of `agent/collectors/log_collector.*`), the systemd journal on
+//! Linux ([`journal`]) and Windows Event Log channels ([`eventlog`]).
+//!
+//! SEC-10: each source reads only what an agent-local allowlist names, which
+//! the server cannot change: files under `LOG_ALLOWED_DIRS`, journal units in
+//! `LOG_ALLOWED_JOURNAL_UNITS` and Event Log channels in
+//! `LOG_ALLOWED_EVENT_CHANNELS`. A source whose allowlist is empty is not read
+//! at all (fail closed).
 //!
 //! The collection thread owns the collector (issue #87), so there is no
 //! locking here: every method takes `&mut self`.
@@ -14,10 +19,16 @@ use std::path::{Component, Path, PathBuf};
 use regex::bytes::{Regex, RegexBuilder};
 
 use super::Collector;
-use crate::collector_config::LogMonitorConfig;
+use crate::collector_config::{LogMonitorConfig, LogSource};
 use crate::log_pattern::check_log_pattern;
+use crate::log_target::{check_log_target, journal_unit_name, same_event_channel};
 use crate::metrics::SystemMetrics;
 use crate::proto::LogMatch;
+
+#[cfg(windows)]
+mod eventlog;
+#[cfg(target_os = "linux")]
+mod journal;
 
 // SEC-10 hard bounds. The server supplies path + pattern; without these caps a
 // hostile or careless configuration could make the agent read arbitrary
@@ -27,6 +38,8 @@ const MAX_LINE_LEN: usize = 64 * 1024;
 const MAX_MATCHES_PER_TICK: usize = 100;
 const MAX_BYTES_PER_TICK: u64 = 1024 * 1024;
 const READ_CHUNK_SIZE: usize = 64 * 1024;
+/// Journal or Event Log entries one watch reads per tick, at most.
+const MAX_ENTRIES_PER_TICK: usize = 1000;
 
 // ── Paths ────────────────────────────────────────────────────────────────────
 
@@ -336,18 +349,68 @@ pub fn parse_log_allowed_dirs_from_env() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// Parses a `LOG_ALLOWED_JOURNAL_UNITS` or `LOG_ALLOWED_EVENT_CHANNELS` value:
+/// names separated by commas on every platform (a unit name may contain `:`
+/// and a channel name spaces and `/`, but neither a comma). White space
+/// around a name is dropped, and so are empty entries.
+pub fn parse_log_allowed_names(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The agent-local allowlists (SEC-10), one per log source. The server cannot
+/// change them; an empty list keeps its source switched off.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct LogAllowlist {
+    /// Directories whose files may be tailed (`LOG_ALLOWED_DIRS`).
+    pub dirs: Vec<PathBuf>,
+    /// Journal units that may be read (`LOG_ALLOWED_JOURNAL_UNITS`, Linux).
+    pub journal_units: Vec<String>,
+    /// Event Log channels that may be read (`LOG_ALLOWED_EVENT_CHANNELS`, Windows).
+    pub event_channels: Vec<String>,
+}
+
+impl LogAllowlist {
+    /// Reads the three allowlists from the agent's environment. An unset
+    /// variable, or one that is not valid Unicode, gives an empty list.
+    pub fn from_env() -> Self {
+        let names = |variable: &str| {
+            std::env::var(variable)
+                .map(|value| parse_log_allowed_names(&value))
+                .unwrap_or_default()
+        };
+        Self {
+            dirs: parse_log_allowed_dirs_from_env(),
+            journal_units: names("LOG_ALLOWED_JOURNAL_UNITS"),
+            event_channels: names("LOG_ALLOWED_EVENT_CHANNELS"),
+        }
+    }
+}
+
 // ── Tailing ──────────────────────────────────────────────────────────────────
 
-/// Identifies one watch (path + indicator + pattern). The same file may feed
-/// several indicators, and each keeps its own read position.
+/// Identifies one watch (location + indicator + pattern). The same file, unit
+/// or channel may feed several indicators, and each keeps its own read
+/// position.
 type WatchKey = (String, String, String);
 
+/// What a watch reads, as its matches name it: the file's path,
+/// `journal:<unit>` or `eventlog:<channel>`.
+fn location(config: &LogMonitorConfig) -> String {
+    match config.log_source() {
+        Some(LogSource::File) => config.path.clone(),
+        Some(LogSource::Journal) => format!("journal:{}", journal_unit_name(&config.target)),
+        Some(LogSource::EventLog) => format!("eventlog:{}", config.target),
+        None => format!("{}:{}", config.source, config.target),
+    }
+}
+
 fn watch_key(config: &LogMonitorConfig) -> WatchKey {
-    (
-        config.path.clone(),
-        config.indicator_name.clone(),
-        config.pattern.clone(),
-    )
+    (location(config), config.indicator_name.clone(), config.pattern.clone())
 }
 
 #[derive(Debug)]
@@ -409,24 +472,39 @@ fn initial_position(file: &OpenedFile) -> (u64, bool) {
     }
 }
 
-fn emit_if_match(line: &[u8], regex: &Regex, config: &LogMonitorConfig, pending: &mut Vec<LogMatch>) {
+/// Queues a match when `line` matches; `location` names what was read (see
+/// [`location`]). Returns whether it matched.
+fn emit_if_match(
+    line: &[u8],
+    regex: &Regex,
+    config: &LogMonitorConfig,
+    location: &str,
+    pending: &mut Vec<LogMatch>,
+) -> bool {
     if line.is_empty() || !regex.is_match(line) {
-        return;
+        return false;
     }
     // The wire carries text, so bytes that are not UTF-8 are replaced.
     let matched_line = String::from_utf8_lossy(line).into_owned();
     log::debug!(
-        "LogCollector match indicator={} path={} line={}",
+        "LogCollector match indicator={} path={location} line={}",
         config.indicator_name,
-        config.path,
         matched_line.chars().take(80).collect::<String>()
     );
     pending.push(LogMatch {
         indicator_name: config.indicator_name.clone(),
-        path: config.path.clone(),
+        path: location.to_string(),
         matched_line,
         severity: config.severity.clone(),
     });
+    true
+}
+
+/// Compiles a log-monitor pattern: byte-oriented, with ASCII-only classes,
+/// like the C++ `std::regex` on narrow characters, so "." matches any byte
+/// and non-UTF-8 lines still match.
+fn compile_pattern(pattern: &str) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern).unicode(false).build()
 }
 
 /// SEC-10: bounded reading with hard caps on bytes and matches per tick.
@@ -477,7 +555,7 @@ fn read_new_lines(
                     line.pop();
                 }
                 if !discarding {
-                    emit_if_match(&line, regex, config, pending);
+                    emit_if_match(&line, regex, config, &config.path, pending);
                 }
                 line.clear();
                 discarding = false;
@@ -487,7 +565,7 @@ fn read_new_lines(
             } else if line.len() < MAX_LINE_LEN {
                 line.push(byte);
             } else {
-                emit_if_match(&line, regex, config, pending);
+                emit_if_match(&line, regex, config, &config.path, pending);
                 line.clear();
                 discarding = true;
             }
@@ -600,9 +678,7 @@ fn tail_file(
         return; // nothing new
     }
 
-    // Byte-oriented and ASCII-only classes, like the C++ std::regex on narrow
-    // characters: "." matches any byte, so non-UTF-8 lines still match.
-    let regex = match RegexBuilder::new(&config.pattern).unicode(false).build() {
+    let regex = match compile_pattern(&config.pattern) {
         Ok(regex) => regex,
         Err(error) => {
             log::warn!("LogCollector invalid regex pattern={} error={error}", config.pattern);
@@ -612,13 +688,135 @@ fn tail_file(
     read_new_lines(&file, state, &regex, config, pending);
 }
 
-/// Tails the configured files and queues regex matches for the agent to send.
+// ── Journal and Event Log entries ────────────────────────────────────────────
+
+/// What one journal or Event Log watch has read in this tick, against the
+/// per-tick caps. An entry yields at most one match, so a source that takes no
+/// more entries than [`EntryBudget::entries_left`] never takes one it cannot
+/// process: the rest wait in the journal or subscription for the next tick.
+struct EntryBudget {
+    entries: usize,
+    bytes: u64,
+    matches: usize,
+}
+
+impl EntryBudget {
+    fn new() -> Self {
+        Self {
+            entries: 0,
+            bytes: 0,
+            matches: 0,
+        }
+    }
+
+    /// Entries the watch may still take in this tick.
+    fn entries_left(&self) -> usize {
+        if self.bytes >= MAX_BYTES_PER_TICK {
+            return 0;
+        }
+        (MAX_ENTRIES_PER_TICK - self.entries).min(MAX_MATCHES_PER_TICK - self.matches)
+    }
+
+    /// Counts one entry of `line_len` bytes, which matched or not.
+    fn record(&mut self, line_len: usize, matched: bool) {
+        self.entries += 1;
+        self.bytes += line_len as u64;
+        if matched {
+            self.matches += 1;
+        }
+    }
+}
+
+/// A journal or Event Log entry as the line its pattern is matched against.
+/// A run of white space holding a line break becomes one space, so a
+/// multi-line message (most Security events, for one) reads as one line with
+/// its other spacing kept; trailing white space is dropped; and the text is cut
+/// to `MAX_LINE_LEN` bytes at a character boundary.
+fn entry_line(text: &str) -> String {
+    let mut line = String::with_capacity(text.len().min(MAX_LINE_LEN));
+    let mut chars = text.trim_end().chars().peekable();
+    while let Some(c) = chars.next() {
+        if line.len() > MAX_LINE_LEN {
+            break;
+        }
+        if !c.is_whitespace() {
+            line.push(c);
+            continue;
+        }
+        let run_start = line.len();
+        let mut has_break = false;
+        let mut next = Some(c);
+        // The whole run is read, so a run past the limit still folds; only
+        // what can fit is kept.
+        while let Some(space) = next {
+            has_break |= matches!(space, '\n' | '\r');
+            if line.len() <= MAX_LINE_LEN {
+                line.push(space);
+            }
+            next = chars.next_if(|c| c.is_whitespace());
+        }
+        if has_break {
+            line.truncate(run_start);
+            line.push(' ');
+        }
+    }
+    if line.len() > MAX_LINE_LEN {
+        let mut end = MAX_LINE_LEN;
+        while !line.is_char_boundary(end) {
+            end -= 1;
+        }
+        line.truncate(end);
+    }
+    line
+}
+
+/// The watch under `key`, made with a newly compiled pattern when there is
+/// none yet; `None` (with a warning) when the pattern does not compile.
+fn entry_watch<'a, W>(
+    watches: &'a mut HashMap<WatchKey, W>,
+    key: WatchKey,
+    config: &LogMonitorConfig,
+    make: impl FnOnce(Regex) -> W,
+) -> Option<&'a mut W> {
+    use std::collections::hash_map::Entry;
+    match watches.entry(key) {
+        Entry::Occupied(entry) => Some(entry.into_mut()),
+        Entry::Vacant(entry) => match compile_pattern(&config.pattern) {
+            Ok(regex) => Some(entry.insert(make(regex))),
+            Err(error) => {
+                log::warn!("LogCollector invalid regex pattern={} error={error}", config.pattern);
+                None
+            }
+        },
+    }
+}
+
+/// Whether this platform has the log `source` reads.
+fn source_supported(source: LogSource) -> bool {
+    match source {
+        LogSource::File => true,
+        LogSource::Journal => cfg!(target_os = "linux"),
+        LogSource::EventLog => cfg!(windows),
+    }
+}
+
+/// Tails the configured files, journal units and Event Log channels and
+/// queues regex matches for the agent to send.
 #[derive(Debug, Default)]
 pub struct LogCollector {
     configs: Vec<LogMonitorConfig>,
     allowed_dirs: Vec<PathBuf>,
-    /// One entry per watch (path + indicator + pattern), not per path.
+    /// Full unit names (`nginx.service`).
+    allowed_journal_units: Vec<String>,
+    allowed_event_channels: Vec<String>,
+    /// One entry per file watch (path + indicator + pattern), not per path.
     states: HashMap<WatchKey, FileState>,
+    /// One entry per journal watch, holding its open journal.
+    #[cfg(target_os = "linux")]
+    journals: HashMap<WatchKey, journal::JournalWatch>,
+    /// One entry per Event Log watch, holding its subscription.
+    #[cfg(windows)]
+    event_logs: HashMap<WatchKey, eventlog::EventLogWatch>,
     pending: Vec<LogMatch>,
 }
 
@@ -627,12 +825,58 @@ impl LogCollector {
         Self::default()
     }
 
-    /// Replaces the monitored files; read state of dropped watches is discarded.
+    /// Replaces the monitors; the read state of dropped watches is discarded
+    /// (and their journals and subscriptions closed).
     pub fn set_configs(&mut self, configs: Vec<LogMonitorConfig>) {
         self.configs = configs;
-        let configs = &self.configs;
-        self.states
-            .retain(|key, _| configs.iter().any(|config| watch_key(config) == *key));
+        let keys: std::collections::HashSet<WatchKey> = self.configs.iter().map(watch_key).collect();
+        self.states.retain(|key, _| keys.contains(key));
+        #[cfg(target_os = "linux")]
+        self.journals.retain(|key, _| keys.contains(key));
+        #[cfg(windows)]
+        self.event_logs.retain(|key, _| keys.contains(key));
+    }
+
+    /// Sets all three SEC-10 allowlists.
+    pub fn set_allowlist(&mut self, allowlist: LogAllowlist) {
+        self.set_allowed_dirs(allowlist.dirs);
+        self.set_allowed_journal_units(allowlist.journal_units);
+        self.set_allowed_event_channels(allowlist.event_channels);
+    }
+
+    /// SEC-10 allowlist of journal units. A name without a unit type is a
+    /// service (`nginx` is `nginx.service`), as for `journalctl -u`; names
+    /// systemd would refuse are dropped.
+    pub fn set_allowed_journal_units(&mut self, units: Vec<String>) {
+        self.allowed_journal_units.clear();
+        for unit in units {
+            match check_log_target(LogSource::Journal, &unit) {
+                None => self.allowed_journal_units.push(journal_unit_name(&unit)),
+                Some(reason) => log::warn!("LogCollector ignoring journal allowlist entry unit={unit} reason={reason}"),
+            }
+        }
+        log::debug!(
+            "LogCollector journal allowlist updated entry_count={}",
+            self.allowed_journal_units.len()
+        );
+    }
+
+    /// SEC-10 allowlist of Event Log channels, compared without regard to
+    /// case; names no channel could have are dropped.
+    pub fn set_allowed_event_channels(&mut self, channels: Vec<String>) {
+        self.allowed_event_channels.clear();
+        for channel in channels {
+            match check_log_target(LogSource::EventLog, &channel) {
+                None => self.allowed_event_channels.push(channel),
+                Some(reason) => {
+                    log::warn!("LogCollector ignoring Event Log allowlist entry channel={channel} reason={reason}");
+                }
+            }
+        }
+        log::debug!(
+            "LogCollector Event Log allowlist updated entry_count={}",
+            self.allowed_event_channels.len()
+        );
     }
 
     /// SEC-10 allowlist. Entries are canonicalized; unresolvable ones are dropped.
@@ -660,40 +904,155 @@ impl LogCollector {
         log::debug!("LogCollector allowlist updated entry_count={}", self.allowed_dirs.len());
     }
 
-    /// Reads new complete lines from every configured file and queues matches.
-    /// Does nothing while the allowlist is empty (fail closed). Skips disabled
-    /// or incomplete configs and over-long or refused patterns. An error on
-    /// one file is logged and does not stop the others.
+    /// Reads what is new in every configured file, journal unit and Event Log
+    /// channel and queues matches. A source whose allowlist is empty is not
+    /// read (fail closed), nor one this platform does not have. Skips disabled
+    /// or incomplete configs, unknown sources and over-long or refused
+    /// patterns. An error on one monitor is logged and does not stop the others.
     pub fn tick(&mut self) {
-        // SEC-10: with no allowlist configured the log monitor is disabled
-        // outright. The monitored contents land on the dashboard, so an empty
-        // allowlist must not fall back to "read anything".
-        if self.allowed_dirs.is_empty() && !self.configs.is_empty() {
-            log::warn!("Log monitoring disabled: LOG_ALLOWED_DIRS is not configured");
-            return;
-        }
-        for config in &self.configs {
-            if !config.enabled
-                || config.path.is_empty()
-                || config.pattern.is_empty()
-                || config.indicator_name.is_empty()
-            {
+        let configs = std::mem::take(&mut self.configs);
+        let runnable = self.runnable_sources(&configs);
+        for config in &configs {
+            if !config.enabled || config.pattern.is_empty() || config.indicator_name.is_empty() {
                 continue;
             }
+            let Some(source) = config.log_source() else {
+                log::warn!(
+                    "LogCollector skipping a monitor whose source this agent does not know source={} indicator={}",
+                    config.source,
+                    config.indicator_name
+                );
+                continue;
+            };
+            // A file monitor without a path is incomplete. (Agents that predate
+            // sources skip journal and Event Log monitors the same way.)
+            if (source == LogSource::File && config.path.is_empty()) || !runnable.contains(&source) {
+                continue;
+            }
+            let location = location(config);
             if config.pattern.len() > MAX_PATTERN_LEN {
                 log::warn!(
-                    "LogCollector pattern too long path={} pattern_len={}",
-                    config.path,
+                    "LogCollector pattern too long path={location} pattern_len={}",
                     config.pattern.len()
                 );
                 continue;
             }
             if let Some(reason) = check_log_pattern(&config.pattern) {
-                log::warn!("LogCollector pattern refused path={} reason={reason}", config.path);
+                log::warn!("LogCollector pattern refused path={location} reason={reason}");
                 continue;
             }
-            tail_file(&self.allowed_dirs, &mut self.states, &mut self.pending, config);
+            match source {
+                LogSource::File => tail_file(&self.allowed_dirs, &mut self.states, &mut self.pending, config),
+                LogSource::Journal | LogSource::EventLog => self.poll_entries(source, config, location),
+            }
         }
+        self.configs = configs;
+    }
+
+    /// The sources this tick reads: those an enabled monitor uses, that this
+    /// platform has, and whose allowlist is not empty. Each source left out
+    /// for its platform or allowlist is logged once per tick.
+    fn runnable_sources(&self, configs: &[LogMonitorConfig]) -> Vec<LogSource> {
+        LogSource::ALL
+            .into_iter()
+            .filter(|&source| {
+                if !configs.iter().any(|c| c.enabled && c.log_source() == Some(source)) {
+                    return false;
+                }
+                if !source_supported(source) {
+                    log::warn!(
+                        "LogCollector {} monitors are not read on this platform; skipping them",
+                        source.as_str()
+                    );
+                    return false;
+                }
+                // SEC-10: with no allowlist a source is disabled outright. The
+                // monitored contents land on the dashboard, so an empty
+                // allowlist must not fall back to "read anything".
+                let (empty, what, variable) = match source {
+                    LogSource::File => (self.allowed_dirs.is_empty(), "files", "LOG_ALLOWED_DIRS"),
+                    LogSource::Journal => (
+                        self.allowed_journal_units.is_empty(),
+                        "the journal",
+                        "LOG_ALLOWED_JOURNAL_UNITS",
+                    ),
+                    LogSource::EventLog => (
+                        self.allowed_event_channels.is_empty(),
+                        "the Event Log",
+                        "LOG_ALLOWED_EVENT_CHANNELS",
+                    ),
+                };
+                if empty {
+                    log::warn!("Log monitoring of {what} disabled: {variable} is not configured");
+                }
+                !empty
+            })
+            .collect()
+    }
+
+    /// Reads one journal or Event Log monitor, once its target is valid and
+    /// allowlisted. A monitor that is refused loses its watch.
+    fn poll_entries(&mut self, source: LogSource, config: &LogMonitorConfig, location: String) {
+        let key = (location.clone(), config.indicator_name.clone(), config.pattern.clone());
+        if let Some(reason) = check_log_target(source, &config.target) {
+            log::warn!("LogCollector target refused path={location} reason={reason}");
+            self.forget(&key);
+            return;
+        }
+        if !self.allowlisted(source, &config.target) {
+            let variable = match source {
+                LogSource::Journal => "LOG_ALLOWED_JOURNAL_UNITS",
+                LogSource::EventLog => "LOG_ALLOWED_EVENT_CHANNELS",
+                LogSource::File => "LOG_ALLOWED_DIRS",
+            };
+            log::warn!("LogCollector path={location} is not in {variable}");
+            self.forget(&key);
+            return;
+        }
+        match source {
+            #[cfg(target_os = "linux")]
+            LogSource::Journal => {
+                let unit = journal_unit_name(&config.target);
+                if let Some(watch) = entry_watch(&mut self.journals, key, config, |regex| {
+                    journal::JournalWatch::new(unit, regex)
+                }) {
+                    watch.poll(config, &location, &mut self.pending);
+                }
+            }
+            #[cfg(windows)]
+            LogSource::EventLog => {
+                let channel = config.target.clone();
+                if let Some(watch) = entry_watch(&mut self.event_logs, key, config, |regex| {
+                    eventlog::EventLogWatch::new(channel, regex)
+                }) {
+                    watch.poll(config, &location, &mut self.pending);
+                }
+            }
+            // Not reached: `runnable_sources` leaves out what this platform lacks.
+            _ => {}
+        }
+    }
+
+    /// True when the journal unit or Event Log channel `target` is in its
+    /// allowlist. Units compare completed (`sshd` is `sshd.service`, on both
+    /// sides) and channels without regard to case. Files have their own check.
+    fn allowlisted(&self, source: LogSource, target: &str) -> bool {
+        match source {
+            LogSource::Journal => self.allowed_journal_units.contains(&journal_unit_name(target)),
+            LogSource::EventLog => self
+                .allowed_event_channels
+                .iter()
+                .any(|channel| same_event_channel(channel, target)),
+            LogSource::File => false,
+        }
+    }
+
+    /// Drops the journal or Event Log watch under `key`, closing what it holds.
+    fn forget(&mut self, key: &WatchKey) {
+        #[cfg(target_os = "linux")]
+        self.journals.remove(key);
+        #[cfg(windows)]
+        self.event_logs.remove(key);
     }
 
     /// Returns and clears the matches queued since the last call.
@@ -844,5 +1203,100 @@ mod opened_file_tests {
 
         // WHEN / THEN it is refused
         assert!(!opened_file_is_allowed(Some(&outside), &allowed()));
+    }
+}
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+
+    #[test]
+    fn given_allowlists_with_bare_unit_names_when_targets_are_checked_then_units_compare_completed() {
+        // GIVEN allowlists as the docs show them: a unit with and one without its type
+        let mut collector = LogCollector::new();
+        collector.set_allowed_journal_units(vec!["nginx.service".to_string(), "sshd".to_string()]);
+        collector.set_allowed_event_channels(vec!["System".to_string()]);
+
+        // WHEN targets are checked
+        // THEN a unit is allowed by either spelling, on either side
+        for unit in ["sshd", "sshd.service", "nginx", "nginx.service"] {
+            assert!(collector.allowlisted(LogSource::Journal, unit), "{unit}");
+        }
+        assert!(!collector.allowlisted(LogSource::Journal, "sshd.socket"));
+        assert!(!collector.allowlisted(LogSource::Journal, "cron"));
+        // AND a channel by any case, but no other channel
+        assert!(collector.allowlisted(LogSource::EventLog, "system"));
+        assert!(!collector.allowlisted(LogSource::EventLog, "Security"));
+        // AND files never by these lists
+        assert!(!collector.allowlisted(LogSource::File, "sshd"));
+    }
+
+    #[test]
+    fn given_a_multi_line_message_when_made_an_entry_line_then_each_line_break_run_becomes_one_space() {
+        // GIVEN a message laid out over several lines, as Security events are
+        let message = "An account failed to log on.\r\n\r\nSubject:\r\n\tSecurity ID:\t\tS-1-5-18\r\n";
+
+        // WHEN it is made the line a pattern is matched against
+        // THEN it reads as one line, with spacing inside a line kept and the end trimmed
+        assert_eq!(
+            entry_line(message),
+            "An account failed to log on. Subject: Security ID:\t\tS-1-5-18"
+        );
+        assert_eq!(entry_line("one\ntwo\rthree"), "one two three");
+        assert_eq!(entry_line("plain  text"), "plain  text");
+        assert_eq!(entry_line(""), "");
+    }
+
+    #[test]
+    fn given_a_line_break_run_that_crosses_the_line_limit_when_made_an_entry_line_then_it_still_folds_to_one_space() {
+        // GIVEN a message whose line break is followed by more white space than a line holds
+        let message = format!("err\n{}NEEDLE", " ".repeat(MAX_LINE_LEN + 100));
+
+        // WHEN it is made an entry line
+        // THEN the whole run folds, so what follows it is still matched
+        assert_eq!(entry_line(&message), "err NEEDLE");
+    }
+
+    #[test]
+    fn given_a_message_longer_than_a_line_when_made_an_entry_line_then_it_is_cut_at_a_character_boundary() {
+        // GIVEN a message of two-byte characters past the line limit, and one of spaces
+        let long = "é".repeat(MAX_LINE_LEN);
+        let spaces = format!("a{}b", " ".repeat(MAX_LINE_LEN * 2));
+
+        // WHEN each is made an entry line
+        let cut = entry_line(&long);
+        let cut_spaces = entry_line(&spaces);
+
+        // THEN both stop at the limit, without splitting a character
+        assert_eq!(cut.len(), MAX_LINE_LEN);
+        assert!(cut.chars().all(|c| c == 'é'));
+        assert_eq!(cut_spaces.len(), MAX_LINE_LEN);
+    }
+
+    #[test]
+    fn given_a_watch_reading_entries_when_its_budget_is_spent_then_it_may_take_no_more() {
+        // GIVEN a fresh budget
+        let mut budget = EntryBudget::new();
+        assert_eq!(budget.entries_left(), MAX_MATCHES_PER_TICK);
+
+        // WHEN entries are recorded, some of them matches
+        for _ in 0..10 {
+            budget.record(10, true);
+        }
+        // THEN the matches left bound how many entries may still be taken
+        assert_eq!(budget.entries_left(), MAX_MATCHES_PER_TICK - 10);
+
+        // AND WHEN the matches run out, or the bytes do, nothing more may be taken
+        let mut matched_out = EntryBudget::new();
+        (0..MAX_MATCHES_PER_TICK).for_each(|_| matched_out.record(1, true));
+        assert_eq!(matched_out.entries_left(), 0);
+        let mut bytes_out = EntryBudget::new();
+        bytes_out.record(usize::try_from(MAX_BYTES_PER_TICK).unwrap(), false);
+        assert_eq!(bytes_out.entries_left(), 0);
+
+        // AND entries that do not match are bounded by the entry cap
+        let mut quiet = EntryBudget::new();
+        (0..MAX_ENTRIES_PER_TICK).for_each(|_| quiet.record(1, false));
+        assert_eq!(quiet.entries_left(), 0);
     }
 }

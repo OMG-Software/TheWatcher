@@ -199,7 +199,7 @@ under Roles. `404` is returned when the agent does not exist.
 | `POST /api/agents/:id/set_interval` | operator, agent access | `{interval_seconds}` | `{ok}`; saved and sent to the agent. `400` invalid body (checked before the agent state), `409` the agent is offline. |
 | `POST /api/agents/:id/set_process_limit` | operator, agent access | `{limit}` | `{ok}`; saved and sent to the agent. `400` invalid body (checked before the agent state), `409` the agent is offline. |
 | `POST /api/agents/:id/thresholds` | operator, agent access | `{thresholds: {cpu, memory, disk, network: {warning_pct_of_avg, degraded_pct_of_avg, critical_pct_of_avg}}}`, values finite, above zero and increasing | `{ok}`. |
-| `POST /api/agents/:id/collector_config` | operator, agent access | `{collection_interval, process_limit, heartbeat_interval?, collector_config, runbook_markdown?, group_ids?, config_revision?}` | `{ok}`. Only a global admin may add, edit or remove log monitors (`403`). `group_ids` is validated for every role (`404` unknown group) and only a global role may change the agent's groups: a group user may resubmit the current list but not alter it (`403`). `config_revision` (from `GET /api/agents`) makes the save conditional: `409` when someone else changed the configuration since. |
+| `POST /api/agents/:id/collector_config` | operator, agent access | `{collection_interval, process_limit, heartbeat_interval?, collector_config, runbook_markdown?, group_ids?, config_revision?}` | `{ok}`. Only a global admin may add, edit or remove log monitors (`403`), whatever their source (file, journal or Event Log; see [Configuration](configuration.md#per-agent-collector-configuration)). `group_ids` is validated for every role (`404` unknown group) and only a global role may change the agent's groups: a group user may resubmit the current list but not alter it (`403`). `config_revision` (from `GET /api/agents`) makes the save conditional: `409` when someone else changed the configuration since. |
 | `POST /api/agents/:id/maintenance` | operator, agent access | `{reason?, until_ms?}` (`until_ms` 0 or omitted means until resumed) | `{ok}`; pauses the agent and clears its active alerts. |
 | `POST /api/agents/:id/pause` | operator, agent access | none | `{ok}`; enters maintenance and queues PAUSE. |
 | `POST /api/agents/:id/resume` | operator, agent access | none | `{ok}`; leaves maintenance and queues RESUME. |
@@ -209,7 +209,7 @@ under Roles. `404` is returned when the agent does not exist.
 | `POST /api/agents/:id/description` | operator, agent access | `{description}` | `{ok}`. |
 | `POST /api/agents/:id/runbook` | operator, agent access | `{markdown}` | `{ok}`. |
 | `GET /api/agents/:id/history` | viewer, agent access | `?limit=` | Array of status transitions `{id, agent_id, indicator, old_status, new_status, message, created_at}`. |
-| `GET /api/agents/:id/log-matches` | viewer, agent access | `?limit=` | Array of `{match_id, agent_id, indicator_name, path, matched_line, severity, created_at}`. |
+| `GET /api/agents/:id/log-matches` | viewer, agent access | `?limit=` | Array of `{match_id, agent_id, indicator_name, path, matched_line, severity, created_at}`. `path` is the file for a file monitor, `journal:<unit>` for a journal monitor and `eventlog:<channel>` for an Event Log monitor. |
 | `GET /api/uptime/:id` | viewer, agent access | `?days=` | `{agent_id, days, uptime_percent, actual_samples, expected_samples}`. |
 
 ## Metrics

@@ -21,6 +21,7 @@ pub mod crypto;
 pub mod limits;
 pub mod log_pattern;
 pub mod log_settings;
+pub mod log_target;
 pub mod logging;
 pub mod metrics;
 pub mod outbox;

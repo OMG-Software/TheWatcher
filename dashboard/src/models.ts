@@ -101,12 +101,20 @@ export interface ProcessWatchConfig {
   enabled: boolean;
 }
 
+/** Where a log watch reads from: a file, the systemd journal (Linux) or a Windows Event Log channel. */
+export type LogSource = 'file' | 'journal' | 'eventlog';
+
 export interface LogMonitorConfig {
+  /** The file a file watch tails; empty for a journal or Event Log watch. */
   path: string;
   pattern: string;
   indicator_name: string;
   severity: 'yellow' | 'amber' | 'red';
   enabled: boolean;
+  /** Absent from configs saved before journal and Event Log watches existed, which are file watches. */
+  source?: LogSource;
+  /** The journal unit or Event Log channel; empty for a file watch. */
+  target?: string;
 }
 
 export interface LogMatchRecord {

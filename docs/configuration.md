@@ -218,6 +218,11 @@ Payload shape:
     ],
     "processes": [
       { "name": "TheWatcherAgent.exe", "expected_count": 1, "enabled": true }
+    ],
+    "logs": [
+      { "source": "file", "path": "/var/log/app.log", "target": "", "pattern": "ERROR", "indicator_name": "app", "severity": "red", "enabled": true },
+      { "source": "journal", "path": "", "target": "nginx.service", "pattern": "^\\[err\\]", "indicator_name": "nginx", "severity": "amber", "enabled": true },
+      { "source": "eventlog", "path": "", "target": "System", "pattern": "^\\[Error\\] 7031 ", "indicator_name": "services", "severity": "red", "enabled": true }
     ]
   }
 }
@@ -237,6 +242,7 @@ Collector fields:
 | `disks` | empty | Per fixed-disk configuration. An empty list means monitor all reported fixed disks with default thresholds. Entries are matched by `mount_point` and displayed as `mount point (device)`. |
 | `networks` | empty | Per-interface configuration. An empty list means monitor all reported non-loopback interfaces. On Windows, reported interfaces are limited to IP Helper adapters that match `ipconfig` output; lower-layer filter, bridge, tunnel, and scheduler devices are ignored. Thresholds are combined receive plus transmit megabits per second. |
 | `processes` | empty | Exact executable names and expected instance counts. Fewer running instances than `expected_count` escalates process health and the alert message names the missing process. |
+| `logs` | empty | Log monitors; only a global admin may change them. `source` is `file` (the default when absent), `journal` or `eventlog`. A file monitor names its file in `path` and leaves `target` empty; a journal or Event Log monitor names its systemd unit or channel in `target` and leaves `path` empty (`400` otherwise). Each has a `pattern` (1-256 characters, see [Agent Config](#agent-config)), an `indicator_name` (1-64), a `severity` (`yellow`, `amber` or `red`) and `enabled`. The agent reads only what its local allowlists name ([Agent Config](#agent-config)). |
 
 `heartbeat_interval` is the per-agent heartbeat cadence in seconds. It is
 validated independently from `collection_interval`; valid values are 1 through
@@ -411,11 +417,16 @@ out-of-range `CONFIG_UPDATE` is rejected as a whole and the previous settings
 stay in force, and an out-of-range command is acknowledged as failed. The
 server REST API enforces the same ranges (`400` otherwise).
 
-The log monitor additionally respects the `LOG_ALLOWED_DIRS` environment
-variable: a list of directories (separated by `;` on Windows, `:` elsewhere)
-inside which the configured log paths must resolve. While unset, log
-monitoring is disabled entirely — the agent fails closed rather than reading
-arbitrary files chosen on the dashboard.
+The log monitor additionally respects three environment variables, one for
+each place it can read. Each is an allowlist the server cannot change, and
+while one is unset, monitors of that kind are disabled entirely: the agent
+fails closed rather than reading whatever is chosen on the dashboard.
+
+| Variable | Monitors | Format |
+| --- | --- | --- |
+| `LOG_ALLOWED_DIRS` | Log files | Directories inside which the configured log paths must resolve, separated by `;` on Windows and `:` elsewhere. |
+| `LOG_ALLOWED_JOURNAL_UNITS` | The systemd journal (Linux, Rust agent) | Unit names separated by commas, such as `nginx.service,sshd`. A name without a unit type is a service, as for `journalctl -u`. |
+| `LOG_ALLOWED_EVENT_CHANNELS` | Windows Event Log (Rust agent) | Channel names separated by commas, as Event Viewer names them, such as `System,Application,Microsoft-Windows-Sysmon/Operational`. Case does not matter. |
 
 A log monitor pattern is matched against the first 4 KiB of each line only.
 A match that lies entirely after the first 4 KiB of a line produces no log
@@ -445,6 +456,50 @@ later is read from its first byte. A line is matched once it ends with a
 newline (a trailing `\r` is dropped, so CRLF logs work with `$`). If the file
 is replaced, deleted and recreated, or becomes shorter than the read position,
 it is read again from the start (#90).
+
+### Journal and Event Log monitors
+
+A log monitor has a source: a file (the default), the journal or the Event
+Log. A journal monitor names a systemd unit and reads what `journalctl -u
+<unit>` shows: the unit's own messages, its core dumps and what systemd logs
+about it (`Started ...`, `Failed with result ...`). An Event Log monitor names
+an Admin or Operational channel; Analytic and Debug channels cannot be
+watched, because Windows offers no subscription to them. Like a file monitor,
+a new monitor starts at the newest entry, so switching one on does not raise
+alerts for history.
+
+Each entry is matched as one line, so a pattern can anchor on its first part:
+
+| Source | Line matched | Example |
+| --- | --- | --- |
+| Journal | `[<priority>] <identifier>: <message>` | `[err] nginx: open() "/srv/x" failed` |
+| Event Log | `[<level>] <event id> <provider>: <message>` | `[Error] 7031 Service Control Manager: The Spooler service terminated unexpectedly. ...` |
+
+The journal priority is the syslog name (`emerg`, `alert`, `crit`, `err`,
+`warning`, `notice`, `info`, `debug`); an entry without one reads as `info`,
+as `journalctl` shows it. The identifier is `SYSLOG_IDENTIFIER`, else the
+process name. The Event Log
+level is `Critical`, `Error`, `Warning`, `Information` or `Verbose`, and
+Security events read `Audit Success` or `Audit Failure`. The message is the
+one Event Viewer shows; when Windows cannot format it (the provider's message
+file is not installed), the event's XML takes its place. A run of white space
+that holds a line break becomes one space, so a multi-line message (most
+Security events) reads as one line. `^\[Error\] (7031|7034) ` matches a
+crashed service, and `^\[Audit Failure\] 4625 ` a failed logon.
+
+The agent's account must be able to read what it monitors. The Linux agent
+needs the `systemd-journal` group (`SupplementaryGroups=systemd-journal` in
+the unit; see [Linux installation](linux-installation.md)). It reads the
+journal through libsystemd, loaded when the first journal monitor runs; where
+there is none (Alpine, many containers), journal monitors are skipped with a
+warning ([ADR-0017](adr/0017-the-agent-loads-libsystemd-at-runtime-to-read-the-journal.md)).
+The Windows agent runs as LocalSystem, which can read every channel,
+including Security: allowlist only the channels whose contents may appear on
+the dashboard.
+
+Journal and Event Log monitors need a Rust agent newer than 0.12.0. The C++
+agent (FreeBSD) and older agents skip them: the server sends them with an
+empty file path, which those agents ignore.
 
 ## Agent CLI Overrides
 

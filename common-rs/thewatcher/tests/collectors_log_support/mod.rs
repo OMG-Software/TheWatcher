@@ -48,7 +48,7 @@ pub fn make_config(path: &Path, pattern: &str, indicator: &str, severity: &str) 
         pattern: pattern.to_string(),
         indicator_name: indicator.to_string(),
         severity: severity.to_string(),
-        enabled: true,
+        ..LogMonitorConfig::default()
     }
 }
 

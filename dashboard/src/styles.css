@@ -1615,7 +1615,7 @@ label.check-control span {
 }
 
 .log-columns {
-  --table-columns: 72px minmax(0, 1.3fr) minmax(0, 1.3fr) minmax(0, 1fr) 110px 96px;
+  --table-columns: 72px 150px minmax(0, 1.3fr) minmax(0, 1.3fr) minmax(0, 1fr) 110px 96px;
 }
 
 @media (max-width: 760px) {
@@ -1643,7 +1643,7 @@ label.check-control span {
   }
 
   .log-columns {
-    --table-columns: 72px minmax(140px, 1.3fr) minmax(140px, 1.3fr) minmax(110px, 1fr) 110px 96px;
+    --table-columns: 72px 150px minmax(140px, 1.3fr) minmax(140px, 1.3fr) minmax(110px, 1fr) 110px 96px;
   }
 }
 

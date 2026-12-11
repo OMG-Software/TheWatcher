@@ -286,7 +286,12 @@ when you approve it, so those lines do not belong in the file. Other options
 [Configuration](configuration.md#agent-config).
 
 If you need the agent to watch log files, set `LOG_ALLOWED_DIRS` in the unit
-(see below); without it log monitoring is disabled.
+(see below); without it log monitoring of files is disabled. To watch the
+systemd journal, set `LOG_ALLOWED_JOURNAL_UNITS` to the units it may read and
+add the `systemd-journal` group, which lets the agent's user read the journal,
+including the files of services that run as an ordinary user; without them
+journal monitoring is disabled. See
+[Configuration](configuration.md#journal-and-event-log-monitors).
 
 ### 3.3 Create the systemd unit
 
@@ -307,10 +312,12 @@ ExecStart=/usr/bin/TheWatcherAgent --config /etc/thewatcher-agent/TheWatcherAgen
 Restart=on-failure
 RestartSec=5
 
-# Optional: allow the log monitor to read these directories. The user also
-# needs read access to the files (for example SupplementaryGroups=adm).
+# Optional: allow the log monitor to read these directories and journal
+# units. The user also needs read access: to the files (for example
+# SupplementaryGroups=adm) and, for the journal, the systemd-journal group.
 #Environment=LOG_ALLOWED_DIRS=/var/log
-#SupplementaryGroups=adm
+#Environment=LOG_ALLOWED_JOURNAL_UNITS=nginx.service,sshd.service
+#SupplementaryGroups=adm systemd-journal
 
 # Hardening: the agent only writes its own config directory.
 NoNewPrivileges=true
