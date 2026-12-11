@@ -1242,7 +1242,10 @@ class GivenAPackageRemovedWhileItsServiceRuns(unittest.TestCase):
                 'pidfile="$1/var/run/thewatcher_$5.pid"\n'
                 'case "$4" in\n'
                 '  live) ( sleep 300 >/dev/null 2>&1 </dev/null & spid=$!; echo $spid >"$pidfile"; wait $spid ) & ;;\n'
-                "  stubborn) ( sh -c 'trap \"\" TERM; while :; do sleep 1; done' >/dev/null 2>&1 </dev/null & spid=$!; echo $spid >\"$pidfile\"; wait $spid ) & ;;\n"
+                # The stubborn process writes its own pid once it ignores SIGTERM: written by its parent at
+                # the fork, the pid could reach the script under test before the trap was set, and the
+                # SIGTERM meant to be ignored would end it.
+                "  stubborn) ( sh -c 'trap \"\" TERM; echo $$ >\"$1\"; while :; do sleep 1; done' stubborn \"$pidfile\" >/dev/null 2>&1 </dev/null & wait $! ) & ;;\n"
                 '  junk) echo "not a pid" >"$pidfile" ;;\n'
                 'esac\n'
                 'n=0; while [ "$4" != none ] && [ ! -s "$pidfile" ] && [ "$n" -lt 50 ]; do n=$((n + 1)); sleep 0.1; done\n'

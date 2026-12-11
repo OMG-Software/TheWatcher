@@ -179,9 +179,9 @@ impl Api {
                 .header("Content-Type", "application/json")
                 .send(body.to_string())
         };
-        let response = match sign_in(json!({ "username": ADMIN_USER, "password": ADMIN_PASSWORD })) {
+        let response = match sign_in(json!({ "login": ADMIN_USER, "password": ADMIN_PASSWORD })) {
             Err(ureq::Error::StatusCode(401)) => sign_in(json!({
-                "username": ADMIN_USER,
+                "login": ADMIN_USER,
                 "password": initial_password,
                 "new_password": ADMIN_PASSWORD,
             }))?,
