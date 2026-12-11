@@ -479,7 +479,8 @@ dashboards under `heartbeat` or `processes` still match.
 Visible to operators and admins. A runbook link attaches a documentation URL to
 an indicator and status (`yellow`, `amber` or `red`). Admins add generic
 links (agent "All agents", for every agent of the tenant); operators add links
-for one agent.
+for one agent, so in a tenant with no approved agent an operator's form is
+disabled and says why.
 The indicator may be an exact name (`disk:/`), a kind (`disk`) or `*`.
 
 When an alert is raised its link is chosen by this precedence, first match wins:

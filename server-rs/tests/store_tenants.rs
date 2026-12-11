@@ -542,6 +542,11 @@ fn given_a_database_an_earlier_release_made_when_it_is_opened_then_it_is_refused
         )
         .expect("read the schema");
     assert_eq!(tenants, 0);
+    // AND its journal mode is the rollback journal it had: refusing it wrote nothing to the file
+    let journal_mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .expect("read the journal mode");
+    assert_eq!(journal_mode, "delete");
 }
 
 #[test]

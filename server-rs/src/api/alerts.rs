@@ -82,7 +82,9 @@ fn list_alerts(api: &Api, req: &Request, res: &mut Response, unacknowledged_only
 /// Checks the alert a single-alert route targets. Answers 404 when it does
 /// not exist, 403 when its agent is another tenant's (an archived alert
 /// still exists, so another tenant's archived alert is a 403 too), and 404
-/// when it is archived and the caller may see it.
+/// when it is archived and the caller may see it. An alert never outlives its
+/// agent: both stores delete it with the agent (`ON DELETE CASCADE`), so its
+/// agent's tenant is always the alert's.
 fn require_accessible_alert(api: &Api, session: &SessionRecord, alert_id: i64) -> Result<(), ApiError> {
     let Some(alert) = api.store().get_alert(alert_id)? else {
         return Err(ApiError::not_found("alert not found"));

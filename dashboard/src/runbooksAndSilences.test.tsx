@@ -148,6 +148,21 @@ describe('GIVEN the Runbooks page', () => {
     expect(within(await screen.findByLabelText('Agent')).queryByRole('option', { name: 'All agents' })).toBeNull();
   });
 
+  it('WHEN an operator\'s tenant has no agent THEN the form says why and sends nothing, since a runbook for every agent needs an admin', async () => {
+    const api = new FakeApi('operator').on('GET /api/agents', ok([])).on('POST /api/runbooks', ok({ runbook_id: 1 }));
+    await openDashboard(api);
+    goTo('Runbooks');
+
+    expect(await screen.findByText(/once the tenant has an approved agent/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Agent')).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Runbook URL'), { target: { value: 'https://wiki.example.com/cpu' } });
+    const add = screen.getByRole('button', { name: /Add Runbook/ });
+    expect(add).toBeDisabled();
+    fireEvent.submit(add.closest('form') as HTMLFormElement);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.count('POST /api/runbooks')).toBe(0);
+  });
+
   it('WHEN the user is an admin THEN the agent picker offers "All agents" for a tenant-wide runbook', async () => {
     await openDashboard(new FakeApi('admin'));
     goTo('Runbooks');

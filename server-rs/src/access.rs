@@ -4,11 +4,13 @@
 //!
 //! A user's groups decide what they may do in their tenant: the highest group
 //! wins, and a user is never in no group (removing the last one puts them in
-//! viewer). A user of the global tenant has their level in every tenant.
+//! viewer). Every session acts in its user's own tenant, and a route reaches
+//! only that tenant's records. The global tenant differs in that its
+//! operators and admins also manage the server's settings.
 
-/// The tenant the first start of a new database creates (ADR-0018). Its users
-/// reach every other tenant, at their own level. It is never suspended or
-/// deleted.
+/// The tenant the first start of a new database creates (ADR-0018). Its
+/// operators and admins manage the server's settings. It is never suspended
+/// or deleted.
 pub const GLOBAL_TENANT_ID: i64 = 1;
 
 /// The global tenant's name in a new database.

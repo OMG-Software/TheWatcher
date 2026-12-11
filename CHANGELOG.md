@@ -80,7 +80,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - An unknown agent id is `404` for every user; a group user used to get
   `403`.
 - Audit log fields hold 256 bytes, up from 128, so a login of the longest
-  allowed length is never cut.
+  allowed length is never cut. A longer value is cut to 253 bytes and ends in
+  `...`, so a field is never longer than 256 bytes.
 - The dashboard signs in with an email address, creates users with a starting
   group, shows each user's level and groups and each view's owner, and no
   longer has group filters or pickers for agents and views.

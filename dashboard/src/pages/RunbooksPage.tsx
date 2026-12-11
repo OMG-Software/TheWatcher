@@ -36,7 +36,8 @@ export function RunbooksPage({
   const { data, error, loading, refresh } = usePolling(fetchRunbooks);
   const runbooks = data ?? [];
   const kinds = usePolling(fetchIndicatorKinds).data ?? [];
-  // Only admins may write a runbook that is not tied to one agent.
+  // Only admins may write a runbook that is not tied to one agent, so an operator with no agent has nothing to write one for.
+  const noAgentToChoose = !canWriteGeneric && agents.length === 0;
   const selectedAgent = agentId || (canWriteGeneric ? '' : (agents[0]?.id ?? ''));
   const agentName = (id: string) => (id === '' ? 'All agents' : (agents.find((a) => a.id === id)?.name || id));
 
@@ -47,6 +48,7 @@ export function RunbooksPage({
         className="form-section page-form"
         onSubmit={(event) => {
           event.preventDefault();
+          if (noAgentToChoose) return;
           void runAction('runbook:create', () => createRunbook(indicator, status, url, notes, selectedAgent).then(() => undefined), { inline: true }).then(async (saved) => {
             if (!saved) return; // keep the form as typed
             setUrl('');
@@ -59,9 +61,12 @@ export function RunbooksPage({
         <h2>New Runbook</h2>
         {/* The URL starts the second row, level with the notes and the button. */}
         <div className="field-grid">
-          <Field label="Agent">
+          <Field
+            help={noAgentToChoose ? 'Runbooks for one agent can be added once the tenant has an approved agent. A runbook for every agent needs an admin.' : undefined}
+            label="Agent"
+          >
             {(id) => (
-              <select id={id} value={selectedAgent} onChange={(e) => setAgentId(e.target.value)}>
+              <select disabled={noAgentToChoose} id={id} value={selectedAgent} onChange={(e) => setAgentId(e.target.value)}>
                 {canWriteGeneric ? <option value="">All agents</option> : null}
                 {agents.map((a) => (
                   <option key={a.id} value={a.id}>{a.name || a.id}</option>
@@ -94,7 +99,7 @@ export function RunbooksPage({
           </Field>
           <Field label="Notes">{(id) => <input id={id} placeholder="Optional notes" value={notes} onChange={(e) => setNotes(e.target.value)} />}</Field>
           <div className="form-action">
-            <button className="text-button" type="submit" disabled={!url || isBusy('runbook:create')}>
+            <button className="text-button" type="submit" disabled={noAgentToChoose || !url || isBusy('runbook:create')}>
               <Plus size={14} /> Add Runbook
             </button>
           </div>

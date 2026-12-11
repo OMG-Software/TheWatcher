@@ -171,7 +171,7 @@ the caller's tenant gets the status in the column, one of another tenant gets
 | `GET /api/groups` | 401 | 200 | 200 | 200 |
 | `POST /api/groups/:id/members`, `DELETE /api/groups/:id/members/:user_id` (scoped: group and user) | 401 | 200 (409 by the membership rules) | 403 | 403 |
 | `GET /api/users` | 401 | 200 | 200 | 200 |
-| `POST /api/users` | 401 | 201 (409 login taken) | 403 | 403 |
+| `POST /api/users` | 401 | 200 (409 login taken) | 403 | 403 |
 | `PUT /api/users/:id/disable`, `/enable`, `DELETE /api/users/:id` (scoped) | 401 | 200 (404 unknown or built-in, 409 last admin) | 403 | 403 |
 | `PUT /api/users/:id/password` | 401 | any user of the tenant (scoped) | own | own |
 | `GET /api/alerts`, `/unacknowledged` | 401 | 200 | 200 | 200 |

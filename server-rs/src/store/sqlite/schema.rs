@@ -272,14 +272,16 @@ fn table_exists(conn: &Connection, table: &str) -> StoreResult<bool> {
 impl SqliteStore {
     pub(super) fn init_schema(&mut self) -> StoreResult<()> {
         let conn = &self.conn;
-        exec(conn, "PRAGMA journal_mode=WAL;")?;
-        exec(conn, "PRAGMA foreign_keys=ON;")?;
         // ADR-0023: an earlier release's database has agents and users but no
         // tenants. Nothing is added to it: its old tables would stay beside the
-        // new ones, holding users, password hashes and agent keys.
+        // new ones, holding users, password hashes and agent keys. It is
+        // checked before the pragmas, since journal_mode=WAL is written to the
+        // file's header: a refused database is left as it was.
         if !table_exists(conn, "tenants")? && (table_exists(conn, "agents")? || table_exists(conn, "users")?) {
             return Err(StoreError::failed(EARLIER_DATABASE));
         }
+        exec(conn, "PRAGMA journal_mode=WAL;")?;
+        exec(conn, "PRAGMA foreign_keys=ON;")?;
         for sql in [
             CREATE_TENANTS,
             CREATE_GROUPS,

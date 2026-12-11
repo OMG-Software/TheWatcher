@@ -44,7 +44,9 @@ fn list_users(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 /// POST /api/users: an admin adds a user to their own tenant, in one group
 /// (`group`, viewer when absent). The login is an email address (ADR-0020).
 fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_level(req, Level::Admin)?;
+    // Refuses a non-admin before any password hashing; the creation checks
+    // again under the change lock below.
+    api.require_level(req, Level::Admin)?;
     let body = parse_json_body(req)?;
     let login: String = json::get_at(&body, "login")?;
     let password: String = json::get_at(&body, "password")?;
@@ -65,11 +67,14 @@ fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // A new user's group gives access like a change of groups does, so the
     // creation holds the change lock, and the admin's own level is read again
     // under it: an admin taken out of the admin group while the password was
-    // hashed creates nothing.
-    let created = {
+    // hashed creates nothing. The session checked there is the one the log
+    // and the audit name.
+    let (created, session) = {
         let (_change_guard, session) = api.change_lock_authorized(|| api.require_level(req, Level::Admin))?;
-        api.store()
-            .create_user(session.tenant_id, &login, &password_hash, level)?
+        let created = api
+            .store()
+            .create_user(session.tenant_id, &login, &password_hash, level)?;
+        (created, session)
     };
     let Some(user_id) = created else {
         return Err(ApiError::conflict("a user with this login already exists"));

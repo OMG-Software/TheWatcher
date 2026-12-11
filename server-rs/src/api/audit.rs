@@ -4,12 +4,19 @@
 use thewatcher::log_settings::LogLevel;
 
 /// Replaces control characters and quotes so a value is safe inside a quoted
-/// log field, and bounds its length (256 bytes, so a login of the longest
-/// allowed length, 254, is never cut; cut on a character boundary: the C++
-/// cut bytes, which could leave half a character in the log).
+/// log field, and bounds its length to 256 bytes. A value of up to 256 bytes
+/// is kept whole, so a login of the longest allowed length, 254, is never cut;
+/// a longer one is cut to 253 bytes and marked `...`, the ellipsis inside the
+/// 256. The cut is on a character boundary: the C++ cut bytes, which could
+/// leave half a character in the log.
 pub fn sanitize_audit_text(text: &str) -> String {
     const MAX_LEN: usize = 256;
-    let kept = thewatcher::text_safety::truncate_utf8(text, MAX_LEN);
+    const ELLIPSIS: &str = "...";
+    let kept = if text.len() <= MAX_LEN {
+        text
+    } else {
+        thewatcher::text_safety::truncate_utf8(text, MAX_LEN - ELLIPSIS.len())
+    };
     let mut out: String = kept
         .chars()
         .map(|c| {
@@ -21,7 +28,7 @@ pub fn sanitize_audit_text(text: &str) -> String {
         })
         .collect();
     if kept.len() < text.len() {
-        out.push_str("...");
+        out.push_str(ELLIPSIS);
     }
     out
 }
@@ -70,8 +77,27 @@ mod tests {
     fn given_a_long_target_when_audited_then_it_is_cut_with_an_ellipsis() {
         // GIVEN a target longer than 256 bytes
         let line = audit_line("e", "o", "u", "s", &"x".repeat(300));
-        // THEN it is cut at 256 bytes and marked
-        assert!(line.ends_with(&format!("target=\"{}...\"", "x".repeat(256))));
+        // THEN it is cut and marked, 256 bytes with the ellipsis
+        assert!(line.ends_with(&format!("target=\"{}...\"", "x".repeat(253))));
+    }
+
+    #[test]
+    fn given_values_around_the_limit_when_sanitized_then_256_bytes_are_kept_whole_and_none_comes_out_longer() {
+        // GIVEN values of 256 and 257 bytes, and 400 bytes of two-byte characters
+        let at_limit = "x".repeat(256);
+        let over_limit = "x".repeat(257);
+        let wide = "\u{e9}".repeat(200);
+        // WHEN they are sanitized
+        let (at_limit, over_limit, wide) = (
+            sanitize_audit_text(&at_limit),
+            sanitize_audit_text(&over_limit),
+            sanitize_audit_text(&wide),
+        );
+        // THEN 256 bytes are kept whole, and a longer value is cut on a character boundary to at most 256
+        // bytes, its ellipsis included
+        assert_eq!(at_limit, "x".repeat(256));
+        assert_eq!(over_limit, format!("{}...", "x".repeat(253)));
+        assert!(wide.len() <= 256 && wide.ends_with("..."), "{} bytes", wide.len());
     }
 
     #[test]

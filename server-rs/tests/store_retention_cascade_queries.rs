@@ -281,14 +281,25 @@ store_scenarios! {
 
     given_alerts_in_two_tenants_when_only_unacknowledged_alerts_are_requested_then_acknowledged_and_archived_are_left_out(store) {
         // GIVEN alerts on agents in two tenants
-        alerts_in_two_tenants(store);
+        let f = alerts_in_two_tenants(store);
         // WHEN only unacknowledged alerts are requested for everyone
         let rows = store
             .query_alerts(&AlertQuery { unacknowledged_only: true, ..AlertQuery::default() })
             .unwrap();
-        // THEN acknowledged and archived alerts are left out
-        assert_eq!(rows.len(), 3);
-        assert!(rows.iter().all(|row| row.acknowledged_at == 0));
+        // THEN acknowledged and archived alerts are left out, and both tenants' open alerts come back, newest first
+        let ids: Vec<i64> = rows.iter().map(|row| row.alert_id).collect();
+        assert_eq!(ids, vec![f.a4, f.b1, f.a1]);
+    }
+
+    given_alerts_in_two_tenants_when_a_tenants_unacknowledged_alerts_are_requested_then_the_other_tenants_are_left_out(store) {
+        // GIVEN alerts on agents in two tenants, the other tenant's unacknowledged
+        let f = alerts_in_two_tenants(store);
+        // WHEN the tenant's unacknowledged alerts are requested, as GET /api/alerts/unacknowledged does
+        let query = AlertQuery { tenant_id: f.tenant_id, unacknowledged_only: true, ..AlertQuery::default() };
+        let rows = store.query_alerts(&query).unwrap();
+        // THEN only its own open alerts come back, newest first: not the acknowledged, archived or other tenant's
+        let ids: Vec<i64> = rows.iter().map(|row| row.alert_id).collect();
+        assert_eq!(ids, vec![f.a4, f.a1]);
     }
 
     given_alerts_in_two_tenants_when_a_page_is_requested_then_limit_and_offset_apply_after_ordering(store) {
