@@ -73,8 +73,10 @@ working document for audit, design review, and regression testing.
   statement that creates a session, the first-sign-in password change
   included; its approved agents' keys are held in ZAP under the change lock,
   which refuses new handshakes, and the data plane drops every frame of the
-  tenant's agents, with CURVE or without; approvals of its agents are refused,
-  and a restarted server leaves its keys out until it is resumed. A resume
+  tenant's agents, with CURVE or without; no command is sent to them (one
+  asked for is refused, one queued before the suspension is dropped);
+  approvals of its agents are refused, and a restarted server leaves its keys
+  out until it is resumed. A resume
   makes the agents' open sessions current again, since a held key keeps its
   approval generation; deleting an agent still removes its key and ends its
   sessions for good.

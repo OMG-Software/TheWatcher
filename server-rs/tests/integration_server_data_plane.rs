@@ -120,6 +120,13 @@ impl DataPlaneFixture {
         eventually(|| self.metric_rows_in(tenant_id, agent_id) == rows, WAIT, POLL)
     }
 
+    /// Waits until the server has dropped `agent_id`'s route. It does so when
+    /// it drops a frame of a suspended tenant's agent, so once the route is
+    /// gone, the frame sent before has been handled.
+    fn wait_for_route_dropped(&self, agent_id: &str) -> bool {
+        eventually(|| !self.0.runner.server.has_route(agent_id), WAIT, POLL)
+    }
+
     /// Queues a command through the API (empty body).
     fn queue(&self, agent_id: &str, command: &str) -> u16 {
         self.0
@@ -675,7 +682,10 @@ fn given_a_connected_agent_of_a_tenant_when_the_tenant_is_suspended_and_resumed_
     // WHEN the tenant is suspended and the session sends metrics
     fx.set_suspended(tenant, true);
     session.send_cpu("dp-remote", 20.0);
-    grace_for_a_dropped_frame();
+    assert!(
+        fx.wait_for_route_dropped("dp-remote"),
+        "the frame sent while suspended is handled"
+    );
 
     // THEN they are dropped
     assert_eq!(fx.metric_rows_in(tenant, "dp-remote"), 1);
@@ -701,7 +711,10 @@ fn given_a_server_without_curve_and_an_agent_of_a_tenant_when_the_tenant_is_susp
     // WHEN the tenant is suspended and the agent sends metrics
     fx.set_suspended(tenant, true);
     peer.send_cpu("dp-plain", 20.0);
-    grace_for_a_dropped_frame();
+    assert!(
+        fx.wait_for_route_dropped("dp-plain"),
+        "the frame sent while suspended is handled"
+    );
 
     // THEN they are dropped, though no key stands between the agent and the server
     assert_eq!(fx.metric_rows_in(tenant, "dp-plain"), 1);
@@ -712,4 +725,42 @@ fn given_a_server_without_curve_and_an_agent_of_a_tenant_when_the_tenant_is_susp
 
     // THEN they are stored again
     assert!(fx.wait_for_rows_in(tenant, "dp-plain", 2));
+}
+
+#[test]
+fn given_a_command_admitted_for_an_agent_when_its_tenant_is_suspended_before_it_is_sent_then_it_is_never_sent() {
+    // GIVEN a CURVE server with an approved agent of tenant Remote whose route the server has learned
+    let fx = DataPlaneFixture::start();
+    let keys = keys();
+    let tenant = fx.agent_in_new_tenant("dp-remote", &keys.public_key_z85);
+    let session = fx.connect(&keys, "");
+    session.send_cpu("dp-remote", 10.0);
+    assert!(fx.wait_for_rows_in(tenant, "dp-remote", 1));
+
+    // WHEN the tenant is suspended, and a command admitted before the suspension then reaches the queue
+    fx.set_suspended(tenant, true);
+    assert!(
+        fx.runner.server.has_route("dp-remote"),
+        "no frame has come since the suspension"
+    );
+    let api = fx.runner.server.api();
+    let command = |command_id: &str| CommandMessage {
+        command_type: CommandType::GetStatus as u8,
+        command_id: command_id.to_string(),
+        args: Vec::new(),
+    };
+    api.enqueue_command("dp-remote", command("admitted-before-suspension"));
+
+    // THEN it is not sent on the route the server still knew, and the route is dropped
+    assert!(fx.wait_for_route_dropped("dp-remote"));
+    assert!(session.receive(Duration::from_secs(1)).is_none());
+
+    // WHEN the tenant is resumed, the agent sends again, and a command is queued
+    fx.set_suspended(tenant, false);
+    session.send_cpu("dp-remote", 20.0);
+    assert!(fx.wait_for_rows_in(tenant, "dp-remote", 2));
+    api.enqueue_command("dp-remote", command("after-resume"));
+
+    // THEN it is sent
+    assert_eq!(receive_command(&session).command_id, "after-resume");
 }

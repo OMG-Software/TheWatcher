@@ -208,12 +208,9 @@ impl Server {
         // ADR-0018: a suspended tenant's agents are cut off, CURVE or not:
         // their frames are dropped and nothing is sent to them until it is
         // resumed. With CURVE, ZAP also holds their keys, which refuses new
-        // handshakes; without it, this is the only check.
-        if self
-            .store
-            .get_tenant(record.tenant_id)?
-            .is_none_or(|tenant| tenant.suspended)
-        {
+        // handshakes; without it, this is the only check. A tenant that is
+        // gone counts as suspended.
+        if self.store.tenant_suspended(record.tenant_id)?.unwrap_or(true) {
             log::debug!(
                 "Dropping frame from agent_id={log_id} of suspended tenant_id={} type={type_name}",
                 record.tenant_id
@@ -454,6 +451,15 @@ impl Server {
     /// agent (SEC-04) to match its ACK. Commands go to the agent's learned
     /// route (issue #141); a command for an agent with no learned route, or
     /// whose send fails, is logged and dropped (#54).
+    /// Whether `agent_id`'s tenant is suspended, a tenant that is gone
+    /// counting as suspended. False for an agent that is not stored.
+    fn agent_tenant_suspended(&self, agent_id: &str) -> anyhow::Result<bool> {
+        Ok(match self.store.get_agent(agent_id)? {
+            Some(agent) => self.store.tenant_suspended(agent.tenant_id)?.unwrap_or(true),
+            None => false,
+        })
+    }
+
     pub(super) fn dispatch_commands(&self, state: &mut LoopState, router: &zmq::Socket) {
         let commands = self.api.drain_commands();
         if !commands.is_empty() {
@@ -472,6 +478,28 @@ impl Server {
                 ..Frame::default()
             };
             let encoded = proto::encode_frame(&frame);
+
+            // ADR-0018: a command admitted before its agent's tenant was
+            // suspended is not sent after it. The route goes too, as when a
+            // frame of the agent is dropped. A failed read sends nothing.
+            match self.agent_tenant_suspended(&agent_id) {
+                Ok(false) => {}
+                Ok(true) => {
+                    log::warn!(
+                        "Dropping command for agent_id={} of a suspended tenant command_id={command_id}",
+                        sanitize_log_text(&agent_id)
+                    );
+                    self.forget_route(state, &agent_id);
+                    continue;
+                }
+                Err(err) => {
+                    log::error!(
+                        "Dropping command for agent_id={} command_id={command_id}: cannot read its tenant: {err:#}",
+                        sanitize_log_text(&agent_id)
+                    );
+                    continue;
+                }
+            }
 
             // Issue #141: send only to the route learned from this agent's own
             // authenticated frames. Until the agent has sent one, it is not

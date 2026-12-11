@@ -620,6 +620,11 @@ store_interface! {
     /// its id, or `None` when a tenant with this name already exists.
     fn create_tenant(&self, name: &str, created_at: i64) -> StoreResult<Option<i64>>;
     fn get_tenant(&self, tenant_id: i64) -> StoreResult<Option<TenantRecord>>;
+    /// Whether tenant `tenant_id` is suspended, or `None` when there is no
+    /// such tenant: one read by primary key, for the checks the data plane and
+    /// command admission make on every frame and command. Unlike `get_tenant`
+    /// it counts none of the tenant's agents and users.
+    fn tenant_suspended(&self, tenant_id: i64) -> StoreResult<Option<bool>>;
     fn list_tenants(&self) -> StoreResult<Vec<TenantRecord>>;
     /// Creates a tenant with its three groups and its first admin, who must
     /// change the password at the first sign-in, in one transaction

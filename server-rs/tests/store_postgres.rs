@@ -2680,3 +2680,70 @@ fn given_a_tenant_deletion_holding_a_group_when_a_member_is_added_to_it_then_the
     );
     assert_eq!(added.unwrap(), 1);
 }
+
+#[test]
+fn given_a_tenant_deletion_holding_the_viewer_group_when_a_users_last_group_is_removed_then_the_removal_waits_before_it_holds_the_user()
+ {
+    let schema = schema_or_skip!();
+    // GIVEN a tenant with an operator whose only group is the operator group
+    let (store, waiter_pid) = open_shared(&schema);
+    let tenant = store
+        .create_tenant(&format!("closing-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    let user_id = store
+        .create_user(
+            tenant,
+            &format!("closing-{}@test.example", unique_suffix()),
+            "hash",
+            Level::Operator,
+        )
+        .unwrap()
+        .expect("a free login");
+    let groups = store.list_groups(tenant).unwrap();
+    let group_of = |level: Level| {
+        groups
+            .iter()
+            .find(|group| group.level == level)
+            .expect("the tenant's group")
+            .group_id
+    };
+    let (operators, viewers) = (group_of(Level::Operator), group_of(Level::Viewer));
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut remove: BackgroundCall<Result<i32, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(&schema);
+    let mut observer = side_connection(&schema);
+    let holder_pid = holder.backend_pid();
+
+    // WHEN a tenant deletion holds the viewer group, as its group locks do, while the operator is taken out of
+    // its only group (which puts it in the viewer group), and then locks the user, as its next lock does
+    run(&mut holder, "BEGIN");
+    run(&mut holder, "SET LOCAL lock_timeout = '5s'");
+    run(
+        &mut holder,
+        &format!("SELECT 1 FROM groups WHERE group_id={viewers} FOR UPDATE"),
+    );
+    {
+        let store = Arc::clone(&store);
+        remove.start(move || store.remove_group_member(tenant, operators, user_id));
+    }
+    let blocked = wait_until_blocked_by(&mut observer, waiter_pid, holder_pid) && remove.running();
+    let user_locked = holder
+        .exec(
+            "side",
+            &format!("SELECT 1 FROM users WHERE user_id={user_id} FOR UPDATE"),
+        )
+        .is_ok();
+    run(&mut holder, "ROLLBACK");
+    let removed = remove.get();
+
+    // THEN the removal waited for the viewer group before it held the user, so the deletion locked the user
+    // without a deadlock, and the removal went ahead once the group was free, leaving the user a viewer
+    assert!(blocked);
+    assert!(
+        user_locked,
+        "the deletion's lock on the user waited for the removal: the two deadlock"
+    );
+    assert_eq!(removed.unwrap(), 1);
+    assert_eq!(store.get_user(user_id).unwrap().unwrap().level, Level::Viewer);
+}

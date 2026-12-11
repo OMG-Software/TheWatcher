@@ -41,6 +41,17 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * A step of an action that started under another session (the user signed out, or the session ended, and
+ * someone signed in since). It is never sent, so it cannot act as whoever is signed in now.
+ */
+export class SessionChangedError extends Error {
+  constructor() {
+    super('The session changed before this action finished, so the rest of it was not sent.');
+    this.name = 'SessionChangedError';
+  }
+}
+
 /** Message to show for any caught value: the server's text for an ApiError, otherwise the fallback. */
 export function errorMessage(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback;
@@ -68,18 +79,20 @@ export function setActingTenant(tenantId: number | null): void {
 }
 
 /**
- * The tenant an action started in. An action that sends several requests in a row (acknowledge, then archive;
- * a bulk change in batches) captures it once and passes it to each, so all of them reach the tenant the user
- * chose it in even if the tab switches tenant while it is under way. A request given none acts in the tab's
- * current tenant, which is right for a single request.
+ * Where an action started: the tenant and the session. An action that sends several requests in a row
+ * (acknowledge, then archive; a bulk change in batches) captures it once and passes it to each, so all of them
+ * reach the tenant the user chose it in even if the tab switches tenant while it is under way, and none is sent
+ * once the session has changed (`SessionChangedError`): a step must not go out as a user who signed in since.
+ * A request given none acts in the tab's current tenant, which is right for a single request.
  */
 export interface ActingTenant {
   readonly tenantId: number | null;
+  readonly sessionGeneration: number;
 }
 
-/** The tenant this tab acts in right now, to hold for a whole action (see `ActingTenant`). */
+/** The tenant this tab acts in right now, and the session, to hold for a whole action (see `ActingTenant`). */
 export function captureActingTenant(): ActingTenant {
-  return { tenantId: actingTenantId };
+  return { tenantId: actingTenantId, sessionGeneration };
 }
 
 /**
@@ -129,6 +142,7 @@ async function readError(response: Response): Promise<ApiError> {
  * and for what belongs to the whole server (tenants, Control Panel).
  */
 async function request<T>(path: string, init: RequestInit, signedOutIsNormal = false, signal?: AbortSignal, ownTenant = false, acting?: ActingTenant): Promise<T> {
+  if (acting && acting.sessionGeneration !== sessionGeneration) throw new SessionChangedError();
   const generation = sessionGeneration;
   const tenantId = ownTenant || signedOutIsNormal ? null : acting ? acting.tenantId : actingTenantId;
   const sent =

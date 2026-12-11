@@ -15,6 +15,7 @@ import {
   fetchTenants,
   markSessionChanged,
   renameTenant,
+  SessionChangedError,
   resumeTenant,
   setActingTenant,
   suspendTenant,
@@ -159,5 +160,30 @@ describe('GIVEN an action that sends several requests', () => {
 
     const named = fetchMock.mock.calls.map(([, init]) => ((init as RequestInit).headers as Record<string, string> | undefined)?.['X-TheWatcher-Tenant'] ?? null);
     expect(named).toEqual(['7', '7', '7', null]);
+  });
+
+  it('WHEN the session changes between its steps THEN the later steps are not sent, so they cannot act as whoever signed in since', async () => {
+    const fetchMock = stubFetch();
+    setActingTenant(7);
+    const tenant = captureActingTenant();
+    await acknowledgeAlert(5, '', tenant);
+
+    markSessionChanged(); // signed out, and someone else signed in, before the archive went out
+
+    await expect(archiveAlert(5, tenant)).rejects.toBeInstanceOf(SessionChangedError);
+    await expect(bulkArchiveAlerts([5, 6], tenant)).rejects.toBeInstanceOf(SessionChangedError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('WHEN the tab switches tenant between its steps THEN the session is the same and they are still sent', async () => {
+    const fetchMock = stubFetch();
+    setActingTenant(7);
+    const tenant = captureActingTenant();
+
+    setActingTenant(9);
+    await archiveAlert(5, tenant);
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toMatchObject({ 'X-TheWatcher-Tenant': '7' });
   });
 });

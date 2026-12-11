@@ -31,20 +31,42 @@ impl Api {
         drained
     }
 
-    /// True when a command sent to `agent_id` now can be delivered: the
-    /// installed connectivity check, or the persisted `connected` flag.
+    /// True when a command sent to `agent_id` now can be delivered: its
+    /// tenant is not suspended, and the installed connectivity check, or the
+    /// persisted `connected` flag, says the server holds a connection to it.
     pub fn agent_reachable(&self, agent_id: &str) -> Result<bool, ApiError> {
+        Ok(!self.agent_tenant_suspended(agent_id)? && self.agent_connected(agent_id)?)
+    }
+
+    /// Whether the server holds a connection to `agent_id`.
+    fn agent_connected(&self, agent_id: &str) -> Result<bool, ApiError> {
         if let Some(check) = read_hook(&self.connectivity_check) {
             return Ok(check(agent_id));
         }
         Ok(self.store.get_agent(agent_id)?.is_some_and(|agent| agent.connected))
     }
 
+    /// Whether `agent_id`'s tenant is suspended (ADR-0018), a tenant that is
+    /// gone counting as suspended. The server cuts such an agent off, though it
+    /// may still hold its connection until the agent's next frame. False for an
+    /// agent that is not stored.
+    fn agent_tenant_suspended(&self, agent_id: &str) -> Result<bool, ApiError> {
+        Ok(match self.store.get_agent(agent_id)? {
+            Some(agent) => self.store.tenant_suspended(agent.tenant_id)?.unwrap_or(true),
+            None => false,
+        })
+    }
+
     /// Command admission (#54): call first in every route that queues a
     /// command, before anything is changed or queued. Answers 409 when the
-    /// agent cannot receive commands.
+    /// agent cannot receive commands: it is not connected, or its tenant is
+    /// suspended.
     pub fn admit_command(&self, agent_id: &str) -> Result<(), ApiError> {
-        if self.agent_reachable(agent_id)? {
+        if self.agent_tenant_suspended(agent_id)? {
+            Err(ApiError::conflict(
+                "the agent's tenant is suspended; command not queued",
+            ))
+        } else if self.agent_connected(agent_id)? {
             Ok(())
         } else {
             Err(ApiError::conflict("agent is offline; command not queued"))

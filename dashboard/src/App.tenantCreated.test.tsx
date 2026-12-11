@@ -29,9 +29,9 @@ async function openControlPanel(api: FakeApi) {
   await screen.findByRole('table', { name: 'Tenants' });
 }
 
-function startCreate() {
-  fireEvent.change(screen.getByLabelText('Tenant name'), { target: { value: 'Beta' } });
-  fireEvent.change(screen.getByLabelText('First admin email'), { target: { value: 'boss@beta.test' } });
+function startCreate(name = 'Beta', login = 'boss@beta.test') {
+  fireEvent.change(screen.getByLabelText('Tenant name'), { target: { value: name } });
+  fireEvent.change(screen.getByLabelText('First admin email'), { target: { value: login } });
   fireEvent.click(screen.getByRole('button', { name: 'Create Tenant' }));
 }
 
@@ -78,6 +78,41 @@ describe('GIVEN a tenant that is slow to create', () => {
     slow.resolve(created);
 
     expect(await screen.findByText(PASSWORD)).toBeInTheDocument();
+  });
+
+  it('WHEN a second tenant is created from Control Panel opened again and finishes first THEN each password gets its own dialog, in turn', async () => {
+    const first = deferred<FakeReply>();
+    const second = deferred<FakeReply>();
+    const replies = [first, second];
+    const api = baseApi().on('POST /api/tenants', () => {
+      const next = replies.shift();
+      if (!next) throw new Error('only two tenants are created');
+      return next.promise;
+    });
+    await openControlPanel(api);
+    startCreate('Beta', 'boss@beta.test');
+    await waitFor(() => expect(api.count('POST /api/tenants')).toBe(1));
+    choose('2');
+    await screen.findByRole('status', { name: 'Working tenant' });
+    choose('control');
+    await screen.findByRole('table', { name: 'Tenants' });
+    startCreate('Gamma', 'boss@gamma.test');
+    await waitFor(() => expect(api.count('POST /api/tenants')).toBe(2));
+
+    second.resolve({ status: 201, body: { tenant_id: 5, admin_user_id: 10, admin_password: 'gamma-password' } });
+    const shownFirst = await screen.findByRole('dialog', { name: 'Tenant created' });
+    expect(within(shownFirst).getByText('gamma-password')).toBeInTheDocument();
+    first.resolve(created);
+    await waitFor(() => expect(api.count('POST /api/tenants')).toBe(2));
+    expect(within(screen.getByRole('dialog', { name: 'Tenant created' })).getByText('gamma-password')).toBeInTheDocument();
+
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Tenant created' })).getByRole('button', { name: 'Done' }));
+    const shownNext = await screen.findByRole('dialog', { name: 'Tenant created' });
+    await waitFor(() => expect(within(shownNext).getByText(PASSWORD)).toBeInTheDocument());
+    expect(within(shownNext).getByText('boss@beta.test')).toBeInTheDocument();
+
+    fireEvent.click(within(shownNext).getByRole('button', { name: 'Done' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Tenant created' })).toBeNull());
   });
 });
 

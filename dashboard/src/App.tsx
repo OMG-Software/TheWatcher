@@ -93,8 +93,16 @@ function Workspace({
   const switcher = canSwitchTenant(session);
   const { data: tenants, error: tenantsError, refresh: refreshTenants } = usePolling(fetchTenants, { enabled: switcher, intervalMs: TENANT_POLL_MS });
   // A new tenant's first admin password is shown once. The answer arrives here, in what stays mounted whichever
-  // page the user is on, so leaving Control Panel (or switching tenant) while it is created cannot lose it.
-  const [created, setCreated] = React.useState<CreatedTenant | null>(null);
+  // page the user is on, so leaving Control Panel (or switching tenant) while it is created cannot lose it. Each
+  // answer waits in this queue for its own dialog: a second tenant created meanwhile (from Control Panel opened
+  // again) never replaces a password still on screen, whichever answer comes first.
+  const [created, setCreated] = React.useState<readonly { key: number; tenant: CreatedTenant }[]>([]);
+  const nextCreatedKey = React.useRef(0);
+  const queueCreated = (tenant: CreatedTenant) => {
+    nextCreatedKey.current += 1;
+    const key = nextCreatedKey.current;
+    setCreated((queue) => [...queue, { key, tenant }]);
+  };
 
   const go = (next: Place) => {
     // The user's own tenant is named by no header at all.
@@ -126,7 +134,10 @@ function Workspace({
       if (switcher) void refreshTenants();
     },
   };
-  const createdDialog = created ? <TenantCreatedDialog created={created} onClose={() => setCreated(null)} /> : null;
+  const shown = created[0];
+  const createdDialog = shown ? (
+    <TenantCreatedDialog key={shown.key} created={shown.tenant} onClose={() => setCreated((queue) => queue.filter((entry) => entry.key !== shown.key))} />
+  ) : null;
 
   if (place.kind === 'control') {
     return (
@@ -134,7 +145,7 @@ function Workspace({
         <ControlPanelPage
           key={CONTROL_PANEL}
           chrome={chrome}
-          onCreated={(name, login, answer) => setCreated(createdTenant(name, login, answer))}
+          onCreated={(name, login, answer) => queueCreated(createdTenant(name, login, answer))}
           onOpen={(tenantId, view) => go({ kind: 'tenant', tenantId, view })}
           onTenantsChanged={() => void refreshTenants()}
         />
