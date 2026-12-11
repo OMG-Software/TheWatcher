@@ -582,7 +582,10 @@ Requests for the session, the tenants and Control Panel never name a tenant.
 An action that sends several requests (**Acknowledge & Archive**, the bulk
 alert actions and their batches) captures the tenant when it starts
 (`captureActingTenant`) and sends every request there, even if the user
-switches tenant before it is done.
+switches tenant before it is done. It also captures the session: once the
+user signs out, or the session ends and someone signs in, the steps not yet
+sent are not sent (`SessionChangedError`), so none goes out as the new
+user.
 
 **Control Panel** (global admins) administers the whole server:
 
@@ -591,7 +594,8 @@ switches tenant before it is done.
   **Copy** button, and the admin must change it at their first sign-in. The
   dialog belongs to the page around Control Panel and the tenants, so it shows
   as soon as the tenant is created even if the user has opened another tenant
-  meanwhile. A taken name or address is
+  meanwhile. Each new tenant's password gets its own dialog: one created
+  while another's is still on screen waits until that one is closed. A taken name or address is
   refused with the server's reason.
 - **Tenants** lists each tenant with its state, agent and user counts and
   creation time. **Open** works in it; **Rename** asks for the new name;

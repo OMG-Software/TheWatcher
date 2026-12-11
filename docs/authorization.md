@@ -186,7 +186,9 @@ the rule.
 `-` means 401 (no session) for the first column. Columns: none, admin, operator,
 viewer, each acting in its own tenant. A user of the global tenant acting in
 another tenant through the header gets exactly what that tenant's own user of
-the same level gets, and a user of any other tenant who names a tenant not
+the same level gets, but for `GET /api/tenants`, which answers every tenant to
+a global user and only their own to anyone else; a user of any other tenant
+who names a tenant not
 their own gets 403 on every route that needs a session but their own session
 and password; the test checks both. A "scoped" route names a record: one of
 the caller's tenant gets the status in the column, one of another tenant gets

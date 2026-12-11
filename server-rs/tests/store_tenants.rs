@@ -75,6 +75,18 @@ fn session_for(store: &dyn Store, user_id: i64, token: &str) -> SessionRecord {
 }
 
 store_scenarios! {
+    given_tenants_when_their_suspension_is_read_then_each_answers_its_flag_and_an_unknown_one_none(store) {
+        // GIVEN an active tenant and a suspended one
+        let active = new_tenant(store, "Active");
+        let held = new_tenant(store, "Held");
+        assert_eq!(store.set_tenant_suspended(held, true).unwrap(), 1);
+        // WHEN their suspension is read, and an unknown tenant's
+        // THEN each answers its flag, and the unknown tenant none
+        assert_eq!(store.tenant_suspended(active).unwrap(), Some(false));
+        assert_eq!(store.tenant_suspended(held).unwrap(), Some(true));
+        assert_eq!(store.tenant_suspended(held + 1000).unwrap(), None);
+    }
+
     given_a_new_tenant_and_its_first_admin_when_created_together_then_the_admin_is_its_admin_and_must_change_the_password(store) {
         // GIVEN a free tenant name and a free login
         // WHEN the tenant is created with its first admin

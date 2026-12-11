@@ -503,12 +503,14 @@ fn check_membership(
     user_id: i64,
     removing: bool,
 ) -> StoreResult<Result<(Level, bool), i32>> {
-    // Adding locks the group row before the user row (FOR KEY SHARE, which
-    // the insert's foreign-key check takes anyway), the order a tenant
-    // deletion locks them in, so the two wait for each other instead of
-    // deadlocking. Removing takes no key lock here: it locks the admin group
-    // FOR UPDATE below when it needs to, and two removals that both held a
-    // key lock would deadlock upgrading it.
+    // A tenant deletion locks the tenant's groups (admin, operator, viewer)
+    // and then its users, so a membership change locks what it needs of
+    // them in that order, to wait for a deletion instead of deadlocking with
+    // it. Adding locks the group row before the user row (FOR KEY SHARE,
+    // which the insert's foreign-key check takes anyway). Removing takes no
+    // key lock on the group it removes from: it locks the admin group below
+    // when it needs to, and two removals that both held a key lock would
+    // deadlock upgrading it.
     let group_lock = if removing { "" } else { " FOR KEY SHARE" };
     let res = conn.exec_params(
         "check_membership group",
@@ -522,8 +524,18 @@ fn check_membership(
     if group.tenant_id != tenant_id {
         return Ok(Err(OUT_OF_SCOPE));
     }
-    if removing && group.level == Level::Admin {
-        lock_admin_group(conn, tenant_id)?;
+    if removing {
+        if group.level == Level::Admin {
+            lock_admin_group(conn, tenant_id)?;
+        }
+        // Removing a user's last group puts them in the viewer group, and that
+        // insert's foreign-key check takes a key lock on the viewer group row:
+        // take it now, after the admin group and before the user.
+        conn.exec_params(
+            "check_membership viewer group",
+            "SELECT 1 FROM groups WHERE tenant_id=$1::bigint AND level=$2::integer FOR KEY SHARE;",
+            params![tenant_id, Level::Viewer.rank()],
+        )?;
     }
     let sql = if removing {
         "SELECT tenant_id,built_in FROM users WHERE user_id=$1 FOR NO KEY UPDATE;"
@@ -1071,6 +1083,15 @@ impl Backend for PostgresStore {
             return Ok(None);
         }
         row_to_tenant(&res, 0).map(Some)
+    }
+
+    fn tenant_suspended(&mut self, tenant_id: i64) -> StoreResult<Option<bool>> {
+        let res = self.conn.exec_params(
+            "tenant_suspended",
+            "SELECT suspended FROM tenants WHERE tenant_id=$1;",
+            params![tenant_id],
+        )?;
+        Ok((res.rows() > 0).then(|| res.boolean(0, 0)))
     }
 
     fn list_tenants(&mut self) -> StoreResult<Vec<TenantRecord>> {

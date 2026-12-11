@@ -56,11 +56,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `POST /api/tenants/:id/resume` and `DELETE /api/tenants/:id`. A tenant's first
   admin must change that password at the first sign-in. Suspending a tenant
   signs its users out and stops them signing in, with or without a new
-  password; cuts its agents off, holding their keys in ZAP (also after a
-  restart) and dropping every frame they send, with CURVE or without; and
-  refuses approvals of its agents. Resuming accepts the keys again, and an
-  agent's connection kept open through the suspension delivers again without
-  reconnecting. Only a suspended tenant with
+  password; cuts its agents off, holding their keys in ZAP so that new
+  connections are refused (a server restarted meanwhile does not load the
+  keys at all, which refuses them as well), dropping every frame they send,
+  with CURVE or without, and sending them no command: a command to one of
+  them is refused with `409`, and one queued before the suspension is never
+  sent; and refuses approvals of its agents. Resuming accepts the keys again,
+  and an agent's connection kept open through the suspension delivers again
+  without reconnecting. Only a suspended tenant with
   no agents is deleted, and the global tenant is never suspended or deleted.
   Audited as `tenant_create`, `tenant_rename`, `tenant_suspend`,
   `tenant_resume` and `tenant_delete`.
@@ -76,7 +79,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   is created), rename, suspend, resume and delete tenants, and list every
   agent and user on the server, each opened in its own tenant. The picker's
   list is read again every 15 seconds, and an action of several requests,
-  such as Acknowledge & Archive, stays in the tenant it started in.
+  such as Acknowledge & Archive, stays in the tenant and the session it
+  started in. Two tenants created one after the other each show their own
+  password dialog.
 - `POST /api/groups/:id/members {user_id}` and
   `DELETE /api/groups/:id/members/:user_id` put a user in one of their
   tenant's groups and take them out of one (admin). Both are audited

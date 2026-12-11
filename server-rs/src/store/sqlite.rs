@@ -872,6 +872,16 @@ impl Backend for SqliteStore {
         first(&self.conn, &sql, params![tenant_id], "get_tenant", row_to_tenant)
     }
 
+    fn tenant_suspended(&mut self, tenant_id: i64) -> StoreResult<Option<bool>> {
+        first(
+            &self.conn,
+            "SELECT suspended FROM tenants WHERE tenant_id=?;",
+            params![tenant_id],
+            "tenant_suspended",
+            |row| flag(row, 0),
+        )
+    }
+
     fn list_tenants(&mut self) -> StoreResult<Vec<TenantRecord>> {
         let sql = format!("SELECT {TENANT_COLUMNS} FROM tenants ORDER BY tenant_id;");
         all(&self.conn, &sql, [], "list_tenants", row_to_tenant)

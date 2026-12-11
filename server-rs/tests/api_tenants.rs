@@ -353,6 +353,39 @@ fn given_a_tenant_with_signed_in_users_and_connected_agents_when_it_is_suspended
 }
 
 #[test]
+fn given_a_suspended_tenant_whose_agent_still_counts_as_connected_when_a_global_operator_sends_it_commands_then_none_is_queued()
+ {
+    // GIVEN a suspended tenant whose approved agent the server still counts as connected (it has not seen the
+    // agent since)
+    let w = world();
+    let agent = "/api/agents/other-agent";
+    let suspend = format!("/api/tenants/{}/suspend", w.other);
+    assert_eq!(w.fx.request("POST", &suspend, "g-admin", None).status, 200);
+    // WHEN a global operator acting in the tenant asks the agent for its status and puts it in maintenance
+    let command =
+        w.fx.request_in(w.other, "POST", &format!("{agent}/get_status"), "g-operator", None);
+    let maintenance = w.fx.request_in(
+        w.other,
+        "POST",
+        &format!("{agent}/maintenance"),
+        "g-operator",
+        Some(&json!({ "reason": "patching" })),
+    );
+    // THEN the command is refused, maintenance is recorded, and nothing is queued for the agent
+    assert_eq!(command.status, 409, "{}", command.body);
+    assert_eq!(maintenance.status, 200, "{}", maintenance.body);
+    assert!(w.fx.api.drain_commands().is_empty());
+    // WHEN the tenant is resumed and the operator asks again
+    let resume = format!("/api/tenants/{}/resume", w.other);
+    assert_eq!(w.fx.request("POST", &resume, "g-admin", None).status, 200);
+    let again =
+        w.fx.request_in(w.other, "POST", &format!("{agent}/get_status"), "g-operator", None);
+    // THEN the command is queued
+    assert_eq!(again.status, 200, "{}", again.body);
+    assert_eq!(w.fx.api.drain_commands().len(), 1);
+}
+
+#[test]
 fn given_agents_that_cannot_be_read_when_a_tenant_is_suspended_then_it_fails_before_anything_changes() {
     // GIVEN a tenant with an approved agent, on a store whose agents can no longer be read
     let faulty = FaultySqlite::new();

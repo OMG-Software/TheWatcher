@@ -446,9 +446,15 @@ action taken in another tenant.
   which makes the sessions the agents kept open current again, so they deliver
   without reconnecting. Deleting an agent still removes its key, so a later
   approval gets a new generation (#183). The data plane also reads each
-  frame's tenant and drops a suspended tenant's frames and forgets the route,
-  so a suspension holds without CURVE too. `server::bind_approved_agent_keys`
-  skips the keys at startup.
+  frame's tenant (`Store::tenant_suspended`, one read by primary key that
+  counts nothing, unlike `get_tenant`) and drops a suspended tenant's frames
+  and forgets the route, so a suspension holds without CURVE too. Commands
+  follow the same rule: command admission (`Api::admit_command`) answers 409
+  for an agent of a suspended tenant even while the server still holds its
+  connection, maintenance sends it no PAUSE, and `dispatch_commands` drops a
+  command queued before the suspension and forgets the route.
+  `server::bind_approved_agent_keys` skips the keys at startup, so after a
+  restart they are not held but absent until the resume binds them.
 - An agent's tenant is written when its record is created and never by
   `upsert_agent` afterwards. The enrollment token in the request decides the
   tenant: each tenant has one token in the database, looked up by its hash, and
@@ -556,6 +562,12 @@ Files: `store/mod.rs` (`Synchronized`), `store/postgres/raii.rs`.
   into `user_groups` takes, so adding members and creating users never wait
   for it. Taking a user out of a group also locks the user's row, so two
   removals of a user's last two groups cannot both leave them groupless.
+  A membership change takes the group rows before the user row, the order a
+  tenant delete locks them in: adding a member locks its group `FOR KEY
+  SHARE` first; taking one out locks the admin group (when it is the admin
+  group), then the viewer group `FOR KEY SHARE`, which the viewer membership
+  that replaces a user's last group needs for its foreign key, then the
+  user.
   Transactions that lock both a `users` row and a `sessions` row take the
   `users` row first: a disable, an admin reset and a self-service password
   change (whose UPDATE locks the user and which then locks the caller's
