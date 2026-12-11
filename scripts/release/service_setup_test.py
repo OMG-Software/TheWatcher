@@ -1611,4 +1611,6 @@ class GivenTheOpenRCScripts(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    # Each case is named as it starts and its result printed as it ends, so a
+    # stall is named in the log even when meson ends the file (meson.build).
+    unittest.main(verbosity=2)

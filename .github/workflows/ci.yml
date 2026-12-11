@@ -129,7 +129,7 @@ jobs:
           cargo --version
 
       - name: Cache Cargo downloads and build output
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -200,7 +200,7 @@ jobs:
           cargo --version
 
       - name: Cache Cargo downloads and build output
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -256,7 +256,7 @@ jobs:
           rustup toolchain install "$msrv" --profile minimal --no-self-update
 
       - name: Cache Cargo downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -312,7 +312,7 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Download the Meson-built agent
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: build-linux
           path: builddir-release
@@ -329,7 +329,7 @@ jobs:
           rustc --version
 
       - name: Cache Cargo downloads and build output
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -369,7 +369,7 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
 
       - name: Cache Meson subproject downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: subprojects/packagecache
           key: meson-wrap-linux-san-${{ hashFiles('subprojects/*.wrap') }}
@@ -443,7 +443,7 @@ jobs:
           pip3 install --quiet --only-binary :all: meson==1.11.1
 
       - name: Cache Meson subproject downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: subprojects/packagecache
           key: meson-wrap-linux-${{ hashFiles('subprojects/*.wrap') }}
@@ -493,15 +493,17 @@ jobs:
           pip install --only-binary :all: meson==1.11.1 ninja==1.13.2
 
       - name: Cache Meson subproject downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: subprojects/packagecache
           key: meson-wrap-windows-${{ hashFiles('subprojects/*.wrap') }}
 
       - name: Build and test (meson-build.cmd)
-        # meson-build.cmd runs `meson compile`, which builds every target
-        # including TheWatcherServer and TheWatcherAgent, then the
-        # `thewatcher` test suite.
+        # meson-build.cmd runs `meson compile`, which builds every target,
+        # then the `thewatcher` test suite. Meson builds the C++ agent
+        # (TheWatcherAgent), which stays on every platform (ADR-0008); the
+        # C++ server is gone (ADR-0010), and the Rust jobs above build and
+        # test the agent and server the Windows installer ships.
         run: .\meson-build.cmd
         shell: cmd
 
@@ -541,7 +543,7 @@ jobs:
       # can build libzmq and libsodium from source inside the VM without
       # needing the system packages or fresh downloads.
       - name: Cache Meson subproject downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: subprojects/packagecache
           key: meson-wrap-freebsd-${{ hashFiles('subprojects/*.wrap') }}

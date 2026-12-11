@@ -149,6 +149,8 @@ namespace logging
         {
             std::lock_guard<std::mutex> lock(m_fstreamLock);
             m_filePath = filePath;
+            // A rotation that failed on another file says nothing about this one.
+            m_rotationRetryBytes = 0;
             OpenFileLocked(false);
         }
 
@@ -164,6 +166,8 @@ namespace logging
             std::lock_guard<std::mutex> lock(m_fstreamLock);
             m_maxFileBytes = maxBytes;
             m_maxBackups = maxBackups;
+            // The retry point after a failed rotation was set from the old limit.
+            m_rotationRetryBytes = 0;
         }
 
         /**
