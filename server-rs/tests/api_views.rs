@@ -220,6 +220,119 @@ fn given_an_own_view_when_its_operator_makes_it_public_then_the_tenant_sees_it_a
     assert_eq!(view_name(&w, view), "shared");
 }
 
+// ── an owner keeps their view at any level (ADR-0019) ────────────────────────
+//
+// A viewer cannot create a view, but one who was an operator when they made it
+// still owns it. They may edit and delete it; publishing a private view shows
+// it to the whole tenant, so that alone still needs an operator or admin.
+
+fn viewer_owned(is_public: bool) -> (AccessWorld, i64, String) {
+    // GIVEN a view owned by the tenant A viewer, as if made before they were moved to viewer
+    let w = AccessWorld::new();
+    let view = w.add_view("kept", "a_viewer", is_public, &[]);
+    let path = format!("/api/views/{view}");
+    (w, view, path)
+}
+
+#[test]
+fn given_an_own_private_view_when_its_owner_is_a_viewer_and_renames_it_and_adds_an_agent_then_both_are_applied() {
+    let (w, view, path) = viewer_owned(false);
+
+    // WHEN they rename it and add their tenant's agent
+    let res = w.fx.request(
+        "PUT",
+        &path,
+        "a_viewer",
+        Some(&json!({ "name": "renamed", "agent_ids": ["agent-a"] })),
+    );
+
+    // THEN both are applied and the view stays private
+    assert_eq!(res.status, 200);
+    let stored = w.store().get_view(view).unwrap().unwrap();
+    assert_eq!(stored.name, "renamed");
+    assert_eq!(stored.agent_ids, vec!["agent-a".to_string()]);
+    assert!(!stored.is_public);
+}
+
+#[test]
+fn given_an_own_private_view_when_its_owner_is_a_viewer_and_deletes_it_then_it_is_gone() {
+    let (w, view, path) = viewer_owned(false);
+
+    // WHEN they delete it
+    let res = w.fx.request("DELETE", &path, "a_viewer", None);
+
+    // THEN the view is gone
+    assert_eq!(res.status, 200);
+    assert_eq!(res.body, json!({ "ok": true }));
+    assert!(w.store().get_view(view).unwrap().is_none());
+}
+
+#[test]
+fn given_an_own_private_view_when_its_owner_is_a_viewer_and_makes_it_public_then_it_is_403_and_nothing_is_changed() {
+    let (w, view, path) = viewer_owned(false);
+
+    // WHEN they rename it and make it public in one request
+    let res = w.fx.request(
+        "PUT",
+        &path,
+        "a_viewer",
+        Some(&json!({ "name": "published", "is_public": true })),
+    );
+
+    // THEN it is refused, saying who may publish, and nothing of the request is stored
+    assert_eq!(res.status, 403);
+    assert_eq!(res.body["error"], "only an operator or admin can make a view public");
+    let stored = w.store().get_view(view).unwrap().unwrap();
+    assert_eq!(stored.name, "kept");
+    assert!(!stored.is_public);
+}
+
+#[test]
+fn given_an_own_public_view_when_its_owner_is_a_viewer_then_they_can_rename_it_make_it_private_and_delete_it() {
+    let (w, view, path) = viewer_owned(true);
+
+    // WHEN they rename it, sending its public flag unchanged
+    let rename = w.fx.request(
+        "PUT",
+        &path,
+        "a_viewer",
+        Some(&json!({ "name": "renamed", "is_public": true })),
+    );
+    // AND then make it private
+    let private =
+        w.fx.request("PUT", &path, "a_viewer", Some(&json!({ "is_public": false })));
+
+    // THEN both are applied: the flag was not changed to public, so no operator is needed
+    assert_eq!(rename.status, 200);
+    assert_eq!(private.status, 200);
+    let stored = w.store().get_view(view).unwrap().unwrap();
+    assert_eq!(stored.name, "renamed");
+    assert!(!stored.is_public);
+
+    // WHEN they delete it
+    let del = w.fx.request("DELETE", &path, "a_viewer", None);
+
+    // THEN it is gone
+    assert_eq!(del.status, 200);
+    assert!(w.store().get_view(view).unwrap().is_none());
+}
+
+#[test]
+fn given_an_own_view_of_a_viewer_when_another_viewer_of_the_tenant_tries_to_rename_or_delete_it_then_both_are_403() {
+    // GIVEN a public view owned by the tenant A viewer, and a second viewer of tenant A
+    let (w, view, path) = viewer_owned(true);
+    w.fx.add_user_in(w.tenant_a, "a_viewer_2", support::api::Level::Viewer);
+
+    // WHEN the second viewer tries to rename or delete it
+    let put = w.fx.request("PUT", &path, "a_viewer_2", Some(&json!({ "name": "x" })));
+    let del = w.fx.request("DELETE", &path, "a_viewer_2", None);
+
+    // THEN both are refused: only its owner, or an operator or admin for a public view, may
+    assert_eq!(put.status, 403);
+    assert_eq!(del.status, 403);
+    assert_eq!(view_name(&w, view), "kept");
+}
+
 // ── #62 a view has no group ──────────────────────────────────────────────────
 
 #[test]
@@ -392,8 +505,8 @@ fn given_an_operator_when_they_create_a_view_with_their_agent_then_it_is_201_wit
 }
 
 #[test]
-fn given_a_viewer_when_they_create_update_or_delete_a_view_then_it_is_403() {
-    // GIVEN the access world and a public view
+fn given_a_viewer_when_they_create_a_view_or_update_or_delete_another_users_view_then_it_is_403() {
+    // GIVEN the access world and a public view of the tenant A admin
     let w = AccessWorld::new();
     let view = w.add_view("v", "a_admin", true, &[]);
 

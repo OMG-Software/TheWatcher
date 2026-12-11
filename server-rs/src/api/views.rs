@@ -154,15 +154,17 @@ fn get_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     Ok(())
 }
 
-/// PUT /api/views/:id: update (see `can_modify_view`).
+/// PUT /api/views/:id: update (see `can_modify_view`). Its owner edits it at
+/// any level, but making a private view public needs an operator or admin: it
+/// shows the view to the whole tenant, which is why creating one needs them.
 fn update_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    api.require_level(req, Level::Operator)?;
+    api.require_level(req, Level::Viewer)?;
     let view_id = req.path_id()?;
     // From the read to the write: the request changes only the fields it
     // sends, so a concurrent change to another field must not be overwritten
     // with this read's copy, and the permission check (on the level as it is
     // now) must still hold when the write lands.
-    let (_change_guard, session) = api.change_lock_authorized(|| api.require_level(req, Level::Operator))?;
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_level(req, Level::Viewer))?;
     let Some(mut existing) = api.store().get_view(view_id)? else {
         return Err(ApiError::not_found("not found"));
     };
@@ -170,8 +172,12 @@ fn update_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         return Err(ApiError::forbidden("forbidden"));
     }
     let body = parse_json_body(req)?;
+    let is_public = json::value(&body, "is_public", existing.is_public)?;
+    if is_public && !existing.is_public && session.level < Level::Operator {
+        return Err(ApiError::forbidden("only an operator or admin can make a view public"));
+    }
     existing.name = json::value(&body, "name", existing.name.clone())?;
-    existing.is_public = json::value(&body, "is_public", existing.is_public)?;
+    existing.is_public = is_public;
     if json::contains(&body, "name") {
         validate_view_name(&existing.name)?;
     }
@@ -194,13 +200,13 @@ fn update_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     Ok(())
 }
 
-/// DELETE /api/views/:id (see `can_modify_view`).
+/// DELETE /api/views/:id (see `can_modify_view`): its owner at any level.
 fn delete_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    api.require_level(req, Level::Operator)?;
+    api.require_level(req, Level::Viewer)?;
     let view_id = req.path_id()?;
     // The permission check is made on the view, and the level, as they are
     // when it is deleted.
-    let (_change_guard, session) = api.change_lock_authorized(|| api.require_level(req, Level::Operator))?;
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_level(req, Level::Viewer))?;
     let Some(existing) = api.store().get_view(view_id)? else {
         return Err(ApiError::not_found("not found"));
     };

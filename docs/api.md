@@ -262,8 +262,8 @@ when public, visible to everyone in the tenant.
 | `GET /api/views` | viewer | none | The views the caller can see, their own and the tenant's public ones: array of `{view_id, name, owner_user_id, owner_login, is_public, agent_ids, created_at}`. |
 | `GET /api/views/:id` | viewer | none | One view. `403` another user's private view or another tenant's view, `404`. |
 | `POST /api/views` | operator | `{name, is_public?, agent_ids?}` | `201` with the view. `400` over a limit, `agent_ids` that is not an array, or an agent of another tenant; `404` an agent in `agent_ids` does not exist. |
-| `PUT /api/views/:id` | operator; the owner, or anyone for a public view | any of `name`, `is_public`, `agent_ids` | The updated view. `400` and `404` as for create, `403` a view the caller may not change. Only what the request supplies is validated, and the agent checks apply only to agents the request adds: agents already stored in the view are not checked, so a view holding an old stale id can be renamed or re-saved, and a legacy over-long agent list can be renamed. Create (`POST`) checks every agent. |
-| `DELETE /api/views/:id` | operator; the owner, or anyone for a public view | none | `{ok}`. `403`, `404`. |
+| `PUT /api/views/:id` | viewer; its owner, or an operator or admin for a public view | any of `name`, `is_public`, `agent_ids` | The updated view. `400` and `404` as for create, `403` a view the caller may not change, or a viewer making a private view public (only an operator or admin may). Only what the request supplies is validated, and the agent checks apply only to agents the request adds: agents already stored in the view are not checked, so a view holding an old stale id can be renamed or re-saved, and a legacy over-long agent list can be renamed. Create (`POST`) checks every agent. |
+| `DELETE /api/views/:id` | viewer; its owner, or an operator or admin for a public view | none | `{ok}`. `403` a view the caller may not delete, `404`. |
 
 ## Runbooks
 

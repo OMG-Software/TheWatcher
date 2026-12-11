@@ -262,16 +262,19 @@ const ROWS: &[Row] = &[
     row("GET", "/api/views/{view_private}", "", OTHER),
     row("GET", "/api/views/{view_other_public}", "", OTHER),
     row("GET", "/api/views/999999", "", UNKNOWN_READ),
-    row("PUT", "/api/views/{view_put_mine}", r#"{"name":"renamed"}"#, OPERATORS),
+    row("PUT", "/api/views/{view_put_mine}", r#"{"name":"renamed"}"#, ANYONE),
+    row("PUT", "/api/views/{view_put_mine_public}", r#"{"name":"renamed"}"#, ANYONE),
+    row("PUT", "/api/views/{view_publish_mine}", r#"{"is_public":true}"#, OPERATORS),
     row("PUT", "/api/views/{view_put_public}", r#"{"name":"renamed"}"#, OPERATORS),
     row("PUT", "/api/views/{view_put_private}", r#"{"name":"renamed"}"#, OTHER),
     row("PUT", "/api/views/{view_other_public}", r#"{"name":"renamed"}"#, OTHER),
-    row("PUT", "/api/views/999999", r#"{"name":"renamed"}"#, UNKNOWN_OPERATORS),
-    row("DELETE", "/api/views/{view_del_mine}", "", OPERATORS),
+    row("PUT", "/api/views/999999", r#"{"name":"renamed"}"#, UNKNOWN_READ),
+    row("DELETE", "/api/views/{view_del_mine}", "", ANYONE),
+    row("DELETE", "/api/views/{view_del_mine_public}", "", ANYONE),
     row("DELETE", "/api/views/{view_del_public}", "", OPERATORS),
     row("DELETE", "/api/views/{view_del_private}", "", OTHER),
     row("DELETE", "/api/views/{view_other_public}", "", OTHER),
-    row("DELETE", "/api/views/999999", "", UNKNOWN_OPERATORS),
+    row("DELETE", "/api/views/999999", "", UNKNOWN_READ),
     // ── Logout ────────────────────────────────────────────────────────────
     // Last: it ends the session the rows above use.
     row("POST", "/api/logout", "", [200, 200, 200, 200]),
@@ -405,9 +408,18 @@ fn build_world(fx: &ApiFixture, own: i64, other: i64, self_id: i64) -> World {
     );
     w.set("view_mine", make_view(fx, "mine", own, self_id, false));
     w.set("view_put_mine", make_view(fx, "put_mine", own, self_id, false));
+    w.set(
+        "view_put_mine_public",
+        make_view(fx, "put_mine_public", own, self_id, true),
+    );
+    w.set("view_publish_mine", make_view(fx, "publish_mine", own, self_id, false));
     w.set("view_put_public", make_view(fx, "put_public", own, owner_own, true));
     w.set("view_put_private", make_view(fx, "put_private", own, owner_own, false));
     w.set("view_del_mine", make_view(fx, "del_mine", own, self_id, false));
+    w.set(
+        "view_del_mine_public",
+        make_view(fx, "del_mine_public", own, self_id, true),
+    );
     w.set("view_del_public", make_view(fx, "del_public", own, owner_own, true));
     w.set("view_del_private", make_view(fx, "del_private", own, owner_own, false));
 

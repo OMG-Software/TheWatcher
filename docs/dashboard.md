@@ -451,9 +451,11 @@ tenant's public ones, with name, owner (login), agent count, Public/Private
 flag and creation date. Open applies the view as a filter on the Monitoring
 page (the URL hash becomes `#view-<id>`, so it can be bookmarked). Operators
 and admins create views (name, agents, and a "Public (whole tenant)" flag).
-Edit and Delete are shown to a view's owner, and to every operator and admin
-for a public view; a viewer who owns a view can open it but not edit or
-delete it. A view names only the tenant's agents.
+Edit and Delete are shown to a view's owner, whatever their level, and to every
+operator and admin for a public view. A viewer can own a view made while they
+were an operator; when they edit it while it is private, "Public (whole
+tenant)" is disabled, with a tip saying only an operator or admin can make a
+view public. A view names only the tenant's agents.
 A `#view-<id>` bookmark to a view that no longer exists, or that the user cannot
 open, is dropped with a notice instead of filtering the page to nothing. The
 full policy is in [authorization.md](authorization.md).

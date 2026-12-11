@@ -37,8 +37,11 @@ pub fn view_visible_to_session(session: &SessionRecord, view: &ViewRecord) -> bo
     view.tenant_id == session.tenant_id && (view.is_public || view.owner_user_id == session.user_id)
 }
 
-/// Whether the session may edit or delete the view: its owner may, and so may
-/// an operator or admin of the tenant when the view is public (ADR-0019).
+/// Whether the session may edit or delete the view: its owner may, at any
+/// level, and so may an operator or admin of the tenant when the view is
+/// public (ADR-0019). A viewer can no longer create a view, but one made while
+/// they were an operator stays theirs. Making a private view public is checked
+/// apart, in `update_view`: it needs an operator or admin.
 pub fn can_modify_view(session: &SessionRecord, view: &ViewRecord) -> bool {
     view_visible_to_session(session, view)
         && (view.owner_user_id == session.user_id || (view.is_public && session.level >= Level::Operator))

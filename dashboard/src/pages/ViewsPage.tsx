@@ -45,9 +45,11 @@ export function ViewsPage({
     setEditAgentIds([...v.agent_ids]);
   };
 
-  // Mirrors the server rule: the owner edits their view; an operator or admin also edits a public view of the tenant.
+  // Mirrors the server rule: the owner edits and deletes their view at any level (a viewer may own one
+  // made while they were an operator); an operator or admin also edits and deletes a public view of the
+  // tenant. Only an operator or admin may make a private view public.
   const canEdit = (v: ViewRecord) =>
-    operator && (v.owner_login.toLowerCase() === session.login.toLowerCase() || v.is_public);
+    v.owner_login.toLowerCase() === session.login.toLowerCase() || (operator && v.is_public);
 
   return (
     <main className="table-wrap management-wrap">
@@ -123,6 +125,7 @@ export function ViewsPage({
                       onAgentIds={setEditAgentIds}
                       onName={setEditName}
                       onPublic={setEditPublic}
+                      publicLocked={!operator && !v.is_public}
                     >
                       <ActionButton busy={isBusy(`view:save:${v.view_id}`)} label="Save" icon={<Check size={14} />}
                         onClick={() => void runAction(`view:save:${v.view_id}`, () => updateView(v.view_id, editName, editAgentIds, editPublic).then(() => {}), { inline: true }).then((saved) => {
@@ -176,6 +179,7 @@ function ViewFields({
   onAgentIds,
   onName,
   onPublic,
+  publicLocked = false,
 }: {
   agentIds: string[];
   agents: DashboardAgent[];
@@ -187,11 +191,20 @@ function ViewFields({
   onAgentIds: (ids: string[]) => void;
   onName: (name: string) => void;
   onPublic: (isPublic: boolean) => void;
+  /** The caller may not make this view public: a viewer editing their private view. */
+  publicLocked?: boolean;
 }) {
   return (
     <div className="field-grid">
       <Field label="Name">{(id) => <input id={id} placeholder="View name" required={nameRequired} value={name} onChange={(e) => onName(e.target.value)} />}</Field>
-      <CheckField caption="Visibility" checked={isPublic} label="Public (whole tenant)" onChange={onPublic} />
+      <CheckField
+        caption="Visibility"
+        checked={isPublic}
+        disabled={publicLocked}
+        help={publicLocked ? 'Only an operator or admin can make a view public.' : undefined}
+        label="Public (whole tenant)"
+        onChange={onPublic}
+      />
       <Field className="span-2 row-start" label="Agents">
         {(id) => (
           <select id={id} multiple size={Math.max(2, Math.min(agents.length, 6))} value={agentIds} onChange={(e) => onAgentIds(Array.from(e.target.selectedOptions, (o) => o.value))}>

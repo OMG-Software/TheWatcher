@@ -68,8 +68,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Users listed by the API carry `login`, `level` and `group_ids`.
 - Saved views are private to their owner or, when public, shared with the
   whole tenant. A view names only its tenant's agents (another tenant's agent
-  is `400`). Its owner edits and deletes it, and so does any operator or admin
-  of the tenant when it is public. View JSON has `owner_login` in place of
+  is `400`). Its owner edits and deletes it at any level, so a viewer keeps a
+  view made while they were an operator, and any operator or admin of the
+  tenant does so when it is public. Only an operator or admin may make a
+  private view public. View JSON has `owner_login` in place of
   `owner_username` and no `group_id`.
 - A `*` silence or maintenance window and a generic runbook cover the agents
   of their own tenant only. Operators may now create and delete `*` silences

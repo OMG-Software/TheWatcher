@@ -119,6 +119,51 @@ describe('GIVEN views in the tenant', () => {
     expect(within(await row('private-view')).queryByRole('button', { name: 'Edit' })).toBeNull();
   });
 
+  it('WHEN a viewer opens the views page THEN they can edit and delete their own views, public or not, and no one else\'s', async () => {
+    const api = apiFor('viewer', false).on('GET /api/views', ok([view(1, 'shared-view', 'someone-else', true), view(2, 'mine', 'tester'), view(3, 'mine-public', 'tester', true)]));
+    await openDashboard(api);
+    goTo('Views');
+
+    const row = async (name: string) => (await screen.findByText(name)).closest('tr') as HTMLElement;
+
+    for (const name of ['mine', 'mine-public']) {
+      expect(within(await row(name)).getByRole('button', { name: 'Edit' })).toBeInTheDocument();
+      expect(within(await row(name)).getByRole('button', { name: 'Delete' })).toBeInTheDocument();
+    }
+    expect(within(await row('shared-view')).queryByRole('button', { name: 'Edit' })).toBeNull();
+    expect(within(await row('shared-view')).queryByRole('button', { name: 'Delete' })).toBeNull();
+  });
+
+  it('WHEN a viewer edits their private view THEN Public cannot be ticked and the view is saved private', async () => {
+    const api = apiFor('viewer', false).on('GET /api/views', ok([view(7, 'mine', 'tester')])).on('PUT /api/views/7', ok(view(7, 'renamed', 'tester')));
+    await openDashboard(api);
+    goTo('Views');
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole('checkbox', { name: 'Public (whole tenant)' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'About Visibility' })).toHaveAccessibleDescription('Only an operator or admin can make a view public.');
+    fireEvent.change(screen.getByDisplayValue('mine'), { target: { value: 'renamed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(api.count('PUT /api/views/7')).toBe(1));
+    expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ name: 'renamed', agent_ids: [], is_public: false });
+  });
+
+  it('WHEN a viewer edits their public view THEN they can make it private', async () => {
+    const api = apiFor('viewer', false).on('GET /api/views', ok([view(8, 'mine-public', 'tester', true)])).on('PUT /api/views/8', ok(view(8, 'mine-public', 'tester')));
+    await openDashboard(api);
+    goTo('Views');
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    const checkbox = screen.getByRole('checkbox', { name: 'Public (whole tenant)' });
+    expect(checkbox).toBeEnabled();
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(api.count('PUT /api/views/8')).toBe(1));
+    expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ name: 'mine-public', agent_ids: [], is_public: false });
+  });
+
   it('WHEN the views list is shown THEN it names the owner by login and has no Group column', async () => {
     await openDashboard(apiFor('operator').on('GET /api/views', ok([view(1, 'prod-view', 'ann@example.com')])));
     goTo('Views');

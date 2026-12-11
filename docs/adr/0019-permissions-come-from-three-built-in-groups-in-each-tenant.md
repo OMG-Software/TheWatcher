@@ -50,8 +50,11 @@ roles.
 - **Views are private or tenant-wide.** A saved view used to be shared with
   one group. Groups are now levels, so a view is either private to its owner
   or public to the whole tenant. Its owner edits and deletes it, and any
-  operator or admin of the tenant may edit or delete a public one. A view
-  names only its tenant's agents.
+  operator or admin of the tenant may edit or delete a public one. The owner
+  keeps this at any level: a viewer cannot create a view, but one made while
+  they were an operator stays theirs to change. Making a private view public
+  shows it to the whole tenant, so that needs an operator or admin, as creating
+  a view does. A view names only its tenant's agents.
 - **The Groups tab.** It shows one group at a time. The left panel lists the
   tenant's users who are not in the group, the right panel lists its members,
   and clicking a user moves them to the other panel. Each click adds or removes

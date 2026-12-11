@@ -134,8 +134,11 @@ the rule.
   store write itself applies only while the request's session is still live.
 - **Views.** Visibility is decided in one place in the API
   (`view_visible_to_session`): a view is visible to its owner, and to every
-  user of its tenant when it is public. Its owner edits and deletes it, and so
-  does any operator or admin of the tenant when it is public. A view may name
+  user of its tenant when it is public. Its owner edits and deletes it at any
+  level (a viewer keeps a view made while they were an operator), and so does
+  any operator or admin of the tenant when it is public. Making a private view
+  public shows it to the whole tenant, so it needs an operator or admin, as
+  creating one does: a viewer who tries is refused with `403`. A view may name
   only its tenant's agents: an unknown agent is a 404 and another tenant's a
   400.
 - **Maintenance windows and silences.** Operators manage them for their
@@ -189,7 +192,7 @@ the caller's tenant gets the status in the column, one of another tenant gets
 | `POST /api/runbooks`, `DELETE /api/runbooks/:id` (scoped) | 401 | 200/201 | 200/201 for an agent's runbook, 403 for a generic one | 403 |
 | `GET /api/views`, `GET /api/views/:id` | 401 | visible views | visible views | visible views |
 | `POST /api/views` | 401 | 201 | 201 | 403 |
-| `PUT` / `DELETE /api/views/:id` | 401 | own, or public | own, or public | 403 |
+| `PUT` / `DELETE /api/views/:id` | 401 | own, or public | own, or public | own (403 to make it public) |
 
 Removed in 0.13.0, now 404 as unknown routes: `POST /api/groups` (groups are
 built in), `PUT /api/users/:id` (levels come from group membership) and
