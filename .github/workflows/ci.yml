@@ -499,9 +499,11 @@ jobs:
           key: meson-wrap-windows-${{ hashFiles('subprojects/*.wrap') }}
 
       - name: Build and test (meson-build.cmd)
-        # meson-build.cmd runs `meson compile`, which builds every target
-        # including TheWatcherServer and TheWatcherAgent, then the
-        # `thewatcher` test suite.
+        # meson-build.cmd runs `meson compile`, which builds every target,
+        # then the `thewatcher` test suite. Meson builds the C++ agent
+        # (TheWatcherAgent), which stays on every platform (ADR-0008); the
+        # C++ server is gone (ADR-0010), and the Rust jobs above build and
+        # test the agent and server the Windows installer ships.
         run: .\meson-build.cmd
         shell: cmd
 
