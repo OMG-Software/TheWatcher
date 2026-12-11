@@ -1,13 +1,12 @@
 import React from 'react';
-import { SlidersHorizontal } from 'lucide-react';
 import { fetchLogMatches, fetchMetricHistory } from '../api';
 import { AgentIdentity } from '../components/AgentIdentity';
 import { Sparkline } from '../components/Sparkline';
 import { StatusDot } from '../components/StatusDot';
 import { StatusHistoryModal } from '../components/StatusHistoryModal';
 import { usePolling } from '../hooks/usePolling';
-import type { DashboardAgent, GroupRecord } from '../models';
-import { groupOverviewAgents, hostStatusLabel, isUptimeAlarm, type OverviewGroupFilter } from '../status';
+import type { DashboardAgent } from '../models';
+import { hostStatusLabel, isUptimeAlarm } from '../status';
 import { colorLabel } from '../uiLogic';
 
 /** An expanded row refreshes its history on this interval, like the rest of the dashboard. */
@@ -26,19 +25,11 @@ const COMPONENT_LABELS = ['CPU', 'Memory', 'Disk', 'Network', 'Proc', 'Heartbeat
 export function MonitoringPage({
   agents,
   expanded,
-  global,
-  groupFilter,
-  groups,
   setExpanded,
-  setGroupFilter,
 }: {
   agents: DashboardAgent[];
   expanded: Set<string>;
-  global: boolean;
-  groupFilter: OverviewGroupFilter;
-  groups: GroupRecord[];
   setExpanded: React.Dispatch<React.SetStateAction<Set<string>>>;
-  setGroupFilter: React.Dispatch<React.SetStateAction<OverviewGroupFilter>>;
 }) {
   const [historyAgent, setHistoryAgent] = React.useState<{ id: string; name: string } | null>(null);
 
@@ -53,29 +44,11 @@ export function MonitoringPage({
   // `expanded` is in expansion order (a re-expanded row moves to the end), so the tail is the newest.
   const liveRows = new Set([...expanded].slice(-MAX_LIVE_DETAIL_ROWS));
 
-  const overviewGroups = groupOverviewAgents(agents, groups, groupFilter);
-  const visibleAgentCount = overviewGroups.reduce((count, group) => count + group.agents.length, 0);
+  const rows = [...agents].sort((a, b) => a.name.localeCompare(b.name));
 
   return (
     <main className="table-wrap">
       {agents.length === 0 ? <div className="banner">No approved agents are reporting yet.</div> : null}
-      {agents.length > 0 && visibleAgentCount === 0 ? <div className="banner">No agents match this group filter.</div> : null}
-
-      {global ? (
-        <div className="overview-toolbar">
-          <label>
-            <SlidersHorizontal size={14} />
-            <span>Group</span>
-            <select value={groupFilter} onChange={(event) => setGroupFilter(event.target.value)}>
-              <option value="all">All groups</option>
-              {groups.map((group) => (
-                <option key={group.group_id} value={String(group.group_id)}>{group.name}</option>
-              ))}
-              <option value="ungrouped">Ungrouped</option>
-            </select>
-          </label>
-        </div>
-      ) : null}
 
       <div className="table-container">
         <table>
@@ -91,17 +64,10 @@ export function MonitoringPage({
             </tr>
           </thead>
           <tbody>
-            {overviewGroups.map((group) => (
-              <React.Fragment key={group.id}>
-                <tr className="section-header">
-                  <td colSpan={4 + COMPONENT_LABELS.length}>
-                    {group.name} <span>{group.agents.length}</span>
-                  </td>
-                </tr>
-                {group.agents.map((agent) => {
+            {rows.map((agent) => {
                   const open = expanded.has(agent.id);
                   return (
-                    <React.Fragment key={`${group.id}:${agent.id}`}>
+                    <React.Fragment key={agent.id}>
                       {/* The row is clickable for mouse users; the toggle button is the keyboard and screen reader control. */}
                       <tr className={open ? 'expanded' : ''} onClick={() => toggle(agent.id)}>
                         <td>
@@ -152,9 +118,7 @@ export function MonitoringPage({
                       ) : null}
                     </React.Fragment>
                   );
-                })}
-              </React.Fragment>
-            ))}
+            })}
           </tbody>
         </table>
       </div>

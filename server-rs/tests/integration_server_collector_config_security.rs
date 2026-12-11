@@ -51,34 +51,18 @@ fn post_logs(fx: &ServerFixture, agent_id: &str, logs: Value) -> u16 {
     post_collector_config(fx, agent_id, logs, 1).status
 }
 
-/// The id of the built-in "Admins" group, read through the admin session.
-fn admins_group_id(fx: &ServerFixture) -> i64 {
-    let reply = fx.client.get("/api/groups", &[]).expect("the API answers");
-    assert_eq!(reply.status, 200);
-    reply
-        .json()
-        .as_array()
-        .expect("an array")
-        .iter()
-        .find(|group| group["name"] == "Admins")
-        .and_then(|group| group["group_id"].as_i64())
-        .expect("no Admins group")
+/// Enrolls `agent_id` and approves it; it joins the global tenant, where the
+/// operator below works.
+fn enroll_and_approve_for_operator(fx: &ServerFixture, agent_id: &str) {
+    assert!(fx.enroll_and_approve(agent_id, "collector-test-host"));
 }
 
-/// Enrolls `agent_id` and approves it into the "Admins" group; approval must
-/// name its groups, and the group operator below belongs to this one.
-fn enroll_and_approve_into_admins(fx: &ServerFixture, agent_id: &str) {
-    let body = json!({ "group_ids": [admins_group_id(fx)] }).to_string();
-    assert!(fx.enroll_and_approve(agent_id, "collector-test-host", &body));
-}
-
-/// Creates a group operator inside the "Admins" group; leaves the admin session logged in.
-fn create_admins_group_operator(fx: &ServerFixture, username: &str) {
+/// Creates an operator in the global tenant; leaves the admin session logged in.
+fn create_operator(fx: &ServerFixture, login: &str) {
     let body = json!({
-        "username": username,
+        "login": login,
         "password": OPERATOR_PASSWORD,
-        "role": "group_operator",
-        "group_ids": [admins_group_id(fx)],
+        "group": "operator",
     });
     let created = fx
         .client
@@ -87,10 +71,10 @@ fn create_admins_group_operator(fx: &ServerFixture, username: &str) {
     assert_eq!(created.status, 200);
 }
 
-/// A server with an approved agent (in no group) and a global admin session.
+/// A server with an approved agent and an admin session.
 fn with_approved_agent(agent_id: &str) -> ServerFixture {
     let fx = running();
-    assert!(fx.enroll_and_approve(agent_id, "collector-test-host", r#"{"group_ids":[]}"#));
+    assert!(fx.enroll_and_approve(agent_id, "collector-test-host"));
     fx
 }
 
@@ -211,10 +195,10 @@ fn given_an_approved_agent_when_the_admin_submits_log_monitors_that_misuse_sourc
 }
 
 #[test]
-fn given_a_group_operator_when_it_submits_a_journal_monitor_then_the_server_rejects_it_with_403() {
-    // GIVEN a group operator: a journal or Event Log monitor surfaces system
+fn given_an_operator_when_it_submits_a_journal_monitor_then_the_server_rejects_it_with_403() {
+    // GIVEN a operator: a journal or Event Log monitor surfaces system
     // logs on the dashboard just as a file monitor does
-    let fx = operator_session("cfg-sec-agent-2", "log_op");
+    let fx = operator_session("cfg-sec-agent-2", "log_op@x.test");
 
     // WHEN / THEN it may not add one
     assert_eq!(
@@ -225,44 +209,43 @@ fn given_a_group_operator_when_it_submits_a_journal_monitor_then_the_server_reje
 
 // ── Non-admin operators ──────────────────────────────────────────────────────
 
-/// An approved agent in the Admins group and a group operator, signed in.
-fn operator_session(agent_id: &str, username: &str) -> ServerFixture {
+/// An approved agent and an operator, signed in.
+fn operator_session(agent_id: &str, login: &str) -> ServerFixture {
     let mut fx = running();
-    enroll_and_approve_into_admins(&fx, agent_id);
-    create_admins_group_operator(&fx, username);
-    // Switch the HTTP session to the group operator.
-    assert!(fx.login_as(username, OPERATOR_PASSWORD));
+    enroll_and_approve_for_operator(&fx, agent_id);
+    create_operator(&fx, login);
+    // Switch the HTTP session to the operator.
+    assert!(fx.login_as(login, OPERATOR_PASSWORD));
     fx
 }
 
 #[test]
-fn given_a_group_operator_when_it_submits_a_collector_config_that_includes_a_log_path_then_the_server_rejects_it_with_403()
- {
-    let fx = operator_session("cfg-sec-agent-2", "log_op");
+fn given_an_operator_when_it_submits_a_collector_config_that_includes_a_log_path_then_the_server_rejects_it_with_403() {
+    let fx = operator_session("cfg-sec-agent-2", "log_op@x.test");
     assert_eq!(post_logs(&fx, "cfg-sec-agent-2", json!([valid_log_entry()])), 403);
 }
 
 #[test]
-fn given_a_group_operator_when_it_submits_the_same_config_without_log_entries_then_the_other_collector_settings_are_accepted()
+fn given_an_operator_when_it_submits_the_same_config_without_log_entries_then_the_other_collector_settings_are_accepted()
  {
-    let fx = operator_session("cfg-sec-agent-2", "log_op");
+    let fx = operator_session("cfg-sec-agent-2", "log_op@x.test");
     assert_eq!(post_logs(&fx, "cfg-sec-agent-2", json!([])), 200);
 }
 
 // ── Operators keep admin-set log monitors intact ─────────────────────────────
 
 /// An agent whose admin-set collector config already has a log monitor, and a
-/// group operator; the admin session is still signed in.
+/// operator; the admin session is still signed in.
 fn agent_with_admin_log_monitor() -> ServerFixture {
     let fx = running();
-    enroll_and_approve_into_admins(&fx, "cfg-sec-agent-3");
+    enroll_and_approve_for_operator(&fx, "cfg-sec-agent-3");
     assert_eq!(post_logs(&fx, "cfg-sec-agent-3", json!([valid_log_entry()])), 200);
-    create_admins_group_operator(&fx, "log_op3");
+    create_operator(&fx, "log_op3@x.test");
     fx
 }
 
 #[test]
-fn given_an_admin_set_log_monitor_when_the_global_admin_changes_the_log_monitors_then_it_is_accepted() {
+fn given_an_admin_set_log_monitor_when_the_admin_changes_the_log_monitors_then_it_is_accepted() {
     let fx = agent_with_admin_log_monitor();
     let mut entry = valid_log_entry();
     entry["pattern"] = json!("FATAL");
@@ -273,7 +256,7 @@ fn given_an_admin_set_log_monitor_when_the_global_admin_changes_the_log_monitors
 fn given_an_admin_set_log_monitor_when_the_operator_resubmits_it_unchanged_with_another_setting_edited_then_it_is_accepted()
  {
     let mut fx = agent_with_admin_log_monitor();
-    assert!(fx.login_as("log_op3", OPERATOR_PASSWORD));
+    assert!(fx.login_as("log_op3@x.test", OPERATOR_PASSWORD));
     let reply = post_collector_config(&fx, "cfg-sec-agent-3", json!([valid_log_entry()]), 2);
     assert_eq!(reply.status, 200);
 }
@@ -282,14 +265,14 @@ fn given_an_admin_set_log_monitor_when_the_operator_resubmits_it_unchanged_with_
 fn given_an_admin_set_log_monitor_when_the_operator_sends_an_empty_log_list_to_wipe_the_monitors_then_it_is_rejected_with_403()
  {
     let mut fx = agent_with_admin_log_monitor();
-    assert!(fx.login_as("log_op3", OPERATOR_PASSWORD));
+    assert!(fx.login_as("log_op3@x.test", OPERATOR_PASSWORD));
     assert_eq!(post_logs(&fx, "cfg-sec-agent-3", json!([])), 403);
 }
 
 #[test]
 fn given_an_admin_set_log_monitor_when_the_operator_changes_a_log_monitor_then_it_is_rejected_with_403() {
     let mut fx = agent_with_admin_log_monitor();
-    assert!(fx.login_as("log_op3", OPERATOR_PASSWORD));
+    assert!(fx.login_as("log_op3@x.test", OPERATOR_PASSWORD));
     let mut entry = valid_log_entry();
     entry["path"] = json!("/var/log/other.log");
     assert_eq!(post_logs(&fx, "cfg-sec-agent-3", json!([entry])), 403);

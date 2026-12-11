@@ -7,14 +7,14 @@
 mod support;
 
 use serde_json::json;
-use support::api::{ApiFixture, now_ms};
+use support::api::{ApiFixture, Level, now_ms};
 use support::api_config::{approved_agent, send_raw};
 
 const HOUR_MS: i64 = 3_600_000;
 
 fn admin_with_agent() -> ApiFixture {
     let fx = ApiFixture::new();
-    fx.add_user("admin", "global_admin", &[]);
+    fx.add_user("admin", Level::Admin);
     fx.store.upsert_agent(&approved_agent("a1")).unwrap();
     fx
 }

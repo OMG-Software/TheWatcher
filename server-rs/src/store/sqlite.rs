@@ -19,18 +19,18 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, Transactio
 use thewatcher::collector_config::CollectorConfig;
 
 use self::rows::{
-    AGENT_COLUMNS, collector_config_json, row_to_agent, row_to_alert, row_to_group, row_to_log_match,
-    row_to_maintenance_window, row_to_metrics, row_to_pending_status, row_to_runbook, row_to_session, row_to_silence,
-    row_to_status, row_to_user, row_to_view, view_config_json,
+    AGENT_COLUMNS, TENANT_COLUMNS, USER_SELECT, collector_config_json, row_to_agent, row_to_alert, row_to_group,
+    row_to_log_match, row_to_maintenance_window, row_to_metrics, row_to_pending_status, row_to_runbook, row_to_session,
+    row_to_silence, row_to_status, row_to_tenant, row_to_user, row_to_view, view_config_json,
 };
 use self::rows::{int, text};
 use super::{
-    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, Backend, GroupRecord, IndicatorStatusRow,
-    InitialAdminPassword, LAST_GLOBAL_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, OUT_OF_SCOPE,
-    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, ScopeKind,
-    SessionRecord, SilenceRecord, StatusHistoryRow, StoreError, StoreResult, UserRecord, UserScope, ViewRecord,
-    WallClock, keeps_admin_role, plan_access_update, within_scope,
+    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, Backend, GroupRecord, IndicatorStatusRow,
+    InitialAdminPassword, LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, ONLY_GROUP, OUT_OF_SCOPE,
+    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, SessionRecord,
+    SilenceRecord, StatusHistoryRow, StoreError, StoreResult, TenantRecord, UserRecord, ViewRecord, WallClock,
 };
+use crate::access::{Level, login_key};
 use crate::indicators;
 use crate::session_token::{hash_kept_session_token, hash_session_token};
 use crate::sodium;
@@ -166,12 +166,14 @@ fn count(changed: usize) -> i32 {
 
 // ── Statements shared between methods ────────────────────────────────────────
 
-/// SQL condition that is true when removing or demoting the row would leave no
-/// enabled global admin. Embedded in the same statement as the write so the
-/// check and the change are one atomic step. The legacy role name 'admin' still
-/// counts, for databases that predate the six-role model.
-const WOULD_REMOVE_LAST_ADMIN: &str = "(role IN ('global_admin','admin') AND disabled=0 AND \
-(SELECT COUNT(*) FROM users WHERE role IN ('global_admin','admin') AND disabled=0) <= 1)";
+/// A row when the user is an enabled member of their tenant's admin group and
+/// no other enabled user is (ADR-0019): disabling, deleting or taking them out
+/// of the group would leave the tenant without an admin. Read inside the write
+/// transaction, so the check and the change are one atomic step.
+const LAST_ADMIN_CHECK: &str = "SELECT 1 FROM users u JOIN user_groups ug ON ug.user_id=u.user_id \
+JOIN groups g ON g.group_id=ug.group_id WHERE u.user_id=? AND u.disabled=0 AND g.level=3 AND \
+(SELECT COUNT(*) FROM user_groups m JOIN users mu ON mu.user_id=m.user_id \
+WHERE m.group_id=g.group_id AND mu.disabled=0) <= 1;";
 
 /// Alert columns plus the agent's runbook, read by `row_to_alert`.
 const ALERT_JOIN_SELECT: &str = "SELECT a.alert_id,a.agent_id,a.indicator,a.old_status,a.new_status,a.message,a.created_at,\
@@ -181,53 +183,63 @@ COALESCE(g.runbook_markdown,'') FROM alerts a LEFT JOIN agents g ON g.agent_id=a
 const ALERT_COLUMNS: &str = "alert_id,agent_id,indicator,old_status,new_status,message,created_at,acknowledged_by,\
 acknowledged_at,deleted_at,note,escalated_at,runbook_url";
 
-/// True when the user exists, is not built-in, and is the only enabled global
-/// admin. Used to tell a refused change from an unknown id.
-fn is_last_global_admin(conn: &Connection, user_id: i64) -> StoreResult<bool> {
-    let sql = format!("SELECT 1 FROM users WHERE user_id=? AND built_in=0 AND {WOULD_REMOVE_LAST_ADMIN};");
-    exists(conn, &sql, params![user_id], "is_last_global_admin")
+fn is_last_admin(conn: &Connection, user_id: i64) -> StoreResult<bool> {
+    exists(conn, LAST_ADMIN_CHECK, params![user_id], "is_last_admin")
 }
 
-/// Replaces a user's group rows. The caller owns the transaction.
-pub(super) fn replace_user_groups(conn: &Connection, user_id: i64, group_ids: &[i64]) -> StoreResult<()> {
-    run(
+/// The tenant and built-in flag of a user, or `None` for an unknown id.
+fn user_tenant(conn: &Connection, user_id: i64) -> StoreResult<Option<(i64, bool)>> {
+    first(
         conn,
-        "DELETE FROM user_groups WHERE user_id=?;",
+        "SELECT tenant_id,built_in FROM users WHERE user_id=?;",
         params![user_id],
-        "step delete user groups",
-    )?;
-    for group_id in group_ids {
-        run(
-            conn,
-            "INSERT OR IGNORE INTO user_groups(user_id,group_id) VALUES(?,?);",
-            params![user_id, group_id],
-            "step insert user group",
-        )?;
-    }
-    Ok(())
+        "user_tenant",
+        |row| Ok((int(row, 0)?, int(row, 1)? != 0)),
+    )
 }
 
-/// Group replacement without its own transaction, shared by `set_agent_groups`,
-/// `approve_pending_agent` and `save_agent_configuration` (SQLite has no nested
-/// BEGIN). `OR IGNORE` only skips a group listed twice: conflict clauses do not
-/// cover foreign keys, so an unknown group still fails the statement and the
-/// caller's transaction rolls back.
-fn replace_agent_groups(conn: &Connection, agent_id: &str, group_ids: &[i64]) -> StoreResult<()> {
-    run(
+/// The checks shared by adding and removing a group member, run inside the
+/// write transaction: `Err(0)` when the group or user is unknown,
+/// `Err(OUT_OF_SCOPE)` when either belongs to another tenant than
+/// `tenant_id`, otherwise the group's level and whether the user is built in.
+fn check_membership(
+    conn: &Connection,
+    tenant_id: i64,
+    group_id: i64,
+    user_id: i64,
+) -> StoreResult<Result<(Level, bool), i32>> {
+    let group = first(
         conn,
-        "DELETE FROM agent_groups WHERE agent_id=?;",
-        params![agent_id],
-        "step delete agent groups",
+        "SELECT group_id,tenant_id,level FROM groups WHERE group_id=?;",
+        params![group_id],
+        "check_membership group",
+        row_to_group,
     )?;
-    for group_id in group_ids {
-        run(
-            conn,
-            "INSERT OR IGNORE INTO agent_groups(agent_id,group_id) VALUES(?,?);",
-            params![agent_id, group_id],
-            "step insert agent group",
-        )?;
+    let Some(group) = group else { return Ok(Err(0)) };
+    if group.tenant_id != tenant_id {
+        return Ok(Err(OUT_OF_SCOPE));
     }
-    Ok(())
+    let Some((owner, built_in)) = user_tenant(conn, user_id)? else {
+        return Ok(Err(0));
+    };
+    if owner != tenant_id {
+        return Ok(Err(OUT_OF_SCOPE));
+    }
+    Ok(Ok((group.level, built_in)))
+}
+
+/// The checks shared by disabling and deleting an account, run inside the
+/// write transaction: 0 for an unknown or built-in user, [`OUT_OF_SCOPE`] for
+/// a user of another tenant than `tenant_id`, [`LAST_ADMIN`] for the tenant's
+/// last enabled admin, 1 to go ahead.
+fn check_account_removal(conn: &Connection, user_id: i64, tenant_id: i64) -> StoreResult<i32> {
+    Ok(match user_tenant(conn, user_id)? {
+        None => 0,
+        Some((owner, _)) if owner != tenant_id => OUT_OF_SCOPE,
+        Some((_, true)) => 0,
+        Some(_) if is_last_admin(conn, user_id)? => LAST_ADMIN,
+        Some(_) => 1,
+    })
 }
 
 /// Row writes without a transaction of their own, so the store methods that
@@ -303,71 +315,74 @@ fn insert_alert_row(conn: &Connection, alert: &AlertRecord) -> StoreResult<i64> 
     Ok(conn.last_insert_rowid())
 }
 
-/// `INSERT OR IGNORE` then look the id up: idempotent, used by bootstrap.
-pub(super) fn create_group_row(conn: &Connection, name: &str) -> StoreResult<i64> {
-    run(
+/// Creates a tenant and its three groups; the caller owns the transaction.
+/// `tenant_id` fixes the id (the global tenant's); `None` lets the database
+/// choose. Returns `None`, creating nothing, when the name is taken.
+pub(super) fn create_tenant_rows(
+    conn: &Connection,
+    tenant_id: Option<i64>,
+    name: &str,
+    is_global: bool,
+    created_at: i64,
+) -> StoreResult<Option<i64>> {
+    // RETURNING answers for this statement alone (last_insert_rowid would not
+    // tell a skipped insert from a made one).
+    let Some(tenant_id) = first(
         conn,
-        "INSERT OR IGNORE INTO groups(name) VALUES(?);",
-        params![name],
-        "step create_group",
-    )?;
-    first(
-        conn,
-        "SELECT group_id FROM groups WHERE name=?;",
-        params![name],
-        "create_group",
+        "INSERT INTO tenants(tenant_id,name,is_global,created_at) VALUES(?,?,?,?) \
+         ON CONFLICT(name) DO NOTHING RETURNING tenant_id;",
+        params![tenant_id, name, is_global, created_at],
+        "step create_tenant",
         |row| int(row, 0),
     )?
-    .ok_or_else(|| StoreError::failed("group lookup failed after insert"))
-}
-
-pub(super) fn create_user_row(conn: &Connection, username: &str, password_hash: &str, role: &str) -> StoreResult<i64> {
-    run(
-        conn,
-        "INSERT INTO users(username,password_hash,role) VALUES(?,?,?);",
-        params![username, password_hash, role],
-        "step create_user",
-    )?;
-    Ok(conn.last_insert_rowid())
-}
-
-/// The role and groups of a non-built-in user, or `None` when the id is unknown
-/// or built-in. Called inside the write transaction.
-fn read_target(conn: &Connection, user_id: i64) -> StoreResult<Option<(String, Vec<i64>)>> {
-    let role = first(
-        conn,
-        "SELECT role FROM users WHERE user_id=? AND built_in=0;",
-        params![user_id],
-        "read_target",
-        |row| text(row, 0),
-    )?;
-    let Some(role) = role else { return Ok(None) };
-    let groups = all(
-        conn,
-        "SELECT group_id FROM user_groups WHERE user_id=? ORDER BY group_id;",
-        params![user_id],
-        "read_target groups",
-        |row| int(row, 0),
-    )?;
-    Ok(Some((role, groups)))
-}
-
-/// For a restricted actor: checks the scope against the target as it is now,
-/// inside the write transaction. Returns 1 to go ahead (always for an
-/// unrestricted actor, which keeps the single guarded statement), 0 for an
-/// unknown or built-in user, `OUT_OF_SCOPE` otherwise.
-fn check_account_scope(conn: &Connection, user_id: i64, scope: &UserScope) -> StoreResult<i32> {
-    if !scope.restricted {
-        return Ok(1);
-    }
-    let Some((role, groups)) = read_target(conn, user_id)? else {
-        return Ok(0);
+    else {
+        return Ok(None);
     };
-    Ok(if within_scope(scope, &role, &groups, ScopeKind::Account) {
-        1
-    } else {
-        OUT_OF_SCOPE
-    })
+    for level in Level::ALL {
+        run(
+            conn,
+            "INSERT INTO groups(tenant_id,level) VALUES(?,?);",
+            params![tenant_id, level.rank()],
+            "step create_tenant groups",
+        )?;
+    }
+    Ok(Some(tenant_id))
+}
+
+/// Creates a user of `tenant_id` in the group of `level`; the caller owns the
+/// transaction. Returns `None`, creating nothing, when the login's key is
+/// taken. An unknown tenant fails (foreign key).
+pub(super) fn create_user_row(
+    conn: &Connection,
+    tenant_id: i64,
+    login: &str,
+    password_hash: &str,
+    level: Level,
+) -> StoreResult<Option<i64>> {
+    let Some(user_id) = first(
+        conn,
+        "INSERT INTO users(tenant_id,login,login_key,password_hash) VALUES(?,?,?,?) \
+         ON CONFLICT(login_key) DO NOTHING RETURNING user_id;",
+        params![tenant_id, login, login_key(login), password_hash],
+        "step create_user",
+        |row| int(row, 0),
+    )?
+    else {
+        return Ok(None);
+    };
+    let added = run(
+        conn,
+        "INSERT INTO user_groups(user_id,group_id) SELECT ?,group_id FROM groups WHERE tenant_id=? AND level=?;",
+        params![user_id, tenant_id, level.rank()],
+        "step create_user group",
+    )?;
+    if added != 1 {
+        return Err(StoreError::failed(format!(
+            "tenant {tenant_id} has no {} group",
+            level.name()
+        )));
+    }
+    Ok(Some(user_id))
 }
 
 /// Deletes every session of the user. A plain statement: the caller owns the
@@ -384,29 +399,24 @@ fn delete_user_sessions(conn: &Connection, user_id: i64) -> StoreResult<()> {
 
 /// Disables the user as `Backend::disable_user` documents and, when
 /// `revoke_sessions`, deletes the user's sessions in the same transaction
-/// (#145). A restricted actor's scope is checked inside the transaction that
-/// does the write; an unrestricted one gets a transaction only when there is a
-/// revocation to make atomic with the guarded UPDATE.
-fn disable_account(conn: &mut Connection, user_id: i64, scope: &UserScope, revoke_sessions: bool) -> StoreResult<i32> {
-    in_tx(conn, scope.restricted || revoke_sessions, |c| {
-        let verdict = check_account_scope(c, user_id, scope)?;
+/// (#145). The checks run in the transaction that does the write.
+fn disable_account(conn: &mut Connection, user_id: i64, tenant_id: i64, revoke_sessions: bool) -> StoreResult<i32> {
+    in_tx(conn, true, |c| {
+        let verdict = check_account_removal(c, user_id, tenant_id)?;
         if verdict != 1 {
             return Ok((verdict, false));
         }
-        // The last-admin guard is part of the UPDATE, so it is atomic with the write.
-        let sql =
-            format!("UPDATE users SET disabled=1 WHERE user_id=? AND built_in=0 AND NOT {WOULD_REMOVE_LAST_ADMIN};");
         // SEC-13/14: report affected rows so the API can reject no-ops.
-        let changed = count(run(c, &sql, params![user_id], "step disable_user")?);
-        let result = if changed == 0 && is_last_global_admin(c, user_id)? {
-            LAST_GLOBAL_ADMIN
-        } else {
-            changed
-        };
+        let changed = count(run(
+            c,
+            "UPDATE users SET disabled=1 WHERE user_id=? AND built_in=0;",
+            params![user_id],
+            "step disable_user",
+        )?);
         if changed > 0 && revoke_sessions {
             delete_user_sessions(c, user_id)?;
         }
-        Ok((result, true))
+        Ok((changed, true))
     })
 }
 
@@ -472,7 +482,6 @@ impl SqliteStore {
         log::debug!("Opened SQLite store path={path}");
         let mut store = SqliteStore { conn };
         store.init_schema()?;
-        store.migrate_session_tokens()?;
         store.bootstrap_defaults(initial_admin_password)?;
         Ok(store)
     }
@@ -491,8 +500,9 @@ impl Backend for SqliteStore {
             rec.process_limit
         );
         let sql = "
-        INSERT INTO agents(agent_id,hostname,platform,curve_public_key_z85,approved,rejected,connected,maintenance,maintenance_reason,maintenance_until,collection_interval,process_limit,first_seen,last_seen,cpu_warning_pct_of_avg,cpu_degraded_pct_of_avg,cpu_critical_pct_of_avg,memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address)
-        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        INSERT INTO agents(agent_id,hostname,platform,curve_public_key_z85,approved,rejected,connected,maintenance,maintenance_reason,maintenance_until,collection_interval,process_limit,first_seen,last_seen,cpu_warning_pct_of_avg,cpu_degraded_pct_of_avg,cpu_critical_pct_of_avg,memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address,tenant_id)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        -- tenant_id is set once, when the agent enrolls (ADR-0021).
         ON CONFLICT(agent_id) DO UPDATE SET
             hostname=excluded.hostname,
             platform=excluded.platform,
@@ -545,6 +555,7 @@ impl Backend for SqliteStore {
                 rec.heartbeat_interval,
                 rec.runbook_markdown,
                 rec.ip_address,
+                rec.tenant_id,
             ],
             "step upsert_agent",
         )
@@ -595,21 +606,15 @@ impl Backend for SqliteStore {
         .map(|changed| changed > 0)
     }
 
-    fn approve_pending_agent(&mut self, agent_id: &str, group_ids: &[i64]) -> StoreResult<bool> {
-        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
-        let changed = run(
-            &tx,
+    fn approve_pending_agent(&mut self, agent_id: &str) -> StoreResult<bool> {
+        // Unknown, approved or rejected agents fail the guard and change nothing.
+        run(
+            &self.conn,
             "UPDATE agents SET approved=1,rejected=0 WHERE agent_id=? AND approved=0 AND rejected=0;",
             params![agent_id],
             "step approve_pending_agent",
-        )?;
-        if changed == 0 {
-            // Unknown, approved or rejected: the guard rolls back.
-            return Ok(false);
-        }
-        replace_agent_groups(&tx, agent_id, group_ids)?;
-        tx_commit(tx, "sqlite exec")?;
-        Ok(true)
+        )
+        .map(|changed| changed > 0)
     }
 
     fn delete_agent(&mut self, agent_id: &str) -> StoreResult<()> {
@@ -788,9 +793,9 @@ impl Backend for SqliteStore {
     }
 
     fn save_agent_configuration(&mut self, agent_id: &str, update: &AgentConfigUpdate) -> StoreResult<bool> {
-        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
-        let changed = run(
-            &tx,
+        // One statement: every part changes together or not at all.
+        run(
+            &self.conn,
             "UPDATE agents SET collection_interval=?,heartbeat_interval=?,process_limit=?,\
              collector_config_json=?,runbook_markdown=COALESCE(?,runbook_markdown) \
              WHERE agent_id=?;",
@@ -803,114 +808,84 @@ impl Backend for SqliteStore {
                 agent_id,
             ],
             "step save_agent_configuration",
-        )?;
-        if changed == 0 {
-            // Unknown agent: the guard rolls back the empty transaction.
-            return Ok(false);
-        }
-        if let Some(group_ids) = &update.group_ids {
-            replace_agent_groups(&tx, agent_id, group_ids)?;
-        }
-        tx_commit(tx, "sqlite exec")?;
-        Ok(true)
+        )
+        .map(|changed| changed > 0)
     }
 
-    fn list_groups(&mut self) -> StoreResult<Vec<GroupRecord>> {
+    fn create_tenant(&mut self, name: &str, created_at: i64) -> StoreResult<Option<i64>> {
+        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
+        let Some(tenant_id) = create_tenant_rows(&tx, None, name, false, created_at)? else {
+            return Ok(None);
+        };
+        tx_commit(tx, "sqlite exec")?;
+        Ok(Some(tenant_id))
+    }
+
+    fn get_tenant(&mut self, tenant_id: i64) -> StoreResult<Option<TenantRecord>> {
+        let sql = format!("SELECT {TENANT_COLUMNS} FROM tenants WHERE tenant_id=?;");
+        first(&self.conn, &sql, params![tenant_id], "get_tenant", row_to_tenant)
+    }
+
+    fn list_tenants(&mut self) -> StoreResult<Vec<TenantRecord>> {
+        let sql = format!("SELECT {TENANT_COLUMNS} FROM tenants ORDER BY tenant_id;");
+        all(&self.conn, &sql, [], "list_tenants", row_to_tenant)
+    }
+
+    fn list_groups(&mut self, tenant_id: i64) -> StoreResult<Vec<GroupRecord>> {
         all(
             &self.conn,
-            "SELECT group_id,name,built_in FROM groups ORDER BY name;",
-            [],
+            "SELECT group_id,tenant_id,level FROM groups WHERE tenant_id=? ORDER BY level;",
+            params![tenant_id],
             "list_groups",
             row_to_group,
         )
     }
 
-    fn create_group(&mut self, name: &str) -> StoreResult<i64> {
-        create_group_row(&self.conn, name)
-    }
-
-    fn create_group_if_absent(&mut self, name: &str) -> StoreResult<Option<i64>> {
-        // One statement answers for itself (no changes / last_insert_rowid,
-        // which are per connection and could belong to another thread's
-        // write): a row is the new id, no row means the name already exists
-        // (groups.name is UNIQUE).
-        let what = "create_group_if_absent";
-        let mut stmt = self
-            .conn
-            .prepare_cached("INSERT INTO groups(name) VALUES(?) ON CONFLICT(name) DO NOTHING RETURNING group_id;")
-            .ctx(what)?;
-        let mut rows = stmt.query(params![name]).ctx(what)?;
-        let Some(row) = rows.next().ctx(what)? else {
-            return Ok(None);
-        };
-        let group_id = int(row, 0).ctx(what)?;
-        // Step to completion so the insert is committed and the statement is finished.
-        if rows.next().ctx("finish create_group_if_absent")?.is_some() {
-            return Err(StoreError::failed("create_group_if_absent returned more than one row"));
-        }
-        Ok(Some(group_id))
-    }
-
-    fn get_agent_groups(&mut self, agent_id: &str) -> StoreResult<Vec<i64>> {
-        all(
-            &self.conn,
-            "SELECT group_id FROM agent_groups WHERE agent_id=? ORDER BY group_id;",
-            params![agent_id],
-            "get_agent_groups",
-            |row| int(row, 0),
-        )
-    }
-
-    fn set_agent_groups(&mut self, agent_id: &str, group_ids: &[i64]) -> StoreResult<()> {
-        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
-        replace_agent_groups(&tx, agent_id, group_ids)?;
-        tx_commit(tx, "sqlite exec")
-    }
-
-    fn get_user_by_username(&mut self, username: &str) -> StoreResult<Option<UserRecord>> {
+    fn get_group(&mut self, group_id: i64) -> StoreResult<Option<GroupRecord>> {
         first(
             &self.conn,
-            "SELECT user_id,username,password_hash,role,built_in,disabled FROM users WHERE username=?;",
-            params![username],
-            "get_user_by_username",
-            row_to_user,
+            "SELECT group_id,tenant_id,level FROM groups WHERE group_id=?;",
+            params![group_id],
+            "get_group",
+            row_to_group,
         )
     }
 
-    fn list_users(&mut self) -> StoreResult<Vec<UserRecord>> {
-        all(
+    fn get_user_by_login(&mut self, login: &str) -> StoreResult<Option<UserRecord>> {
+        let sql = format!("{USER_SELECT} WHERE u.login_key=?;");
+        first(
             &self.conn,
-            "SELECT user_id,username,password_hash,role,built_in,disabled FROM users ORDER BY username;",
-            [],
-            "list_users",
+            &sql,
+            params![login_key(login)],
+            "get_user_by_login",
             row_to_user,
         )
     }
 
-    fn create_user(&mut self, username: &str, password_hash: &str, role: &str) -> StoreResult<i64> {
-        create_user_row(&self.conn, username, password_hash, role)
+    fn get_user(&mut self, user_id: i64) -> StoreResult<Option<UserRecord>> {
+        let sql = format!("{USER_SELECT} WHERE u.user_id=?;");
+        first(&self.conn, &sql, params![user_id], "get_user", row_to_user)
     }
 
-    fn set_user_groups(&mut self, user_id: i64, group_ids: &[i64]) -> StoreResult<()> {
-        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
-        replace_user_groups(&tx, user_id, group_ids)?;
-        tx_commit(tx, "sqlite exec")
+    fn list_users(&mut self, tenant_id: i64) -> StoreResult<Vec<UserRecord>> {
+        let sql = format!("{USER_SELECT} WHERE u.tenant_id=? ORDER BY u.login_key;");
+        all(&self.conn, &sql, params![tenant_id], "list_users", row_to_user)
     }
 
-    fn create_user_with_groups(
+    fn create_user(
         &mut self,
-        username: &str,
+        tenant_id: i64,
+        login: &str,
         password_hash: &str,
-        role: &str,
-        group_ids: &[i64],
-    ) -> StoreResult<i64> {
-        // Rolls back unless committed: a failed membership insert (an unknown
-        // group is a foreign-key error) takes the new user with it.
+        level: Level,
+    ) -> StoreResult<Option<i64>> {
+        // Rolls back unless committed: the user and its group come together.
         let tx = tx_begin(&mut self.conn, "sqlite exec")?;
-        let user_id = create_user_row(&tx, username, password_hash, role)?;
-        replace_user_groups(&tx, user_id, group_ids)?;
+        let Some(user_id) = create_user_row(&tx, tenant_id, login, password_hash, level)? else {
+            return Ok(None);
+        };
         tx_commit(tx, "sqlite exec")?;
-        Ok(user_id)
+        Ok(Some(user_id))
     }
 
     fn get_user_groups(&mut self, user_id: i64) -> StoreResult<Vec<i64>> {
@@ -923,15 +898,77 @@ impl Backend for SqliteStore {
         )
     }
 
-    fn disable_user(&mut self, user_id: i64, scope: &UserScope) -> StoreResult<i32> {
-        disable_account(&mut self.conn, user_id, scope, false)
+    fn add_group_member(&mut self, tenant_id: i64, group_id: i64, user_id: i64) -> StoreResult<i32> {
+        in_tx(&mut self.conn, true, |c| {
+            if let Err(verdict) = check_membership(c, tenant_id, group_id, user_id)? {
+                return Ok((verdict, false));
+            }
+            run(
+                c,
+                "INSERT OR IGNORE INTO user_groups(user_id,group_id) VALUES(?,?);",
+                params![user_id, group_id],
+                "step add_group_member",
+            )?;
+            Ok((1, true))
+        })
     }
 
-    fn enable_user(&mut self, user_id: i64, scope: &UserScope) -> StoreResult<i32> {
-        in_tx(&mut self.conn, scope.restricted, |c| {
-            let verdict = check_account_scope(c, user_id, scope)?;
-            if verdict != 1 {
-                return Ok((verdict, false));
+    fn remove_group_member(&mut self, tenant_id: i64, group_id: i64, user_id: i64) -> StoreResult<i32> {
+        in_tx(&mut self.conn, true, |c| {
+            let (level, built_in) = match check_membership(c, tenant_id, group_id, user_id)? {
+                Ok(found) => found,
+                Err(verdict) => return Ok((verdict, false)),
+            };
+            let groups = all(
+                c,
+                "SELECT group_id FROM user_groups WHERE user_id=?;",
+                params![user_id],
+                "remove_group_member groups",
+                |row| int(row, 0),
+            )?;
+            if !groups.contains(&group_id) {
+                return Ok((1, false)); // not a member: nothing to take away
+            }
+            let last_group = groups.len() == 1;
+            if last_group && level == Level::Viewer {
+                return Ok((ONLY_GROUP, false));
+            }
+            if level == Level::Admin && built_in {
+                return Ok((BUILT_IN_ADMIN, false));
+            }
+            if level == Level::Admin && is_last_admin(c, user_id)? {
+                return Ok((LAST_ADMIN, false));
+            }
+            run(
+                c,
+                "DELETE FROM user_groups WHERE user_id=? AND group_id=?;",
+                params![user_id, group_id],
+                "step remove_group_member",
+            )?;
+            if last_group {
+                // A user is never in no group: the last one gone, they view.
+                run(
+                    c,
+                    "INSERT INTO user_groups(user_id,group_id) SELECT ?,group_id FROM groups \
+                     WHERE tenant_id=? AND level=?;",
+                    params![user_id, tenant_id, Level::Viewer.rank()],
+                    "step remove_group_member viewer",
+                )?;
+            }
+            Ok((1, true))
+        })
+    }
+
+    fn disable_user(&mut self, user_id: i64, tenant_id: i64) -> StoreResult<i32> {
+        disable_account(&mut self.conn, user_id, tenant_id, false)
+    }
+
+    fn enable_user(&mut self, user_id: i64, tenant_id: i64) -> StoreResult<i32> {
+        in_tx(&mut self.conn, true, |c| {
+            match user_tenant(c, user_id)? {
+                None => return Ok((0, false)),
+                Some((owner, _)) if owner != tenant_id => return Ok((OUT_OF_SCOPE, false)),
+                Some(_) => {}
             }
             let changed = count(run(
                 c,
@@ -943,63 +980,21 @@ impl Backend for SqliteStore {
         })
     }
 
-    fn delete_user(&mut self, user_id: i64, scope: &UserScope) -> StoreResult<i32> {
-        in_tx(&mut self.conn, scope.restricted, |c| {
-            let verdict = check_account_scope(c, user_id, scope)?;
+    fn delete_user(&mut self, user_id: i64, tenant_id: i64) -> StoreResult<i32> {
+        in_tx(&mut self.conn, true, |c| {
+            let verdict = check_account_removal(c, user_id, tenant_id)?;
             if verdict != 1 {
                 return Ok((verdict, false));
             }
-            let sql = format!("DELETE FROM users WHERE user_id=? AND built_in=0 AND NOT {WOULD_REMOVE_LAST_ADMIN};");
-            let changed = count(run(c, &sql, params![user_id], "step delete_user")?);
-            let result = if changed == 0 && is_last_global_admin(c, user_id)? {
-                LAST_GLOBAL_ADMIN
-            } else {
-                changed
-            };
-            Ok((result, true))
+            // Sessions and memberships go with the row (ON DELETE CASCADE).
+            let changed = count(run(
+                c,
+                "DELETE FROM users WHERE user_id=? AND built_in=0;",
+                params![user_id],
+                "step delete_user",
+            )?);
+            Ok((changed, true))
         })
-    }
-
-    fn update_user_access(
-        &mut self,
-        user_id: i64,
-        role: Option<&str>,
-        group_ids: Option<&[i64]>,
-        scope: &UserScope,
-    ) -> StoreResult<i32> {
-        let tx = tx_begin(&mut self.conn, "begin immediate")?;
-        // Everything below works on the target as it is now, inside the transaction.
-        let Some((target_role, target_groups)) = read_target(&tx, user_id)? else {
-            return Ok(0);
-        };
-
-        let plan = plan_access_update(scope, role, group_ids, &target_role, &target_groups);
-        if plan.verdict != 1 {
-            return Ok(plan.verdict);
-        }
-
-        if let Some(new_role) = &plan.role {
-            // Demoting is a removal as far as the guard is concerned; keeping an
-            // admin role cannot remove the last admin, so only demotions are guarded.
-            let sql = if keeps_admin_role(new_role) {
-                "UPDATE users SET role=? WHERE user_id=? AND built_in=0;".to_string()
-            } else {
-                format!("UPDATE users SET role=? WHERE user_id=? AND built_in=0 AND NOT {WOULD_REMOVE_LAST_ADMIN};")
-            };
-            let changed = run(&tx, &sql, params![new_role, user_id], "step update_user_access")?;
-            if changed == 0 {
-                return Ok(if is_last_global_admin(&tx, user_id)? {
-                    LAST_GLOBAL_ADMIN
-                } else {
-                    0
-                });
-            }
-        }
-        if let Some(groups) = &plan.groups {
-            replace_user_groups(&tx, user_id, groups)?;
-        }
-        tx_commit(tx, "commit")?;
-        Ok(1)
     }
 
     fn update_user_password(&mut self, user_id: i64, password_hash: &str) -> StoreResult<()> {
@@ -1027,9 +1022,11 @@ impl Backend for SqliteStore {
         let token_hash = hashed(token)?;
         let session = first(
             &self.conn,
-            "SELECT s.token,u.user_id,u.username,u.role,s.created_at,s.expires_at FROM \
-             sessions s JOIN users u ON s.user_id=u.user_id WHERE s.token=? AND \
-             s.expires_at>? AND u.disabled=0;",
+            "SELECT s.token,u.user_id,u.login,u.tenant_id,t.is_global,\
+             COALESCE((SELECT MAX(g.level) FROM user_groups ug JOIN groups g ON g.group_id=ug.group_id \
+             WHERE ug.user_id=u.user_id),1),s.created_at,s.expires_at FROM sessions s \
+             JOIN users u ON s.user_id=u.user_id JOIN tenants t ON t.tenant_id=u.tenant_id \
+             WHERE s.token=? AND s.expires_at>? AND u.disabled=0 AND t.suspended=0;",
             params![token_hash, now_ms],
             "get_session",
             row_to_session,
@@ -1078,7 +1075,8 @@ impl Backend for SqliteStore {
         run(
             &self.conn,
             "INSERT OR REPLACE INTO sessions(token,user_id,created_at,expires_at) \
-             SELECT ?,user_id,?,? FROM users WHERE user_id=? AND password_hash=? AND disabled=0;",
+             SELECT ?,u.user_id,?,? FROM users u JOIN tenants t ON t.tenant_id=u.tenant_id \
+             WHERE u.user_id=? AND u.password_hash=? AND u.disabled=0 AND t.suspended=0;",
             params![
                 token_hash,
                 session.created_at,
@@ -1215,13 +1213,13 @@ impl Backend for SqliteStore {
         Ok(Some(revoked))
     }
 
-    fn enable_user_and_revoke_sessions(&mut self, user_id: i64, scope: &UserScope) -> StoreResult<Option<i32>> {
-        // One transaction covers the scope check, the enable and the revocation.
+    fn enable_user_and_revoke_sessions(&mut self, user_id: i64, tenant_id: i64) -> StoreResult<Option<i32>> {
+        // One transaction covers the tenant check, the enable and the revocation.
         in_tx(&mut self.conn, true, |c| {
-            match check_account_scope(c, user_id, scope)? {
-                1 => {}
-                0 => return Ok((None, false)),
-                verdict => return Ok((Some(verdict), false)), // OUT_OF_SCOPE is reported as a value
+            match user_tenant(c, user_id)? {
+                None => return Ok((None, false)),
+                Some((owner, _)) if owner != tenant_id => return Ok((Some(OUT_OF_SCOPE), false)),
+                Some(_) => {}
             }
             // Only a disabled user changes, so a retried enable is not a transition.
             let changed = run(
@@ -1234,20 +1232,12 @@ impl Backend for SqliteStore {
                 let revoked = delete_sessions_for_user_in(c, user_id, "")?;
                 return Ok((Some(revoked), true));
             }
-            if !exists(
-                c,
-                "SELECT 1 FROM users WHERE user_id=?;",
-                params![user_id],
-                "user_row_exists",
-            )? {
-                return Ok((None, false));
-            }
             Ok((Some(0), true)) // already enabled: success, nothing revoked, nothing written
         })
     }
 
-    fn disable_user_and_revoke_sessions(&mut self, user_id: i64, scope: &UserScope) -> StoreResult<i32> {
-        disable_account(&mut self.conn, user_id, scope, true)
+    fn disable_user_and_revoke_sessions(&mut self, user_id: i64, tenant_id: i64) -> StoreResult<i32> {
+        disable_account(&mut self.conn, user_id, tenant_id, true)
     }
 
     fn insert_metrics(&mut self, row: &MetricsRow) -> StoreResult<()> {
@@ -1485,12 +1475,9 @@ impl Backend for SqliteStore {
         if query.unacknowledged_only {
             sql.push_str(" AND a.acknowledged_at=0");
         }
-        if query.visible_to_user_id > 0 {
-            sql.push_str(
-                " AND a.agent_id IN (SELECT ag.agent_id FROM agent_groups ag JOIN user_groups ug ON \
-                 ug.group_id=ag.group_id WHERE ug.user_id=?)",
-            );
-            binds.push(query.visible_to_user_id);
+        if query.tenant_id > 0 {
+            sql.push_str(" AND g.tenant_id=?");
+            binds.push(query.tenant_id);
         }
         if !query.alert_ids.is_empty() {
             sql.push_str(" AND a.alert_id IN (?");
@@ -1650,9 +1637,10 @@ impl Backend for SqliteStore {
     fn create_maintenance_window(&mut self, rec: &MaintenanceWindowRecord) -> StoreResult<i64> {
         run(
             &self.conn,
-            "INSERT INTO maintenance_windows(agent_id,start_ms,end_ms,reason,created_by,created_at) \
-             VALUES(?,?,?,?,?,?);",
+            "INSERT INTO maintenance_windows(tenant_id,agent_id,start_ms,end_ms,reason,created_by,created_at) \
+             VALUES(?,?,?,?,?,?,?);",
             params![
+                rec.tenant_id,
                 rec.agent_id,
                 rec.start_ms,
                 rec.end_ms,
@@ -1665,13 +1653,24 @@ impl Backend for SqliteStore {
         Ok(self.conn.last_insert_rowid())
     }
 
-    fn list_maintenance_windows(&mut self) -> StoreResult<Vec<MaintenanceWindowRecord>> {
+    fn list_maintenance_windows(&mut self, tenant_id: i64) -> StoreResult<Vec<MaintenanceWindowRecord>> {
         all(
             &self.conn,
-            "SELECT window_id,agent_id,start_ms,end_ms,reason,created_by,created_at FROM \
-             maintenance_windows ORDER BY start_ms DESC,window_id DESC;",
-            [],
+            "SELECT window_id,agent_id,start_ms,end_ms,reason,created_by,created_at,tenant_id FROM \
+             maintenance_windows WHERE tenant_id=? ORDER BY start_ms DESC,window_id DESC;",
+            params![tenant_id],
             "list_maintenance_windows",
+            row_to_maintenance_window,
+        )
+    }
+
+    fn get_maintenance_window(&mut self, window_id: i64) -> StoreResult<Option<MaintenanceWindowRecord>> {
+        first(
+            &self.conn,
+            "SELECT window_id,agent_id,start_ms,end_ms,reason,created_by,created_at,tenant_id FROM \
+             maintenance_windows WHERE window_id=?;",
+            params![window_id],
+            "get_maintenance_window",
             row_to_maintenance_window,
         )
     }
@@ -1689,7 +1688,7 @@ impl Backend for SqliteStore {
     fn active_maintenance_windows(&mut self, now_ms: i64) -> StoreResult<Vec<MaintenanceWindowRecord>> {
         all(
             &self.conn,
-            "SELECT window_id,agent_id,start_ms,end_ms,reason,created_by,created_at FROM \
+            "SELECT window_id,agent_id,start_ms,end_ms,reason,created_by,created_at,tenant_id FROM \
              maintenance_windows WHERE start_ms<=? AND end_ms>? ORDER BY start_ms DESC,window_id DESC;",
             params![now_ms, now_ms],
             "active_maintenance_windows",
@@ -1723,9 +1722,10 @@ impl Backend for SqliteStore {
     fn create_silence(&mut self, rec: &SilenceRecord) -> StoreResult<i64> {
         run(
             &self.conn,
-            "INSERT INTO silences(agent_id,indicator,reason,until_ms,created_by,created_at) \
-             VALUES(?,?,?,?,?,?);",
+            "INSERT INTO silences(tenant_id,agent_id,indicator,reason,until_ms,created_by,created_at) \
+             VALUES(?,?,?,?,?,?,?);",
             params![
+                rec.tenant_id,
                 rec.agent_id,
                 rec.indicator,
                 rec.reason,
@@ -1738,13 +1738,24 @@ impl Backend for SqliteStore {
         Ok(self.conn.last_insert_rowid())
     }
 
-    fn list_silences(&mut self) -> StoreResult<Vec<SilenceRecord>> {
+    fn list_silences(&mut self, tenant_id: i64) -> StoreResult<Vec<SilenceRecord>> {
         all(
             &self.conn,
-            "SELECT silence_id,agent_id,indicator,reason,until_ms,created_by,created_at \
-             FROM silences ORDER BY created_at DESC,silence_id DESC;",
-            [],
+            "SELECT silence_id,agent_id,indicator,reason,until_ms,created_by,created_at,tenant_id \
+             FROM silences WHERE tenant_id=? ORDER BY created_at DESC,silence_id DESC;",
+            params![tenant_id],
             "list_silences",
+            row_to_silence,
+        )
+    }
+
+    fn get_silence(&mut self, silence_id: i64) -> StoreResult<Option<SilenceRecord>> {
+        first(
+            &self.conn,
+            "SELECT silence_id,agent_id,indicator,reason,until_ms,created_by,created_at,tenant_id \
+             FROM silences WHERE silence_id=?;",
+            params![silence_id],
+            "get_silence",
             row_to_silence,
         )
     }
@@ -1763,9 +1774,10 @@ impl Backend for SqliteStore {
         exists(
             &self.conn,
             "SELECT 1 FROM silences \
-             WHERE (agent_id='*' OR agent_id=?) \
-               AND (indicator='*' OR indicator=?) \
-               AND until_ms > ? LIMIT 1;",
+             WHERE tenant_id=(SELECT tenant_id FROM agents WHERE agent_id=?1) \
+               AND (agent_id='*' OR agent_id=?1) \
+               AND (indicator='*' OR indicator=?2) \
+               AND until_ms > ?3 LIMIT 1;",
             params![agent_id, indicator, now_ms],
             "is_silenced",
         )
@@ -1869,13 +1881,13 @@ impl Backend for SqliteStore {
     fn create_view(&mut self, rec: &ViewRecord) -> StoreResult<i64> {
         run(
             &self.conn,
-            "INSERT INTO views(name,owner_user_id,is_public,group_id,config_json,created_at) \
+            "INSERT INTO views(tenant_id,name,owner_user_id,is_public,config_json,created_at) \
              VALUES(?,?,?,?,?,?);",
             params![
+                rec.tenant_id,
                 rec.name,
                 rec.owner_user_id,
                 rec.is_public,
-                rec.group_id,
                 view_config_json(rec),
                 rec.created_at
             ],
@@ -1887,8 +1899,8 @@ impl Backend for SqliteStore {
     fn get_view(&mut self, view_id: i64) -> StoreResult<Option<ViewRecord>> {
         first(
             &self.conn,
-            "SELECT v.view_id,v.name,v.owner_user_id,COALESCE(u.username,''),v.is_public,\
-             v.group_id,v.created_at,v.config_json \
+            "SELECT v.view_id,v.name,v.owner_user_id,COALESCE(u.login,''),v.is_public,\
+             v.tenant_id,v.created_at,v.config_json \
              FROM views v LEFT JOIN users u ON u.user_id=v.owner_user_id \
              WHERE v.view_id=?;",
             params![view_id],
@@ -1897,16 +1909,15 @@ impl Backend for SqliteStore {
         )
     }
 
-    fn list_views(&mut self, user_id: i64) -> StoreResult<Vec<ViewRecord>> {
+    fn list_views(&mut self, tenant_id: i64, user_id: i64) -> StoreResult<Vec<ViewRecord>> {
         all(
             &self.conn,
-            "SELECT v.view_id,v.name,v.owner_user_id,COALESCE(u.username,''),v.is_public,\
-             v.group_id,v.created_at,v.config_json \
+            "SELECT v.view_id,v.name,v.owner_user_id,COALESCE(u.login,''),v.is_public,\
+             v.tenant_id,v.created_at,v.config_json \
              FROM views v LEFT JOIN users u ON u.user_id=v.owner_user_id \
-             WHERE ? <= 0 OR v.owner_user_id=? OR v.is_public=1 OR EXISTS (\
-             SELECT 1 FROM user_groups ug WHERE ug.user_id=? AND ug.group_id=v.group_id) \
+             WHERE v.tenant_id=? AND (v.owner_user_id=? OR v.is_public=1) \
              ORDER BY v.created_at ASC,v.view_id ASC;",
-            params![user_id, user_id, user_id],
+            params![tenant_id, user_id],
             "list_views",
             row_to_view,
         )
@@ -1915,14 +1926,8 @@ impl Backend for SqliteStore {
     fn update_view(&mut self, rec: &ViewRecord) -> StoreResult<()> {
         run(
             &self.conn,
-            "UPDATE views SET name=?,is_public=?,group_id=?,config_json=? WHERE view_id=?;",
-            params![
-                rec.name,
-                rec.is_public,
-                rec.group_id,
-                view_config_json(rec),
-                rec.view_id
-            ],
+            "UPDATE views SET name=?,is_public=?,config_json=? WHERE view_id=?;",
+            params![rec.name, rec.is_public, view_config_json(rec), rec.view_id],
             "step update_view",
         )
         .map(|_| ())
@@ -1941,9 +1946,10 @@ impl Backend for SqliteStore {
     fn create_runbook(&mut self, rec: &RunbookRecord) -> StoreResult<i64> {
         run(
             &self.conn,
-            "INSERT INTO runbooks(agent_id,indicator,status,url,markdown,notes,created_by,created_at) \
-             VALUES(?,?,?,?,?,?,?,?);",
+            "INSERT INTO runbooks(tenant_id,agent_id,indicator,status,url,markdown,notes,created_by,created_at) \
+             VALUES(?,?,?,?,?,?,?,?,?);",
             params![
+                rec.tenant_id,
                 rec.agent_id,
                 rec.indicator,
                 rec.status,
@@ -1958,13 +1964,24 @@ impl Backend for SqliteStore {
         Ok(self.conn.last_insert_rowid())
     }
 
-    fn list_runbooks(&mut self) -> StoreResult<Vec<RunbookRecord>> {
+    fn list_runbooks(&mut self, tenant_id: i64) -> StoreResult<Vec<RunbookRecord>> {
         all(
             &self.conn,
-            "SELECT runbook_id,agent_id,indicator,status,url,markdown,notes,created_by,created_at \
-             FROM runbooks ORDER BY created_at ASC,runbook_id ASC;",
-            [],
+            "SELECT runbook_id,agent_id,indicator,status,url,markdown,notes,created_by,created_at,tenant_id \
+             FROM runbooks WHERE tenant_id=? ORDER BY created_at ASC,runbook_id ASC;",
+            params![tenant_id],
             "list_runbooks",
+            row_to_runbook,
+        )
+    }
+
+    fn get_runbook_by_id(&mut self, runbook_id: i64) -> StoreResult<Option<RunbookRecord>> {
+        first(
+            &self.conn,
+            "SELECT runbook_id,agent_id,indicator,status,url,markdown,notes,created_by,created_at,tenant_id \
+             FROM runbooks WHERE runbook_id=?;",
+            params![runbook_id],
+            "get_runbook_by_id",
             row_to_runbook,
         )
     }
@@ -1992,8 +2009,8 @@ impl Backend for SqliteStore {
         indicator: &str,
         status: &str,
     ) -> StoreResult<Vec<RunbookRecord>> {
-        // SEC-11: only this agent's runbooks or generic ones (agent_id='') may be
-        // attached, so an alert never carries another agent's runbook URL. An
+        // SEC-11: only this agent's runbooks or its tenant's generic ones
+        // (agent_id='') may be attached, so an alert never carries another agent's runbook URL. An
         // agent's own runbook beats a generic one (#53); within each, the exact
         // indicator beats its kind ("disk" for "disk:/"), which beats '*'; then the
         // newest wins. The kind only counts when it is a built-in kind, so a custom
@@ -2007,9 +2024,10 @@ impl Backend for SqliteStore {
         };
         all(
             &self.conn,
-            "SELECT runbook_id,agent_id,indicator,status,url,markdown,notes,created_by,created_at \
+            "SELECT runbook_id,agent_id,indicator,status,url,markdown,notes,created_by,created_at,tenant_id \
              FROM runbooks \
-             WHERE (agent_id=?1 OR agent_id='') AND (indicator=?2 OR indicator=?3 OR indicator='*') \
+             WHERE tenant_id=(SELECT tenant_id FROM agents WHERE agent_id=?1) \
+             AND (agent_id=?1 OR agent_id='') AND (indicator=?2 OR indicator=?3 OR indicator='*') \
              AND status=?4 \
              ORDER BY CASE WHEN agent_id='' THEN 1 ELSE 0 END, \
              CASE WHEN indicator=?2 THEN 0 WHEN indicator=?3 THEN 1 ELSE 2 END, runbook_id DESC;",

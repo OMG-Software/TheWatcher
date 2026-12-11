@@ -191,7 +191,6 @@ Payload shape:
     "collection_interval": 30,
     "heartbeat_interval": 5,
     "process_limit": 25,
-    "group_ids": [1],
     "runbook_markdown": "# Host runbook\n\nCheck service state first.",
     "collector_config": {
     "cpu": { "warning_percent": 80, "degraded_percent": 90, "critical_percent": 95 },
@@ -242,12 +241,11 @@ Collector fields:
 | `disks` | empty | Per fixed-disk configuration. An empty list means monitor all reported fixed disks with default thresholds. Entries are matched by `mount_point` and displayed as `mount point (device)`. |
 | `networks` | empty | Per-interface configuration. An empty list means monitor all reported non-loopback interfaces. On Windows, reported interfaces are limited to IP Helper adapters that match `ipconfig` output; lower-layer filter, bridge, tunnel, and scheduler devices are ignored. Thresholds are combined receive plus transmit megabits per second. |
 | `processes` | empty | Exact executable names and expected instance counts. Fewer running instances than `expected_count` escalates process health and the alert message names the missing process. |
-| `logs` | empty | Log monitors; only a global admin may change them. `source` is `file` (the default when absent), `journal` or `eventlog`. A file monitor names its file in `path` and leaves `target` empty; a journal or Event Log monitor names its systemd unit or channel in `target` and leaves `path` empty (`400` otherwise). Each has a `pattern` (1-256 characters, see [Agent Config](#agent-config)), an `indicator_name` (1-64), a `severity` (`yellow`, `amber` or `red`) and `enabled`. The agent reads only what its local allowlists name ([Agent Config](#agent-config)). |
+| `logs` | empty | Log monitors; only an admin of the agent's tenant may change them. `source` is `file` (the default when absent), `journal` or `eventlog`. A file monitor names its file in `path` and leaves `target` empty; a journal or Event Log monitor names its systemd unit or channel in `target` and leaves `path` empty (`400` otherwise). Each has a `pattern` (1-256 characters, see [Agent Config](#agent-config)), an `indicator_name` (1-64), a `severity` (`yellow`, `amber` or `red`) and `enabled`. The agent reads only what its local allowlists name ([Agent Config](#agent-config)). |
 
 `heartbeat_interval` is the per-agent heartbeat cadence in seconds. It is
 validated independently from `collection_interval`; valid values are 1 through
-60, and the default is 5. `group_ids` is accepted only from global roles and
-replaces the approved agent's group membership. `runbook_markdown` stores the
+60, and the default is 5. `runbook_markdown` stores the
 agent-specific markdown runbook edited from the Configure modal and rendered in
 the Alerts page Runbook modal.
 
@@ -268,13 +266,21 @@ Status colors:
 
 ## Authentication And RBAC
 
-A new database (SQLite or PostgreSQL) gets one account:
+A new database (SQLite or PostgreSQL) gets one tenant, the global tenant, with
+its three groups, and one account in it:
 
 ```text
-username: thewatcher
-role: global_admin
-group: Admins
+login:  thewatcher
+tenant: Global
+group:  admin
 ```
+
+The server starts only from an empty database or one this release made: a
+database from a release before 0.13.0 is refused at start with a message that
+says so, and is left untouched
+([ADR-0023](adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md)).
+Point `DB_PATH` at a new file, or `POSTGRES_DSN` at an empty schema, and enroll
+the agents again.
 
 Its password is generated for that database and never published
 ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)):
@@ -301,20 +307,17 @@ only, like the config itself:
   still has, and any `initial-admin-password.txt.tmp.*` file older than a
   minute that a write of the file left when it was stopped part way.
 
-A database from an older release whose admin still has the published default
-password `look_at_me` keeps it, and that password opens no session either: the
-first sign-in with it asks for a new one
-([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)). This holds for any account given
-that password.
+The published default password of earlier releases, `look_at_me`, cannot be
+chosen as any account's password, and opens no session for an account that
+somehow has it: the first sign-in with it asks for a new one
+([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
 
 Passwords are stored as libsodium password hashes, not plaintext. Sessions are
 stored in the database (SQLite or PostgreSQL) as the SHA-256 of the session
 token, never the token itself, and the token is returned to the browser as an
-HTTP-only `tw_session` cookie. **Upgrading from a version that stored raw
-session tokens signs everyone out once:** the first start deletes the old
-sessions, and users sign in again. Changing your own password requires the
-current password (`current_password`); a global admin resetting another user's
-password does not.
+HTTP-only `tw_session` cookie. Changing your own password requires the
+current password (`current_password`); an admin resetting the password of
+another user of their tenant does not.
 Unsafe authenticated API requests that include an `Origin` or `Referer` header
 must match the API scheme, host, and effective port, or come from a loopback
 dashboard origin talking to a loopback API. `X-Forwarded-Proto` is used when the
@@ -325,26 +328,40 @@ arbitrary cross-site writes. API responses also send baseline browser hardening
 headers including `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 `Cache-Control: no-store`, and a restrictive Content Security Policy.
 
-Account types:
+### Tenants, groups and levels
 
-| Type | Permissions |
+Every user belongs to one tenant and sees only that tenant's agents, alerts,
+silences, maintenance windows, runbooks, views and users
+([ADR-0018](adr/0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md)).
+The global tenant also holds the server-wide settings. In this release every
+enrolled agent joins the global tenant.
+
+Each tenant has three built-in groups, and a user's level is the highest of
+their groups
+([ADR-0019](adr/0019-permissions-come-from-three-built-in-groups-in-each-tenant.md)):
+
+| Group | Permissions in the tenant |
 | --- | --- |
-| `global_admin` | Full unrestricted access to all groups, agents, views, users, settings, and commands. |
-| `global_operator` | Same operational access as `global_admin`, but users and groups are read-only. |
-| `global_viewer` | Read-only access to all groups, agents, views, users, alerts, and metrics. |
-| `group_admin` | Can see and configure agents, views, alerts, maintenance, and runbooks assigned to their groups, and can create users inside their own groups. |
-| `group_operator` | Same group-scoped operational access as `group_admin`, but users are read-only. |
-| `group_viewer` | Read-only access to agents, views, alerts, metrics, and users visible through their groups. |
+| `admin` | Everything an operator can do, plus users and their group membership, deleting agents, generic runbooks and log monitors. |
+| `operator` | Agents (commands, settings, thresholds, collector configuration, approving enrollments), alerts, silences, maintenance windows, agent runbooks and views; in the global tenant, the server settings, with webhook URLs masked. |
+| `viewer` | Read-only access to the tenant's agents, alerts, metrics, views and users. |
 
-Users can belong to multiple groups. Global account types can list every group
-and group-scoped record. Group account types only receive their assigned groups
-from list APIs and cannot see other groups in dashboard drop-down lists, views,
-maintenance windows, or silence rules. Agents are assigned to groups on
-approval and global users can replace an approved agent's group membership from
-the agent Configure modal. Moving an agent to a different group also moves
-alert visibility to that new group. Group operators can create maintenance
-windows and silences only for agents inside their groups; global wildcard
-maintenance windows and silences are global-account-only operations.
+A user is always in at least one group: a user taken out of their last group
+is put in `viewer`. Each tenant keeps at least one enabled admin, and the
+built-in `thewatcher` always stays in the global tenant's `admin` group.
+Group membership is read on every request, so a change applies to the user's
+next request.
+
+Logins are email addresses
+([ADR-0020](adr/0020-users-sign-in-with-an-email-address.md)), at most 254
+bytes, found without regard to capitals and unique on the whole server: one
+address is one account, in one tenant. The built-in `thewatcher` is the one
+login that is not an email address.
+
+A `*` silence or maintenance window, and a generic runbook, cover the agents of
+the tenant that created them only. A view is private to its owner, or, when
+public, shared with the whole tenant. [API authorization
+policy](authorization.md) lists what each level may call.
 
 ## Agent Config
 

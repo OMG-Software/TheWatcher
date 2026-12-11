@@ -1,15 +1,18 @@
 //! `/api/views`: list, create, read, update and delete (the view routes of
-//! `server/api.cpp`). Who sees and who edits a view is decided by
-//! `Api::view_visible_to_session` and `Api::can_modify_view`.
+//! `server/api.cpp`). A view belongs to its tenant: it is its owner's, or the
+//! whole tenant's when public, and names only the tenant's agents. Who sees
+//! and who edits a view is decided by `view_visible_to_session` and
+//! `can_modify_view` (ADR-0019).
 
 use serde_json::{Value, json};
 
+use crate::access::Level;
 use crate::json;
 use crate::store::{SessionRecord, ViewRecord};
 use crate::validation::{self, limits};
 
 use super::Api;
-use super::auth::is_global_role;
+use super::auth::{can_modify_view, view_visible_to_session};
 use super::error::{ApiError, HandlerResult};
 use super::helpers::{now_ms, parse_json_body};
 use super::request::Request;
@@ -29,40 +32,24 @@ fn view_to_json(view: &ViewRecord) -> Value {
         "view_id": view.view_id,
         "name": view.name,
         "owner_user_id": view.owner_user_id,
-        "owner_username": view.owner_username,
+        "owner_login": view.owner_login,
         "is_public": view.is_public,
-        "group_id": view.group_id,
         "agent_ids": view.agent_ids,
         "created_at": view.created_at,
     })
 }
 
-/// A view as the session may see it: group-scoped users only get the agent
-/// ids they can access themselves (issue #163), so a view never reveals an
-/// agent of another group.
-fn view_for_session(api: &Api, session: &SessionRecord, view: &ViewRecord) -> Result<Value, ApiError> {
-    let mut out = view_to_json(view);
-    if !is_global_role(&session.role) {
-        let mut visible_ids = Vec::new();
-        for agent_id in &view.agent_ids {
-            if api.can_access_agent(session, agent_id)? {
-                visible_ids.push(agent_id.as_str());
-            }
-        }
-        out["agent_ids"] = json!(visible_ids);
-    }
-    Ok(out)
-}
-
-/// 404 when the view names an agent or group that does not exist.
-fn view_references_exist(api: &Api, agent_ids: &[String], group_id: i64) -> Result<(), ApiError> {
+/// SEC-11: a view may only name agents of the session's tenant: 404 for an
+/// unknown agent, 400 for another tenant's.
+fn require_tenant_agents(api: &Api, session: &SessionRecord, agent_ids: &[String]) -> Result<(), ApiError> {
     for agent_id in agent_ids {
-        if api.store().get_agent(agent_id)?.is_none() {
-            return Err(ApiError::not_found(format!("agent {agent_id} not found")));
+        match api.store().get_agent(agent_id)? {
+            None => return Err(ApiError::not_found(format!("agent {agent_id} not found"))),
+            Some(agent) if agent.tenant_id != session.tenant_id => {
+                return Err(ApiError::bad_request("view references an agent outside your tenant"));
+            }
+            Some(_) => {}
         }
-    }
-    if group_id > 0 && api.first_missing_group(&[group_id])?.is_some() {
-        return Err(ApiError::not_found(format!("group {group_id} not found")));
     }
     Ok(())
 }
@@ -95,22 +82,6 @@ fn validate_view_agents(agent_ids: &[String]) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Checks the group a view is being given. Global operators may use group 0
-/// (no group) or any group (whether it exists is answered 404 by
-/// `view_references_exist`); group users only their own groups.
-fn require_assignable_view_group(api: &Api, session: &SessionRecord, group_id: i64) -> Result<(), ApiError> {
-    if group_id < 0 {
-        return Err(ApiError::bad_request("group_id must not be negative"));
-    }
-    if is_global_role(&session.role) {
-        return Ok(());
-    }
-    if !api.user_group_set(session.user_id)?.contains(&group_id) {
-        return Err(ApiError::bad_request("view group is outside the user's groups"));
-    }
-    Ok(())
-}
-
 /// The `agent_ids` of a body: absent is `None`, anything but an array of
 /// strings is a 400.
 fn read_agent_ids(body: &Value) -> Result<Option<Vec<String>>, ApiError> {
@@ -124,41 +95,29 @@ fn read_agent_ids(body: &Value) -> Result<Option<Vec<String>>, ApiError> {
     Ok(Some(json::get(value)?))
 }
 
-/// SEC-11: a view may only reference agents the session can see.
-fn require_agents_accessible(api: &Api, session: &SessionRecord, agent_ids: &[String]) -> Result<(), ApiError> {
-    if is_global_role(&session.role) {
-        return Ok(());
-    }
-    for agent_id in agent_ids {
-        if !api.can_access_agent(session, agent_id)? {
-            return Err(ApiError::bad_request("view references an agent outside your access"));
-        }
-    }
-    Ok(())
-}
-
-/// GET /api/views: the views this session may see (see `view_visible_to_session`).
+/// GET /api/views: the tenant's views this session may see: its own and the
+/// public ones.
 fn list_views(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
-    let mut out = Vec::new();
-    for view in api.store().list_views(0)? {
-        if api.view_visible_to_session(&session, &view)? {
-            out.push(view_for_session(api, &session, &view)?);
-        }
-    }
+    let session = api.require_level(req, Level::Viewer)?;
+    let out: Vec<Value> = api
+        .store()
+        .list_views(session.tenant_id, session.user_id)?
+        .iter()
+        .map(view_to_json)
+        .collect();
     res.set_json(&Value::Array(out));
     Ok(())
 }
 
 /// POST /api/views: create a view (operator+).
 fn create_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
+    let session = api.require_level(req, Level::Operator)?;
     let body = parse_json_body(req)?;
     let mut rec = ViewRecord {
+        tenant_id: session.tenant_id,
         name: json::get_at(&body, "name")?,
         owner_user_id: session.user_id,
         is_public: json::value(&body, "is_public", false)?,
-        group_id: json::value(&body, "group_id", 0_i64)?,
         ..ViewRecord::default()
     };
     if let Some(agent_ids) = read_agent_ids(&body)? {
@@ -167,118 +126,85 @@ fn create_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     validate_view_name(&rec.name)?;
     validate_view_agents(&rec.agent_ids)?;
     // From the access checks to the insert, as update and delete do: a change
-    // of the agent's or the user's groups or role, or an agent deletion
-    // (which rewrites views), lands wholly before the checks or after the
-    // insert, so the view is never written on access that was revoked in
-    // between. The role is read again under the lock for the same reason.
-    let (_change_guard, session) = api.change_lock_authorized(|| api.require_role(req, "operator"))?;
-    require_assignable_view_group(api, &session, rec.group_id)?;
-    require_agents_accessible(api, &session, &rec.agent_ids)?;
-    view_references_exist(api, &rec.agent_ids, rec.group_id)?;
+    // of the user's groups, or an agent deletion (which rewrites views), lands
+    // wholly before the checks or after the insert, so the view is never
+    // written on access that was revoked in between. The level is read again
+    // under the lock for the same reason.
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_level(req, Level::Operator))?;
+    require_tenant_agents(api, &session, &rec.agent_ids)?;
     rec.created_at = now_ms();
     rec.view_id = api.store().create_view(&rec)?;
-    rec.owner_username = session.username.clone();
+    rec.owner_login = session.login.clone();
     res.status = 201;
-    res.set_json(&view_for_session(api, &session, &rec)?);
+    res.set_json(&view_to_json(&rec));
     Ok(())
 }
 
 /// GET /api/views/:id
 fn get_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
+    let session = api.require_level(req, Level::Viewer)?;
     let view_id = req.path_id()?;
     let Some(view) = api.store().get_view(view_id)? else {
         return Err(ApiError::not_found("not found"));
     };
-    if !api.view_visible_to_session(&session, &view)? {
+    if !view_visible_to_session(&session, &view) {
         return Err(ApiError::forbidden("forbidden"));
     }
-    res.set_json(&view_for_session(api, &session, &view)?);
+    res.set_json(&view_to_json(&view));
     Ok(())
 }
 
 /// PUT /api/views/:id: update (see `can_modify_view`).
 fn update_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    api.require_role(req, "operator")?;
+    api.require_level(req, Level::Operator)?;
     let view_id = req.path_id()?;
     // From the read to the write: the request changes only the fields it
     // sends, so a concurrent change to another field must not be overwritten
-    // with this read's copy, and the permission check (on the role as it is
+    // with this read's copy, and the permission check (on the level as it is
     // now) must still hold when the write lands.
-    let (_change_guard, session) = api.change_lock_authorized(|| api.require_role(req, "operator"))?;
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_level(req, Level::Operator))?;
     let Some(mut existing) = api.store().get_view(view_id)? else {
         return Err(ApiError::not_found("not found"));
     };
-    if !api.can_modify_view(&session, &existing)? {
+    if !can_modify_view(&session, &existing) {
         return Err(ApiError::forbidden("forbidden"));
     }
     let body = parse_json_body(req)?;
-    let stored_agent_ids = existing.agent_ids.clone();
     existing.name = json::value(&body, "name", existing.name.clone())?;
     existing.is_public = json::value(&body, "is_public", existing.is_public)?;
-    // Only a changed group is checked, so a group user can keep editing
-    // a legacy ungrouped view they own without being able to create one.
-    let new_group = json::value(&body, "group_id", existing.group_id)?;
-    if new_group != existing.group_id {
-        require_assignable_view_group(api, &session, new_group)?;
-    }
-    existing.group_id = new_group;
-    if let Some(mut requested) = read_agent_ids(&body)? {
-        // Only what the request supplies is validated: a rename must not fail on a
-        // legacy agent list it did not touch.
-        validate_view_agents(&requested)?;
-        // SEC-11: a view may only reference agents its editor can see.
-        if !is_global_role(&session.role) {
-            require_agents_accessible(api, &session, &requested)?;
-            // The editor was never shown the agents they cannot access
-            // (issue #163), so their list cannot mean "remove these":
-            // keep them.
-            for agent_id in &existing.agent_ids {
-                if !api.can_access_agent(&session, agent_id)? && !requested.contains(agent_id) {
-                    requested.push(agent_id.clone());
-                }
-            }
-        }
-        existing.agent_ids = requested;
-    }
     if json::contains(&body, "name") {
         validate_view_name(&existing.name)?;
     }
-    // Only references the request adds are checked, so a view that still holds
-    // an old stale id can be renamed or re-saved with it.
-    let added_agent_ids: Vec<String> = if json::contains(&body, "agent_ids") {
-        existing
-            .agent_ids
+    if let Some(requested) = read_agent_ids(&body)? {
+        // Only what the request supplies is validated, and of its agents only
+        // those it adds are looked up, so a view that still holds a stale id
+        // can be renamed or saved again with it.
+        validate_view_agents(&requested)?;
+        let added: Vec<String> = requested
             .iter()
-            .filter(|agent_id| !stored_agent_ids.contains(agent_id))
+            .filter(|agent_id| !existing.agent_ids.contains(agent_id))
             .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
-    let checked_group = if json::contains(&body, "group_id") {
-        existing.group_id
-    } else {
-        0
-    };
-    view_references_exist(api, &added_agent_ids, checked_group)?;
+            .collect();
+        require_tenant_agents(api, &session, &added)?;
+        existing.agent_ids = requested;
+    }
     api.change_window("update_view", &view_id.to_string());
     api.store().update_view(&existing)?;
-    res.set_json(&view_for_session(api, &session, &existing)?);
+    res.set_json(&view_to_json(&existing));
     Ok(())
 }
 
 /// DELETE /api/views/:id (see `can_modify_view`).
 fn delete_view(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    api.require_role(req, "operator")?;
+    api.require_level(req, Level::Operator)?;
     let view_id = req.path_id()?;
-    // The permission check is made on the view, and the role, as they are
+    // The permission check is made on the view, and the level, as they are
     // when it is deleted.
-    let (_change_guard, session) = api.change_lock_authorized(|| api.require_role(req, "operator"))?;
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_level(req, Level::Operator))?;
     let Some(existing) = api.store().get_view(view_id)? else {
         return Err(ApiError::not_found("not found"));
     };
-    if !api.can_modify_view(&session, &existing)? {
+    if !can_modify_view(&session, &existing) {
         return Err(ApiError::forbidden("forbidden"));
     }
     api.store().delete_view(view_id)?;

@@ -6,10 +6,10 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::api::{ApiFixture, HttpReply, now_ms};
+use support::api::{ApiFixture, GLOBAL_TENANT_ID, HttpReply, Level, now_ms};
 use support::captured_log::CapturedLog;
 use thewatcher_server::sodium;
-use thewatcher_server::store::{DEFAULT_ADMIN_PASSWORD, SessionRecord, UserScope};
+use thewatcher_server::store::{DEFAULT_ADMIN_PASSWORD, SessionRecord};
 
 const NEW_PASSWORD: &str = "chosen-at-first-sign-in";
 
@@ -20,7 +20,7 @@ fn sign_in(fx: &ApiFixture, body: &Value) -> HttpReply {
 }
 
 fn default_admin_sign_in(fx: &ApiFixture, new_password: Option<&str>) -> HttpReply {
-    let mut body = json!({ "username": "thewatcher", "password": DEFAULT_ADMIN_PASSWORD });
+    let mut body = json!({ "login": "thewatcher", "password": DEFAULT_ADMIN_PASSWORD });
     if let Some(new_password) = new_password {
         body["new_password"] = json!(new_password);
     }
@@ -29,7 +29,7 @@ fn default_admin_sign_in(fx: &ApiFixture, new_password: Option<&str>) -> HttpRep
 
 fn admin_id(fx: &ApiFixture) -> i64 {
     fx.store
-        .get_user_by_username("thewatcher")
+        .get_user_by_login("thewatcher")
         .unwrap()
         .expect("the built-in admin exists")
         .user_id
@@ -79,7 +79,9 @@ fn given_the_default_password_when_the_admin_signs_in_with_a_new_one_then_it_rep
 
     // THEN the admin is signed in with a session that can do admin work
     assert_eq!(reply.status, 200, "{}", reply.text());
-    assert_eq!(reply.json()["username"], json!("thewatcher"));
+    assert_eq!(reply.json()["login"], json!("thewatcher"));
+    assert_eq!(reply.json()["level"], json!("admin"));
+    assert_eq!(reply.json()["global"], json!(true));
     let cookie = reply.session_cookie();
     assert!(!cookie.is_empty());
     assert_eq!(status_with(&fx, &cookie, "/api/users"), 200);
@@ -125,7 +127,7 @@ fn given_a_wrong_password_when_a_new_one_is_given_then_the_sign_in_fails_and_not
     // WHEN someone signs in as the admin with a wrong password and a new one
     let reply = sign_in(
         &fx,
-        &json!({ "username": "thewatcher", "password": "not-the-password", "new_password": NEW_PASSWORD }),
+        &json!({ "login": "thewatcher", "password": "not-the-password", "new_password": NEW_PASSWORD }),
     );
 
     // THEN the sign-in fails as any wrong password does, and nothing changes
@@ -161,10 +163,16 @@ fn given_any_account_whose_password_is_the_default_when_it_signs_in_then_a_new_p
     // GIVEN an account an admin gave the default password
     let fx = ApiFixture::new();
     let hash = sodium::hash_password(DEFAULT_ADMIN_PASSWORD).unwrap();
-    fx.store.create_user("dana", &hash, "global_viewer").unwrap();
+    fx.store
+        .create_user(GLOBAL_TENANT_ID, "dana@x.test", &hash, Level::Viewer)
+        .unwrap()
+        .unwrap();
 
     // WHEN it signs in with that password
-    let reply = sign_in(&fx, &json!({ "username": "dana", "password": DEFAULT_ADMIN_PASSWORD }));
+    let reply = sign_in(
+        &fx,
+        &json!({ "login": "dana@x.test", "password": DEFAULT_ADMIN_PASSWORD }),
+    );
 
     // THEN no session is opened and a new password is required
     assert!(requires_a_change(&reply), "{} {}", reply.status, reply.text());
@@ -176,11 +184,18 @@ fn given_a_disabled_account_whose_password_is_the_default_when_it_signs_in_then_
     // GIVEN a disabled account with the default password
     let fx = ApiFixture::new();
     let hash = sodium::hash_password(DEFAULT_ADMIN_PASSWORD).unwrap();
-    let dana = fx.store.create_user("dana", &hash, "global_viewer").unwrap();
-    assert_eq!(fx.store.disable_user(dana, &UserScope::default()).unwrap(), 1);
+    let dana = fx
+        .store
+        .create_user(GLOBAL_TENANT_ID, "dana@x.test", &hash, Level::Viewer)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fx.store.disable_user(dana, GLOBAL_TENANT_ID).unwrap(), 1);
 
     // WHEN it signs in with that password
-    let reply = sign_in(&fx, &json!({ "username": "dana", "password": DEFAULT_ADMIN_PASSWORD }));
+    let reply = sign_in(
+        &fx,
+        &json!({ "login": "dana@x.test", "password": DEFAULT_ADMIN_PASSWORD }),
+    );
 
     // THEN it fails as a wrong password does, without saying the password was right
     assert_eq!(reply.status, 401, "{}", reply.text());
@@ -192,18 +207,21 @@ fn given_an_account_with_its_own_password_when_it_signs_in_with_a_new_one_then_t
     // GIVEN an account with a password of its own
     let fx = ApiFixture::new();
     let hash = sodium::hash_password("erin-own-password").unwrap();
-    fx.store.create_user("erin", &hash, "global_viewer").unwrap();
+    fx.store
+        .create_user(GLOBAL_TENANT_ID, "erin@x.test", &hash, Level::Viewer)
+        .unwrap()
+        .unwrap();
 
     // WHEN it signs in with that password and a new one
     let reply = sign_in(
         &fx,
-        &json!({ "username": "erin", "password": "erin-own-password", "new_password": "erin-next-password" }),
+        &json!({ "login": "erin@x.test", "password": "erin-own-password", "new_password": "erin-next-password" }),
     );
 
     // THEN it is signed in, and only the new password works from now on
     assert_eq!(reply.status, 200, "{}", reply.text());
-    assert!(fx.login("erin", "erin-own-password").is_empty());
-    assert!(!fx.login("erin", "erin-next-password").is_empty());
+    assert!(fx.login("erin@x.test", "erin-own-password").is_empty());
+    assert!(!fx.login("erin@x.test", "erin-next-password").is_empty());
 }
 
 #[test]

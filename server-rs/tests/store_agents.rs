@@ -6,6 +6,7 @@ mod support;
 
 use support::store_backend::{db_path, sqlite_store, store_scenarios};
 use thewatcher::collector_config::{CollectorConfig, DiskMonitorConfig, NetworkInterfaceConfig, ProcessWatchConfig};
+use thewatcher_server::access::{GLOBAL_TENANT_ID, Level};
 use thewatcher_server::store::{AgentRecord, AlertRecord, MaintenanceWindowRecord, MetricsRow, Store};
 
 fn agent(id: &str, approved: bool, first_seen: i64, last_seen: i64) -> AgentRecord {
@@ -69,6 +70,7 @@ fn thresholds_agent() -> AgentRecord {
 
 fn window() -> MaintenanceWindowRecord {
     MaintenanceWindowRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         agent_id: "*".to_string(),
         start_ms: 1000,
         end_ms: 5000,
@@ -317,20 +319,22 @@ store_scenarios! {
     given_a_new_store_when_the_default_admin_is_read_then_it_exists_without_the_plaintext_password(store) {
         // GIVEN an empty in-memory store
         // WHEN users and groups are listed
-        let user = store.get_user_by_username("thewatcher").unwrap();
+        let user = store.get_user_by_login("thewatcher").unwrap();
         // THEN the default admin user exists without storing the plaintext password
         let user = user.unwrap();
-        assert_eq!(user.role, "global_admin");
+        assert_eq!(user.level, Level::Admin);
+        assert_eq!(user.tenant_id, GLOBAL_TENANT_ID);
         assert!(user.built_in);
         assert_ne!(user.password_hash, thewatcher_server::store::DEFAULT_ADMIN_PASSWORD);
     }
 
-    given_a_new_store_when_groups_are_listed_then_the_built_in_admins_group_exists(store) {
+    given_a_new_store_when_groups_are_listed_then_the_global_tenant_has_its_three_groups(store) {
         // GIVEN an empty in-memory store
-        // WHEN users and groups are listed
-        let groups = store.list_groups().unwrap();
-        // THEN the Admins group exists
-        assert!(groups.iter().any(|group| group.name == "Admins" && group.built_in));
+        // WHEN the global tenant's groups are listed
+        let groups = store.list_groups(GLOBAL_TENANT_ID).unwrap();
+        // THEN the viewer, operator and admin groups exist
+        let names: Vec<&str> = groups.iter().map(|group| group.name()).collect();
+        assert_eq!(names, ["viewer", "operator", "admin"]);
     }
 
     given_a_soft_deleted_alert_when_active_queries_run_then_it_is_hidden(store) {
@@ -561,7 +565,7 @@ store_scenarios! {
         // WHEN a maintenance window is created
         let window_id = store.create_maintenance_window(&window()).unwrap();
         // THEN list_maintenance_windows includes it
-        let windows = store.list_maintenance_windows().unwrap();
+        let windows = store.list_maintenance_windows(GLOBAL_TENANT_ID).unwrap();
         assert_eq!(windows.len(), 1);
         assert_eq!(windows[0].window_id, window_id);
         assert_eq!(windows[0].agent_id, "*");
@@ -574,7 +578,7 @@ store_scenarios! {
         // WHEN it is deleted
         store.delete_maintenance_window(window_id).unwrap();
         // THEN the list is empty
-        assert!(store.list_maintenance_windows().unwrap().is_empty());
+        assert!(store.list_maintenance_windows(GLOBAL_TENANT_ID).unwrap().is_empty());
     }
 
     given_four_alerts_when_three_are_bulk_soft_deleted_then_only_one_active_alert_remains(store) {
@@ -598,47 +602,57 @@ store_scenarios! {
 
 // ── SQLite only: reopening a database file ──
 
-/// Creates the file-backed fixture and returns the group ids.
-fn create_grouped_maintained_agent(path: &str) -> (i64, i64) {
+/// Creates the file-backed fixture and returns the tenant and the user's id.
+fn create_tenant_maintained_agent(path: &str) -> (i64, i64) {
     let store = sqlite_store(path);
-    let engineering = store.create_group("Engineering").unwrap();
-    let production = store.create_group("Production").unwrap();
-    let mut rec = agent("agent-grouped", true, 1, 2);
-    rec.hostname = "grouped-host".to_string();
+    let tenant = store.create_tenant("Engineering", 1).unwrap().unwrap();
+    let mut rec = agent("agent-tenant", true, 1, 2);
+    rec.tenant_id = tenant;
+    rec.hostname = "tenant-host".to_string();
     rec.maintenance = true;
     rec.maintenance_reason = "patch window".to_string();
     rec.maintenance_until = 123456;
     store.upsert_agent(&rec).unwrap();
-    store
-        .set_agent_groups("agent-grouped", &[engineering, production])
+    let user = store
+        .create_user(tenant, "eve@example.test", "hash", Level::Operator)
+        .unwrap()
         .unwrap();
-    (engineering, production)
+    (tenant, user)
 }
 
 #[test]
 fn given_a_file_store_with_a_maintained_agent_when_reopened_then_the_maintenance_metadata_is_retained() {
-    // GIVEN a file-backed store with a maintained approved agent assigned to groups
+    // GIVEN a file-backed store with a maintained approved agent of a tenant
     let dir = tempfile::tempdir().unwrap();
-    let path = db_path(dir.path(), "agent-groups-maintenance.db");
-    create_grouped_maintained_agent(&path);
+    let path = db_path(dir.path(), "agent-tenant-maintenance.db");
+    create_tenant_maintained_agent(&path);
     // WHEN the store is reopened
     let reopened = sqlite_store(&path);
     // THEN the agent maintenance metadata is retained
-    let got = reopened.get_agent("agent-grouped").unwrap().unwrap();
+    let got = reopened.get_agent("agent-tenant").unwrap().unwrap();
     assert!(got.maintenance);
     assert_eq!(got.maintenance_reason, "patch window");
     assert_eq!(got.maintenance_until, 123456);
 }
 
 #[test]
-fn given_a_file_store_with_a_grouped_agent_when_reopened_then_the_group_membership_is_retained() {
-    // GIVEN a file-backed store with a maintained approved agent assigned to groups
+fn given_a_file_store_with_a_tenant_agent_and_user_when_reopened_then_the_tenant_and_membership_are_retained() {
+    // GIVEN a file-backed store with a tenant, its agent and an operator
     let dir = tempfile::tempdir().unwrap();
-    let path = db_path(dir.path(), "agent-groups-maintenance.db");
-    let (engineering, production) = create_grouped_maintained_agent(&path);
+    let path = db_path(dir.path(), "agent-tenant-maintenance.db");
+    let (tenant, user) = create_tenant_maintained_agent(&path);
     // WHEN the store is reopened
     let reopened = sqlite_store(&path);
-    // THEN the agent group membership is retained
-    let groups = reopened.get_agent_groups("agent-grouped").unwrap();
-    assert_eq!(groups, vec![engineering, production]);
+    // THEN the agent's tenant and the user's group membership are retained
+    assert_eq!(reopened.get_agent("agent-tenant").unwrap().unwrap().tenant_id, tenant);
+    let operators = reopened
+        .list_groups(tenant)
+        .unwrap()
+        .into_iter()
+        .find(|group| group.level == Level::Operator)
+        .unwrap()
+        .group_id;
+    assert_eq!(reopened.get_user_groups(user).unwrap(), vec![operators]);
+    // AND the reopen did not bootstrap a second global tenant
+    assert_eq!(reopened.list_tenants().unwrap().len(), 2);
 }

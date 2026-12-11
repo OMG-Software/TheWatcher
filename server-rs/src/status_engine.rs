@@ -556,9 +556,11 @@ impl StatusEngine {
                 agent.maintenance_until = 0;
             }
 
-            let window: Option<&MaintenanceWindowRecord> = active_windows
-                .iter()
-                .find(|candidate| candidate.agent_id == "*" || candidate.agent_id == agent.agent_id);
+            // A '*' window covers every agent of its own tenant only (ADR-0018).
+            let window: Option<&MaintenanceWindowRecord> = active_windows.iter().find(|candidate| {
+                candidate.tenant_id == agent.tenant_id
+                    && (candidate.agent_id == "*" || candidate.agent_id == agent.agent_id)
+            });
 
             if let (Some(window), false) = (window, agent.maintenance) {
                 self.enter_maintenance(&agent.agent_id, &format!("mw:{}", window.reason), 0, now_ms)?;

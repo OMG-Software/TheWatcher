@@ -184,7 +184,7 @@ describe('GIVEN a Modal opened from a button', () => {
 
 describe('GIVEN the agent Configure dialog', () => {
   async function openConfigure() {
-    new FakeApi('global_admin').install();
+    new FakeApi('admin').install();
     render(<App />);
     fireEvent.click(within(await screen.findByRole('navigation', { name: 'Dashboard views' })).getByRole('button', { name: 'Agents' }));
     const opener = await screen.findByRole('button', { name: 'Configure' });

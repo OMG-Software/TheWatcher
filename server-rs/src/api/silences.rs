@@ -3,13 +3,13 @@
 
 use serde_json::{Value, json};
 
+use crate::access::Level;
 use crate::indicators;
 use crate::json;
 use crate::store::{SessionRecord, SilenceRecord};
 use crate::validation::{self, limits};
 
 use super::Api;
-use super::auth::is_global_role;
 use super::error::{ApiError, HandlerResult};
 use super::helpers::{check_timestamp, json_integer, now_ms, parse_json_body};
 use super::render::silence_to_json;
@@ -24,17 +24,15 @@ pub(super) fn register(routes: &mut Routes) {
     routes.delete("/api/silences/:id", delete_silence);
 }
 
-/// GET /api/silences: list active and future silence rules (viewer+).
+/// GET /api/silences: the tenant's active and future silence rules (viewer+).
 fn list_silences(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
-    let mut out = Vec::new();
-    for silence in api.store().list_silences()? {
-        if is_global_role(&session.role)
-            || (silence.agent_id != "*" && api.can_access_agent(&session, &silence.agent_id)?)
-        {
-            out.push(silence_to_json(&silence));
-        }
-    }
+    let session = api.require_level(req, Level::Viewer)?;
+    let out: Vec<Value> = api
+        .store()
+        .list_silences(session.tenant_id)?
+        .iter()
+        .map(silence_to_json)
+        .collect();
     res.set_json(&Value::Array(out));
     Ok(())
 }
@@ -43,7 +41,7 @@ fn list_silences(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
 /// A silence or runbook for a kind ("disk") also covers its per-item
 /// indicators ("disk:/"); the dashboard builds its pickers from this list.
 fn list_indicators(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    api.require_role(req, "viewer")?;
+    api.require_level(req, Level::Viewer)?;
     let kinds: Vec<Value> = indicators::KINDS
         .iter()
         .map(|kind| json!({ "name": kind.name, "label": kind.label, "qualifier": kind.qualifier }))
@@ -52,11 +50,13 @@ fn list_indicators(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
     Ok(())
 }
 
-/// POST /api/silences: create a silence rule (operator+).
+/// POST /api/silences: create a silence rule (operator+) for an agent of the
+/// tenant, or `*` for all of them.
 fn create_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
+    let session = api.require_level(req, Level::Operator)?;
     let body = parse_json_body(req)?;
     let mut rec = SilenceRecord {
+        tenant_id: session.tenant_id,
         agent_id: json::value(&body, "agent_id", "*".to_string())?,
         // Store the engine's spelling so the rule matches real alerts.
         indicator: indicators::canonical(&json::value(&body, "indicator", "*".to_string())?),
@@ -94,11 +94,11 @@ fn create_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     if rec.until_ms <= rec.created_at {
         return Err(ApiError::bad_request("until_ms must be in the future"));
     }
-    // The scope is checked again under the change lock, on the caller's role
-    // and groups and the agent as they are now: nothing is written on access
+    // The scope is checked again under the change lock, on the caller's
+    // level and the agent as they are now: nothing is written on access
     // revoked while the request waited.
     let (_change_guard, session) = api.change_lock_authorized(|| {
-        let session = api.require_role(req, "operator")?;
+        let session = api.require_level(req, Level::Operator)?;
         require_silence_scope(api, &session, &rec.agent_id)?;
         api.check_body_agent(&rec.agent_id, true)?;
         Ok(session)
@@ -110,14 +110,14 @@ fn create_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     if rec.until_ms <= rec.created_at {
         return Err(ApiError::bad_request("until_ms must be in the future"));
     }
-    rec.created_by = session.username.clone();
+    rec.created_by = session.login.clone();
     let silence_id = api.store().create_silence(&rec)?;
     log::info!(
         // Quoted: these are the client's text and may hold spaces.
         "Created silence silence_id={silence_id} agent_id={:?} indicator={:?} by={:?}",
         rec.agent_id,
         rec.indicator,
-        session.username
+        session.login
     );
     res.set_json(&json!({ "silence_id": silence_id }));
     Ok(())
@@ -125,13 +125,13 @@ fn create_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
 
 /// DELETE /api/silences/:id: remove a silence rule (operator+).
 fn delete_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
+    let session = api.require_level(req, Level::Operator)?;
     let silence_id = req.path_id()?;
     require_deletable_silence(api, &session, silence_id)?;
     // Checked again under the change lock, on the silence and the caller's
-    // role and groups as they are now.
+    // level as they are now.
     let (_change_guard, ()) = api.change_lock_authorized(|| {
-        let session = api.require_role(req, "operator")?;
+        let session = api.require_level(req, Level::Operator)?;
         require_deletable_silence(api, &session, silence_id)
     })?;
     api.store().delete_silence(silence_id)?;
@@ -139,24 +139,20 @@ fn delete_silence(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     Ok(())
 }
 
-/// A group user may only manage silences of agents in its groups, never a
-/// `*` silence that covers every agent.
+const OUTSIDE_TENANT: &str = "silence is outside your tenant";
+
+/// A silence names an agent of the session's tenant, or `*` for all of them.
 fn require_silence_scope(api: &Api, session: &SessionRecord, agent_id: &str) -> Result<(), ApiError> {
-    if !is_global_role(&session.role) && (agent_id == "*" || !api.can_access_agent(session, agent_id)?) {
-        return Err(ApiError::forbidden("silence is outside the user's groups"));
-    }
-    Ok(())
+    api.require_tenant_agent_or_wildcard(session, agent_id, OUTSIDE_TENANT)
 }
 
-/// Silence `silence_id` exists (404) and is within `session`'s scope (403).
+/// Silence `silence_id` exists (404) and is the session's tenant's (403).
 fn require_deletable_silence(api: &Api, session: &SessionRecord, silence_id: i64) -> Result<(), ApiError> {
-    let Some(found) = api
-        .store()
-        .list_silences()?
-        .into_iter()
-        .find(|silence| silence.silence_id == silence_id)
-    else {
+    let Some(found) = api.store().get_silence(silence_id)? else {
         return Err(ApiError::not_found("silence not found"));
     };
-    require_silence_scope(api, session, &found.agent_id)
+    if found.tenant_id != session.tenant_id {
+        return Err(ApiError::forbidden(OUTSIDE_TENANT));
+    }
+    Ok(())
 }

@@ -360,7 +360,9 @@ The agent enrolls and then keeps retrying until an operator approves it.
 
 **Upgrade.** Install the newer package over the old one and restart the
 service. Config, keys and the database are not part of the package, so they are
-kept.
+kept. Upgrading the server from a release before 0.13.0 needs a new
+database and the agents approved again: follow
+[Upgrading to 0.13.0](installation.md#upgrading-to-0130-from-an-earlier-release).
 
 ```bash
 sudo apt install ./thewatcher-server-debian-12-x86_64.deb

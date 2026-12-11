@@ -1,0 +1,563 @@
+//! Tenants, their three groups, email logins and the tenant scope of every
+//! record the store keeps (ADR-0018 to ADR-0023), against every backend.
+
+mod support;
+
+use support::store_backend::{db_path, store_scenarios};
+use thewatcher_server::access::{BUILT_IN_ADMIN_LOGIN, GLOBAL_TENANT_ID, GLOBAL_TENANT_NAME, Level};
+use thewatcher_server::store::sqlite::SqliteStore;
+use thewatcher_server::store::{
+    AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, LAST_ADMIN, MaintenanceWindowRecord, ONLY_GROUP,
+    OUT_OF_SCOPE, RunbookRecord, SessionRecord, SilenceRecord, Store, ViewRecord,
+};
+
+const HASH: &str = "not-a-real-hash";
+const FAR_FUTURE_MS: i64 = 4_000_000_000_000;
+
+fn new_tenant(store: &dyn Store, name: &str) -> i64 {
+    store
+        .create_tenant(name, 1)
+        .expect("create the tenant")
+        .expect("a free tenant name")
+}
+
+fn new_user(store: &dyn Store, tenant_id: i64, login: &str, level: Level) -> i64 {
+    store
+        .create_user(tenant_id, login, HASH, level)
+        .expect("create the user")
+        .expect("a free login")
+}
+
+fn group_of(store: &dyn Store, tenant_id: i64, level: Level) -> i64 {
+    store
+        .list_groups(tenant_id)
+        .expect("list groups")
+        .into_iter()
+        .find(|group| group.level == level)
+        .expect("every tenant has a group of each level")
+        .group_id
+}
+
+fn level_of(store: &dyn Store, user_id: i64) -> Level {
+    store
+        .get_user(user_id)
+        .expect("read the user")
+        .expect("the user exists")
+        .level
+}
+
+fn new_agent(store: &dyn Store, tenant_id: i64, agent_id: &str) {
+    store
+        .upsert_agent(&AgentRecord {
+            agent_id: agent_id.to_string(),
+            tenant_id,
+            approved: true,
+            ..AgentRecord::default()
+        })
+        .expect("store the agent");
+}
+
+fn session_for(store: &dyn Store, user_id: i64, token: &str) -> SessionRecord {
+    store
+        .create_session(&SessionRecord {
+            token: token.to_string(),
+            user_id,
+            created_at: 1,
+            expires_at: FAR_FUTURE_MS,
+            ..SessionRecord::default()
+        })
+        .expect("create the session");
+    store
+        .get_session(token, 2)
+        .expect("read the session")
+        .expect("the session is live")
+}
+
+store_scenarios! {
+    given_a_new_database_when_opened_then_it_holds_the_global_tenant_its_groups_and_the_built_in_admin(store) {
+        // GIVEN a database opened for the first time
+        // WHEN its tenants, groups and the built-in admin are read
+        let tenants = store.list_tenants().unwrap();
+        let groups = store.list_groups(GLOBAL_TENANT_ID).unwrap();
+        let admin = store.get_user_by_login(BUILT_IN_ADMIN_LOGIN).unwrap().expect("the built-in admin exists");
+        // THEN there is one tenant, the global one, with a group of each level
+        assert_eq!(tenants.len(), 1);
+        assert_eq!(tenants[0].tenant_id, GLOBAL_TENANT_ID);
+        assert_eq!(tenants[0].name, GLOBAL_TENANT_NAME);
+        assert!(tenants[0].is_global);
+        assert!(!tenants[0].suspended);
+        let levels: Vec<Level> = groups.iter().map(|group| group.level).collect();
+        assert_eq!(levels, vec![Level::Viewer, Level::Operator, Level::Admin]);
+        assert!(groups.iter().all(|group| group.tenant_id == GLOBAL_TENANT_ID));
+        // AND the built-in admin is the global tenant's, in its admin group only
+        assert_eq!(admin.tenant_id, GLOBAL_TENANT_ID);
+        assert!(admin.built_in);
+        assert_eq!(admin.level, Level::Admin);
+        assert_eq!(
+            store.get_user_groups(admin.user_id).unwrap(),
+            vec![group_of(store, GLOBAL_TENANT_ID, Level::Admin)]
+        );
+    }
+
+    given_a_tenant_name_when_it_is_created_twice_then_the_second_is_refused_and_the_first_has_its_groups(store) {
+        // GIVEN a tenant "Acme"
+        let acme = new_tenant(store, "Acme");
+        // WHEN another tenant named "Acme" is created
+        let again = store.create_tenant("Acme", 2).unwrap();
+        // THEN it is refused, and the first tenant is not global and has its three groups
+        assert_eq!(again, None);
+        assert_ne!(acme, GLOBAL_TENANT_ID);
+        let tenant = store.get_tenant(acme).unwrap().expect("the tenant exists");
+        assert_eq!(tenant.name, "Acme");
+        assert!(!tenant.is_global);
+        assert_eq!(store.list_groups(acme).unwrap().len(), 3);
+        assert_eq!(store.list_tenants().unwrap().len(), 2);
+    }
+
+    given_a_user_when_looked_up_with_other_capitals_then_it_is_found_and_its_login_is_kept_as_typed(store) {
+        // GIVEN a user created as "Ann.Lee@Example.com"
+        let tenant = new_tenant(store, "Acme");
+        let ann = new_user(store, tenant, "Ann.Lee@Example.com", Level::Operator);
+        // WHEN it is looked up as "ann.lee@example.COM"
+        let found = store.get_user_by_login("ann.lee@example.COM").unwrap().expect("found by its lower case");
+        // THEN it is the same user, with the login as typed and the level of its group
+        assert_eq!(found.user_id, ann);
+        assert_eq!(found.login, "Ann.Lee@Example.com");
+        assert_eq!(found.tenant_id, tenant);
+        assert_eq!(found.level, Level::Operator);
+        // AND a login that differs in more than capitals is another login
+        assert!(store.get_user_by_login("annlee@example.com").unwrap().is_none());
+    }
+
+    given_a_login_taken_in_one_tenant_when_another_tenant_creates_it_then_it_is_refused(store) {
+        // GIVEN bob@example.com in tenant One
+        let one = new_tenant(store, "One");
+        let two = new_tenant(store, "Two");
+        new_user(store, one, "bob@example.com", Level::Viewer);
+        // WHEN tenant Two creates BOB@example.com
+        let created = store.create_user(two, "BOB@example.com", HASH, Level::Admin).unwrap();
+        // THEN it is refused: one address is one account on the server (ADR-0020)
+        assert_eq!(created, None);
+        assert!(store.list_users(two).unwrap().is_empty());
+    }
+
+    given_users_of_two_tenants_when_one_tenant_lists_then_it_sees_only_its_own(store) {
+        // GIVEN a user in each of two tenants
+        let one = new_tenant(store, "One");
+        let two = new_tenant(store, "Two");
+        new_user(store, one, "a@one.test", Level::Viewer);
+        new_user(store, two, "b@two.test", Level::Viewer);
+        // WHEN tenant One's users are listed
+        let logins: Vec<String> = store.list_users(one).unwrap().into_iter().map(|user| user.login).collect();
+        // THEN only its own user is listed
+        assert_eq!(logins, vec!["a@one.test".to_string()]);
+    }
+
+    given_a_viewer_when_added_to_the_operator_group_then_its_level_is_the_highest_of_its_groups(store) {
+        // GIVEN a viewer
+        let tenant = new_tenant(store, "Acme");
+        let user = new_user(store, tenant, "v@acme.test", Level::Viewer);
+        // WHEN it is put in the operator group, twice
+        let operators = group_of(store, tenant, Level::Operator);
+        assert_eq!(store.add_group_member(tenant, operators, user).unwrap(), 1);
+        assert_eq!(store.add_group_member(tenant, operators, user).unwrap(), 1);
+        // THEN it is in both groups and its level is operator
+        assert_eq!(store.get_user_groups(user).unwrap().len(), 2);
+        assert_eq!(level_of(store, user), Level::Operator);
+    }
+
+    given_a_user_when_its_last_group_is_taken_away_then_it_is_put_in_viewer(store) {
+        // GIVEN an operator in the operator group only
+        let tenant = new_tenant(store, "Acme");
+        let user = new_user(store, tenant, "o@acme.test", Level::Operator);
+        let operators = group_of(store, tenant, Level::Operator);
+        // WHEN it is taken out of the operator group
+        let result = store.remove_group_member(tenant, operators, user).unwrap();
+        // THEN it is in the viewer group instead (ADR-0019)
+        assert_eq!(result, 1);
+        assert_eq!(store.get_user_groups(user).unwrap(), vec![group_of(store, tenant, Level::Viewer)]);
+        assert_eq!(level_of(store, user), Level::Viewer);
+    }
+
+    given_a_user_in_viewer_only_when_viewer_is_taken_away_then_it_is_refused(store) {
+        // GIVEN a viewer in the viewer group only
+        let tenant = new_tenant(store, "Acme");
+        let user = new_user(store, tenant, "v@acme.test", Level::Viewer);
+        let viewers = group_of(store, tenant, Level::Viewer);
+        // WHEN it is taken out of the viewer group
+        let result = store.remove_group_member(tenant, viewers, user).unwrap();
+        // THEN it is refused and the user keeps its group
+        assert_eq!(result, ONLY_GROUP);
+        assert_eq!(store.get_user_groups(user).unwrap(), vec![viewers]);
+    }
+
+    given_a_user_in_two_groups_when_one_is_taken_away_then_it_keeps_the_other(store) {
+        // GIVEN a user in viewer and admin, beside another admin
+        let tenant = new_tenant(store, "Acme");
+        new_user(store, tenant, "other-admin@acme.test", Level::Admin);
+        let user = new_user(store, tenant, "u@acme.test", Level::Viewer);
+        let viewers = group_of(store, tenant, Level::Viewer);
+        let admins = group_of(store, tenant, Level::Admin);
+        store.add_group_member(tenant, admins, user).unwrap();
+        // WHEN viewer is taken away
+        assert_eq!(store.remove_group_member(tenant, viewers, user).unwrap(), 1);
+        // THEN it is in admin only
+        assert_eq!(store.get_user_groups(user).unwrap(), vec![admins]);
+        assert_eq!(level_of(store, user), Level::Admin);
+        // AND taking away a group it is not in changes nothing
+        assert_eq!(store.remove_group_member(tenant, viewers, user).unwrap(), 1);
+        assert_eq!(store.get_user_groups(user).unwrap(), vec![admins]);
+    }
+
+    given_a_tenants_only_admin_when_it_would_be_removed_then_every_way_is_refused(store) {
+        // GIVEN a tenant whose only enabled admin is "boss"
+        let tenant = new_tenant(store, "Acme");
+        let boss = new_user(store, tenant, "boss@acme.test", Level::Admin);
+        let admins = group_of(store, tenant, Level::Admin);
+        // WHEN boss is taken out of admin, disabled or deleted
+        // THEN each is refused, and boss is unchanged
+        assert_eq!(store.remove_group_member(tenant, admins, boss).unwrap(), LAST_ADMIN);
+        assert_eq!(store.disable_user(boss, tenant).unwrap(), LAST_ADMIN);
+        assert_eq!(store.disable_user_and_revoke_sessions(boss, tenant).unwrap(), LAST_ADMIN);
+        assert_eq!(store.delete_user(boss, tenant).unwrap(), LAST_ADMIN);
+        let after = store.get_user(boss).unwrap().expect("boss still exists");
+        assert!(!after.disabled);
+        assert_eq!(after.level, Level::Admin);
+    }
+
+    given_a_second_enabled_admin_when_the_first_is_removed_then_it_succeeds(store) {
+        // GIVEN two enabled admins of one tenant, and a disabled one
+        let tenant = new_tenant(store, "Acme");
+        let first = new_user(store, tenant, "first@acme.test", Level::Admin);
+        let second = new_user(store, tenant, "second@acme.test", Level::Admin);
+        let admins = group_of(store, tenant, Level::Admin);
+        // WHEN the first is taken out of admin
+        assert_eq!(store.remove_group_member(tenant, admins, first).unwrap(), 1);
+        // THEN it views, and the second is now the last admin
+        assert_eq!(level_of(store, first), Level::Viewer);
+        assert_eq!(store.disable_user(second, tenant).unwrap(), LAST_ADMIN);
+        // AND a disabled admin does not count as one
+        store.add_group_member(tenant, admins, first).unwrap();
+        assert_eq!(store.disable_user(first, tenant).unwrap(), 1);
+        assert_eq!(store.remove_group_member(tenant, admins, second).unwrap(), LAST_ADMIN);
+    }
+
+    given_the_last_admin_of_one_tenant_when_another_tenant_has_admins_then_it_is_still_the_last(store) {
+        // GIVEN one admin in tenant One and two in tenant Two
+        let one = new_tenant(store, "One");
+        let two = new_tenant(store, "Two");
+        let lonely = new_user(store, one, "lonely@one.test", Level::Admin);
+        new_user(store, two, "x@two.test", Level::Admin);
+        new_user(store, two, "y@two.test", Level::Admin);
+        // WHEN tenant One's admin is disabled
+        // THEN it is refused: the rule counts each tenant's own admins
+        assert_eq!(store.disable_user(lonely, one).unwrap(), LAST_ADMIN);
+    }
+
+    given_the_built_in_admin_when_it_is_taken_out_of_admin_then_it_is_refused_even_beside_other_admins(store) {
+        // GIVEN the built-in admin and a second global admin
+        let builtin = store.get_user_by_login(BUILT_IN_ADMIN_LOGIN).unwrap().unwrap().user_id;
+        new_user(store, GLOBAL_TENANT_ID, "second@global.test", Level::Admin);
+        let admins = group_of(store, GLOBAL_TENANT_ID, Level::Admin);
+        // WHEN the built-in admin is taken out of admin, disabled or deleted
+        // THEN leaving admin is refused, and disabling or deleting it changes nothing (0)
+        assert_eq!(store.remove_group_member(GLOBAL_TENANT_ID, admins, builtin).unwrap(), BUILT_IN_ADMIN);
+        assert_eq!(store.disable_user(builtin, GLOBAL_TENANT_ID).unwrap(), 0);
+        assert_eq!(store.delete_user(builtin, GLOBAL_TENANT_ID).unwrap(), 0);
+        assert_eq!(level_of(store, builtin), Level::Admin);
+    }
+
+    given_another_tenants_user_or_group_when_changed_then_it_is_out_of_scope_and_unchanged(store) {
+        // GIVEN tenant One, and tenant Two with a user
+        let one = new_tenant(store, "One");
+        let two = new_tenant(store, "Two");
+        let stranger = new_user(store, two, "s@two.test", Level::Viewer);
+        let one_operators = group_of(store, one, Level::Operator);
+        let two_operators = group_of(store, two, Level::Operator);
+        // WHEN tenant One changes tenant Two's user or groups
+        // THEN each change is out of scope
+        assert_eq!(store.add_group_member(one, one_operators, stranger).unwrap(), OUT_OF_SCOPE);
+        assert_eq!(store.add_group_member(one, two_operators, stranger).unwrap(), OUT_OF_SCOPE);
+        assert_eq!(store.remove_group_member(one, two_operators, stranger).unwrap(), OUT_OF_SCOPE);
+        assert_eq!(store.disable_user(stranger, one).unwrap(), OUT_OF_SCOPE);
+        assert_eq!(store.disable_user_and_revoke_sessions(stranger, one).unwrap(), OUT_OF_SCOPE);
+        assert_eq!(store.enable_user(stranger, one).unwrap(), OUT_OF_SCOPE);
+        assert_eq!(store.enable_user_and_revoke_sessions(stranger, one).unwrap(), Some(OUT_OF_SCOPE));
+        assert_eq!(store.delete_user(stranger, one).unwrap(), OUT_OF_SCOPE);
+        // AND the user is as it was
+        let after = store.get_user(stranger).unwrap().expect("still exists");
+        assert!(!after.disabled);
+        assert_eq!(after.level, Level::Viewer);
+    }
+
+    given_unknown_ids_when_memberships_or_accounts_change_then_nothing_is_found(store) {
+        // GIVEN a tenant with a user
+        let tenant = new_tenant(store, "Acme");
+        let user = new_user(store, tenant, "u@acme.test", Level::Viewer);
+        let viewers = group_of(store, tenant, Level::Viewer);
+        // WHEN an unknown group or user is named
+        // THEN nothing is found (0)
+        assert_eq!(store.add_group_member(tenant, 999_999, user).unwrap(), 0);
+        assert_eq!(store.add_group_member(tenant, viewers, 999_999).unwrap(), 0);
+        assert_eq!(store.remove_group_member(tenant, viewers, 999_999).unwrap(), 0);
+        assert_eq!(store.disable_user(999_999, tenant).unwrap(), 0);
+        assert_eq!(store.delete_user(999_999, tenant).unwrap(), 0);
+        assert_eq!(store.enable_user_and_revoke_sessions(999_999, tenant).unwrap(), None);
+    }
+
+    given_a_session_when_read_then_it_carries_its_users_login_tenant_and_current_level(store) {
+        // GIVEN a viewer of tenant Acme with a session
+        let tenant = new_tenant(store, "Acme");
+        let user = new_user(store, tenant, "Vic@Acme.test", Level::Viewer);
+        let session = session_for(store, user, "tenant-session");
+        // THEN the session carries the login, the tenant and the level
+        assert_eq!(session.login, "Vic@Acme.test");
+        assert_eq!(session.tenant_id, tenant);
+        assert!(!session.global);
+        assert_eq!(session.level, Level::Viewer);
+        // WHEN the user is put in the admin group
+        store.add_group_member(tenant, group_of(store, tenant, Level::Admin), user).unwrap();
+        // THEN the same session reads as admin at once
+        let reread = store.get_session("tenant-session", 3).unwrap().expect("still live");
+        assert_eq!(reread.level, Level::Admin);
+        // AND a global tenant's session says so
+        let builtin = store.get_user_by_login(BUILT_IN_ADMIN_LOGIN).unwrap().unwrap().user_id;
+        let global = session_for(store, builtin, "global-session");
+        assert!(global.global);
+        assert_eq!(global.tenant_id, GLOBAL_TENANT_ID);
+        assert_eq!(global.level, Level::Admin);
+    }
+
+    given_an_agent_of_one_tenant_when_it_is_upserted_with_another_tenant_then_it_keeps_its_first(store) {
+        // GIVEN an agent of tenant One
+        let one = new_tenant(store, "One");
+        let two = new_tenant(store, "Two");
+        new_agent(store, one, "agent-1");
+        // WHEN it is upserted again naming tenant Two (a reconnect or heartbeat)
+        new_agent(store, two, "agent-1");
+        // THEN it is still tenant One's: an agent's tenant is set once (ADR-0021)
+        assert_eq!(store.get_agent("agent-1").unwrap().unwrap().tenant_id, one);
+    }
+
+    given_alerts_of_two_tenants_when_one_tenant_queries_then_it_gets_only_its_agents_alerts(store) {
+        // GIVEN an alert on an agent of each of two tenants
+        let one = new_tenant(store, "One");
+        let two = new_tenant(store, "Two");
+        new_agent(store, one, "agent-1");
+        new_agent(store, two, "agent-2");
+        for agent_id in ["agent-1", "agent-2"] {
+            store
+                .insert_alert(&AlertRecord {
+                    agent_id: agent_id.to_string(),
+                    indicator: "cpu".to_string(),
+                    old_status: "green".to_string(),
+                    new_status: "red".to_string(),
+                    created_at: 10,
+                    ..AlertRecord::default()
+                })
+                .unwrap();
+        }
+        // WHEN tenant One's alerts are queried, and then every tenant's
+        let ones = store.query_alerts(&AlertQuery { tenant_id: one, ..AlertQuery::default() }).unwrap();
+        let all = store.query_alerts(&AlertQuery::default()).unwrap();
+        // THEN tenant One sees its own alert only, and no tenant filter sees both
+        assert_eq!(ones.len(), 1);
+        assert_eq!(ones[0].agent_id, "agent-1");
+        assert_eq!(all.len(), 2);
+    }
+
+    given_silences_windows_and_runbooks_of_two_tenants_when_one_tenant_lists_then_it_sees_only_its_own(store) {
+        // GIVEN a silence, a maintenance window and a runbook in each of two tenants
+        let one = new_tenant(store, "One");
+        let two = new_tenant(store, "Two");
+        for (tenant_id, reason) in [(one, "one"), (two, "two")] {
+            store
+                .create_silence(&SilenceRecord {
+                    tenant_id,
+                    agent_id: "*".to_string(),
+                    indicator: "*".to_string(),
+                    reason: reason.to_string(),
+                    until_ms: FAR_FUTURE_MS,
+                    created_at: 1,
+                    ..SilenceRecord::default()
+                })
+                .unwrap();
+            store
+                .create_maintenance_window(&MaintenanceWindowRecord {
+                    tenant_id,
+                    agent_id: "*".to_string(),
+                    start_ms: 1,
+                    end_ms: FAR_FUTURE_MS,
+                    reason: reason.to_string(),
+                    created_at: 1,
+                    ..MaintenanceWindowRecord::default()
+                })
+                .unwrap();
+            store
+                .create_runbook(&RunbookRecord {
+                    tenant_id,
+                    indicator: "*".to_string(),
+                    status: "red".to_string(),
+                    url: format!("https://runbooks.test/{reason}"),
+                    notes: reason.to_string(),
+                    ..RunbookRecord::default()
+                })
+                .unwrap();
+        }
+        // WHEN tenant One lists each
+        let silences = store.list_silences(one).unwrap();
+        let windows = store.list_maintenance_windows(one).unwrap();
+        let runbooks = store.list_runbooks(one).unwrap();
+        // THEN each list holds tenant One's record only
+        assert_eq!(silences.iter().map(|s| s.reason.as_str()).collect::<Vec<_>>(), vec!["one"]);
+        assert_eq!(windows.iter().map(|w| w.reason.as_str()).collect::<Vec<_>>(), vec!["one"]);
+        assert_eq!(runbooks.iter().map(|r| r.notes.as_str()).collect::<Vec<_>>(), vec!["one"]);
+        // AND each record read by its id names its tenant
+        assert_eq!(store.get_silence(silences[0].silence_id).unwrap().unwrap().tenant_id, one);
+        assert_eq!(store.get_maintenance_window(windows[0].window_id).unwrap().unwrap().tenant_id, one);
+        assert_eq!(store.get_runbook_by_id(runbooks[0].runbook_id).unwrap().unwrap().tenant_id, one);
+        // AND the engine's list of active windows holds both, each with its tenant
+        let mut active: Vec<i64> = store.active_maintenance_windows(2).unwrap().iter().map(|w| w.tenant_id).collect();
+        active.sort_unstable();
+        assert_eq!(active, vec![one, two]);
+    }
+
+    given_a_star_silence_in_one_tenant_when_another_tenants_agent_is_checked_then_it_is_not_silenced(store) {
+        // GIVEN a "*" silence in tenant One, and an agent in each tenant
+        let one = new_tenant(store, "One");
+        let two = new_tenant(store, "Two");
+        new_agent(store, one, "agent-1");
+        new_agent(store, two, "agent-2");
+        store
+            .create_silence(&SilenceRecord {
+                tenant_id: one,
+                agent_id: "*".to_string(),
+                indicator: "*".to_string(),
+                until_ms: FAR_FUTURE_MS,
+                created_at: 1,
+                ..SilenceRecord::default()
+            })
+            .unwrap();
+        // WHEN each agent's cpu is checked
+        // THEN only tenant One's agent is silenced
+        assert!(store.is_silenced("agent-1", "cpu", 2).unwrap());
+        assert!(!store.is_silenced("agent-2", "cpu", 2).unwrap());
+    }
+
+    given_generic_runbooks_in_two_tenants_when_an_agent_needs_one_then_only_its_tenants_runbook_is_offered(store) {
+        // GIVEN a generic red cpu runbook in each of two tenants, and an agent of tenant Two
+        let one = new_tenant(store, "One");
+        let two = new_tenant(store, "Two");
+        new_agent(store, two, "agent-2");
+        for (tenant_id, url) in [(one, "https://one.test/cpu"), (two, "https://two.test/cpu")] {
+            store
+                .create_runbook(&RunbookRecord {
+                    tenant_id,
+                    indicator: "cpu".to_string(),
+                    status: "red".to_string(),
+                    url: url.to_string(),
+                    ..RunbookRecord::default()
+                })
+                .unwrap();
+        }
+        // WHEN the agent's red cpu alert looks for a runbook
+        let candidates = store.get_runbook_candidates("agent-2", "cpu", "red").unwrap();
+        // THEN only its tenant's runbook is offered (SEC-11)
+        assert_eq!(candidates.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), vec!["https://two.test/cpu"]);
+    }
+
+    given_private_and_public_views_in_two_tenants_when_a_user_lists_then_it_sees_its_own_and_its_tenants_public_ones(store) {
+        // GIVEN in tenant One: Ann's private view, Bob's private and public views;
+        //   in tenant Two: a public view
+        let one = new_tenant(store, "One");
+        let two = new_tenant(store, "Two");
+        let ann = new_user(store, one, "ann@one.test", Level::Operator);
+        let bob = new_user(store, one, "bob@one.test", Level::Operator);
+        let zed = new_user(store, two, "zed@two.test", Level::Operator);
+        for (tenant_id, owner_user_id, name, is_public) in [
+            (one, ann, "ann-private", false),
+            (one, bob, "bob-private", false),
+            (one, bob, "bob-public", true),
+            (two, zed, "zed-public", true),
+        ] {
+            store
+                .create_view(&ViewRecord {
+                    tenant_id,
+                    name: name.to_string(),
+                    owner_user_id,
+                    is_public,
+                    created_at: 1,
+                    ..ViewRecord::default()
+                })
+                .unwrap();
+        }
+        // WHEN Ann lists her tenant's views
+        let views = store.list_views(one, ann).unwrap();
+        // THEN she sees her own and tenant One's public one, with their owners' logins
+        let names: Vec<&str> = views.iter().map(|view| view.name.as_str()).collect();
+        assert_eq!(names, vec!["ann-private", "bob-public"]);
+        assert_eq!(views[1].owner_login, "bob@one.test");
+        assert!(views.iter().all(|view| view.tenant_id == one));
+    }
+
+    given_an_unknown_tenant_when_a_user_is_created_in_it_then_it_fails_and_creates_nothing(store) {
+        // GIVEN no tenant 999999
+        // WHEN a user is created in it
+        let result = store.create_user(999_999, "ghost@nowhere.test", HASH, Level::Viewer);
+        // THEN it fails, and the login is still free
+        assert!(result.is_err());
+        assert!(store.get_user_by_login("ghost@nowhere.test").unwrap().is_none());
+    }
+}
+
+#[test]
+fn given_a_database_an_earlier_release_made_when_it_is_opened_then_it_is_refused_and_left_untouched() {
+    // GIVEN a SQLite file with the users and agents tables of 0.12 and no tenants
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = db_path(dir.path(), "old.db");
+    {
+        let conn = rusqlite::Connection::open(&path).expect("create the old database");
+        conn.execute_batch(
+            "CREATE TABLE users (user_id INTEGER PRIMARY KEY, username TEXT, role TEXT);
+             CREATE TABLE agents (agent_id TEXT PRIMARY KEY);
+             INSERT INTO users(username, role) VALUES('thewatcher', 'global_admin');",
+        )
+        .expect("write the old tables");
+    }
+    // WHEN the store opens it
+    let error = match SqliteStore::open(&path, &support::initial_admin_password) {
+        Ok(_) => panic!("an earlier release's database must be refused"),
+        Err(error) => error.to_string(),
+    };
+    // THEN it is refused with a message that says what to do (ADR-0023)
+    assert!(error.contains("before 0.13.0"), "{error}");
+    assert!(error.contains("empty database"), "{error}");
+    // AND nothing was added to it
+    let conn = rusqlite::Connection::open(&path).expect("reopen the old database");
+    let tenants: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='tenants'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("read the schema");
+    assert_eq!(tenants, 0);
+}
+
+#[test]
+fn given_an_empty_database_file_when_it_is_opened_twice_then_the_second_open_keeps_the_first_bootstrap() {
+    // GIVEN a new database file, opened once
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = db_path(dir.path(), "new.db");
+    let first_admin = {
+        let store = support::store_backend::sqlite_store(&path);
+        store.get_user_by_login(BUILT_IN_ADMIN_LOGIN).unwrap().unwrap()
+    };
+    // WHEN it is opened again
+    let store = support::store_backend::sqlite_store(&path);
+    // THEN there is still one tenant and the same built-in admin
+    assert_eq!(store.list_tenants().unwrap().len(), 1);
+    let admin = store.get_user_by_login(BUILT_IN_ADMIN_LOGIN).unwrap().unwrap();
+    assert_eq!(admin.user_id, first_admin.user_id);
+    assert_eq!(admin.password_hash, first_admin.password_hash);
+}

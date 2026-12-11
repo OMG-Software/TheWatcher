@@ -1,4 +1,4 @@
-//! The agent routes' happy paths and answers: lists scoped to groups,
+//! The agent routes' happy paths and answers: lists scoped to the caller's tenant,
 //! commands and what they store, maintenance, description, runbook,
 //! thresholds, uptime, history and log matches (the behaviour of the routes of
 //! `server/api.cpp` that the C++ tests only reach through other scenarios).
@@ -6,7 +6,7 @@
 mod support;
 
 use serde_json::json;
-use support::api::{ApiFixture, now_ms};
+use support::api::{ApiFixture, Level, now_ms};
 use support::api_agents::{online_agent, queued, sign_in_default_admin};
 use thewatcher::commands::{CommandType, SetIntervalArgs, SetProcessLimitArgs};
 use thewatcher_server::store::{LogMatchRecord, MetricsRow, StatusHistoryRow};
@@ -23,24 +23,25 @@ fn post(fx: &ApiFixture, path: &str, body: serde_json::Value) -> support::api::H
 }
 
 #[test]
-fn given_agents_in_two_groups_when_a_group_operator_lists_agents_then_only_their_groups_agents_come_back() {
-    // GIVEN agents in group A and group B and a group A operator
+fn given_agents_in_two_tenants_when_a_tenant_operator_lists_agents_then_only_their_tenants_agents_come_back() {
+    // GIVEN agents in tenant A, tenant B and the global tenant, and a tenant A operator
     let fx = ApiFixture::new();
-    let group_a = fx.add_group("A");
-    let group_b = fx.add_group("B");
-    fx.add_user("a_op", "group_operator", &[group_a]);
-    fx.add_agent("agent-a", true, &[group_a]);
-    fx.add_agent("agent-b", true, &[group_b]);
+    let tenant_a = fx.add_tenant("A");
+    let tenant_b = fx.add_tenant("B");
+    fx.add_user_in(tenant_a, "a_op", Level::Operator);
+    fx.add_agent_in(tenant_a, "agent-a", true);
+    fx.add_agent_in(tenant_b, "agent-b", true);
+    fx.add_agent("agent-global", true);
 
-    // WHEN they list agents and the agents' metrics
+    // WHEN they list agents
     let agents = fx.request("GET", "/api/agents", "a_op", None);
 
-    // THEN they see agent-a only, with its group ids and revision
+    // THEN they see agent-a only, with its revision and no group ids
     assert_eq!(agents.status, 200);
     let list = agents.body.as_array().unwrap();
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["agent_id"], "agent-a");
-    assert_eq!(list[0]["group_ids"], json!([group_a]));
+    assert!(list[0].get("group_ids").is_none());
     assert_eq!(list[0]["config_revision"].as_str().unwrap().len(), 64);
 }
 
@@ -208,12 +209,12 @@ fn given_an_agent_when_thresholds_are_posted_then_they_are_stored_and_unordered_
 }
 
 #[test]
-fn given_a_global_operator_when_the_collector_save_changes_the_log_monitors_then_it_is_a_403_and_a_global_admin_may() {
-    // GIVEN an agent with no log monitors and a global operator
+fn given_an_operator_when_the_collector_save_changes_the_log_monitors_then_it_is_a_403_and_an_admin_may() {
+    // GIVEN an agent with no log monitors, and an operator and an admin of its tenant
     let fx = ApiFixture::new();
     fx.store.upsert_agent(&online_agent("a1")).unwrap();
-    fx.add_user("admin", "global_admin", &[]);
-    fx.add_user("g_op", "global_operator", &[]);
+    fx.add_user("admin", Level::Admin);
+    fx.add_user("g_op", Level::Operator);
     let mut config = thewatcher::collector_config::CollectorConfig::default();
     config.logs.push(thewatcher::collector_config::LogMonitorConfig {
         path: "/var/log/syslog".to_string(),
@@ -236,13 +237,32 @@ fn given_a_global_operator_when_the_collector_save_changes_the_log_monitors_then
     assert_eq!(operator.status, 403);
     assert_eq!(
         operator.body,
-        json!({ "error": "log monitor paths can only be configured by a global admin" })
+        json!({ "error": "log monitor paths can only be configured by an admin" })
     );
     assert_eq!(admin.status, 200);
     assert_eq!(
         fx.store.get_agent("a1").unwrap().unwrap().collector_config.logs.len(),
         1
     );
+}
+
+#[test]
+fn given_a_collector_save_with_group_ids_when_it_is_posted_then_the_ids_are_ignored() {
+    // GIVEN an agent and an admin of its tenant
+    let fx = ApiFixture::new();
+    fx.store.upsert_agent(&online_agent("a1")).unwrap();
+    fx.add_user("admin", Level::Admin);
+    let before = fx.request("GET", "/api/agents", "admin", None);
+
+    // WHEN the Configure save still carries group_ids, as an older dashboard sends it
+    let body = support::api_agents::collector_body(30, json!({ "group_ids": [1, 2, 3] }));
+    let res = fx.request("POST", "/api/agents/a1/collector_config", "admin", Some(&body));
+
+    // THEN the save succeeds and the agent has no groups to show
+    assert_eq!(before.status, 200);
+    assert_eq!(res.status, 200);
+    let after = fx.request("GET", "/api/agents", "admin", None);
+    assert!(after.body[0].get("group_ids").is_none());
 }
 
 #[test]
@@ -323,19 +343,42 @@ fn given_status_history_and_log_matches_when_requested_then_they_are_listed_for_
 }
 
 #[test]
-fn given_a_pending_agent_when_a_global_viewer_lists_pending_enrollments_then_the_agent_is_rendered() {
-    // GIVEN a pending agent
+fn given_a_pending_agent_when_a_viewer_lists_pending_enrollments_then_the_agent_is_rendered() {
+    // GIVEN a pending agent of the global tenant
     let fx = ApiFixture::new();
-    fx.add_user("global_viewer", "global_viewer", &[]);
-    fx.add_agent("pending-host", false, &[]);
+    fx.add_user("global_viewer", Level::Viewer);
+    fx.add_agent("pending-host", false);
 
-    // WHEN a global viewer lists pending enrollments
+    // WHEN a viewer of that tenant lists pending enrollments
     let res = fx.request("GET", "/api/pending-enrollments", "global_viewer", None);
 
     // THEN the agent is rendered with its record fields
     assert_eq!(res.status, 200);
     assert_eq!(res.body[0]["agent_id"], "pending-host");
     assert_eq!(res.body[0]["approved"], false);
+}
+
+#[test]
+fn given_pending_agents_in_two_tenants_when_a_viewer_lists_pending_enrollments_then_only_their_tenants_come_back() {
+    // GIVEN a pending agent in the global tenant, one in tenant A and one in tenant B
+    let fx = ApiFixture::new();
+    let tenant_a = fx.add_tenant("A");
+    let tenant_b = fx.add_tenant("B");
+    fx.add_user_in(tenant_a, "a_viewer", Level::Viewer);
+    fx.add_user("global_viewer", Level::Viewer);
+    fx.add_agent("pending-global", false);
+    fx.add_agent_in(tenant_a, "pending-a", false);
+    fx.add_agent_in(tenant_b, "pending-b", false);
+
+    // WHEN a tenant A viewer and a global viewer list pending enrollments
+    let from_a = fx.request("GET", "/api/pending-enrollments", "a_viewer", None);
+    let from_global = fx.request("GET", "/api/pending-enrollments", "global_viewer", None);
+
+    // THEN each sees only its own tenant's pending agent
+    assert_eq!(from_a.body.as_array().unwrap().len(), 1);
+    assert_eq!(from_a.body[0]["agent_id"], "pending-a");
+    assert_eq!(from_global.body.as_array().unwrap().len(), 1);
+    assert_eq!(from_global.body[0]["agent_id"], "pending-global");
 }
 
 #[test]

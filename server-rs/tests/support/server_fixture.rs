@@ -5,7 +5,7 @@
 use std::ops::{Deref, DerefMut};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::Value;
 use thewatcher::crypto::generate_curve_keypair;
 use thewatcher_server::config::ServerConfig;
 
@@ -118,8 +118,8 @@ impl ServerFixture {
         self.dir.path()
     }
 
-    pub fn login_as(&mut self, username: &str, password: &str) -> bool {
-        login_as(&mut self.client, username, password)
+    pub fn login_as(&mut self, login: &str, password: &str) -> bool {
+        login_as(&mut self.client, login, password)
     }
 
     /// Logs in as the built-in admin, retrying while the server comes up (or
@@ -159,25 +159,25 @@ impl ServerFixture {
         .is_some()
     }
 
-    /// Enrolls `agent_id` and approves it with `approve_body` (JSON).
-    pub fn enroll_and_approve(&self, agent_id: &str, hostname: &str, approve_body: &str) -> bool {
-        self.enroll_agent(agent_id, hostname) && self.approve(agent_id, approve_body)
+    /// Enrolls `agent_id` as `hostname` and approves it.
+    pub fn enroll_and_approve(&self, agent_id: &str, hostname: &str) -> bool {
+        self.enroll_agent(agent_id, hostname) && self.approve(agent_id)
     }
 
-    /// Enrolls and approves with the default hostname and no groups.
+    /// Enrolls and approves with the default hostname.
     pub fn enroll_and_approve_default(&self, agent_id: &str) -> bool {
-        self.enroll_and_approve(agent_id, "enroll-test-host", r#"{"group_ids":[]}"#)
+        self.enroll_and_approve(agent_id, "enroll-test-host")
     }
 
     /// Approves `agent_id` through the API. True only when the server answers 200.
-    pub fn approve(&self, agent_id: &str, body: &str) -> bool {
+    pub fn approve(&self, agent_id: &str) -> bool {
         self.client
-            .post_json(&format!("/api/agents/{agent_id}/approve"), &[], body)
+            .post_json(&format!("/api/agents/{agent_id}/approve"), &[], "{}")
             .is_some_and(|reply| reply.status == 200)
     }
 
     pub fn approve_default(&self, agent_id: &str) -> bool {
-        self.approve(agent_id, r#"{"group_ids":[]}"#)
+        self.approve(agent_id)
     }
 
     /// Rejects `agent_id` through the API. True only when the server answers 200.
@@ -251,11 +251,6 @@ pub fn find_metrics(client: &HttpClient, agent_id: &str) -> Option<Value> {
     find_by_agent_id(client, "/api/metrics", agent_id).map(|row| row["metrics"].clone())
 }
 
-/// `{"group_ids": [..]}` as the approve route takes it.
-pub fn group_ids_body(group_ids: &[i64]) -> String {
-    json!({ "group_ids": group_ids }).to_string()
-}
-
 // ── Data-plane helpers shared by the integration tests ──────────────────────
 
 impl ServerFixture {
@@ -270,7 +265,7 @@ impl ServerFixture {
         .is_some()
     }
 
-    /// Enrolls `agent_id` with `keys` and approves it (no groups), asserting both worked.
+    /// Enrolls `agent_id` with `keys` and approves it, asserting both worked.
     pub fn enroll_and_approve_with_key(&self, agent_id: &str, public_key_z85: &str) {
         assert!(
             self.enroll_with_key(agent_id, public_key_z85),

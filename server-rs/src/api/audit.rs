@@ -4,10 +4,11 @@
 use thewatcher::log_settings::LogLevel;
 
 /// Replaces control characters and quotes so a value is safe inside a quoted
-/// log field, and bounds its length (128 bytes, cut on a character boundary:
-/// the C++ cut bytes, which could leave half a character in the log).
+/// log field, and bounds its length (256 bytes, so a login of the longest
+/// allowed length, 254, is never cut; cut on a character boundary: the C++
+/// cut bytes, which could leave half a character in the log).
 pub fn sanitize_audit_text(text: &str) -> String {
-    const MAX_LEN: usize = 128;
+    const MAX_LEN: usize = 256;
     let kept = thewatcher::text_safety::truncate_utf8(text, MAX_LEN);
     let mut out: String = kept
         .chars()
@@ -67,9 +68,19 @@ mod tests {
 
     #[test]
     fn given_a_long_target_when_audited_then_it_is_cut_with_an_ellipsis() {
-        // GIVEN a target longer than 128 bytes
-        let line = audit_line("e", "o", "u", "s", &"x".repeat(200));
-        // THEN it is cut at 128 bytes and marked
-        assert!(line.ends_with(&format!("target=\"{}...\"", "x".repeat(128))));
+        // GIVEN a target longer than 256 bytes
+        let line = audit_line("e", "o", "u", "s", &"x".repeat(300));
+        // THEN it is cut at 256 bytes and marked
+        assert!(line.ends_with(&format!("target=\"{}...\"", "x".repeat(256))));
+    }
+
+    #[test]
+    fn given_a_login_of_the_longest_allowed_length_when_audited_then_it_is_kept_whole() {
+        // GIVEN a 254-byte login, the longest an email address may be (ADR-0020)
+        let login = format!("{}@example.com", "a".repeat(254 - "@example.com".len()));
+        // WHEN it is audited as the user
+        let line = audit_line("login", "failure", &login, "10.0.0.1", "");
+        // THEN the whole login is in the line, with no ellipsis
+        assert!(line.contains(&format!("user=\"{login}\"")), "{line}");
     }
 }

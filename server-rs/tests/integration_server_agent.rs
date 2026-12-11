@@ -77,7 +77,7 @@ fn approved_running_agent() -> Lifecycle {
         Duration::from_secs(5),
         Duration::from_millis(50)
     ));
-    assert!(fx.approve(&agent_id, r#"{"group_ids":[]}"#));
+    assert!(fx.approve(&agent_id));
     // A second enrollment request within 10 s is rate-limited, and the agent
     // asks again until it is answered; verify approval via the HTTP API and
     // let the CURVE handshake prove key exchange.

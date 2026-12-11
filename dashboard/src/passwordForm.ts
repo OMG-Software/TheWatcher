@@ -1,4 +1,4 @@
-import type { UserRole } from './models';
+import type { UserLevel } from './models';
 
 /** State of the Change Password modal. `userId` and `instance` are null while it is closed. */
 export interface PasswordFormState {
@@ -19,12 +19,12 @@ export function openPasswordForm(userId: number): PasswordFormState {
 }
 
 /**
- * Own account: any role. Someone else's: only a global admin, because the API
- * refuses every other role with 403. Until the own account is known (`undefined`)
- * only the global admin gets the button.
+ * Own account: any level. Someone else's: only an admin, because the API
+ * refuses every other level with 403. Until the own account is known (`undefined`)
+ * only an admin gets the button.
  */
-export function canChangePassword(role: UserRole, sessionUserId: number | undefined, targetUserId: number): boolean {
-  return role === 'global_admin' || sessionUserId === targetUserId;
+export function canChangePassword(level: UserLevel, sessionUserId: number | undefined, targetUserId: number): boolean {
+  return level === 'admin' || sessionUserId === targetUserId;
 }
 
 /** Changing your own password must prove the current one; an admin reset of someone else does not. */

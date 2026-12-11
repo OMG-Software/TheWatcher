@@ -31,7 +31,7 @@ afterEach(() => {
 
 describe('GIVEN destructive actions (issue #109)', () => {
   it('WHEN Delete is clicked on the Agents page THEN a dialog names the agent and nothing is sent until it is confirmed', async () => {
-    const api = new FakeApi('global_admin');
+    const api = new FakeApi('admin');
     await openDashboard(api);
     goTo('Agents');
 
@@ -46,7 +46,7 @@ describe('GIVEN destructive actions (issue #109)', () => {
   });
 
   it('WHEN the delete dialog is cancelled THEN no request is sent', async () => {
-    const api = new FakeApi('global_admin');
+    const api = new FakeApi('admin');
     await openDashboard(api);
     goTo('Agents');
     fireEvent.click(await screen.findByRole('button', { name: 'Delete' }));
@@ -58,7 +58,7 @@ describe('GIVEN destructive actions (issue #109)', () => {
   });
 
   it('WHEN Maintenance is clicked THEN the operator can enter a reason, and it is what is sent', async () => {
-    const api = new FakeApi('global_admin');
+    const api = new FakeApi('admin');
     await openDashboard(api);
     goTo('Agents');
     fireEvent.click(within(await screen.findByRole('main')).getByRole('button', { name: 'Maintenance' }));
@@ -71,7 +71,7 @@ describe('GIVEN destructive actions (issue #109)', () => {
   });
 
   it('WHEN Maintenance is confirmed without a reason THEN an empty reason is sent, not a made-up one', async () => {
-    const api = new FakeApi('global_admin');
+    const api = new FakeApi('admin');
     await openDashboard(api);
     goTo('Agents');
     fireEvent.click(within(await screen.findByRole('main')).getByRole('button', { name: 'Maintenance' }));
@@ -83,7 +83,7 @@ describe('GIVEN destructive actions (issue #109)', () => {
   });
 
   it('WHEN bulk Archive is clicked THEN the dialog states the count and only a confirm archives', async () => {
-    const api = new FakeApi('global_admin').on('GET /api/alerts', ok([alertRow(1, 'agent-1'), alertRow(2, 'agent-1')]));
+    const api = new FakeApi('admin').on('GET /api/alerts', ok([alertRow(1, 'agent-1'), alertRow(2, 'agent-1')]));
     await openDashboard(api);
     goTo('Alerts');
     fireEvent.click(await screen.findByRole('button', { name: 'Select all alerts' }));
@@ -109,7 +109,7 @@ describe('GIVEN destructive actions (issue #109)', () => {
 
 describe('GIVEN the Alerts page selection (issue #110)', () => {
   it('WHEN a filter hides selected alerts THEN the bulk button counts and archives only the visible ones', async () => {
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/agents', ok([agentRecord('agent-1', 'web-01'), agentRecord('agent-2', 'db-01')]))
       .on('GET /api/alerts', ok([alertRow(1, 'agent-1'), alertRow(2, 'agent-1'), alertRow(3, 'agent-2')]));
     await openDashboard(api);
@@ -127,7 +127,7 @@ describe('GIVEN the Alerts page selection (issue #110)', () => {
   });
 
   it('WHEN an agent has only archived alerts THEN it is in the agent filter once archived alerts are shown', async () => {
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/agents', ok([agentRecord('agent-1', 'web-01'), agentRecord('agent-2', 'db-01')]))
       .on('GET /api/alerts', ok([alertRow(1, 'agent-1')]))
       .on('GET /api/alerts?include_archived=1', ok([alertRow(1, 'agent-1'), alertRow(2, 'agent-2', { deleted_at: 5 })]));
@@ -145,7 +145,7 @@ describe('GIVEN the Alerts page selection (issue #110)', () => {
     const firstPage = Array.from({ length: 1000 }, (_, i) => alertRow(i + 1, 'agent-1'));
     const lastPage = [alertRow(1001, 'agent-1')];
     let requests = 0;
-    const api = new FakeApi('global_admin').on('GET /api/alerts', () => ok(requests++ === 0 ? firstPage : lastPage));
+    const api = new FakeApi('admin').on('GET /api/alerts', () => ok(requests++ === 0 ? firstPage : lastPage));
     await openDashboard(api);
     goTo('Alerts');
 
@@ -157,7 +157,7 @@ describe('GIVEN the Alerts page selection (issue #110)', () => {
 describe('GIVEN an active view that is gone (issue #165)', () => {
   it('WHEN the bookmarked view does not exist THEN the filter and hash are dropped and agents show', async () => {
     window.location.hash = 'view-99';
-    await openDashboard(new FakeApi('global_admin').on('GET /api/views', ok([])));
+    await openDashboard(new FakeApi('admin').on('GET /api/views', ok([])));
 
     expect(await screen.findByText('web-01')).toBeInTheDocument();
     expect(screen.queryByText(/Filtered to view/)).toBeNull();
@@ -168,8 +168,8 @@ describe('GIVEN an active view that is gone (issue #165)', () => {
 
   it('WHEN the view exists THEN only its agents show, with its name', async () => {
     window.location.hash = 'view-1';
-    const views = [{ view_id: 1, name: 'Edge', owner_user_id: 1, owner_username: 'tester', is_public: false, group_id: 0, agent_ids: ['agent-2'], created_at: 1 }];
-    const api = new FakeApi('global_admin')
+    const views = [{ view_id: 1, name: 'Edge', owner_user_id: 1, owner_login: 'tester', is_public: false, agent_ids: ['agent-2'], created_at: 1 }];
+    const api = new FakeApi('admin')
       .on('GET /api/agents', ok([agentRecord('agent-1', 'web-01'), agentRecord('agent-2', 'db-01')]))
       .on('GET /api/views', ok(views));
     await openDashboard(api);
@@ -184,13 +184,13 @@ describe('GIVEN the server status engine (issue #114)', () => {
   const withStatus = (connected: boolean, indicator_status: Record<string, string>) => ({ ...agentRecord('agent-1', 'web-01'), connected, indicator_status });
 
   it('WHEN the server reports cpu red THEN the row shows Critical', async () => {
-    await openDashboard(new FakeApi('global_admin').on('GET /api/agents', ok([withStatus(true, { cpu: 'red', memory: 'green' })])));
+    await openDashboard(new FakeApi('admin').on('GET /api/agents', ok([withStatus(true, { cpu: 'red', memory: 'green' })])));
 
     expect(await screen.findByText('Critical')).toBeInTheDocument();
   });
 
   it('WHEN a host is offline THEN the row says Offline and the summary agrees', async () => {
-    await openDashboard(new FakeApi('global_admin').on('GET /api/agents', ok([withStatus(false, { cpu: 'green', memory: 'green' })])));
+    await openDashboard(new FakeApi('admin').on('GET /api/agents', ok([withStatus(false, { cpu: 'green', memory: 'green' })])));
 
     await waitFor(() => expect(screen.getAllByText('Offline')).toHaveLength(2)); // summary card and row
   });
@@ -198,7 +198,7 @@ describe('GIVEN the server status engine (issue #114)', () => {
 
 describe('GIVEN accessibility of rows and dialogs (issue #115)', () => {
   it('WHEN a row is expanded with the keyboard-reachable toggle THEN aria-expanded flips', async () => {
-    await openDashboard(new FakeApi('global_admin'));
+    await openDashboard(new FakeApi('admin'));
     const toggle = await screen.findByRole('button', { name: 'Expand web-01' });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
 
@@ -208,7 +208,7 @@ describe('GIVEN accessibility of rows and dialogs (issue #115)', () => {
   });
 
   it('WHEN a tab is active THEN it has aria-current', async () => {
-    await openDashboard(new FakeApi('global_admin'));
+    await openDashboard(new FakeApi('admin'));
 
     expect(within(screen.getByRole('navigation')).getByRole('button', { name: 'Monitoring' })).toHaveAttribute('aria-current', 'page');
   });
@@ -227,7 +227,7 @@ describe('GIVEN the retention settings (issue: settings fields)', () => {
   const base = { webhook_url: '', offline_after_seconds: 45, escalation_timeout_seconds: 600, metrics_retention_days: 7, reports_enabled: false, reports_schedule: 'daily', reports_hour: 8, reports_day_of_week: 1, reports_webhook_url: '' };
 
   it('WHEN the server reports the new retention keys THEN they are editable and saved', async () => {
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/settings', ok({ ...base, status_history_retention_days: 90, alerts_retention_days: 90, log_matches_retention_days: 30 }));
     await openDashboard(api);
     goTo('Settings');
@@ -244,7 +244,7 @@ describe('GIVEN the retention settings (issue: settings fields)', () => {
   });
 
   it('WHEN the server does not report them THEN the fields are disabled and no new key is sent', async () => {
-    const api = new FakeApi('global_admin').on('GET /api/settings', ok(base));
+    const api = new FakeApi('admin').on('GET /api/settings', ok(base));
     await openDashboard(api);
     goTo('Settings');
 
@@ -261,7 +261,7 @@ describe('GIVEN the threshold tables in the Configure dialog (settings alignment
   const disk = { mount_point: '/data', device: '/dev/sdb1', enabled: true, thresholds: { warning_percent: 80, degraded_percent: 90, critical_percent: 95 }, anomaly: { multiplier: 0, baseline_window_hours: 24 } };
 
   it('WHEN a cell is edited THEN it is named by its row and column and the save changes only that item', async () => {
-    const api = new FakeApi('global_admin').on('GET /api/agents', ok([{ ...agentRecord('agent-1', 'web-01'), collector_config: { disks: [disk], processes: [{ name: 'nginx', expected_count: 2, enabled: true }] } }]));
+    const api = new FakeApi('admin').on('GET /api/agents', ok([{ ...agentRecord('agent-1', 'web-01'), collector_config: { disks: [disk], processes: [{ name: 'nginx', expected_count: 2, enabled: true }] } }]));
     await openDashboard(api);
     goTo('Agents');
     fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
@@ -282,7 +282,7 @@ describe('GIVEN the threshold tables in the Configure dialog (settings alignment
 
 describe('GIVEN the Log Watches table in the Configure dialog', () => {
   it('WHEN a watch is switched to the journal and named THEN it is saved with its unit in target and no path', async () => {
-    const api = new FakeApi('global_admin');
+    const api = new FakeApi('admin');
     await openDashboard(api);
     goTo('Agents');
     fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
@@ -303,7 +303,7 @@ describe('GIVEN the Log Watches table in the Configure dialog', () => {
 
   it('WHEN an agent has a file watch saved before sources existed THEN it shows as a file watch with its path', async () => {
     const legacy = { path: '/var/log/syslog', pattern: 'error', indicator_name: 'syslog', severity: 'red', enabled: true };
-    const api = new FakeApi('global_admin').on('GET /api/agents', ok([{ ...agentRecord('agent-1', 'web-01'), collector_config: { logs: [legacy] } }]));
+    const api = new FakeApi('admin').on('GET /api/agents', ok([{ ...agentRecord('agent-1', 'web-01'), collector_config: { logs: [legacy] } }]));
     await openDashboard(api);
     goTo('Agents');
     fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
@@ -311,11 +311,46 @@ describe('GIVEN the Log Watches table in the Configure dialog', () => {
     expect(within(dialog()).getByLabelText('Log source')).toHaveValue('file');
     expect(within(dialog()).getByLabelText('Log file path')).toHaveValue('/var/log/syslog');
   });
+
+  it('WHEN an operator opens it THEN the watches are read-only, say why, and a save sends them unchanged', async () => {
+    // GIVEN an operator and an agent with one file watch (log monitors are an admin's: ADR-0019)
+    const watch = { path: '/var/log/syslog', pattern: 'error', indicator_name: 'syslog', severity: 'red', enabled: true, source: 'file', target: '' };
+    const api = new FakeApi('operator').on('GET /api/agents', ok([{ ...agentRecord('agent-1', 'web-01'), collector_config: { logs: [watch] } }]));
+    await openDashboard(api);
+    goTo('Agents');
+    // WHEN the Configure dialog is opened
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
+
+    // THEN no watch can be added, changed or removed, and the dialog says only an admin can
+    expect(within(dialog()).getByRole('button', { name: 'Log Watch' })).toBeDisabled();
+    expect(within(dialog()).getByLabelText('Log source')).toBeDisabled();
+    expect(within(dialog()).getByLabelText('Log file path')).toBeDisabled();
+    expect(within(dialog()).getByLabelText('Log match pattern')).toBeDisabled();
+    expect(within(dialog()).getByRole('button', { name: 'Remove' })).toBeDisabled();
+    expect(within(dialog()).getByText('Only an admin can change log watches.')).toBeInTheDocument();
+
+    // AND the rest of the configuration still saves, with the watch as it was
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/collector_config')).toBe(1));
+    const sent = api.calls.find((call) => call.path === '/api/agents/agent-1/collector_config')?.body as { collector_config: { logs: Record<string, unknown>[] } };
+    expect(sent.collector_config.logs).toEqual([watch]);
+  });
+
+  it('WHEN an admin opens it THEN the watches can be changed and no note is shown', async () => {
+    // GIVEN an admin
+    await openDashboard(new FakeApi('admin'));
+    goTo('Agents');
+    // WHEN the Configure dialog is opened
+    fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
+    // THEN a watch can be added and there is no read-only note
+    expect(within(dialog()).getByRole('button', { name: 'Log Watch' })).toBeEnabled();
+    expect(within(dialog()).queryByText('Only an admin can change log watches.')).not.toBeInTheDocument();
+  });
 });
 
 describe('GIVEN the forms above the lists (page alignment)', () => {
   it('WHEN a maintenance window is filled in by its captions THEN it is scheduled with those values', async () => {
-    const api = new FakeApi('global_admin').on('POST /api/maintenance-windows', ok({ window_id: 1 }));
+    const api = new FakeApi('admin').on('POST /api/maintenance-windows', ok({ window_id: 1 }));
     await openDashboard(api);
     goTo('Maintenance');
 
@@ -332,25 +367,32 @@ describe('GIVEN the forms above the lists (page alignment)', () => {
     expect(body.end_ms - body.start_ms).toBe(2 * 3_600_000);
   });
 
-  it('WHEN a user is filled in by its captions THEN it is created with those values', async () => {
-    const api = new FakeApi('global_admin')
-      .on('GET /api/groups', ok([{ group_id: 3, name: 'Ops', built_in: false }]))
-      .on('POST /api/users', ok({ user_id: 9 }));
+  it('WHEN a user is filled in by its captions THEN it is created with the email, password and starting group', async () => {
+    const api = new FakeApi('admin').on('POST /api/users', ok({ user_id: 9 }));
     await openDashboard(api);
     goTo('Users');
 
-    fireEvent.change(await screen.findByLabelText('Username'), { target: { value: 'carol' } });
+    fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'carol@example.com' } });
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'a-long-enough-password' } });
-    fireEvent.change(screen.getByLabelText('Account type'), { target: { value: 'group_operator' } });
-    fireEvent.change(screen.getByLabelText('Group'), { target: { value: '3' } });
+    fireEvent.change(screen.getByLabelText('Starting group'), { target: { value: 'operator' } });
     fireEvent.click(screen.getByRole('button', { name: 'Add User' }));
 
     await waitFor(() => expect(api.count('POST /api/users')).toBe(1));
-    expect(api.calls.find((call) => call.method === 'POST' && call.path === '/api/users')?.body).toEqual({ username: 'carol', password: 'a-long-enough-password', role: 'group_operator', group_ids: [3] });
+    expect(api.calls.find((call) => call.method === 'POST' && call.path === '/api/users')?.body).toEqual({ login: 'carol@example.com', password: 'a-long-enough-password', group: 'operator' });
+  });
+
+  it('WHEN the new user form is first shown THEN the starting group is viewer and the group list offers the three levels', async () => {
+    await openDashboard(new FakeApi('admin'));
+    goTo('Users');
+
+    const group = await screen.findByLabelText('Starting group');
+
+    expect(group).toHaveValue('viewer');
+    expect(within(group).getAllByRole('option').map((option) => option.getAttribute('value'))).toEqual(['viewer', 'operator', 'admin']);
   });
 
   it('WHEN an agent description is set THEN its box is named for the agent and the description is sent', async () => {
-    const api = new FakeApi('global_admin').on('POST /api/agents/agent-1/description', ok({ ok: true }));
+    const api = new FakeApi('admin').on('POST /api/agents/agent-1/description', ok({ ok: true }));
     await openDashboard(api);
     goTo('Agents');
 
@@ -365,7 +407,7 @@ describe('GIVEN the forms above the lists (page alignment)', () => {
 describe('GIVEN an expanded row (issue #111)', () => {
   it('WHEN the poll interval passes THEN its history is fetched again', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    const api = new FakeApi('global_admin');
+    const api = new FakeApi('admin');
     await openDashboard(api);
     fireEvent.click(await screen.findByRole('button', { name: 'Expand web-01' }));
     await waitFor(() => expect(api.count('GET /api/metrics/agent-1?limit=20')).toBe(1));
@@ -378,7 +420,7 @@ describe('GIVEN an expanded row (issue #111)', () => {
 
 describe('GIVEN the maintenance reason (review)', () => {
   it('WHEN the reason has surrounding spaces THEN it is sent exactly as typed', async () => {
-    const api = new FakeApi('global_admin');
+    const api = new FakeApi('admin');
     await openDashboard(api);
     goTo('Agents');
     fireEvent.click(within(await screen.findByRole('main')).getByRole('button', { name: 'Maintenance' }));
@@ -393,7 +435,7 @@ describe('GIVEN the maintenance reason (review)', () => {
 
 describe('GIVEN many expanded rows (review: bounded polling)', () => {
   const four = () =>
-    new FakeApi('global_admin').on('GET /api/agents', ok(['a', 'b', 'c', 'd'].map((id) => agentRecord(`agent-${id}`, `host-${id}`))));
+    new FakeApi('admin').on('GET /api/agents', ok(['a', 'b', 'c', 'd'].map((id) => agentRecord(`agent-${id}`, `host-${id}`))));
 
   it('WHEN four rows are expanded THEN only the three most recent keep polling, and the oldest can be refreshed by hand', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -415,7 +457,7 @@ describe('GIVEN many expanded rows (review: bounded polling)', () => {
 
   it('WHEN the tab is hidden THEN detail polling pauses', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
-    const api = new FakeApi('global_admin');
+    const api = new FakeApi('admin');
     await openDashboard(api);
     fireEvent.click(await screen.findByRole('button', { name: 'Expand web-01' }));
     await waitFor(() => expect(api.count('GET /api/metrics/agent-1?limit=20')).toBe(1));
@@ -434,7 +476,7 @@ describe('GIVEN time-based rows (review: useNow)', () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     const now = Date.now();
     const windows = [{ window_id: 1, agent_id: '*', start_ms: now - 60_000, end_ms: now + 2000, reason: 'patch', created_by: 'tester', created_at: 1 }];
-    await openDashboard(new FakeApi('global_admin').on('GET /api/maintenance-windows', ok(windows)));
+    await openDashboard(new FakeApi('admin').on('GET /api/maintenance-windows', ok(windows)));
     goTo('Maintenance');
     const row = (await screen.findByText('patch')).closest('tr') as HTMLElement;
     expect(row).toHaveClass('maint-active');
@@ -495,7 +537,7 @@ describe('GIVEN a dialog that focuses its own field (review: focus return)', () 
 
 describe('GIVEN the component status dots (review: Sonar S6845)', () => {
   it('WHEN a dot is rendered THEN it is a real button named with its status', async () => {
-    await openDashboard(new FakeApi('global_admin'));
+    await openDashboard(new FakeApi('admin'));
 
     expect(await screen.findByRole('button', { name: /^CPU: / })).toBeInTheDocument();
   });
@@ -503,7 +545,7 @@ describe('GIVEN the component status dots (review: Sonar S6845)', () => {
 
 describe('GIVEN review fixes on the Monitoring and Alerts pages (PR 190)', () => {
   it('WHEN a component status dot is clicked THEN the row does not expand or collapse', async () => {
-    await openDashboard(new FakeApi('global_admin'));
+    await openDashboard(new FakeApi('admin'));
     const dot = await screen.findByRole('button', { name: /^CPU: / });
 
     fireEvent.click(dot);
@@ -515,7 +557,7 @@ describe('GIVEN review fixes on the Monitoring and Alerts pages (PR 190)', () =>
   });
 
   it('WHEN a filter hides selected alerts and is then cleared THEN the hidden alerts are no longer selected', async () => {
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/agents', ok([agentRecord('agent-1', 'web-01'), agentRecord('agent-2', 'db-01')]))
       .on('GET /api/alerts', ok([alertRow(1, 'agent-1'), alertRow(3, 'agent-2')]));
     await openDashboard(api);
@@ -532,7 +574,7 @@ describe('GIVEN review fixes on the Monitoring and Alerts pages (PR 190)', () =>
 
   it('WHEN a row is collapsed THEN its in-flight history and log requests are aborted', async () => {
     const hold = deferred<FakeReply>();
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/metrics/agent-1?limit=20', () => hold.promise)
       .on('GET /api/agents/agent-1/log-matches?limit=20', () => hold.promise);
     const fetchMock = api.install();

@@ -6,6 +6,7 @@ mod support;
 use std::sync::Arc;
 
 use support::engine::{insert_approved_agent, memory_store};
+use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::retention::run_retention;
 use thewatcher_server::store::{
     AlertRecord, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, SilenceRecord, StatusHistoryRow, Store,
@@ -90,6 +91,7 @@ fn fixture() -> Arc<dyn Store> {
         .expect("log match");
 
     let expired = SilenceRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         agent_id: "*".to_string(),
         indicator: "*".to_string(),
         until_ms: NOW - 200 * DAY,
@@ -104,6 +106,7 @@ fn fixture() -> Arc<dyn Store> {
     s.create_silence(&active).expect("silence");
 
     let finished = MaintenanceWindowRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         agent_id: "*".to_string(),
         start_ms: NOW - 201 * DAY,
         end_ms: NOW - 200 * DAY,
@@ -183,8 +186,11 @@ fn given_expired_silences_and_finished_windows_when_retention_runs_then_they_are
     run_retention(store.as_ref(), NOW).expect("retention");
 
     // THEN expired silences and finished windows are removed, active ones stay
-    assert_eq!(store.list_silences().expect("silences").len(), 1);
-    assert_eq!(store.list_maintenance_windows().expect("windows").len(), 1);
+    assert_eq!(store.list_silences(GLOBAL_TENANT_ID).expect("silences").len(), 1);
+    assert_eq!(
+        store.list_maintenance_windows(GLOBAL_TENANT_ID).expect("windows").len(),
+        1
+    );
 }
 
 #[test]

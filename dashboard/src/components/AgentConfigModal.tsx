@@ -10,26 +10,26 @@ import { ColumnHeading, MBPS_COLUMNS, MetricRow, MetricTable, PERCENT_COLUMNS } 
 import { NumberField } from './Field';
 import { Modal } from './Modal';
 import { ActionFailureContext, type RunAction } from '../hooks/useRunAction';
-import type { AgentCollectorConfigUpdate, CollectorConfig, DashboardAgent, DiskMonitorConfig, GroupRecord, LogMonitorConfig, LogSource, NetworkInterfaceConfig, ProcessWatchConfig } from '../models';
+import type { AgentCollectorConfigUpdate, CollectorConfig, DashboardAgent, DiskMonitorConfig, LogMonitorConfig, LogSource, NetworkInterfaceConfig, ProcessWatchConfig } from '../models';
 import { DEFAULT_ANOMALY_CONFIG, DEFAULT_PERCENT_THRESHOLDS } from '../status';
 
 export function AgentConfigModal({
   agent: agentProp,
   busy,
-  global,
-  groups,
+  canEditLogs,
   onClose,
   operator,
   runAction,
 }: {
   agent: DashboardAgent;
   busy: boolean;
-  global: boolean;
-  groups: GroupRecord[];
+  /** Log watches read files, journals and Event Log channels on the host, so only an admin changes them (ADR-0019). */
+  canEditLogs: boolean;
   onClose: () => void;
   operator: boolean;
   runAction: RunAction;
 }) {
+  const logsLocked = !canEditLogs;
   // Snapshot the agent once. The parent polls every 5s and rebuilds `agents` with new object
   // references, which would otherwise re-render the form on every poll and fight the
   // controlled inputs. The parent gives this modal `key={agent.id}`, so opening a different
@@ -106,34 +106,6 @@ export function AgentConfigModal({
         }}
       >
         <div className="config-grid">
-          <section>
-            <h2>Access</h2>
-            {/* An agent can belong to several groups: one checkbox per group keeps every membership. */}
-            <fieldset
-              className="group-checks"
-              disabled={!global}
-              title="Controls which group-scoped users can see alerts, metrics, maintenance, and views for this agent. Only global users can change it."
-            >
-              <legend>Groups</legend>
-              {groups.map((group) => (
-                <label className="check-control" key={group.group_id}>
-                  <input
-                    type="checkbox"
-                    checked={(draft.group_ids ?? []).includes(group.group_id)}
-                    onChange={(event) =>
-                      setDraft((current) => {
-                        const others = (current.group_ids ?? []).filter((id) => id !== group.group_id);
-                        return { ...current, group_ids: event.target.checked ? [...others, group.group_id] : others };
-                      })
-                    }
-                  />
-                  <span>{group.name}</span>
-                </label>
-              ))}
-              {groups.length === 0 ? <div className="empty-config">No groups defined.</div> : null}
-            </fieldset>
-          </section>
-
           <section>
             <h2>Collection</h2>
             <div className="field-grid two-columns">
@@ -292,6 +264,7 @@ export function AgentConfigModal({
               <h2>Log Watches</h2>
               <ActionButton
                 busy={false}
+                disabled={logsLocked}
                 icon={<Plus size={14} />}
                 label="Log Watch"
                 onClick={() =>
@@ -302,6 +275,7 @@ export function AgentConfigModal({
                 }
               />
             </div>
+            {logsLocked ? <p className="state-note">Only an admin can change log watches.</p> : null}
             {(draft.collector_config.logs ?? []).length > 0 ? (
               <div className="config-table log-columns">
                 <div className="config-table-head">
@@ -319,9 +293,9 @@ export function AgentConfigModal({
                 {(draft.collector_config.logs ?? []).map((log, index) => (
                   <div className="config-table-row" key={`log:${index}`}>
                     <span className="config-table-check">
-                      <input aria-label="Enabled" type="checkbox" checked={log.enabled} onChange={(event) => updateLog(index, (current) => ({ ...current, enabled: event.target.checked }))} />
+                      <input aria-label="Enabled" type="checkbox" checked={log.enabled} disabled={logsLocked} onChange={(event) => updateLog(index, (current) => ({ ...current, enabled: event.target.checked }))} />
                     </span>
-                    <select aria-label="Log source" value={logSourceOf(log)} onChange={(event) => updateLog(index, (current) => withLogSource(current, event.target.value as LogSource))}>
+                    <select aria-label="Log source" value={logSourceOf(log)} disabled={logsLocked} onChange={(event) => updateLog(index, (current) => withLogSource(current, event.target.value as LogSource))}>
                       {LOG_SOURCES.map((option) => (
                         <option key={option.value} value={option.value}>{option.label}</option>
                       ))}
@@ -329,17 +303,18 @@ export function AgentConfigModal({
                     <input
                       aria-label={logSourceOption(log).locationLabel}
                       value={logLocation(log)}
+                      disabled={logsLocked}
                       placeholder={logSourceOption(log).placeholder}
                       onChange={(event) => updateLog(index, (current) => withLogLocation(current, event.target.value))}
                     />
-                    <input aria-label="Log match pattern" value={log.pattern} placeholder="regex pattern" onChange={(event) => updateLog(index, (current) => ({ ...current, pattern: event.target.value }))} />
-                    <input aria-label="Log indicator name" value={log.indicator_name} placeholder="indicator name" onChange={(event) => updateLog(index, (current) => ({ ...current, indicator_name: event.target.value }))} />
-                    <select aria-label="Log severity" value={log.severity} onChange={(event) => updateLog(index, (current) => ({ ...current, severity: event.target.value as LogMonitorConfig['severity'] }))}>
+                    <input aria-label="Log match pattern" value={log.pattern} disabled={logsLocked} placeholder="regex pattern" onChange={(event) => updateLog(index, (current) => ({ ...current, pattern: event.target.value }))} />
+                    <input aria-label="Log indicator name" value={log.indicator_name} disabled={logsLocked} placeholder="indicator name" onChange={(event) => updateLog(index, (current) => ({ ...current, indicator_name: event.target.value }))} />
+                    <select aria-label="Log severity" value={log.severity} disabled={logsLocked} onChange={(event) => updateLog(index, (current) => ({ ...current, severity: event.target.value as LogMonitorConfig['severity'] }))}>
                       <option value="yellow">Warning</option>
                       <option value="amber">Degraded</option>
                       <option value="red">Critical</option>
                     </select>
-                    <ActionButton busy={false} danger icon={<Trash2 size={14} />} label="Remove" onClick={() => updateConfig((config) => ({ ...config, logs: (config.logs ?? []).filter((_, currentIndex) => currentIndex !== index) }))} />
+                    <ActionButton busy={false} danger disabled={logsLocked} icon={<Trash2 size={14} />} label="Remove" onClick={() => updateConfig((config) => ({ ...config, logs: (config.logs ?? []).filter((_, currentIndex) => currentIndex !== index) }))} />
                   </div>
                 ))}
               </div>

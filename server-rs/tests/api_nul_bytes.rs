@@ -5,40 +5,35 @@
 mod support;
 
 use serde_json::json;
-use support::api::{ApiFixture, now_ms};
+use support::api::{ApiFixture, GLOBAL_TENANT_ID, Level, now_ms};
 use support::api_config::approved_agent;
 
 const HOUR_MS: i64 = 3_600_000;
 
 fn admin_with_agent() -> ApiFixture {
     let fx = ApiFixture::new();
-    fx.add_user("admin", "global_admin", &[]);
+    fx.add_user("admin", Level::Admin);
     fx.store.upsert_agent(&approved_agent("a1")).unwrap();
     fx
 }
 
 #[test]
-fn given_an_admin_when_a_group_name_contains_a_nul_byte_then_it_is_400_and_no_group_is_created() {
+fn given_an_admin_when_a_new_users_login_contains_a_nul_byte_then_it_is_400_and_no_user_is_created() {
     // GIVEN an admin session
     let fx = admin_with_agent();
+    let users_before = fx.store.list_users(GLOBAL_TENANT_ID).unwrap().len();
 
-    // WHEN a group is created with a NUL byte in its name
+    // WHEN a user is created with a NUL byte in its login
     let reply = fx.request(
         "POST",
-        "/api/groups",
+        "/api/users",
         "admin",
-        Some(&json!({ "name": "ops\u{0}shadow" })),
+        Some(&json!({ "login": "ops\u{0}shadow@example.com", "password": "a-long-password" })),
     );
 
     // THEN it is a 400 and nothing is stored
     assert_eq!(reply.status, 400);
-    assert!(
-        fx.store
-            .list_groups()
-            .unwrap()
-            .iter()
-            .all(|group| !group.name.starts_with("ops"))
-    );
+    assert_eq!(fx.store.list_users(GLOBAL_TENANT_ID).unwrap().len(), users_before);
 }
 
 #[test]
@@ -63,7 +58,7 @@ fn given_an_admin_when_a_maintenance_reason_contains_a_nul_byte_then_it_is_400_a
     // THEN it is a 400 naming the field, and nothing is stored
     assert_eq!(reply.status, 400);
     assert_eq!(reply.body["error"], "reason must not contain NUL characters");
-    assert!(fx.store.list_maintenance_windows().unwrap().is_empty());
+    assert!(fx.store.list_maintenance_windows(GLOBAL_TENANT_ID).unwrap().is_empty());
 }
 
 #[test]
@@ -81,7 +76,7 @@ fn given_an_admin_when_a_silence_reason_contains_a_nul_byte_then_it_is_400_and_n
 
     // THEN it is a 400 and nothing is stored
     assert_eq!(reply.status, 400);
-    assert!(fx.store.list_silences().unwrap().is_empty());
+    assert!(fx.store.list_silences(GLOBAL_TENANT_ID).unwrap().is_empty());
 }
 
 #[test]
@@ -99,7 +94,7 @@ fn given_an_admin_when_runbook_notes_contain_a_nul_byte_then_it_is_400_and_no_ru
 
     // THEN it is a 400 and nothing is stored
     assert_eq!(reply.status, 400);
-    assert!(fx.store.list_runbooks().unwrap().is_empty());
+    assert!(fx.store.list_runbooks(GLOBAL_TENANT_ID).unwrap().is_empty());
 }
 
 /// A collector config whose `field` holds a NUL byte, every other text valid.
@@ -121,7 +116,7 @@ fn given_an_admin_when_a_runbook_agent_id_contains_a_nul_byte_then_it_is_400_bef
     // nothing is stored
     assert_eq!(reply.status, 400);
     assert_eq!(reply.body["error"], "agent_id must not contain NUL characters");
-    assert!(fx.store.list_runbooks().unwrap().is_empty());
+    assert!(fx.store.list_runbooks(GLOBAL_TENANT_ID).unwrap().is_empty());
 }
 
 #[test]
@@ -260,23 +255,22 @@ fn given_an_open_alert_when_it_is_acknowledged_with_a_nul_byte_in_the_note_then_
     assert_eq!(fx.store.get_alert(alert).unwrap().unwrap().acknowledged_at, 0);
 }
 
-/// An operator limited to one group, and an agent "a1" outside it. The scope
-/// check looks the agent's groups up in the store, which PostgreSQL cannot do
-/// for an id with a NUL byte (500); the id must be refused before that.
-fn group_operator() -> ApiFixture {
+/// An operator of the global tenant, and an agent "a1" of another tenant. The
+/// scope check looks the agent's tenant up in the store, which PostgreSQL
+/// cannot do for an id with a NUL byte (500); the id must be refused before that.
+fn tenant_operator() -> ApiFixture {
     let fx = ApiFixture::new();
-    let ops = fx.add_group("ops");
-    let other = fx.add_group("other");
-    fx.add_user("op", "group_operator", &[ops]);
-    fx.add_agent("a1", true, &[other]);
+    let other = fx.add_tenant("other");
+    fx.add_user("op", Level::Operator);
+    fx.add_agent_in(other, "a1", true);
     fx
 }
 
 #[test]
-fn given_a_group_operator_when_a_maintenance_window_names_an_agent_id_with_a_nul_byte_then_it_is_400_before_any_lookup()
-{
-    // GIVEN an operator limited to one group
-    let fx = group_operator();
+fn given_a_tenant_operator_when_a_maintenance_window_names_an_agent_id_with_a_nul_byte_then_it_is_400_before_any_lookup()
+ {
+    // GIVEN an operator of a tenant that does not hold the agent
+    let fx = tenant_operator();
     let start = now_ms();
 
     // WHEN they create a maintenance window for an agent id holding a NUL byte
@@ -291,13 +285,13 @@ fn given_a_group_operator_when_a_maintenance_window_names_an_agent_id_with_a_nul
     // answer, and nothing is stored
     assert_eq!(reply.status, 400);
     assert_eq!(reply.body["error"], "agent_id must not contain NUL characters");
-    assert!(fx.store.list_maintenance_windows().unwrap().is_empty());
+    assert!(fx.store.list_maintenance_windows(GLOBAL_TENANT_ID).unwrap().is_empty());
 }
 
 #[test]
-fn given_a_group_operator_when_a_silence_names_an_agent_id_with_a_nul_byte_then_it_is_400_before_any_lookup() {
-    // GIVEN an operator limited to one group
-    let fx = group_operator();
+fn given_a_tenant_operator_when_a_silence_names_an_agent_id_with_a_nul_byte_then_it_is_400_before_any_lookup() {
+    // GIVEN an operator of a tenant that does not hold the agent
+    let fx = tenant_operator();
 
     // WHEN they create a silence for an agent id holding a NUL byte
     let reply = fx.request(
@@ -310,5 +304,5 @@ fn given_a_group_operator_when_a_silence_names_an_agent_id_with_a_nul_byte_then_
     // THEN it is 400 naming the field, and nothing is stored
     assert_eq!(reply.status, 400);
     assert_eq!(reply.body["error"], "agent_id must not contain NUL characters");
-    assert!(fx.store.list_silences().unwrap().is_empty());
+    assert!(fx.store.list_silences(GLOBAL_TENANT_ID).unwrap().is_empty());
 }

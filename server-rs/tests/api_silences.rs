@@ -4,15 +4,17 @@
 mod support;
 
 use serde_json::json;
-use support::api::{ApiFixture, now_ms};
+use support::api::{ApiFixture, GLOBAL_TENANT_ID, Level, now_ms};
 use support::api_config::{AccessWorld, approved_agent, send_raw};
 use thewatcher_server::store::SilenceRecord;
 
 const HOUR_MS: i64 = 3_600_000;
 
-fn silence_for(w: &AccessWorld, agent_id: &str) -> i64 {
+/// A silence of `tenant_id` for `agent_id`.
+fn silence_for(w: &AccessWorld, tenant_id: i64, agent_id: &str) -> i64 {
     w.store()
         .create_silence(&SilenceRecord {
+            tenant_id,
             agent_id: agent_id.to_string(),
             indicator: "*".to_string(),
             until_ms: now_ms() + HOUR_MS,
@@ -24,7 +26,7 @@ fn silence_for(w: &AccessWorld, agent_id: &str) -> i64 {
 
 fn admin_with_agent() -> ApiFixture {
     let fx = ApiFixture::new();
-    fx.add_user("admin", "global_admin", &[]);
+    fx.add_user("admin", Level::Admin);
     fx.store.upsert_agent(&approved_agent("a1")).unwrap();
     fx
 }
@@ -32,13 +34,13 @@ fn admin_with_agent() -> ApiFixture {
 // ── #66 read access ──────────────────────────────────────────────────────────
 
 #[test]
-fn given_a_silence_when_a_global_viewer_lists_silences_then_it_is_200_with_data() {
+fn given_a_silence_when_a_viewer_of_its_tenant_lists_silences_then_it_is_200_with_data() {
     // GIVEN a silence for agent-a
     let w = AccessWorld::new();
-    silence_for(&w, "agent-a");
+    silence_for(&w, w.tenant_a, "agent-a");
 
-    // WHEN a global viewer lists silences
-    let silences = w.fx.request("GET", "/api/silences", "global_viewer", None);
+    // WHEN a tenant A viewer lists silences
+    let silences = w.fx.request("GET", "/api/silences", "a_viewer", None);
 
     // THEN it is 200 with data
     assert_eq!(silences.status, 200);
@@ -46,21 +48,29 @@ fn given_a_silence_when_a_global_viewer_lists_silences_then_it_is_200_with_data(
 }
 
 #[test]
-fn given_silences_when_a_group_viewer_lists_them_then_only_those_of_their_agents_come_back() {
-    // GIVEN a silence for agent-a, one for agent-b and one for every agent
+fn given_silences_when_viewers_list_them_then_each_sees_only_those_of_their_tenant() {
+    // GIVEN a silence for agent-a and one for every agent of tenant A, and the same for tenant B
     let w = AccessWorld::new();
-    silence_for(&w, "agent-a");
-    silence_for(&w, "agent-b");
-    silence_for(&w, "*");
+    silence_for(&w, w.tenant_a, "agent-a");
+    silence_for(&w, w.tenant_a, "*");
+    silence_for(&w, w.tenant_b, "agent-b");
+    silence_for(&w, w.tenant_b, "*");
 
-    // WHEN a group A viewer and a global viewer list silences
-    let group = w.fx.request("GET", "/api/silences", "a_viewer", None);
+    // WHEN a tenant A viewer and a global viewer list silences
+    let tenant = w.fx.request("GET", "/api/silences", "a_viewer", None);
     let global = w.fx.request("GET", "/api/silences", "global_viewer", None);
 
-    // THEN the group viewer sees only the silence of their agent, the global viewer all three
-    assert_eq!(group.body.as_array().unwrap().len(), 1);
-    assert_eq!(group.body[0]["agent_id"], "agent-a");
-    assert_eq!(global.body.as_array().unwrap().len(), 3);
+    // THEN the tenant viewer sees the two of tenant A, the global viewer none
+    let mut agents: Vec<&str> = tenant
+        .body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|silence| silence["agent_id"].as_str().unwrap())
+        .collect();
+    agents.sort_unstable();
+    assert_eq!(agents, vec!["*", "agent-a"]);
+    assert!(global.body.as_array().unwrap().is_empty());
 }
 
 // ── Creating and deleting ────────────────────────────────────────────────────
@@ -82,7 +92,7 @@ fn given_an_admin_when_a_silence_is_created_then_it_is_stored_with_the_engines_i
     // THEN the rule is stored with the engine's spelling and the creator
     assert_eq!(res.status, 200);
     let id = res.body["silence_id"].as_i64().unwrap();
-    let stored = fx.store.list_silences().unwrap();
+    let stored = fx.store.list_silences(GLOBAL_TENANT_ID).unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].silence_id, id);
     assert_eq!(stored[0].indicator, "process:nginx");
@@ -106,17 +116,17 @@ fn given_an_admin_when_a_silence_has_no_agent_or_indicator_then_it_covers_every_
 
     // THEN it covers "*" and "*"
     assert_eq!(res.status, 200);
-    let stored = fx.store.list_silences().unwrap();
+    let stored = fx.store.list_silences(GLOBAL_TENANT_ID).unwrap();
     assert_eq!((stored[0].agent_id.as_str(), stored[0].indicator.as_str()), ("*", "*"));
 }
 
 #[test]
-fn given_a_group_operator_when_they_silence_every_agent_or_a_foreign_agent_then_it_is_403() {
+fn given_a_tenant_operator_when_they_silence_every_agent_or_a_foreign_agent_then_only_the_foreign_one_is_403() {
     // GIVEN the access world
     let w = AccessWorld::new();
     let until = now_ms() + HOUR_MS;
 
-    // WHEN a group A operator silences every agent, a foreign agent, or their own agent
+    // WHEN a tenant A operator silences every agent, a tenant B agent, an unknown agent, or their own agent
     let all =
         w.fx.request("POST", "/api/silences", "a_op", Some(&json!({ "until_ms": until })));
     let foreign = w.fx.request(
@@ -125,6 +135,12 @@ fn given_a_group_operator_when_they_silence_every_agent_or_a_foreign_agent_then_
         "a_op",
         Some(&json!({ "agent_id": "agent-b", "until_ms": until })),
     );
+    let unknown = w.fx.request(
+        "POST",
+        "/api/silences",
+        "a_op",
+        Some(&json!({ "agent_id": "ghost", "until_ms": until })),
+    );
     let own = w.fx.request(
         "POST",
         "/api/silences",
@@ -132,12 +148,55 @@ fn given_a_group_operator_when_they_silence_every_agent_or_a_foreign_agent_then_
         Some(&json!({ "agent_id": "agent-a", "until_ms": until })),
     );
 
-    // THEN the first two are 403 and the last is accepted
-    assert_eq!(all.status, 403);
-    assert_eq!(all.body["error"], "silence is outside the user's groups");
+    // THEN '*' (the tenant's agents) and their own agent are accepted, the other tenant's is 403, the unknown 404
+    assert_eq!(all.status, 200);
     assert_eq!(foreign.status, 403);
+    assert_eq!(foreign.body["error"], "silence is outside your tenant");
+    assert_eq!(unknown.status, 404);
     assert_eq!(own.status, 200);
-    assert_eq!(w.store().list_silences().unwrap().len(), 1);
+    let stored = w.store().list_silences(w.tenant_a).unwrap();
+    assert_eq!(stored.len(), 2);
+    assert!(stored.iter().all(|silence| silence.tenant_id == w.tenant_a));
+    assert!(w.store().list_silences(w.tenant_b).unwrap().is_empty());
+}
+
+#[test]
+fn given_the_global_admin_when_they_silence_a_tenant_agent_then_it_is_403() {
+    // GIVEN the access world
+    let w = AccessWorld::new();
+
+    // WHEN the global admin silences a tenant A agent
+    let res = w.fx.request(
+        "POST",
+        "/api/silences",
+        "admin",
+        Some(&json!({ "agent_id": "agent-a", "until_ms": now_ms() + HOUR_MS })),
+    );
+
+    // THEN it is refused: a global user acts inside the global tenant until it selects another
+    assert_eq!(res.status, 403);
+    assert!(w.store().list_silences(w.tenant_a).unwrap().is_empty());
+}
+
+#[test]
+fn given_a_viewer_when_they_create_or_delete_a_silence_then_it_is_403() {
+    // GIVEN a silence of tenant A
+    let w = AccessWorld::new();
+    let id = silence_for(&w, w.tenant_a, "agent-a");
+
+    // WHEN a tenant A viewer creates and deletes one
+    let create = w.fx.request(
+        "POST",
+        "/api/silences",
+        "a_viewer",
+        Some(&json!({ "agent_id": "agent-a", "until_ms": now_ms() + HOUR_MS })),
+    );
+    let delete = w.fx.request("DELETE", &format!("/api/silences/{id}"), "a_viewer", None);
+
+    // THEN both are 403 and the silence stays
+    assert_eq!(create.status, 403);
+    assert_eq!(delete.status, 403);
+    assert_eq!(w.store().list_silences(w.tenant_a).unwrap().len(), 1);
 }
 
 #[test]
@@ -174,39 +233,75 @@ fn given_an_admin_when_the_silence_body_is_not_json_content_then_it_is_415() {
 }
 
 #[test]
-fn given_a_silence_when_a_global_operator_deletes_it_then_it_is_gone() {
+fn given_a_silence_when_an_operator_of_its_tenant_deletes_it_then_it_is_gone() {
     // GIVEN a silence
     let w = AccessWorld::new();
-    let id = silence_for(&w, "agent-a");
+    let id = silence_for(&w, w.tenant_a, "agent-a");
 
-    // WHEN a global operator deletes it
-    let res = w.fx.request("DELETE", &format!("/api/silences/{id}"), "g_op", None);
+    // WHEN a tenant A operator deletes it
+    let res = w.fx.request("DELETE", &format!("/api/silences/{id}"), "a_op", None);
 
     // THEN it is gone
     assert_eq!(res.body, json!({ "ok": true }));
-    assert!(w.store().list_silences().unwrap().is_empty());
+    assert!(w.store().list_silences(w.tenant_a).unwrap().is_empty());
 }
 
 #[test]
-fn given_silences_when_a_group_operator_deletes_a_foreign_or_global_one_then_it_is_403() {
-    // GIVEN a silence for agent-a, one for agent-b and one for every agent
+fn given_silences_when_a_tenant_operator_deletes_another_tenants_or_an_unknown_one_then_403_and_404() {
+    // GIVEN a silence for agent-a and one for every agent of tenant A, and the same for tenant B
     let w = AccessWorld::new();
-    let own = silence_for(&w, "agent-a");
-    let foreign = silence_for(&w, "agent-b");
-    let all = silence_for(&w, "*");
+    let own = silence_for(&w, w.tenant_a, "agent-a");
+    let own_all = silence_for(&w, w.tenant_a, "*");
+    let foreign = silence_for(&w, w.tenant_b, "agent-b");
+    let foreign_all = silence_for(&w, w.tenant_b, "*");
 
-    // WHEN a group A operator deletes each
+    // WHEN a tenant A operator deletes each of tenant B's, an unknown one, then their own two
     let foreign_res =
         w.fx.request("DELETE", &format!("/api/silences/{foreign}"), "a_op", None);
-    let all_res = w.fx.request("DELETE", &format!("/api/silences/{all}"), "a_op", None);
+    let foreign_all_res =
+        w.fx.request("DELETE", &format!("/api/silences/{foreign_all}"), "a_op", None);
+    let unknown_res = w.fx.request("DELETE", "/api/silences/999999", "a_op", None);
     let own_res = w.fx.request("DELETE", &format!("/api/silences/{own}"), "a_op", None);
+    let own_all_res =
+        w.fx.request("DELETE", &format!("/api/silences/{own_all}"), "a_op", None);
 
-    // THEN the foreign and the global ones are refused, their own is deleted
+    // THEN the other tenant's are refused, the unknown one is not found, their own are deleted
     assert_eq!(foreign_res.status, 403);
-    assert_eq!(all_res.status, 403);
-    assert_eq!(foreign_res.body["error"], "silence is outside the user's groups");
+    assert_eq!(foreign_all_res.status, 403);
+    assert_eq!(foreign_res.body["error"], "silence is outside your tenant");
+    assert_eq!(unknown_res.status, 404);
     assert_eq!(own_res.status, 200);
-    assert_eq!(w.store().list_silences().unwrap().len(), 2);
+    assert_eq!(own_all_res.status, 200);
+    assert!(w.store().list_silences(w.tenant_a).unwrap().is_empty());
+    assert_eq!(w.store().list_silences(w.tenant_b).unwrap().len(), 2);
+}
+
+#[test]
+fn given_a_silence_when_the_global_operator_deletes_it_then_it_is_403() {
+    // GIVEN a silence of tenant A
+    let w = AccessWorld::new();
+    let id = silence_for(&w, w.tenant_a, "agent-a");
+
+    // WHEN the global operator deletes it
+    let res = w.fx.request("DELETE", &format!("/api/silences/{id}"), "g_op", None);
+
+    // THEN it is refused and the silence stays
+    assert_eq!(res.status, 403);
+    assert_eq!(w.store().list_silences(w.tenant_a).unwrap().len(), 1);
+}
+
+#[test]
+fn given_a_silence_of_the_global_tenant_when_the_global_operator_deletes_it_then_it_is_gone() {
+    // GIVEN a silence of the global tenant
+    let w = AccessWorld::new();
+    let id = silence_for(&w, GLOBAL_TENANT_ID, "*");
+
+    // WHEN the global operator deletes it
+    let res = w.fx.request("DELETE", &format!("/api/silences/{id}"), "g_op", None);
+
+    // THEN it is gone
+    assert_eq!(res.status, 200);
+    assert!(w.store().list_silences(GLOBAL_TENANT_ID).unwrap().is_empty());
 }
 
 // ── Shared limits (#69) ──────────────────────────────────────────────────────
@@ -291,7 +386,7 @@ fn given_an_admin_when_a_silence_end_is_fractional_then_it_is_400() {
 
 #[test]
 fn given_a_viewer_when_the_indicator_kinds_are_listed_then_the_six_kinds_come_back_with_label_and_qualifier() {
-    // GIVEN a global viewer
+    // GIVEN a tenant viewer
     let w = AccessWorld::new();
 
     // WHEN the indicator kinds are listed
@@ -328,7 +423,7 @@ fn given_an_admin_when_a_silence_names_a_100_byte_indicator_then_it_is_stored() 
 
     // THEN it is accepted and stored under that indicator
     assert_eq!(reply.status, 200);
-    let stored = fx.store.list_silences().unwrap();
+    let stored = fx.store.list_silences(GLOBAL_TENANT_ID).unwrap();
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].indicator, indicator);
 }
@@ -349,5 +444,5 @@ fn given_an_admin_when_a_silence_names_a_257_byte_indicator_then_it_is_400() {
     // THEN it is refused, naming the limit, and nothing is stored
     assert_eq!(reply.status, 400);
     assert_eq!(reply.body["error"], "indicator must be 1 to 256 characters");
-    assert!(fx.store.list_silences().unwrap().is_empty());
+    assert!(fx.store.list_silences(GLOBAL_TENANT_ID).unwrap().is_empty());
 }

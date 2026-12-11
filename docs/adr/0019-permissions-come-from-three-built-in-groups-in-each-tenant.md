@@ -47,6 +47,11 @@ roles.
   `thewatcher` cannot leave the global tenant's admin group.
 - **Who manages users.** A tenant's admins manage its users and their groups.
   Global admins can do the same in any tenant they are viewing.
+- **Views are private or tenant-wide.** A saved view used to be shared with
+  one group. Groups are now levels, so a view is either private to its owner
+  or public to the whole tenant. Its owner edits and deletes it, and any
+  operator or admin of the tenant may edit or delete a public one. A view
+  names only its tenant's agents.
 - **The Groups tab.** It shows one group at a time. The left panel lists the
   tenant's users who are not in the group, the right panel lists its members,
   and clicking a user moves them to the other panel. Each click adds or removes
@@ -75,6 +80,10 @@ roles.
 - **Save a group's whole member list at once.** One request would save the
   tab. Rejected: two admins editing the same group at once would overwrite each
   other.
+- **Share a view with one of the three groups.** This would keep the view's
+  group field. Rejected by the owner: sharing with "the operators" adds a
+  choice that matters little once every user sees every agent of the tenant,
+  so a view is private or public to the tenant.
 
 ## Consequences
 

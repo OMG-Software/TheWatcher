@@ -5,12 +5,12 @@ use std::sync::MutexGuard;
 
 use serde_json::{Value, json};
 
+use crate::access::Level;
 use crate::json;
 use crate::store::{AlertCursor, AlertQuery, SessionRecord};
 use crate::validation::{self, limits};
 
 use super::Api;
-use super::auth::is_global_role;
 use super::error::{ApiError, HandlerResult};
 use super::helpers::{is_json_content_type, now_ms, query_limit, truncate_utf8};
 use super::render::alert_to_json;
@@ -31,15 +31,15 @@ pub(super) fn register(routes: &mut Routes) {
     routes.delete("/api/alerts/:id", archive_alert);
 }
 
-/// GET /api/alerts and /api/alerts/unacknowledged. Filtering, group
-/// visibility and paging happen in one store query (?limit=, then either
+/// GET /api/alerts and /api/alerts/unacknowledged: the alerts of the
+/// tenant's agents. Filtering, the tenant and paging happen in one store query (?limit=, then either
 /// ?offset= or the keyset cursor ?before_created_at=&before_alert_id=).
 fn list_alerts(api: &Api, req: &Request, res: &mut Response, unacknowledged_only: bool) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
+    let session = api.require_level(req, Level::Viewer)?;
     let mut query = AlertQuery {
         unacknowledged_only,
         include_deleted: !unacknowledged_only && req.param("include_archived") == "1",
-        visible_to_user_id: visible_to(&session),
+        tenant_id: session.tenant_id,
         ..AlertQuery::default()
     };
     query.limit = query_limit(req, "limit", limits::DEFAULT_PAGE_SIZE, limits::MAX_PAGE_SIZE)?;
@@ -79,25 +79,16 @@ fn list_alerts(api: &Api, req: &Request, res: &mut Response, unacknowledged_only
     Ok(())
 }
 
-/// 0 (every alert) for a global role, otherwise the user whose groups decide.
-fn visible_to(session: &SessionRecord) -> i64 {
-    if is_global_role(&session.role) {
-        0
-    } else {
-        session.user_id
-    }
-}
-
 /// Checks the alert a single-alert route targets. Answers 404 when it does
-/// not exist, 403 when its agent is outside the user's groups (an archived
-/// alert still exists, so another group's archived alert is a 403 too), and
-/// 404 when it is archived and the caller may see it.
+/// not exist, 403 when its agent is another tenant's (an archived alert
+/// still exists, so another tenant's archived alert is a 403 too), and 404
+/// when it is archived and the caller may see it.
 fn require_accessible_alert(api: &Api, session: &SessionRecord, alert_id: i64) -> Result<(), ApiError> {
     let Some(alert) = api.store().get_alert(alert_id)? else {
         return Err(ApiError::not_found("alert not found"));
     };
     if !api.can_access_agent(session, &alert.agent_id)? {
-        return Err(ApiError::forbidden("alert is outside the user's groups"));
+        return Err(ApiError::forbidden("alert is outside your tenant"));
     }
     if alert.deleted_at != 0 {
         return Err(ApiError::not_found("alert not found"));
@@ -121,7 +112,7 @@ fn read_note(body: &Value) -> Result<String, ApiError> {
 }
 
 fn acknowledge_alert(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
+    let session = api.require_level(req, Level::Operator)?;
     let alert_id = req.path_id()?;
     require_accessible_alert(api, &session, alert_id)?;
     let mut note = String::new();
@@ -134,12 +125,12 @@ fn acknowledge_alert(api: &Api, req: &Request, res: &mut Response) -> HandlerRes
     }
     let (_change_guard, session) = lock_for_alert(api, req, alert_id)?;
     api.store()
-        .acknowledge_alert(alert_id, &session.username, now_ms(), &note)?;
+        .acknowledge_alert(alert_id, &session.login, now_ms(), &note)?;
     res.set_json(&json!({ "ok": true }));
     Ok(())
 }
 
-/// The change lock, with the caller's role and its access to alert
+/// The change lock, with the caller's level and its access to alert
 /// `alert_id` checked again under it: nothing is written on access revoked
 /// while the request waited. Returns the lock and the session as it is now.
 fn lock_for_alert<'a>(
@@ -148,7 +139,7 @@ fn lock_for_alert<'a>(
     alert_id: i64,
 ) -> Result<(MutexGuard<'a, ()>, SessionRecord), ApiError> {
     api.change_lock_authorized(|| {
-        let session = api.require_role(req, "operator")?;
+        let session = api.require_level(req, Level::Operator)?;
         require_accessible_alert(api, &session, alert_id)?;
         Ok(session)
     })
@@ -199,17 +190,16 @@ struct BulkTargets {
     alert_ids: Vec<i64>,
 }
 
-/// The change lock, with the caller's role read again under it, and the ids
-/// among `alert_ids` that exist, are not archived and are visible to the
-/// caller as it is now (one store query). An alert whose agent left the
-/// caller's groups while the request waited is not among them.
+/// The change lock, with the caller's level read again under it, and the ids
+/// among `alert_ids` that exist, are not archived and belong to the caller's
+/// tenant (one store query).
 fn lock_for_bulk<'a>(
     api: &'a Api,
     req: &Request,
     alert_ids: Vec<i64>,
 ) -> Result<(MutexGuard<'a, ()>, BulkTargets), ApiError> {
     api.change_lock_authorized(|| {
-        let session = api.require_role(req, "operator")?;
+        let session = api.require_level(req, Level::Operator)?;
         if alert_ids.is_empty() {
             return Ok(BulkTargets {
                 session,
@@ -217,7 +207,7 @@ fn lock_for_bulk<'a>(
             });
         }
         let query = AlertQuery {
-            visible_to_user_id: visible_to(&session),
+            tenant_id: session.tenant_id,
             alert_ids,
             ..AlertQuery::default()
         };
@@ -235,18 +225,18 @@ fn lock_for_bulk<'a>(
 }
 
 fn bulk_acknowledge(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    api.require_role(req, "operator")?;
+    api.require_level(req, Level::Operator)?;
     let (body, alert_ids) = bulk_request(req)?;
     let note = read_note(&body)?;
     let (_change_guard, targets) = lock_for_bulk(api, req, alert_ids)?;
     api.store()
-        .bulk_acknowledge_alerts(&targets.alert_ids, &targets.session.username, now_ms(), &note)?;
+        .bulk_acknowledge_alerts(&targets.alert_ids, &targets.session.login, now_ms(), &note)?;
     res.set_json(&json!({ "ok": true, "count": targets.alert_ids.len() }));
     Ok(())
 }
 
 fn bulk_archive(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    api.require_role(req, "operator")?;
+    api.require_level(req, Level::Operator)?;
     let (_, alert_ids) = bulk_request(req)?;
     let (_change_guard, targets) = lock_for_bulk(api, req, alert_ids)?;
     api.store().bulk_soft_delete_alerts(&targets.alert_ids, now_ms())?;
@@ -255,7 +245,7 @@ fn bulk_archive(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 }
 
 fn archive_alert(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
+    let session = api.require_level(req, Level::Operator)?;
     let alert_id = req.path_id()?;
     require_accessible_alert(api, &session, alert_id)?;
     let (_change_guard, _) = lock_for_alert(api, req, alert_id)?;

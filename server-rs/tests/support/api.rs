@@ -4,8 +4,8 @@
 //!
 //! The server listens on an OS-assigned port of 127.0.0.1 over an in-memory
 //! SQLite store. [`ApiFixture::add_user`] creates a user with a ready-made
-//! session per role, so tests can call the REST API as any role without paying
-//! for an Argon2 login each time.
+//! session in the group of a level, so tests can call the REST API at any
+//! level, in any tenant, without paying for an Argon2 login each time.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -15,6 +15,7 @@ use std::time::Duration;
 
 pub use super::INITIAL_ADMIN_PASSWORD;
 use serde_json::{Value, json};
+pub use thewatcher_server::access::{GLOBAL_TENANT_ID, Level};
 use thewatcher_server::api::{ApiServer, DEFAULT_LOGIN_IP_WINDOW_MS, DEFAULT_LOGIN_LOCKOUT_MS};
 use thewatcher_server::sodium;
 use thewatcher_server::store::{AgentRecord, SessionRecord, Store, make_store};
@@ -161,8 +162,8 @@ fn parse_reply(raw: &[u8]) -> Option<HttpReply> {
 
 /// POSTs credentials to /api/login and, on success, makes the session cookie a
 /// default header of `client`.
-pub fn login_as(client: &mut HttpClient, username: &str, password: &str) -> bool {
-    let body = json!({ "username": username, "password": password }).to_string();
+pub fn login_as(client: &mut HttpClient, login: &str, password: &str) -> bool {
+    let body = json!({ "login": login, "password": password }).to_string();
     let Some(reply) = client.post_json("/api/login", &[], &body) else {
         return false;
     };
@@ -174,11 +175,11 @@ pub fn login_as(client: &mut HttpClient, username: &str, password: &str) -> bool
     true
 }
 
-/// Signs in as `username` with `password`, setting `new_password` as part of
+/// Signs in as `login` with `password`, setting `new_password` as part of
 /// the sign-in, and on success makes the session cookie a default header of
 /// `client`.
-pub fn login_changing_password(client: &mut HttpClient, username: &str, password: &str, new_password: &str) -> bool {
-    let body = json!({ "username": username, "password": password, "new_password": new_password }).to_string();
+pub fn login_changing_password(client: &mut HttpClient, login: &str, password: &str, new_password: &str) -> bool {
+    let body = json!({ "login": login, "password": password, "new_password": new_password }).to_string();
     let Some(reply) = client.post_json("/api/login", &[], &body) else {
         return false;
     };
@@ -304,7 +305,7 @@ impl ApiFixture {
         }
         let admin = self
             .store
-            .get_user_by_username("thewatcher")
+            .get_user_by_login("thewatcher")
             .expect("read the built-in admin")
             .expect("the built-in admin exists");
         let hash = sodium::hash_password(ADMIN_PASSWORD).expect("hash the test admin password");
@@ -320,51 +321,81 @@ impl ApiFixture {
         self.login("thewatcher", ADMIN_PASSWORD)
     }
 
-    /// Creates group `name` and returns its id.
-    pub fn add_group(&self, name: &str) -> i64 {
-        self.store.create_group(name).expect("create group")
+    /// Creates a tenant, with its three groups, and returns its id.
+    pub fn add_tenant(&self, name: &str) -> i64 {
+        self.store
+            .create_tenant(name, now_ms())
+            .expect("create tenant")
+            .expect("a tenant name not yet taken")
     }
 
-    /// Creates a user with `role` in `groups` and a session for it (token
-    /// `token-<key>`). The user is addressed later by `key` (any label the test
-    /// likes). Returns the user id.
-    pub fn add_user(&self, key: &str, role: &str, groups: &[i64]) -> i64 {
+    /// The id of the tenant's group of `level`.
+    pub fn group_id(&self, tenant_id: i64, level: Level) -> i64 {
+        self.store
+            .list_groups(tenant_id)
+            .expect("list groups")
+            .iter()
+            .find(|group| group.level == level)
+            .expect("every tenant has a group of each level")
+            .group_id
+    }
+
+    /// Creates a user of the global tenant in the group of `level`, with a
+    /// session (token `token-<key>`). Its login is `key` (the store takes any
+    /// login; the API asks for an email address), which also addresses it in
+    /// [`ApiFixture::request`]. Returns the user id.
+    pub fn add_user(&self, key: &str, level: Level) -> i64 {
+        self.add_user_in(GLOBAL_TENANT_ID, key, level)
+    }
+
+    /// As [`ApiFixture::add_user`], in tenant `tenant_id`.
+    pub fn add_user_in(&self, tenant_id: i64, key: &str, level: Level) -> i64 {
         // Not a credential: a placeholder that no password verifies against.
-        self.add_user_with_hash(key, role, groups, "not-a-real-hash")
+        self.add_user_with_hash_in(tenant_id, key, level, "not-a-real-hash")
     }
 
     /// As [`ApiFixture::add_user`] with a real password hash, for a test that
     /// verifies the user's current password.
-    pub fn add_user_with_hash(&self, key: &str, role: &str, groups: &[i64], password_hash: &str) -> i64 {
-        let user_id = self.store.create_user(key, password_hash, role).expect("create user");
-        self.store.set_user_groups(user_id, groups).expect("set user groups");
+    pub fn add_user_with_hash(&self, key: &str, level: Level, password_hash: &str) -> i64 {
+        self.add_user_with_hash_in(GLOBAL_TENANT_ID, key, level, password_hash)
+    }
+
+    /// As [`ApiFixture::add_user_with_hash`], in tenant `tenant_id`.
+    pub fn add_user_with_hash_in(&self, tenant_id: i64, key: &str, level: Level, password_hash: &str) -> i64 {
+        let user_id = self
+            .store
+            .create_user(tenant_id, key, password_hash, level)
+            .expect("create user")
+            .expect("a login not yet taken");
         let created_at = now_ms();
         self.store
             .create_session(&SessionRecord {
                 token: format!("token-{key}"),
                 user_id,
-                username: key.to_string(),
-                role: role.to_string(),
                 created_at,
                 expires_at: created_at + 3_600_000,
+                ..SessionRecord::default()
             })
             .expect("create session");
         user_id
     }
 
-    /// Stores an agent. `groups` is only applied when given.
-    pub fn add_agent(&self, agent_id: &str, approved: bool, groups: &[i64]) {
+    /// Stores an agent of the global tenant.
+    pub fn add_agent(&self, agent_id: &str, approved: bool) {
+        self.add_agent_in(GLOBAL_TENANT_ID, agent_id, approved);
+    }
+
+    /// Stores an agent of tenant `tenant_id`.
+    pub fn add_agent_in(&self, tenant_id: i64, agent_id: &str, approved: bool) {
         let rec = AgentRecord {
             agent_id: agent_id.to_string(),
+            tenant_id,
             hostname: format!("{agent_id}-host"),
             platform: "linux".to_string(),
             approved,
             ..AgentRecord::default()
         };
         self.store.upsert_agent(&rec).expect("store agent");
-        if !groups.is_empty() {
-            self.store.set_agent_groups(agent_id, groups).expect("set agent groups");
-        }
     }
 
     /// Sends a request as the user added under `as_user`; an empty key sends no
@@ -399,8 +430,8 @@ impl ApiFixture {
     }
 
     /// Logs in and returns the `tw_session=<token>` cookie, or "" on failure.
-    pub fn login(&self, username: &str, password: &str) -> String {
-        let body = json!({ "username": username, "password": password }).to_string();
+    pub fn login(&self, login: &str, password: &str) -> String {
+        let body = json!({ "login": login, "password": password }).to_string();
         match self.client.post_json("/api/login", &[], &body) {
             Some(reply) if reply.status == 200 => reply.session_cookie(),
             _ => String::new(),
@@ -414,9 +445,10 @@ impl ApiFixture {
             .map_or(0, |reply| reply.status)
     }
 
-    /// Creates a user through the API as the session `cookie` and returns its id.
-    pub fn create_user(&self, cookie: &str, username: &str, password: &str, role: &str) -> i64 {
-        let body = json!({ "username": username, "password": password, "role": role }).to_string();
+    /// Creates a user through the API as the session `cookie`, in the group
+    /// named `group`, and returns its id.
+    pub fn create_user(&self, cookie: &str, login: &str, password: &str, group: &str) -> i64 {
+        let body = json!({ "login": login, "password": password, "group": group }).to_string();
         let reply = self
             .client
             .post_json("/api/users", &[("Cookie", cookie)], &body)

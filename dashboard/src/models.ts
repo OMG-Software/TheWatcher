@@ -1,7 +1,8 @@
 export type HealthColor = 'green' | 'yellow' | 'amber' | 'red' | 'grey' | 'blue';
 
 export type ComponentKey = 'cpu' | 'memory' | 'disk' | 'network' | 'processes' | 'heartbeat';
-export type UserRole = 'global_admin' | 'global_operator' | 'global_viewer' | 'group_admin' | 'group_operator' | 'group_viewer';
+/** A user's level in their tenant: the highest of the groups they belong to. */
+export type UserLevel = 'viewer' | 'operator' | 'admin';
 
 export interface AgentRecord {
   agent_id: string;
@@ -23,7 +24,6 @@ export interface AgentRecord {
   last_seen: number;
   description: string;
   runbook_markdown: string;
-  group_ids?: number[];
   /** Version of the Configure-modal fields; sent back on save so a stale save is refused with 409. */
   config_revision?: string;
   thresholds?: AgentThresholds;
@@ -149,30 +149,32 @@ export interface AgentCollectorConfigUpdate {
   heartbeat_interval: number;
   process_limit: number;
   collector_config: CollectorConfig;
-  group_ids?: number[];
   runbook_markdown?: string;
   /** The agent's config_revision when the modal opened. */
   config_revision?: string;
 }
 
+/** One of a tenant's three fixed groups (viewer, operator, admin). */
 export interface GroupRecord {
   group_id: number;
   name: string;
-  built_in: boolean;
 }
 
 export interface UserRecord {
   user_id: number;
-  username: string;
-  role: UserRole;
+  login: string;
+  level: UserLevel;
+  group_ids: number[];
   built_in: boolean;
   disabled: boolean;
-  group_ids: number[];
 }
 
 export interface SessionInfo {
-  username: string;
-  role: UserRole;
+  login: string;
+  level: UserLevel;
+  tenant_id: number;
+  /** True when the session belongs to the global tenant (settings and reports are global). */
+  global: boolean;
 }
 
 export interface AlertRecord {
@@ -246,9 +248,8 @@ export interface ViewRecord {
   view_id: number;
   name: string;
   owner_user_id: number;
-  owner_username: string;
+  owner_login: string;
   is_public: boolean;
-  group_id: number;
   agent_ids: string[];
   created_at: number;
 }
@@ -352,7 +353,6 @@ export interface DashboardAgent {
   uptimeSeconds: number;
   uptime: string;
   group: string;
-  groupIds: number[];
   configRevision?: string;
   status: HealthColor;
   alertColor: HealthColor;

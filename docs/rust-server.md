@@ -14,10 +14,18 @@ change.
   [Running](running.md)) and exits with the same status codes.
 - On Windows it registers the same service, under the same name, with the same
   arguments ([Service Installation](service-installation.md)).
-- The REST API is the same: paths, JSON, status codes, error messages, roles and
-  group scoping ([REST API](api.md), [Authorization](authorization.md)).
-- The SQLite and PostgreSQL schemas are the same, so an existing database opens
-  unchanged and agents, users and sessions carry over.
+- The REST API was the same: paths, JSON, status codes, error messages, roles
+  and group scoping. Release 0.13.0 then replaced the roles and agent groups
+  with tenants and three built-in groups in each
+  ([ADR-0018](adr/0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md),
+  [ADR-0019](adr/0019-permissions-come-from-three-built-in-groups-in-each-tenant.md))
+  and usernames with email addresses
+  ([ADR-0020](adr/0020-users-sign-in-with-an-email-address.md)); see
+  [REST API](api.md) and [Authorization](authorization.md).
+- The SQLite and PostgreSQL schemas were the same, so a C++ server's database
+  opened unchanged. From 0.13.0 the server starts from an empty database and
+  refuses one an earlier release made
+  ([ADR-0023](adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md)).
 - The wire protocol (CBOR frames, protocol version 2) and the CURVE and ZAP
   rules agents are admitted by are the same, so every agent, Rust or C++, keeps
   working and keeps its approval.
@@ -259,9 +267,8 @@ bug.
   address, in the per-address and per-address-and-account limits: one host can
   use any address in its /64. The audit log still names the full address. The
   C++ server counted each address.
-- **Whole numbers.** Retention days and the group ids of a new user or of an
-  agent's groups must be whole numbers: a fraction is `400`, and a value beyond
-  32 bits is out of range. nlohmann's conversion, which the C++ server used,
+- **Whole numbers.** Retention days must be a whole number: a fraction is
+  `400`, and a value beyond 32 bits is out of range. nlohmann's conversion, which the C++ server used,
   turned `1.9` into 1 and `4294967297` into 1, a one-day retention.
 - **Enrollment queue.** Each connection to the enrollment port may have 4
   messages waiting to be read; libzmq's default of 1000, at up to 64 KiB each,
@@ -278,24 +285,25 @@ bug.
   indicators may be 256 bytes, not 64; and a runbook URL whose bracketed host
   is not a valid IPv6 address is refused ([REST API](api.md#requests-and-responses)).
 - **All-or-nothing changes.** `PUT /api/settings` checks every field before it
-  stores any, in one transaction, and a user is created with its groups in one
+  stores any, in one transaction, and a user is created with its group in one
   transaction; the C++ server could keep the first fields of a rejected request
   or a user without its groups. Approving, deleting and configuring agents and
   changing views take one lock for the whole check-and-write, so two requests
   can no longer bind one CURVE key to two agents or undo each other's changes.
-  Every change of access takes that lock too (a user's role or groups,
+  Every change of access takes that lock too (a user's group membership,
   creating, disabling, enabling or deleting a user, a password change, an
-  agent's groups), and so does every route that checks the caller's access
-  and then writes: it checks the caller's role and groups again under the
+  agent's deletion), and so does every route that checks the caller's access
+  and then writes: it checks the caller's level and tenant again under the
   lock, so nothing is written on access revoked while the request waited. That
-  covers views, an agent's settings, thresholds, description, runbook and
-  groups, rejecting an agent, commands, pausing, resuming and maintenance,
+  covers views, an agent's settings, thresholds, description and runbook,
+  rejecting an agent, commands, pausing, resuming and maintenance,
   acknowledging and archiving alerts (one by one or in bulk), silences,
-  maintenance windows, runbook links, settings, groups and users, and a change
-  to another user by an admin who has just been demoted. (A self-service
+  maintenance windows, runbook links, settings, group membership and users,
+  and a change to another user by an admin who has just left the admin
+  group. (A self-service
   password change is stored only while its session is still live, checked in
-  the same store statement.) An agent deleted while a change of its groups
-  waited is `404`, and a silence whose `until_ms` passed while it waited is
+  the same store statement.) An agent deleted while a change to it waited is
+  `404`, and a silence whose `until_ms` passed while it waited is
   `400`, not stored already over. An interval or process limit change also
   admits its command again under the lock, so an agent that went offline
   meanwhile gets `409` with nothing stored, and routes expire only under it,
@@ -343,7 +351,7 @@ bug.
   the API shows them to non-admins, and a `PASSWORD=` in a connection string,
   or a URI whose scheme is in capitals, is redacted. Every entry is one line: a
   line break or other control character in a message is written as an escape
-  (`\n`, `\u{1b}`), and the usernames, silence indicators and request paths in
+  (`\n`, `\u{1b}`), and the logins, silence indicators and request paths in
   log lines are quoted, so text a client chose cannot pass for an entry or
   field of its own, such as a forged `AUDIT` line. The C++ server wrote them as
   they were. The agent's log does the same.

@@ -5,13 +5,20 @@
 use serde_json::Value;
 use thewatcher_server::store::{AgentRecord, AlertRecord, Store, ViewRecord};
 
-use super::api::{ApiFixture, now_ms};
+use super::api::{ApiFixture, Level, now_ms};
 
-/// A world with two groups, one user per interesting role and a few agents.
+/// A world of three tenants with one user per interesting level:
+/// - the global tenant: `admin`, `g_op` and `global_viewer`, and no agents;
+/// - tenant A: `a_admin`, `a_op` and `a_viewer`, and agent `agent-a`;
+/// - tenant B: `b_op`, and agent `agent-b`.
+///
+/// Tenant A's users stand for "in scope" and tenant B's records for "another
+/// tenant's". A global user reaches only the global tenant's records until it
+/// selects another tenant (a later phase of ADR-0018).
 pub struct AccessWorld {
     pub fx: ApiFixture,
-    pub group_a: i64,
-    pub group_b: i64,
+    pub tenant_a: i64,
+    pub tenant_b: i64,
 }
 
 impl Default for AccessWorld {
@@ -23,37 +30,37 @@ impl Default for AccessWorld {
 impl AccessWorld {
     pub fn new() -> Self {
         let fx = ApiFixture::new();
-        let group_a = fx.add_group("Group A");
-        let group_b = fx.add_group("Group B");
-        fx.add_user("admin", "global_admin", &[]);
-        fx.add_user("global_viewer", "global_viewer", &[]);
-        fx.add_user("g_op", "global_operator", &[]);
-        fx.add_user("a_admin", "group_admin", &[group_a]);
-        fx.add_user("a_op", "group_operator", &[group_a]);
-        fx.add_user("a_viewer", "group_viewer", &[group_a]);
-        fx.add_user("b_op", "group_operator", &[group_b]);
-        fx.add_agent("agent-a", true, &[group_a]);
-        fx.add_agent("agent-b", true, &[group_b]);
-        Self { fx, group_a, group_b }
+        let tenant_a = fx.add_tenant("Tenant A");
+        let tenant_b = fx.add_tenant("Tenant B");
+        fx.add_user("admin", Level::Admin);
+        fx.add_user("global_viewer", Level::Viewer);
+        fx.add_user("g_op", Level::Operator);
+        fx.add_user_in(tenant_a, "a_admin", Level::Admin);
+        fx.add_user_in(tenant_a, "a_op", Level::Operator);
+        fx.add_user_in(tenant_a, "a_viewer", Level::Viewer);
+        fx.add_user_in(tenant_b, "b_op", Level::Operator);
+        fx.add_agent_in(tenant_a, "agent-a", true);
+        fx.add_agent_in(tenant_b, "agent-b", true);
+        Self { fx, tenant_a, tenant_b }
     }
 
     pub fn store(&self) -> &dyn Store {
         self.fx.store.as_ref()
     }
 
-    /// Stores a view straight in the database, bypassing the API.
-    pub fn add_view(&self, name: &str, owner: &str, group_id: i64, is_public: bool, agent_ids: &[&str]) -> i64 {
-        let owner_user_id = self
+    /// Stores a view of the owner's tenant straight in the database, bypassing
+    /// the API.
+    pub fn add_view(&self, name: &str, owner: &str, is_public: bool, agent_ids: &[&str]) -> i64 {
+        let owner = self
             .store()
-            .get_user_by_username(owner)
+            .get_user_by_login(owner)
             .expect("read the owner")
-            .expect("the owner exists")
-            .user_id;
+            .expect("the owner exists");
         self.store()
             .create_view(&ViewRecord {
+                tenant_id: owner.tenant_id,
                 name: name.to_string(),
-                owner_user_id,
-                group_id,
+                owner_user_id: owner.user_id,
                 is_public,
                 agent_ids: agent_ids.iter().map(ToString::to_string).collect(),
                 created_at: now_ms(),
@@ -78,7 +85,7 @@ pub fn view_names(views: &Value) -> Vec<String> {
     names
 }
 
-/// An approved, connected agent.
+/// An approved, connected agent of the global tenant.
 pub fn approved_agent(agent_id: &str) -> AgentRecord {
     AgentRecord {
         agent_id: agent_id.to_string(),

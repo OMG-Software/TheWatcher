@@ -386,7 +386,7 @@ curl -si https://watcher.example.com/api/agents
 
 # 4. Sign in. Expect 200 and a Set-Cookie: tw_session=...; HttpOnly; Secure.
 curl -si -c /tmp/tw.jar -H 'Content-Type: application/json' \
-     -d '{"username":"thewatcher","password":"<password>"}' \
+     -d '{"login":"thewatcher","password":"<password>"}' \
      https://watcher.example.com/api/login
 
 # 5. The API itself is not reachable from other machines (expect a timeout

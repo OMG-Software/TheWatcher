@@ -15,6 +15,7 @@ use serde_json::json;
 use thewatcher::commands::{CommandMessage, CommandType, SetIntervalArgs, SetProcessLimitArgs};
 use thewatcher::proto;
 
+use crate::access::Level;
 use crate::json;
 use crate::validation::{self, limits};
 
@@ -62,7 +63,7 @@ fn ok(res: &mut Response) -> HandlerResult {
 /// Body: { "command_type": <int>, "args": [<byte>, ...] or omit }
 fn send_command(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let id = req.path_param("id");
-    api.require_agent_access(req, "operator", id)?;
+    api.require_agent_access(req, Level::Operator, id)?;
     let body = parse_json_body(req)?;
 
     // Read as an integer first: a narrowing cast would wrap 262 to 6 or accept 6.5.
@@ -128,7 +129,7 @@ fn send_command(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 /// was offline from the start, with nothing stored or queued.
 fn lock_for_command<'a>(api: &'a Api, req: &Request, id: &str) -> Result<MutexGuard<'a, ()>, ApiError> {
     let (guard, ()) = api.change_lock_authorized(|| {
-        api.require_agent_access(req, "operator", id)?;
+        api.require_agent_access(req, Level::Operator, id)?;
         api.admit_command(id)
     })?;
     Ok(guard)
@@ -138,14 +139,14 @@ fn lock_for_command<'a>(api: &'a Api, req: &Request, id: &str) -> Result<MutexGu
 /// again under it: for a change that applies whether or not the agent is
 /// connected (maintenance).
 fn lock_for_agent<'a>(api: &'a Api, req: &Request, id: &str) -> Result<MutexGuard<'a, ()>, ApiError> {
-    let (guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
+    let (guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, Level::Operator, id))?;
     Ok(guard)
 }
 
 /// POST /api/agents/:id/set_interval
 fn set_interval(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let id = req.path_param("id");
-    api.require_agent_access(req, "operator", id)?;
+    api.require_agent_access(req, Level::Operator, id)?;
     let body = parse_json_body(req)?;
     let secs = json_int_in_range(
         json::at(&body, "interval_seconds")?,
@@ -181,7 +182,7 @@ fn set_interval(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 /// POST /api/agents/:id/set_process_limit
 fn set_process_limit(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let id = req.path_param("id");
-    api.require_agent_access(req, "operator", id)?;
+    api.require_agent_access(req, Level::Operator, id)?;
     let body = parse_json_body(req)?;
     let limit = json_int_in_range(
         json::at(&body, "limit")?,
@@ -215,7 +216,7 @@ fn set_process_limit(api: &Api, req: &Request, res: &mut Response) -> HandlerRes
 /// POST /api/agents/:id/maintenance
 fn start_maintenance(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let id = req.path_param("id");
-    api.require_agent_access(req, "operator", id)?;
+    api.require_agent_access(req, Level::Operator, id)?;
     let body = parse_optional_json_body(req)?;
     let reason: String = json::value(&body, "reason", String::new())?;
     let until = if json::contains(&body, "until_ms") {
@@ -245,7 +246,7 @@ fn start_maintenance(api: &Api, req: &Request, res: &mut Response) -> HandlerRes
 /// The pause, resume, restart_collectors, disconnect and get_status routes.
 fn simple_command(api: &Api, req: &Request, res: &mut Response, command_type: CommandType) -> HandlerResult {
     let id = req.path_param("id");
-    api.require_agent_access(req, "operator", id)?;
+    api.require_agent_access(req, Level::Operator, id)?;
     // #54: a command for an agent that is not connected would be
     // dropped by the server, so refuse it instead of reporting
     // success. Nothing is changed or queued.

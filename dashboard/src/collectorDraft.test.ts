@@ -8,7 +8,6 @@ function agentWith(overrides: Record<string, unknown>): DashboardAgent {
     collectionInterval: 30,
     heartbeatInterval: 5,
     processLimit: 10,
-    groupIds: [2],
     runbookMarkdown: '## CPU',
     collectorConfig: undefined,
     ...overrides,
@@ -22,7 +21,7 @@ describe('GIVEN an agent opened in the configure modal', () => {
     expect(draft.collection_interval).toBe(30);
     expect(draft.heartbeat_interval).toBe(5);
     expect(draft.process_limit).toBe(10);
-    expect(draft.group_ids).toEqual([2]);
+    expect(draft).not.toHaveProperty('group_ids');
     expect(draft.runbook_markdown).toBe('## CPU');
     expect(draft.collector_config.cpu.warning_percent).toBe(80);
     expect(draft.collector_config.disks).toEqual([]);

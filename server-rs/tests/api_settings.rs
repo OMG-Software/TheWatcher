@@ -5,7 +5,7 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::api::ApiFixture;
+use support::api::{ApiFixture, Level};
 use support::api_config::AccessWorld;
 
 const ALERT_URL: &str = "https://hooks.slack.com/services/T000/B000/secret";
@@ -15,7 +15,7 @@ const REPORT_MASK: &str = "https://reports.example.com:8443/\u{2026}";
 
 fn admin_fixture() -> ApiFixture {
     let fx = ApiFixture::new();
-    fx.add_user("admin", "global_admin", &[]);
+    fx.add_user("admin", Level::Admin);
     fx
 }
 
@@ -146,13 +146,13 @@ fn given_a_fresh_server_when_an_admin_reads_the_settings_then_every_key_carries_
 }
 
 #[test]
-fn given_a_group_operator_and_a_global_viewer_when_they_use_the_settings_then_both_are_403() {
-    // GIVEN the access world
+fn given_a_global_viewer_and_the_users_of_other_tenants_when_they_use_the_settings_then_all_are_403() {
+    // GIVEN the access world: settings belong to the global tenant, whose operators and admins alone use them
     let w = AccessWorld::new();
 
-    // WHEN a group operator and a global viewer read or write the settings
-    // THEN all are 403
-    for user in ["a_op", "global_viewer", "a_admin"] {
+    // WHEN a global viewer, and viewers, operators and admins of other tenants read or write the settings
+    // THEN all are 403, whatever their level
+    for user in ["global_viewer", "a_viewer", "a_op", "a_admin", "b_op"] {
         assert_eq!(w.fx.request("GET", "/api/settings", user, None).status, 403, "{user}");
         assert_eq!(
             w.fx.request(

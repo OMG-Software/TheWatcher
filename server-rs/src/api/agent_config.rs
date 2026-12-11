@@ -208,15 +208,13 @@ pub fn apply_threshold_payload(mut rec: AgentRecord, body: &Value) -> Result<Age
 /// stale snapshot can be refused (issue #112). It is a hash of the saved
 /// fields rather than a stored counter: liveness updates (last_seen,
 /// connected) must not count as a conflicting edit.
-pub fn agent_config_revision(rec: &AgentRecord, mut group_ids: Vec<i64>) -> Result<String, ApiError> {
-    group_ids.sort_unstable();
+pub fn agent_config_revision(rec: &AgentRecord) -> Result<String, ApiError> {
     let fields = json!({
         "collection_interval": rec.collection_interval,
         "heartbeat_interval": rec.heartbeat_interval,
         "process_limit": rec.process_limit,
         "collector_config": rec.collector_config.to_json(),
         "runbook_markdown": rec.runbook_markdown,
-        "group_ids": group_ids,
     });
     Ok(sodium::sha256_hex(json::dump(&fields).as_bytes())?)
 }

@@ -1,17 +1,19 @@
-//! `/api/users`: list, create, change role and groups, disable, enable,
-//! delete and change password.
+//! `/api/users`: list, create, disable, enable, delete and change password,
+//! within the session's tenant (ADR-0018). What a user may do comes from
+//! their groups (ADR-0019), changed through `/api/groups/:id/members`.
 
 use serde_json::{Value, json};
 
+use crate::access::{Level, login_key};
 use crate::json;
 use crate::sodium;
-use crate::store::{OUT_OF_SCOPE, PasswordChangeStatus, SessionRecord, UserScope};
+use crate::store::{OUT_OF_SCOPE, PasswordChangeStatus};
 use crate::validation::{self, limits};
 
 use super::Api;
-use super::auth::{can_administer_users, check_refusal, is_global_role, is_valid_role, normalize_role};
+use super::auth::check_refusal;
 use super::error::{ApiError, HandlerResult};
-use super::helpers::{hash_password, now_ms, parse_group_ids, parse_json_body};
+use super::helpers::{hash_password, now_ms, parse_json_body};
 use super::render::user_to_json;
 use super::request::Request;
 use super::response::Response;
@@ -21,237 +23,91 @@ use super::throttle::LoginReservation;
 pub(super) fn register(routes: &mut Routes) {
     routes.get("/api/users", list_users);
     routes.post("/api/users", create_user);
-    routes.put("/api/users/:id", update_user);
     routes.put("/api/users/:id/disable", disable_user);
     routes.put("/api/users/:id/enable", enable_user);
     routes.delete("/api/users/:id", delete_user);
     routes.put("/api/users/:id/password", change_password);
 }
 
+/// GET /api/users: the users of the session's tenant, with their groups.
 fn list_users(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
-    let users = api.store().list_users()?;
-    let session_groups = api.store().get_user_groups(session.user_id)?;
-    let mut visible_users = Vec::new();
-    for user in &users {
-        let user_groups = api.store().get_user_groups(user.user_id)?;
-        let visible =
-            is_global_role(&session.role) || user_groups.iter().any(|group_id| session_groups.contains(group_id));
-        if visible || user.user_id == session.user_id {
-            visible_users.push(user_to_json(user, &user_groups));
-        }
+    let session = api.require_level(req, Level::Viewer)?;
+    let mut users = Vec::new();
+    for user in api.store().list_users(session.tenant_id)? {
+        let group_ids = api.store().get_user_groups(user.user_id)?;
+        users.push(user_to_json(&user, &group_ids));
     }
-    res.set_json(&Value::Array(visible_users));
+    res.set_json(&Value::Array(users));
     Ok(())
 }
 
+/// POST /api/users: an admin adds a user to their own tenant, in one group
+/// (`group`, viewer when absent). The login is an email address (ADR-0020).
 fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = require_user_admin(api, req)?;
+    let session = api.require_level(req, Level::Admin)?;
     let body = parse_json_body(req)?;
-    let username: String = json::get_at(&body, "username")?;
+    let login: String = json::get_at(&body, "login")?;
     let password: String = json::get_at(&body, "password")?;
-    let role: String = json::value(&body, "role", "group_viewer".to_string())?;
-    if username.is_empty() || password.is_empty() {
-        return Err(ApiError::bad_request("username and password are required"));
-    }
-    // check_text also refuses a NUL, which would cut the name short in C-string
-    // APIs and which PostgreSQL text columns cannot hold.
-    validation::require_valid(validation::check_text(
-        "username",
-        &username,
-        limits::USERNAME_BYTES,
-        false,
-    ))?;
+    let group: String = json::value(&body, "group", Level::Viewer.name().to_string())?;
+    validation::require_valid(validation::check_login("login", &login))?;
     validation::require_valid(validation::check_new_password("password", &password))?;
-    if !is_valid_role(&role) {
-        return Err(ApiError::bad_request("invalid role"));
+    let Some(level) = Level::from_name(&group) else {
+        return Err(ApiError::bad_request("group must be viewer, operator or admin"));
+    };
+    // Checked here so a taken login costs no password hashing; the store's
+    // insert decides in the end, so two requests for one login cannot both
+    // succeed.
+    if api.store().get_user_by_login(&login)?.is_some() {
+        return Err(ApiError::conflict("a user with this login already exists"));
     }
-
-    let mut group_ids: Vec<i64> = Vec::new();
-    if json::contains(&body, "group_ids") {
-        group_ids = parse_group_ids(json::at(&body, "group_ids")?)?;
-    }
-    validation::require_valid(validation::check_count(
-        "group_ids",
-        group_ids.len(),
-        limits::MAX_GROUP_IDS,
-    ))?;
-    // Checked here so a refused request costs no password hashing, and again
-    // under the change lock below.
-    check_new_user(api, &session, &username, &role, &group_ids)?;
     let password_hash = hash_password(&password)?;
 
-    // A new user's groups give access like a change of groups does, so the
-    // creation holds the change lock, and the admin's own role and groups,
-    // the name and the groups are checked again under it: an admin demoted
-    // or moved out of a group while the password was hashed is refused, and
-    // a second request for the same name gets 409, not a store error. One
-    // transaction: a failed membership write must not leave the user created
-    // without the groups the request asked for.
-    let user_id = {
-        let (_change_guard, session) = api.change_lock_authorized(|| require_user_admin(api, req))?;
-        check_new_user(api, &session, &username, &role, &group_ids)?;
+    // A new user's group gives access like a change of groups does, so the
+    // creation holds the change lock, and the admin's own level is read again
+    // under it: an admin taken out of the admin group while the password was
+    // hashed creates nothing.
+    let created = {
+        let (_change_guard, session) = api.change_lock_authorized(|| api.require_level(req, Level::Admin))?;
         api.store()
-            .create_user_with_groups(&username, &password_hash, &normalize_role(&role), &group_ids)?
+            .create_user(session.tenant_id, &login, &password_hash, level)?
+    };
+    let Some(user_id) = created else {
+        return Err(ApiError::conflict("a user with this login already exists"));
     };
     log::info!(
-        // Quoted: a username may hold spaces and pass for more fields.
-        "Created user username={username:?} role={role} group_count={}",
-        group_ids.len()
+        // Quoted: a login may hold characters that pass for more fields.
+        "Created user login={login:?} tenant_id={} group={}",
+        session.tenant_id,
+        level.name()
     );
-    api.audit(
-        "user_create",
-        "success",
-        &session.username,
-        &api.client_ip(req),
-        &username,
-    );
+    api.audit("user_create", "success", &session.login, &api.client_ip(req), &login);
     res.set_json(&json!({ "user_id": user_id }));
     Ok(())
 }
 
-/// What a new user must satisfy for this admin: a free name, existing groups
-/// and, for a group admin, only its own groups and a group-scoped role.
-fn check_new_user(
-    api: &Api,
-    session: &SessionRecord,
-    username: &str,
-    role: &str,
-    group_ids: &[i64],
-) -> Result<(), ApiError> {
-    if api.store().get_user_by_username(username)?.is_some() {
-        return Err(ApiError::conflict("a user with this name already exists"));
-    }
-    if let Some(missing) = api.first_missing_group(group_ids)? {
-        return Err(ApiError::not_found(format!("group {missing} not found")));
-    }
-    if !is_global_role(&session.role) {
-        let allowed_groups = api.store().get_user_groups(session.user_id)?;
-        if group_ids.iter().any(|group_id| !allowed_groups.contains(group_id)) {
-            return Err(ApiError::bad_request(
-                "group admins can only assign users to their own groups",
-            ));
-        }
-        if is_global_role(role) {
-            return Err(ApiError::bad_request("group admins can only create group-scoped users"));
-        }
-    }
-    Ok(())
-}
-
-/// The session of a user who may manage users (a global or group admin):
-/// 403 for any other role.
-fn require_user_admin(api: &Api, req: &Request) -> Result<SessionRecord, ApiError> {
-    let session = api.require_role(req, "viewer")?;
-    if !can_administer_users(&session.role) {
-        return Err(ApiError::forbidden("permission denied"));
-    }
-    Ok(session)
-}
-
-/// PUT /api/users/:id: change a user's role and/or group membership (issue #64).
-/// A global admin may set any role and any groups. A group admin may only act
-/// on group-scoped users who share one of their groups: roles are limited to
-/// group roles, a role change needs every group of the target to be the
-/// admin's own, and the groups field replaces only the target's membership of
-/// the admin's own groups. Sessions need no revocation: they hold only the user
-/// id, so the next request already sees the new role and groups.
-fn update_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    require_user_admin(api, req)?;
-    let user_id = req.path_id()?;
-    let body = parse_json_body(req)?;
-    if !body.is_object() {
-        return Err(ApiError::bad_request("request body must be a JSON object"));
-    }
-
-    let Some(target) = api.find_user_by_id(user_id)? else {
-        return Err(ApiError::not_found("user not found"));
-    };
-    if target.built_in {
-        return Err(ApiError::conflict("the built-in user cannot be modified"));
-    }
-
-    let mut role: Option<String> = None;
-    if json::contains(&body, "role") {
-        let normalized = normalize_role(&json::get_at::<String>(&body, "role")?);
-        if !is_valid_role(&normalized) {
-            return Err(ApiError::bad_request("invalid role"));
-        }
-        role = Some(normalized);
-    }
-    let mut group_ids: Option<Vec<i64>> = None;
-    if json::contains(&body, "group_ids") {
-        let ids = parse_group_ids(json::at(&body, "group_ids")?)?;
-        validation::require_valid(validation::check_count("group_ids", ids.len(), limits::MAX_GROUP_IDS))?;
-        if let Some(missing) = api.first_missing_group(&ids)? {
-            return Err(ApiError::not_found(format!("group {missing} not found")));
-        }
-        group_ids = Some(ids);
-    }
-    if !json::contains(&body, "role") && !json::contains(&body, "group_ids") {
-        return Err(ApiError::bad_request("role or group_ids is required"));
-    }
-
-    // The scope check, the merge of a group admin's memberships and the write
-    // all happen in one store transaction. It holds the change lock, so a
-    // change to the user's groups cannot land between another route's access
-    // check and its write (a view created on access just revoked). The
-    // admin's own role and groups are read again under it: an admin demoted
-    // while this request waited is refused.
-    let (changed, session) = {
-        let (_change_guard, session) = api.change_lock_authorized(|| require_user_admin(api, req))?;
-        let changed = api.store().update_user_access(
-            user_id,
-            role.as_deref(),
-            group_ids.as_deref(),
-            &api.scope_for(&session)?,
-        )?;
-        (changed, session)
-    };
-    check_refusal(changed)?;
-    if changed == 0 {
-        return Err(ApiError::not_found("user not found or built-in"));
-    }
-    log::info!(
-        "Updated user access user_id={user_id} by={} role_changed={} groups_changed={}",
-        session.username,
-        u8::from(role.is_some()),
-        u8::from(group_ids.is_some())
-    );
-    api.audit(
-        "user_update",
-        "success",
-        &session.username,
-        &api.client_ip(req),
-        &format!("user_id={user_id}"),
-    );
-    res.set_json(&json!({ "ok": true }));
-    Ok(())
-}
-
-/// Disable, enable and delete share one handler shape (issue #64): a global
-/// admin may act on anyone, a group admin on users wholly inside their own
-/// groups. The scope check runs inside the store write; the built-in user and
-/// the last global admin are refused there too. `operation` returns the
-/// store's row count or one of its refusal codes. Disabling also revokes the
-/// user's sessions in the same transaction (#145), and enabling drops leftover
-/// sessions only on a real disabled-to-enabled change; deleting needs neither,
-/// since the sessions table cascades on user delete.
+/// Disable, enable and delete share one handler shape: an admin acts on the
+/// users of their own tenant. The tenant check runs inside the store write;
+/// the built-in user and the tenant's last admin are refused there too.
+/// `operation` returns the store's row count or one of its refusal codes.
+/// Disabling also revokes the user's sessions in the same transaction (#145),
+/// and enabling drops leftover sessions only on a real disabled-to-enabled
+/// change; deleting needs neither, since the sessions table cascades on user
+/// delete.
 fn user_account_action(
     api: &Api,
     req: &Request,
     res: &mut Response,
     past_tense: &str,
     audit_event: &str,
-    operation: impl FnOnce(i64, &UserScope) -> Result<i32, ApiError>,
+    operation: impl FnOnce(i64, i64) -> Result<i32, ApiError>,
 ) -> HandlerResult {
-    require_user_admin(api, req)?;
+    api.require_level(req, Level::Admin)?;
     let user_id = req.path_id()?;
-    // A change of access like a role change: under the change lock, with the
-    // admin's own role and groups read again there.
+    // A change of access: under the change lock, with the admin's own level
+    // read again there.
     let (affected, session) = {
-        let (_change_guard, session) = api.change_lock_authorized(|| require_user_admin(api, req))?;
-        (operation(user_id, &api.scope_for(&session)?)?, session)
+        let (_change_guard, session) = api.change_lock_authorized(|| api.require_level(req, Level::Admin))?;
+        (operation(user_id, session.tenant_id)?, session)
     };
     check_refusal(affected)?;
     if affected == 0 {
@@ -263,7 +119,7 @@ fn user_account_action(
     api.audit(
         audit_event,
         "success",
-        &session.username,
+        &session.login,
         &api.client_ip(req),
         &format!("user_id={user_id}"),
     );
@@ -273,19 +129,19 @@ fn user_account_action(
 
 /// PUT /api/users/:id/disable: disable a user account (not built-in).
 fn disable_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    user_account_action(api, req, res, "Disabled", "user_disable", |id, scope| {
-        Ok(api.store().disable_user_and_revoke_sessions(id, scope)?)
+    user_account_action(api, req, res, "Disabled", "user_disable", |id, tenant_id| {
+        Ok(api.store().disable_user_and_revoke_sessions(id, tenant_id)?)
     })
 }
 
 /// PUT /api/users/:id/enable: re-enable a user account.
 fn enable_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    user_account_action(api, req, res, "Enabled", "user_enable", |id, scope| {
+    user_account_action(api, req, res, "Enabled", "user_enable", |id, tenant_id| {
         // Defence in depth (#145): disabling already revoked the sessions, so
         // this drops any leftover only on a real disabled-to-enabled change,
         // in the same transaction. A retried enable of an enabled user
         // succeeds and must not sign out sessions created since.
-        Ok(match api.store().enable_user_and_revoke_sessions(id, scope)? {
+        Ok(match api.store().enable_user_and_revoke_sessions(id, tenant_id)? {
             None => 0, // no such user
             Some(OUT_OF_SCOPE) => OUT_OF_SCOPE,
             Some(_) => 1,
@@ -295,25 +151,23 @@ fn enable_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 
 /// DELETE /api/users/:id: delete a user (not built-in).
 fn delete_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    user_account_action(api, req, res, "Deleted", "user_delete", |id, scope| {
-        Ok(api.store().delete_user(id, scope)?)
+    user_account_action(api, req, res, "Deleted", "user_delete", |id, tenant_id| {
+        Ok(api.store().delete_user(id, tenant_id)?)
     })
 }
 
-/// PUT /api/users/:id/password: change a user's password (admin changes any,
-/// user changes own).
+/// PUT /api/users/:id/password: change a user's password (an admin changes
+/// any of their tenant's, a user their own).
 fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
+    let session = api.require_level(req, Level::Viewer)?;
     let user_id = req.path_id()?;
     // Permission first, so a non-admin learns nothing about which ids exist:
     // they may only change their own password.
-    let admin = normalize_role(&session.role) == "global_admin";
+    let admin = session.level == Level::Admin;
     if !admin && user_id != session.user_id {
         return Err(ApiError::forbidden("forbidden"));
     }
-    let Some(target_user) = api.find_user_by_id(user_id)? else {
-        return Err(ApiError::not_found("user not found"));
-    };
+    let target_user = api.user_in_tenant(&session, user_id)?;
     let body = parse_json_body(req)?;
     let password: String = json::get_at(&body, "password")?;
     validation::require_valid(validation::check_new_password("password", &password))?;
@@ -341,15 +195,15 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
         if password == current_password {
             return Err(ApiError::bad_request("password must differ from the current password"));
         }
-        let mut reservation = LoginReservation::new(api, &session.username, &remote);
+        let mut reservation = LoginReservation::new(api, &login_key(&session.login), &remote);
         let now = api.login_now();
         if let Some(denial) = api.reserve_login_attempt(&mut reservation, now) {
             api.audit(
                 "password_change",
                 "locked_out",
-                &session.username,
+                &session.login,
                 &remote,
-                &target_user.username,
+                &target_user.login,
             );
             res.mark_audited();
             res.status = 429;
@@ -362,9 +216,9 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
             api.audit(
                 "password_change",
                 "failure",
-                &session.username,
+                &session.login,
                 &remote,
-                &target_user.username,
+                &target_user.login,
             );
             // Already audited as a failed password change; the post-routing
             // step must not add a permission_denied line for the same 403.
@@ -389,11 +243,11 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
     }
     // A password change ends sessions, so it holds the change lock like every
     // other change of access (after the hashing, which is slow). An admin's
-    // role is read again under it. A self-service change is not checked again
-    // here: its store write applies only while this request's session is
-    // still live, in the same statement, and audits a session that ended.
+    // level is read again under it. A self-service change is not checked
+    // again here: its store write applies only while this request's session
+    // is still live, in the same statement, and audits a session that ended.
     let (_change_guard, ()) = api.change_lock_authorized(|| {
-        if self_service || normalize_role(&api.require_role(req, "viewer")?.role) == "global_admin" {
+        if self_service || api.require_level(req, Level::Viewer)?.level == Level::Admin {
             Ok(())
         } else {
             Err(ApiError::forbidden("forbidden"))
@@ -419,9 +273,9 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
                 api.audit(
                     "password_change",
                     "conflict",
-                    &session.username,
+                    &session.login,
                     &remote,
-                    &target_user.username,
+                    &target_user.login,
                 );
                 return Err(ApiError::conflict(
                     "password was changed by someone else; sign in again with the new one",
@@ -435,9 +289,9 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
                 api.audit(
                     "password_change",
                     "session_ended",
-                    &session.username,
+                    &session.login,
                     &remote,
-                    &target_user.username,
+                    &target_user.login,
                 );
                 return Err(ApiError::unauthorized(
                     "session ended before the change was saved; sign in again",
@@ -455,23 +309,17 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
     let Some(revoked) = revoked else {
         return Err(ApiError::not_found("user not found"));
     };
-    log::info!("Changed password for user_id={user_id} by={}", session.username);
+    log::info!("Changed password for user_id={user_id} by={}", session.login);
     let source = api.client_ip(req);
     api.audit(
         "password_change",
         "success",
-        &session.username,
+        &session.login,
         &source,
-        &target_user.username,
+        &target_user.login,
     );
     if revoked > 0 {
-        api.audit(
-            "session_revoke",
-            "success",
-            &session.username,
-            &source,
-            &target_user.username,
-        );
+        api.audit("session_revoke", "success", &session.login, &source, &target_user.login);
     }
     res.set_json(&json!({ "ok": true }));
     Ok(())

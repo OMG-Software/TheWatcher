@@ -6,13 +6,13 @@
 mod support;
 
 use serde_json::{Value, json};
-use support::api::ApiFixture;
+use support::api::{ApiFixture, Level};
 use support::api_config::{AccessWorld, add_alert, approved_agent, send_raw};
 use thewatcher_server::store::{AlertRecord, make_store};
 
 fn fixture_with_alert() -> (ApiFixture, i64) {
     let fx = ApiFixture::new();
-    fx.add_user("admin", "global_admin", &[]);
+    fx.add_user("admin", Level::Admin);
     fx.store.upsert_agent(&approved_agent("a1")).unwrap();
     let alert = add_alert(fx.store.as_ref(), "a1", 100);
     (fx, alert)
@@ -26,7 +26,7 @@ fn acknowledged_at(fx: &ApiFixture, alert_id: i64) -> i64 {
 
 fn utf8_agent_with_open_alert() -> (ApiFixture, i64) {
     let fx = ApiFixture::new();
-    fx.add_user("admin", "global_admin", &[]);
+    fx.add_user("admin", Level::Admin);
     fx.store.upsert_agent(&approved_agent("utf8-agent")).unwrap();
     let alert_id = fx
         .store
@@ -74,7 +74,7 @@ fn given_an_alert_with_an_invalid_utf8_note_in_the_database_when_listed_then_the
     let db_path = dir.path().join("alerts.db").to_string_lossy().into_owned();
     let store = make_store("sqlite", &db_path, &crate::support::initial_admin_password).unwrap();
     let fx = ApiFixture::with_store(store, |_| {});
-    fx.add_user("admin", "global_admin", &[]);
+    fx.add_user("admin", Level::Admin);
     fx.store.upsert_agent(&approved_agent("utf8-agent")).unwrap();
     let alert_id = add_alert(fx.store.as_ref(), "utf8-agent", 1);
     fx.store
@@ -99,11 +99,12 @@ fn given_an_alert_with_an_invalid_utf8_note_in_the_database_when_listed_then_the
 struct AlertScope {
     w: AccessWorld,
     live_b: i64,
+    archived_a: i64,
     archived_b: i64,
 }
 
 fn alert_scope() -> AlertScope {
-    // GIVEN an alert on a group A agent, an alert on a group B agent, and an archived group B alert
+    // GIVEN an archived alert on a tenant A agent, and a live and an archived alert on a tenant B agent
     let w = AccessWorld::new();
     let now = support::api::now_ms();
     let alert = AlertRecord {
@@ -116,31 +117,44 @@ fn alert_scope() -> AlertScope {
     let live_b = w.store().insert_alert(&alert).unwrap();
     let archived_b = w.store().insert_alert(&alert).unwrap();
     w.store().soft_delete_alert(archived_b, now).unwrap();
-    AlertScope { w, live_b, archived_b }
+    let archived_a = w
+        .store()
+        .insert_alert(&AlertRecord {
+            agent_id: "agent-a".into(),
+            ..alert
+        })
+        .unwrap();
+    w.store().soft_delete_alert(archived_a, now).unwrap();
+    AlertScope {
+        w,
+        live_b,
+        archived_a,
+        archived_b,
+    }
 }
 
 #[test]
-fn given_alerts_when_a_global_admin_and_a_group_operator_ack_an_unknown_id_then_both_get_404() {
+fn given_alerts_when_a_global_admin_and_a_tenant_operator_ack_an_unknown_id_then_both_get_404() {
     let s = alert_scope();
 
-    // WHEN a global admin and a group A operator ack an alert id that does not exist
+    // WHEN a global admin and a tenant A operator ack an alert id that does not exist
     let admin =
         s.w.fx
             .request("POST", "/api/alerts/999999/ack", "admin", Some(&json!({})));
-    let group_op =
+    let tenant_op =
         s.w.fx
             .request("POST", "/api/alerts/999999/ack", "a_op", Some(&json!({})));
 
     // THEN both get 404
     assert_eq!(admin.status, 404);
-    assert_eq!(group_op.status, 404);
+    assert_eq!(tenant_op.status, 404);
 }
 
 #[test]
-fn given_alerts_when_a_group_operator_deletes_an_unknown_id_then_it_is_404() {
+fn given_alerts_when_a_tenant_operator_deletes_an_unknown_id_then_it_is_404() {
     let s = alert_scope();
 
-    // WHEN a group A operator deletes an alert id that does not exist
+    // WHEN a tenant A operator deletes an alert id that does not exist
     let res = s.w.fx.request("DELETE", "/api/alerts/999999", "a_op", None);
 
     // THEN it is a 404
@@ -148,10 +162,10 @@ fn given_alerts_when_a_group_operator_deletes_an_unknown_id_then_it_is_404() {
 }
 
 #[test]
-fn given_a_live_alert_of_group_b_when_a_group_a_operator_acks_or_deletes_it_then_both_are_403() {
+fn given_a_live_alert_of_tenant_b_when_a_tenant_a_operator_acks_or_deletes_it_then_both_are_403() {
     let s = alert_scope();
 
-    // WHEN a group A operator acks or deletes a live alert of group B
+    // WHEN a tenant A operator acks or deletes a live alert of tenant B
     let ack = s.w.fx.request(
         "POST",
         &format!("/api/alerts/{}/ack", s.live_b),
@@ -162,16 +176,40 @@ fn given_a_live_alert_of_group_b_when_a_group_a_operator_acks_or_deletes_it_then
         s.w.fx
             .request("DELETE", &format!("/api/alerts/{}", s.live_b), "a_op", None);
 
-    // THEN both are 403, the alert exists
+    // THEN both are 403, the alert exists, and nothing changed
     assert_eq!(ack.status, 403);
     assert_eq!(del.status, 403);
+    let stored = s.w.store().get_alert(s.live_b).unwrap().unwrap();
+    assert_eq!((stored.acknowledged_at, stored.deleted_at), (0, 0));
 }
 
 #[test]
-fn given_an_archived_alert_of_group_b_when_a_group_a_operator_acks_it_then_it_is_403_not_404() {
+fn given_a_live_alert_of_tenant_b_when_the_global_admin_acks_or_deletes_it_then_both_are_403() {
     let s = alert_scope();
 
-    // WHEN a group A operator acks an archived alert of group B
+    // WHEN the global admin (phase 1: acting in the global tenant only) acks or deletes it
+    let ack = s.w.fx.request(
+        "POST",
+        &format!("/api/alerts/{}/ack", s.live_b),
+        "admin",
+        Some(&json!({})),
+    );
+    let del =
+        s.w.fx
+            .request("DELETE", &format!("/api/alerts/{}", s.live_b), "admin", None);
+
+    // THEN both are 403: a global user reaches another tenant's alerts only after selecting that tenant
+    assert_eq!(ack.status, 403);
+    assert_eq!(del.status, 403);
+    let stored = s.w.store().get_alert(s.live_b).unwrap().unwrap();
+    assert_eq!((stored.acknowledged_at, stored.deleted_at), (0, 0));
+}
+
+#[test]
+fn given_an_archived_alert_of_tenant_b_when_a_tenant_a_operator_acks_it_then_it_is_403_not_404() {
+    let s = alert_scope();
+
+    // WHEN a tenant A operator acks an archived alert of tenant B
     let ack = s.w.fx.request(
         "POST",
         &format!("/api/alerts/{}/ack", s.archived_b),
@@ -184,14 +222,14 @@ fn given_an_archived_alert_of_group_b_when_a_group_a_operator_acks_it_then_it_is
 }
 
 #[test]
-fn given_an_archived_alert_when_an_admin_acks_it_then_it_is_404() {
+fn given_an_archived_alert_when_an_admin_of_its_tenant_acks_it_then_it_is_404() {
     let s = alert_scope();
 
-    // WHEN a global admin acks an archived alert
+    // WHEN a tenant A admin acks an archived alert of tenant A
     let ack = s.w.fx.request(
         "POST",
-        &format!("/api/alerts/{}/ack", s.archived_b),
-        "admin",
+        &format!("/api/alerts/{}/ack", s.archived_a),
+        "a_admin",
         Some(&json!({})),
     );
 
@@ -228,20 +266,20 @@ fn given_a_viewer_when_they_ack_or_archive_an_alert_then_it_is_403() {
 }
 
 #[test]
-fn given_a_group_a_alert_and_a_group_b_alert_when_a_group_operator_acks_both_then_404_403_and_200() {
-    // GIVEN a group A operator, an alert in group A and an alert in group B
+fn given_a_tenant_a_alert_and_a_tenant_b_alert_when_a_tenant_operator_acks_both_then_404_403_and_200() {
+    // GIVEN a tenant A operator, an alert on a tenant A agent and an alert on a tenant B agent
     let w = AccessWorld::new();
     let alert_a = add_alert(w.store(), "agent-a", 100);
     let alert_b = add_alert(w.store(), "agent-b", 200);
 
-    // WHEN they ack an unknown alert, another group's alert and their own
+    // WHEN they ack an unknown alert, another tenant's alert and their own
     let unknown = w.fx.request("POST", "/api/alerts/999999/ack", "a_op", None);
     let other =
         w.fx.request("POST", &format!("/api/alerts/{alert_b}/ack"), "a_op", None);
     let own =
         w.fx.request("POST", &format!("/api/alerts/{alert_a}/ack"), "a_op", None);
 
-    // THEN an unknown alert is 404, another group's alert is 403 and their own is acknowledged
+    // THEN an unknown alert is 404, another tenant's alert is 403 and their own is acknowledged
     assert_eq!(unknown.status, 404);
     assert_eq!(other.status, 403);
     assert_eq!(own.status, 200);
@@ -397,7 +435,7 @@ fn given_an_alert_when_bulk_ack_has_application_json_in_any_case_or_with_paramet
 fn given_five_alerts_when_a_bulk_ack_names_a_real_an_unknown_and_an_archived_alert_then_only_the_real_one_counts() {
     // GIVEN five alerts, one of them archived
     let fx = ApiFixture::new();
-    fx.add_user("admin", "global_admin", &[]);
+    fx.add_user("admin", Level::Admin);
     fx.store.upsert_agent(&approved_agent("a1")).unwrap();
     let ids: Vec<i64> = (1..=5).map(|i| add_alert(fx.store.as_ref(), "a1", i * 100)).collect();
     fx.store.soft_delete_alert(ids[4], 2000).unwrap();
@@ -418,13 +456,13 @@ fn given_five_alerts_when_a_bulk_ack_names_a_real_an_unknown_and_an_archived_ale
 }
 
 #[test]
-fn given_alerts_of_two_groups_when_a_group_operator_bulk_archives_both_then_only_their_own_is_archived() {
-    // GIVEN alerts on a group A and a group B agent
+fn given_alerts_of_two_tenants_when_a_tenant_operator_bulk_archives_both_then_only_their_own_is_archived() {
+    // GIVEN alerts on a tenant A and a tenant B agent
     let w = AccessWorld::new();
     let alert_a = add_alert(w.store(), "agent-a", 100);
     let alert_b = add_alert(w.store(), "agent-b", 200);
 
-    // WHEN a group A operator bulk-archives both
+    // WHEN a tenant A operator bulk-archives both
     let res = w.fx.request(
         "POST",
         "/api/alerts/bulk-archive",
@@ -432,11 +470,33 @@ fn given_alerts_of_two_groups_when_a_group_operator_bulk_archives_both_then_only
         Some(&json!({ "alert_ids": [alert_a, alert_b] })),
     );
 
-    // THEN only the alert of their group is archived and counted
+    // THEN only the alert of their tenant is archived and counted
     assert_eq!(res.status, 200);
     assert_eq!(res.body, json!({ "ok": true, "count": 1 }));
     assert_ne!(w.store().get_alert(alert_a).unwrap().unwrap().deleted_at, 0);
     assert_eq!(w.store().get_alert(alert_b).unwrap().unwrap().deleted_at, 0);
+}
+
+#[test]
+fn given_alerts_of_two_tenants_when_a_tenant_operator_bulk_acks_both_then_only_their_own_is_acknowledged() {
+    // GIVEN alerts on a tenant A and a tenant B agent
+    let w = AccessWorld::new();
+    let alert_a = add_alert(w.store(), "agent-a", 100);
+    let alert_b = add_alert(w.store(), "agent-b", 200);
+
+    // WHEN a tenant A operator bulk-acknowledges both
+    let res = w.fx.request(
+        "POST",
+        "/api/alerts/bulk-ack",
+        "a_op",
+        Some(&json!({ "alert_ids": [alert_a, alert_b] })),
+    );
+
+    // THEN only the alert of their tenant is acknowledged and counted
+    assert_eq!(res.status, 200);
+    assert_eq!(res.body, json!({ "ok": true, "count": 1 }));
+    assert!(w.store().get_alert(alert_a).unwrap().unwrap().acknowledged_at > 0);
+    assert_eq!(w.store().get_alert(alert_b).unwrap().unwrap().acknowledged_at, 0);
 }
 
 #[test]

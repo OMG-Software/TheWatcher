@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use thewatcher::metrics::{DiskMetrics, NetworkMetrics, ProcessInfo, SystemMetrics, TemperatureMetrics};
+use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::store::{AgentRecord, MetricsRow, RunbookRecord, Store, make_store};
 
 /// A private in-memory SQLite store, shareable with the engine types.
@@ -106,10 +107,11 @@ pub fn insert_metrics(store: &dyn Store, agent_id: &str, timestamp_ms: i64, metr
         .expect("insert metrics");
 }
 
-/// A runbook row for `agent_id` ("" = global).
+/// A runbook row of the global tenant for `agent_id` ("" = every agent of the tenant).
 pub fn add_runbook(store: &dyn Store, agent_id: &str, indicator: &str, status: &str, url: &str) {
     store
         .create_runbook(&RunbookRecord {
+            tenant_id: GLOBAL_TENANT_ID,
             agent_id: agent_id.to_string(),
             indicator: indicator.to_string(),
             status: status.to_string(),

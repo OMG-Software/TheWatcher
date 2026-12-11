@@ -1,0 +1,407 @@
+{
+  "plan_id": "T19",
+  "title": "Multi-tenant phase 1: tenants in the schema, groups as permissions, email logins",
+  "description": "First phase of the multi-tenant design in docs/adr/0018-0023. A new database has a tenants table with the global tenant (tenant_id 1), three built-in groups (admin, operator, viewer) in each tenant that replace the six roles, users who sign in with an email address (login, unique case-insensitively across the server, built-in 'thewatcher' excepted), and a tenant_id on every row a tenant owns. The server refuses a database made by an earlier release. Every scoped check that used groups now uses the tenant: a session's effective tenant is its user's tenant (the request header that lets a global user pick another tenant is phase 2). The dashboard is adapted only as far as the new API needs; the Groups tab UI is a later phase.",
+  "status": "in_progress",
+  "iteration": 2,
+  "acceptance_criteria": [
+    "A new SQLite or PostgreSQL database has the tenants, groups (per tenant), users (tenant_id, login, login_key), user_groups tables and a tenant_id on agents, views, silences, maintenance_windows and runbooks; agent_groups and views.group_id no longer exist.",
+    "The first start creates the global tenant (tenant_id 1, is_global=1), its admin/operator/viewer groups and the built-in thewatcher in its admin group, in one transaction.",
+    "A database that has an earlier release's tables but no tenants table stops the server with a message to point it at an empty database.",
+    "A user's level is the highest of their groups; a user is never left in no group (removing the last group puts them in viewer); a tenant's admin group keeps at least one enabled member; thewatcher cannot leave the global admin group.",
+    "Viewer, operator and admin have, inside their tenant, the rights global_viewer, global_operator and global_admin had over the whole server (docs/authorization.md), except views (private to the owner, or public to the tenant).",
+    "Every record a request names (agent, alert, silence, window, view, runbook, user, group) outside the session's tenant is answered 403.",
+    "Logins are email addresses (<= 254 bytes, one '@', non-empty both sides, no whitespace or control characters), compared and rate-limited by their lowercased form; the audit log keeps a whole address.",
+    "cargo test for the workspace passes; cargo build with the postgres feature passes locally; the dashboard's lint, type check and vitest pass.",
+    "docs (authorization.md, api.md, architecture.md, dashboard.md, threat-model.md) and CHANGELOG.md describe the new model; the version is 0.13.0."
+  ],
+  "open_questions": [],
+  "tasks": [
+    {
+      "id": "T19.1",
+      "title": "Bump the version to 0.13.0 and open its CHANGELOG section",
+      "description": "AGENTS.md: bump on a new branch, record changes per version.",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [],
+      "acceptance_criteria": [
+        "Cargo.toml workspace version, dashboard/package.json(+lock) and any version test read 0.13.0",
+        "CHANGELOG.md has a 0.13.0 section listing the breaking changes"
+      ],
+      "tests": {
+        "unit": [
+          "existing version tests (common_tests/version_test.cpp, common-rs version) still pass or are updated"
+        ],
+        "integration": []
+      },
+      "implementation_notes": "Cargo.toml [workspace.package] version; dashboard/package.json and package-lock.json top-level version; grep for 0.12.0 in tests, packaging and meson.build.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T19.2",
+      "title": "Access model: Level, tenant constants and login validation",
+      "description": "server-rs/src/access.rs: enum Level { Viewer=1, Operator=2, Admin=3 } with name()/from_name() for the group names 'viewer'|'operator'|'admin'; GLOBAL_TENANT_ID = 1; BUILT_IN_ADMIN_LOGIN = \"thewatcher\"; login_key(login) = lowercase (Rust to_lowercase); validation::check_login (email shape, <= 254 bytes).",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [
+        "T19.1"
+      ],
+      "acceptance_criteria": [
+        "Level orders Viewer < Operator < Admin",
+        "check_login accepts a@b.c and Bob@Example.COM, refuses '', 'thewatcher', 'a@', '@b', 'a@@b', 'a b@c', 255-byte addresses and control characters",
+        "login_key('Bob@Example.com') == 'bob@example.com'"
+      ],
+      "tests": {
+        "unit": [
+          "GIVEN/WHEN/THEN unit tests in access.rs and validation.rs"
+        ],
+        "integration": []
+      },
+      "implementation_notes": "validation.rs limits: replace USERNAME_BYTES (64) with LOGIN_BYTES (254). Keep thewatcher outside check_login: the API never creates it.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T19.3",
+      "title": "Store trait and records for tenants, groups and logins",
+      "description": "server-rs/src/store/mod.rs: TenantRecord; GroupRecord {group_id, tenant_id, name}; UserRecord {user_id, tenant_id, login, password_hash, built_in, disabled}; SessionRecord {token, user_id, login, tenant_id, global, level, created_at, expires_at}; AgentRecord/ViewRecord/SilenceRecord/MaintenanceWindowRecord/RunbookRecord gain tenant_id; ViewRecord loses group_id. Trait: remove create_group, create_group_if_absent, get_agent_groups, set_agent_groups, set_user_groups, create_user_with_groups, update_user_access and the role/scope helpers (normalized_role_name, within_scope, merge_scoped_memberships, plan_access_update, keeps_admin_role, UserScope, ScopeKind); add create_tenant, get_tenant, list_tenants, list_groups(tenant_id), get_user_by_login, list_users(tenant_id), create_user(tenant_id, login, hash, Level) -> Option<i64>, add_group_member, remove_group_member, user_level; account actions take the caller's tenant_id and answer OUT_OF_SCOPE for a user of another tenant; list_views(tenant_id, user_id), list_silences(tenant_id), list_maintenance_windows(tenant_id), list_runbooks(tenant_id), AlertQuery.tenant_id; approve_pending_agent(agent_id).",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [
+        "T19.2"
+      ],
+      "acceptance_criteria": [
+        "Both stores implement the same trait",
+        "Refusal codes: LAST_ADMIN (-1), OUT_OF_SCOPE (-2), ONLY_GROUP (-3), BUILT_IN_ADMIN (-4) as named constants; 0 = unknown id (or built-in user for disable/delete), 1 = done"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": [
+          "covered by T19.10 store tests"
+        ]
+      },
+      "implementation_notes": "Keep the Synchronized macro pattern (store_methods! macro) unchanged; only the method list changes.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T19.4",
+      "title": "SQLite schema, bootstrap, refusal of an older database, and store methods",
+      "description": "Rewrite server-rs/src/store/sqlite/schema.rs as a fresh schema (no column migrations, no backfill_view_groups, no metrics_json drop): tenants, groups(tenant_id, name CHECK in the three, UNIQUE(tenant_id,name)), users(tenant_id, login, login_key UNIQUE), user_groups, agents.tenant_id, views/silences/maintenance_windows/runbooks.tenant_id. Before creating tables, refuse a database whose sqlite_master has 'agents' or 'users' but no 'tenants'. bootstrap_defaults creates tenant 1 'Global' (is_global=1) with its groups and thewatcher in admin in one transaction. Rewrite the user/group/session SQL in sqlite.rs: get_session joins user_groups/groups for MAX level and the tenant's is_global; WOULD_REMOVE_LAST_ADMIN becomes per-tenant admin-group membership of enabled users; remove_group_member re-adds viewer when it was the user's last group, refuses ONLY_GROUP for viewer-only, LAST_ADMIN, BUILT_IN_ADMIN for thewatcher leaving global admin.",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [
+        "T19.3"
+      ],
+      "acceptance_criteria": [
+        "store tests pass on SQLite",
+        "an earlier release's database file is refused with a clear StoreError"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": [
+          "store_tenants.rs (new): two tenants, isolation of lists, membership rules, old database refused"
+        ]
+      },
+      "implementation_notes": "is_silenced: agent_id match, or '*' with the agent's tenant. Runbook candidates: generic ('' agent) runbooks only of the agent's tenant. upsert_agent never changes an existing row's tenant_id.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T19.5",
+      "title": "PostgreSQL schema and store methods to match",
+      "description": "Mirror T19.4 in server-rs/src/store/postgres/schema.rs and postgres.rs: same tables in current_schema(), refusal checked through information_schema.tables for current_schema(), same bootstrap inside the existing pg_advisory_xact_lock transaction.",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [
+        "T19.4"
+      ],
+      "acceptance_criteria": [
+        "cargo build -p thewatcher-server --features postgres (or postgres-bundled) passes locally",
+        "store_postgres.rs and store_parity.rs updated; they run in CI"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": [
+          "store_postgres.rs cases mirroring store_tenants.rs"
+        ]
+      },
+      "implementation_notes": "SERIAL/BIGSERIAL as in the existing schema; booleans stay INTEGER where the existing schema uses them, for parity. Iteration 2: the last-admin check is race-safe on PostgreSQL by locking the tenant's admin groups row FOR NO KEY UPDATE before the check (lock order: admin group, users row, sessions row); removing a member also locks the user row. Compiled and clippy-clean with postgres-bundled; no PostgreSQL server on the build machine, so the PostgreSQL cases run in CI only.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T19.6",
+      "title": "Engine, enrollment and data plane: tenant-aware",
+      "description": "status_engine.rs reconcile_maintenance applies a '*' window only to agents of the window's tenant; enrollment.rs gives a new pending agent tenant_id = GLOBAL_TENANT_ID (per-tenant tokens are phase 5).",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [
+        "T19.4"
+      ],
+      "acceptance_criteria": [
+        "a '*' window of tenant A does not put tenant B's agents in maintenance",
+        "a silence '*' of tenant A does not silence tenant B's alerts"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": [
+          "status_engine_maintenance.rs and alert_pipeline.rs: two-tenant cases"
+        ]
+      },
+      "implementation_notes": "",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T19.7",
+      "title": "API: levels and tenant scope replace roles and groups",
+      "description": "api/auth.rs: require_level(req, Level) replaces require_role; can_access_agent compares the agent's tenant with the session's; scope helpers go. Routes: login/session ({login, level, tenant_id, global}); users (tenant's users; create {login, password, group}; disable/enable/delete/password within the tenant; PUT /api/users/:id removed); groups (GET lists the tenant's three; POST /api/groups removed; POST /api/groups/:id/members {user_id}; DELETE /api/groups/:id/members/:user_id); agents (approve takes no groups; POST /api/agents/:id/groups removed; collector_config no group_ids; config_revision without groups); views (visible: owner or public; edit/delete: owner, or operator+ for a public view); silences and windows ('*' means the tenant's agents, operator+); alerts, runbooks, settings, pending enrollments scoped to the tenant. Throttle keyed by login_key; audit cap raised to 256 bytes.",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [
+        "T19.4"
+      ],
+      "acceptance_criteria": [
+        "api_authorization_matrix.rs covers none/admin/operator/viewer, same tenant and other tenant, for every route",
+        "every route is registered in the matrix"
+      ],
+      "tests": {
+        "unit": [
+          "render.rs user/group JSON key tests"
+        ],
+        "integration": [
+          "api_authorization_matrix.rs, user_management.rs, api_groups.rs (new), login tests with email logins"
+        ]
+      },
+      "implementation_notes": "Keep change_lock_authorized re-checks: the level and tenant are read again under the lock.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T19.8",
+      "title": "Server tests: move every test to the new model, add the new BDD tests",
+      "description": "Update tests/support (api.rs helpers create users by login and group instead of role) and every test that used roles, groups, usernames or agent groups. New GIVEN/WHEN/THEN tests: store_tenants.rs, api_groups.rs, login with email (case-insensitive, throttle by key), old database refused, tenant isolation through the API with a second tenant made by store.create_tenant.",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [
+        "T19.7",
+        "T19.6"
+      ],
+      "acceptance_criteria": [
+        "cargo test --workspace passes"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": [
+          "all of server-rs/tests"
+        ]
+      },
+      "implementation_notes": "Tests for removed behaviour (group roles, agent groups, legacy role names, view groups) are deleted, not adapted.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T19.9",
+      "title": "Dashboard: email sign-in, levels, no agent groups",
+      "description": "models.ts (SessionInfo {login, level, tenant_id, global}; UserRecord {user_id, login, level, group_ids, built_in, disabled}; GroupRecord {group_id, name}; no UserRole; no agent group_ids; no view group_id), permissions.ts (levels), api.ts (login body, users, groups member routes, approve without groups), LoginPage (Email field), UsersPage (create with a starting group; no role or group editing, no group creation), App (no overview group filter), AgentsPage/PendingEnrollments/AgentConfigModal (no group pickers), ViewsPage (no group), testing/fakeApi.ts and all tests.",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [
+        "T19.7"
+      ],
+      "acceptance_criteria": [
+        "npm run lint, npm run build (tsc) and npm test pass in dashboard/"
+      ],
+      "tests": {
+        "unit": [
+          "permissions.test.ts for levels"
+        ],
+        "integration": [
+          "App and page tests against fakeApi"
+        ]
+      },
+      "implementation_notes": "The Groups tab and tenant dropdown are not part of this phase.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T19.10",
+      "title": "Docs, ADR-0019 view rule, CHANGELOG",
+      "description": "Rewrite docs/authorization.md for levels and tenants; update docs/api.md (login, session, users, groups, approve, views), architecture.md (storage, tenants), dashboard.md, threat-model.md (logins, tenant isolation, old DB). Add the view-visibility rule (owner or public; edit by owner or operator+ for public views) to ADR-0019, decided with the owner on 2026-12-10.",
+      "status": "complete",
+      "is_leaf": true,
+      "dependencies": [
+        "T19.8",
+        "T19.9"
+      ],
+      "acceptance_criteria": [
+        "meson test adr_register equivalent (scripts/check_adr.py) passes",
+        "no doc still describes roles, agent groups or usernames as current"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": [
+          "python scripts/check_adr.py"
+        ]
+      },
+      "implementation_notes": "",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T19.11",
+      "title": "Verify: full test runs, postgres build, push for CI",
+      "description": "cargo fmt --check, cargo clippy --workspace --all-targets -D warnings (as CI does), cargo test --workspace, cargo build --features postgres(-bundled); dashboard lint/build/test. Ask the owner before pushing so CI runs the PostgreSQL tests.",
+      "status": "in_progress",
+      "is_leaf": true,
+      "dependencies": [
+        "T19.5",
+        "T19.8",
+        "T19.9",
+        "T19.10"
+      ],
+      "acceptance_criteria": [
+        "all local checks green",
+        "CI green after push (with the owner's go-ahead)"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": []
+      },
+      "implementation_notes": "Check .github/workflows/ci.yml for the exact commands. Iteration 2 results: cargo fmt --all --check clean; cargo clippy --workspace --all-targets -D warnings clean; clippy with postgres-bundled --all-targets clean; cargo test --workspace 2194 passed, 0 failed, 4 ignored; dashboard lint, build and 361 tests pass. PostgreSQL cases skip locally (no server): CI runs them after the push.",
+      "subtasks": [],
+      "open_questions": []
+    }
+  ],
+  "dag": {
+    "nodes": [
+      {
+        "id": "T19.1",
+        "label": "Version 0.13.0",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T19.2",
+        "label": "Access model",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T19.3",
+        "label": "Store trait and records",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T19.4",
+        "label": "SQLite schema and store",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T19.5",
+        "label": "PostgreSQL schema and store",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T19.6",
+        "label": "Engine and enrollment",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T19.7",
+        "label": "API levels and tenant scope",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T19.8",
+        "label": "Server tests",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T19.9",
+        "label": "Dashboard",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T19.10",
+        "label": "Docs and CHANGELOG",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T19.11",
+        "label": "Verify and CI",
+        "status": "in_progress",
+        "is_leaf": true
+      }
+    ],
+    "edges": [
+      {
+        "from": "T19.1",
+        "to": "T19.2"
+      },
+      {
+        "from": "T19.2",
+        "to": "T19.3",
+        "label": "records use Level"
+      },
+      {
+        "from": "T19.3",
+        "to": "T19.4",
+        "label": "implements the trait"
+      },
+      {
+        "from": "T19.4",
+        "to": "T19.5",
+        "label": "PostgreSQL mirrors SQLite"
+      },
+      {
+        "from": "T19.4",
+        "to": "T19.6"
+      },
+      {
+        "from": "T19.4",
+        "to": "T19.7"
+      },
+      {
+        "from": "T19.6",
+        "to": "T19.8"
+      },
+      {
+        "from": "T19.7",
+        "to": "T19.8",
+        "label": "tests target the new API"
+      },
+      {
+        "from": "T19.7",
+        "to": "T19.9",
+        "label": "dashboard follows the API contract"
+      },
+      {
+        "from": "T19.8",
+        "to": "T19.10"
+      },
+      {
+        "from": "T19.9",
+        "to": "T19.10"
+      },
+      {
+        "from": "T19.5",
+        "to": "T19.11"
+      },
+      {
+        "from": "T19.10",
+        "to": "T19.11"
+      }
+    ]
+  }
+}

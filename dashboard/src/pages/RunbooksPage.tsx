@@ -14,16 +14,16 @@ import { safeRunbookUrl } from '../uiLogic';
 /**
  * Runbook links. An alert on an agent gets the most specific link: the agent's
  * own runbook before a global one, and within each the exact indicator, then
- * its kind ("disk" for "disk:/"), then "*". Only global admins add global ones.
+ * its kind ("disk" for "disk:/"), then "*". Only admins add tenant-wide ones.
  */
 export function RunbooksPage({
   agents = [],
-  global = true,
+  canWriteGeneric = true,
   isBusy = () => false,
   runAction,
 }: {
   agents?: DashboardAgent[];
-  global?: boolean;
+  canWriteGeneric?: boolean;
   isBusy?: (key: string) => boolean;
   runAction: RunAction;
 }) {
@@ -36,8 +36,8 @@ export function RunbooksPage({
   const { data, error, loading, refresh } = usePolling(fetchRunbooks);
   const runbooks = data ?? [];
   const kinds = usePolling(fetchIndicatorKinds).data ?? [];
-  // Operators outside the global roles may only write agent-scoped runbooks.
-  const selectedAgent = agentId || (global ? '' : (agents[0]?.id ?? ''));
+  // Only admins may write a runbook that is not tied to one agent.
+  const selectedAgent = agentId || (canWriteGeneric ? '' : (agents[0]?.id ?? ''));
   const agentName = (id: string) => (id === '' ? 'All agents' : (agents.find((a) => a.id === id)?.name || id));
 
   return (
@@ -62,7 +62,7 @@ export function RunbooksPage({
           <Field label="Agent">
             {(id) => (
               <select id={id} value={selectedAgent} onChange={(e) => setAgentId(e.target.value)}>
-                {global ? <option value="">All agents</option> : null}
+                {canWriteGeneric ? <option value="">All agents</option> : null}
                 {agents.map((a) => (
                   <option key={a.id} value={a.id}>{a.name || a.id}</option>
                 ))}

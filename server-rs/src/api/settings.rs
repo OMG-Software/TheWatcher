@@ -3,6 +3,7 @@
 
 use serde_json::{Map, Value, json};
 
+use crate::access::Level;
 use crate::json;
 use crate::notification_worker::{deliver_notification, is_success_status};
 use crate::report_generator::{build_report_json, build_report_notification, load_report_schedule};
@@ -11,7 +12,6 @@ use crate::webhook::mask_webhook_url;
 
 use super::Api;
 use super::agent_config::WEBHOOK_SETTINGS;
-use super::auth::{is_global_role, normalize_role};
 use super::error::{ApiError, HandlerResult};
 use super::helpers::{json_integer, now_ms, parse_json_body, setting_int};
 use super::request::Request;
@@ -24,13 +24,15 @@ pub(super) fn register(routes: &mut Routes) {
     routes.post("/api/reports/send", send_report);
 }
 
-/// Settings are for global roles only; returns whether the session is a global admin.
+/// Settings are the whole server's, so only operators and admins of the
+/// global tenant reach them (ADR-0018); returns whether the session is an
+/// admin, who alone sees webhook URLs unmasked and changes them.
 fn require_global_role(api: &Api, req: &Request) -> Result<bool, ApiError> {
-    let session = api.require_role(req, "operator")?;
-    if !is_global_role(&session.role) {
+    let session = api.require_level(req, Level::Operator)?;
+    if !session.global {
         return Err(ApiError::forbidden("permission denied"));
     }
-    Ok(normalize_role(&session.role) == "global_admin")
+    Ok(session.level == Level::Admin)
 }
 
 fn get_settings(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {

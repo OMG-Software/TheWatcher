@@ -1,49 +1,67 @@
-//! The SQLite schema, its additive migrations and the startup bootstrap (the
-//! `init_schema`, `migrate_session_tokens`, `backfill_view_groups` and
-//! `bootstrap_defaults` parts of `server/store_sqlite.cpp`). A database written
-//! by the C++ server opens unchanged.
+//! The SQLite schema and the startup bootstrap.
+//!
+//! 0.13.0 starts from an empty database (ADR-0023): the schema below is
+//! created whole, and a database an earlier release made, which has no
+//! `tenants` table, is refused before anything is written to it. Releases after
+//! 0.13.0 add what they need to this schema, keeping the data.
 
 use rusqlite::{Connection, params};
 
-use super::{Ctx, SqliteStore, create_group_row, create_user_row, replace_user_groups, text, tx_begin, tx_commit};
-use crate::json;
-use crate::session_token::SESSION_TOKENS_HASHED_SETTING;
+use super::{Ctx, SqliteStore, create_tenant_rows, create_user_row, tx_begin, tx_commit};
+use crate::access::{BUILT_IN_ADMIN_LOGIN, GLOBAL_TENANT_ID, GLOBAL_TENANT_NAME, Level};
 use crate::store::{
-    INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, StoreError, StoreResult, hash_initial_admin_password,
+    EARLIER_DATABASE, INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, StoreError, StoreResult,
+    hash_initial_admin_password, store_now_ms,
 };
 
-/// Columns added to `agents` after the first release: (name, definition). A
-/// database created by an older version gets each one it lacks.
-const AGENT_COLUMN_MIGRATIONS: &[(&str, &str)] = &[
-    ("rejected", "INTEGER NOT NULL DEFAULT 0"),
-    ("description", "TEXT NOT NULL DEFAULT ''"),
-    ("connected", "INTEGER NOT NULL DEFAULT 0"),
-    ("maintenance", "INTEGER NOT NULL DEFAULT 0"),
-    ("maintenance_reason", "TEXT NOT NULL DEFAULT ''"),
-    ("maintenance_until", "INTEGER NOT NULL DEFAULT 0"),
-    ("collection_interval", "INTEGER NOT NULL DEFAULT 30"),
-    ("process_limit", "INTEGER NOT NULL DEFAULT 25"),
-    ("cpu_warning_pct_of_avg", "REAL NOT NULL DEFAULT 125.0"),
-    ("cpu_degraded_pct_of_avg", "REAL NOT NULL DEFAULT 150.0"),
-    ("cpu_critical_pct_of_avg", "REAL NOT NULL DEFAULT 200.0"),
-    ("memory_warning_pct_of_avg", "REAL NOT NULL DEFAULT 125.0"),
-    ("memory_degraded_pct_of_avg", "REAL NOT NULL DEFAULT 150.0"),
-    ("memory_critical_pct_of_avg", "REAL NOT NULL DEFAULT 200.0"),
-    ("disk_warning_pct_of_avg", "REAL NOT NULL DEFAULT 125.0"),
-    ("disk_degraded_pct_of_avg", "REAL NOT NULL DEFAULT 150.0"),
-    ("disk_critical_pct_of_avg", "REAL NOT NULL DEFAULT 200.0"),
-    ("network_warning_pct_of_avg", "REAL NOT NULL DEFAULT 125.0"),
-    ("network_degraded_pct_of_avg", "REAL NOT NULL DEFAULT 150.0"),
-    ("network_critical_pct_of_avg", "REAL NOT NULL DEFAULT 200.0"),
-    ("collector_config_json", "TEXT NOT NULL DEFAULT ''"),
-    ("heartbeat_interval", "INTEGER NOT NULL DEFAULT 5"),
-    ("runbook_markdown", "TEXT NOT NULL DEFAULT ''"),
-    ("ip_address", "TEXT NOT NULL DEFAULT ''"),
-];
+/// A tenant (ADR-0018). Deleting one removes what belongs to it, except its
+/// agents: an agent's row has no cascade, so a tenant with agents cannot be
+/// deleted until they are.
+const CREATE_TENANTS: &str = "
+    CREATE TABLE IF NOT EXISTS tenants (
+        tenant_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+        name       TEXT NOT NULL UNIQUE,
+        is_global  INTEGER NOT NULL DEFAULT 0,
+        suspended  INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );";
+
+/// Each tenant's three groups (ADR-0019); `level` is `Level::rank`.
+const CREATE_GROUPS: &str = "
+    CREATE TABLE IF NOT EXISTS groups (
+        group_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id INTEGER NOT NULL,
+        level     INTEGER NOT NULL CHECK (level IN (1,2,3)),
+        UNIQUE(tenant_id, level),
+        FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+    );";
+
+/// `login` as typed; `login_key` its lower case, unique on the server (ADR-0020).
+const CREATE_USERS: &str = "
+    CREATE TABLE IF NOT EXISTS users (
+        user_id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id     INTEGER NOT NULL,
+        login         TEXT NOT NULL,
+        login_key     TEXT NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        built_in      INTEGER NOT NULL DEFAULT 0,
+        disabled      INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+    );";
+
+const CREATE_USER_GROUPS: &str = "
+    CREATE TABLE IF NOT EXISTS user_groups (
+        user_id  INTEGER NOT NULL,
+        group_id INTEGER NOT NULL,
+        PRIMARY KEY(user_id, group_id),
+        FOREIGN KEY(user_id) REFERENCES users(user_id) ON DELETE CASCADE,
+        FOREIGN KEY(group_id) REFERENCES groups(group_id) ON DELETE CASCADE
+    );";
 
 const CREATE_AGENTS: &str = "
     CREATE TABLE IF NOT EXISTS agents (
         agent_id             TEXT PRIMARY KEY,
+        tenant_id            INTEGER NOT NULL,
         hostname             TEXT NOT NULL DEFAULT '',
         platform             TEXT NOT NULL DEFAULT '',
         curve_public_key_z85 TEXT NOT NULL DEFAULT '',
@@ -73,7 +91,8 @@ const CREATE_AGENTS: &str = "
         description                 TEXT NOT NULL DEFAULT '',
         heartbeat_interval          INTEGER NOT NULL DEFAULT 5,
         runbook_markdown            TEXT NOT NULL DEFAULT '',
-        ip_address                  TEXT NOT NULL DEFAULT ''
+        ip_address                  TEXT NOT NULL DEFAULT '',
+        FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id)
     );";
 
 const CREATE_METRICS: &str = "
@@ -83,41 +102,6 @@ const CREATE_METRICS: &str = "
         timestamp_ms INTEGER NOT NULL,
         metrics_cbor BLOB NOT NULL,
         FOREIGN KEY (agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
-    );";
-
-const CREATE_GROUPS: &str = "
-    CREATE TABLE IF NOT EXISTS groups (
-        group_id INTEGER PRIMARY KEY AUTOINCREMENT,
-        name     TEXT NOT NULL UNIQUE,
-        built_in INTEGER NOT NULL DEFAULT 0
-    );";
-
-const CREATE_USERS: &str = "
-    CREATE TABLE IF NOT EXISTS users (
-        user_id       INTEGER PRIMARY KEY AUTOINCREMENT,
-        username      TEXT NOT NULL UNIQUE,
-        password_hash TEXT NOT NULL,
-        role          TEXT NOT NULL,
-        built_in      INTEGER NOT NULL DEFAULT 0,
-        disabled      INTEGER NOT NULL DEFAULT 0
-    );";
-
-const CREATE_USER_GROUPS: &str = "
-    CREATE TABLE IF NOT EXISTS user_groups (
-        user_id  INTEGER NOT NULL,
-        group_id INTEGER NOT NULL,
-        PRIMARY KEY(user_id, group_id),
-        FOREIGN KEY(user_id) REFERENCES users(user_id) ON DELETE CASCADE,
-        FOREIGN KEY(group_id) REFERENCES groups(group_id) ON DELETE CASCADE
-    );";
-
-const CREATE_AGENT_GROUPS: &str = "
-    CREATE TABLE IF NOT EXISTS agent_groups (
-        agent_id TEXT NOT NULL,
-        group_id INTEGER NOT NULL,
-        PRIMARY KEY(agent_id, group_id),
-        FOREIGN KEY(agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE,
-        FOREIGN KEY(group_id) REFERENCES groups(group_id) ON DELETE CASCADE
     );";
 
 const CREATE_SESSIONS: &str = "
@@ -165,18 +149,22 @@ const CREATE_ALERTS: &str = "
         deleted_at      INTEGER NOT NULL DEFAULT 0,
         note            TEXT NOT NULL DEFAULT '',
         escalated_at    INTEGER NOT NULL DEFAULT 0,
+        runbook_url     TEXT NOT NULL DEFAULT '',
         FOREIGN KEY(agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
     );";
 
+/// `agent_id` '*' is every agent of the window's tenant.
 const CREATE_MAINTENANCE_WINDOWS: &str = "
     CREATE TABLE IF NOT EXISTS maintenance_windows (
         window_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id  INTEGER NOT NULL,
         agent_id   TEXT NOT NULL DEFAULT '*',
         start_ms   INTEGER NOT NULL,
         end_ms     INTEGER NOT NULL,
         reason     TEXT NOT NULL DEFAULT '',
         created_by TEXT NOT NULL DEFAULT '',
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
     );";
 
 const CREATE_SERVER_SETTINGS: &str = "
@@ -185,15 +173,18 @@ const CREATE_SERVER_SETTINGS: &str = "
         value TEXT NOT NULL
     );";
 
+/// `agent_id` '*' is every agent of the silence's tenant.
 const CREATE_SILENCES: &str = "
     CREATE TABLE IF NOT EXISTS silences (
         silence_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id  INTEGER NOT NULL,
         agent_id   TEXT NOT NULL DEFAULT '*',
         indicator  TEXT NOT NULL DEFAULT '*',
         reason     TEXT NOT NULL DEFAULT '',
         until_ms   INTEGER NOT NULL,
         created_by TEXT NOT NULL DEFAULT '',
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
     );";
 
 const CREATE_LOG_MATCHES: &str = "
@@ -208,20 +199,24 @@ const CREATE_LOG_MATCHES: &str = "
         FOREIGN KEY(agent_id) REFERENCES agents(agent_id) ON DELETE CASCADE
     );";
 
+/// A view is its owner's, or the whole tenant's when public.
 const CREATE_VIEWS: &str = "
     CREATE TABLE IF NOT EXISTS views (
         view_id        INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id      INTEGER NOT NULL,
         name           TEXT NOT NULL,
         owner_user_id  INTEGER NOT NULL DEFAULT 0,
         is_public      INTEGER NOT NULL DEFAULT 0,
-        group_id       INTEGER NOT NULL DEFAULT 0,
         config_json    TEXT NOT NULL DEFAULT '{}',
-        created_at     INTEGER NOT NULL
+        created_at     INTEGER NOT NULL,
+        FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
     );";
 
+/// `agent_id` '' is a runbook for every agent of the tenant.
 const CREATE_RUNBOOKS: &str = "
     CREATE TABLE IF NOT EXISTS runbooks (
         runbook_id  INTEGER PRIMARY KEY AUTOINCREMENT,
+        tenant_id   INTEGER NOT NULL,
         agent_id    TEXT NOT NULL DEFAULT '',
         indicator   TEXT NOT NULL DEFAULT '*',
         status      TEXT NOT NULL,
@@ -229,8 +224,29 @@ const CREATE_RUNBOOKS: &str = "
         markdown    TEXT NOT NULL DEFAULT '',
         notes       TEXT NOT NULL DEFAULT '',
         created_by  TEXT NOT NULL DEFAULT '',
-        created_at  INTEGER NOT NULL DEFAULT 0
+        created_at  INTEGER NOT NULL DEFAULT 0,
+        FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
     );";
+
+/// Indexes for the hot paths: metrics and history by agent and time, the
+/// offline/heartbeat alert lookups, session expiry and revocation, and the
+/// per-tenant lists.
+const CREATE_INDEXES: &[&str] = &[
+    "CREATE INDEX IF NOT EXISTS idx_metrics_agent_ts ON metrics(agent_id, timestamp_ms DESC);",
+    // The retention prune filters on timestamp alone, across all agents.
+    "CREATE INDEX IF NOT EXISTS idx_metrics_ts ON metrics(timestamp_ms);",
+    "CREATE INDEX IF NOT EXISTS idx_status_history_agent_indicator ON status_history(agent_id, indicator, created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(deleted_at, acknowledged_at, created_at DESC);",
+    "CREATE INDEX IF NOT EXISTS idx_alerts_agent_indicator ON alerts(agent_id, indicator, deleted_at);",
+    "CREATE INDEX IF NOT EXISTS idx_user_groups_group ON user_groups(group_id);",
+    "CREATE INDEX IF NOT EXISTS idx_users_tenant ON users(tenant_id);",
+    "CREATE INDEX IF NOT EXISTS idx_agents_tenant ON agents(tenant_id);",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);",
+    "CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);",
+    "CREATE INDEX IF NOT EXISTS idx_maint_windows_time ON maintenance_windows(start_ms, end_ms);",
+    "CREATE INDEX IF NOT EXISTS idx_silences_until ON silences(until_ms);",
+    "CREATE INDEX IF NOT EXISTS idx_log_matches_agent_ts ON log_matches(agent_id, created_at DESC);",
+];
 
 fn exec(conn: &Connection, sql: &str) -> StoreResult<()> {
     log::trace!(
@@ -246,35 +262,11 @@ fn exec(conn: &Connection, sql: &str) -> StoreResult<()> {
     })
 }
 
-/// M-5: PRAGMA table_info() does not support parameterized binding; validate
-/// that table/column are safe identifiers ([a-z_] only) before concatenating.
-fn is_safe_identifier(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|c| c.is_ascii_lowercase() || c == b'_')
-}
-
-fn column_exists(conn: &Connection, table: &str, column: &str) -> StoreResult<bool> {
-    if !is_safe_identifier(table) || !is_safe_identifier(column) {
-        return Err(StoreError::failed(format!(
-            "column_exists: invalid identifier '{table}'/'{column}'"
-        )));
-    }
-    let mut stmt = conn
-        .prepare(&format!("PRAGMA table_info({table});"))
-        .ctx("prepare table_info")?;
-    let mut rows = stmt.query([]).ctx("column_exists")?;
-    while let Some(row) = rows.next().ctx("column_exists")? {
-        if text(row, 1).ctx("column_exists")? == column {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn add_column_if_missing(conn: &Connection, table: &str, column: &str, definition: &str) -> StoreResult<()> {
-    if column_exists(conn, table, column)? {
-        return Ok(());
-    }
-    exec(conn, &format!("ALTER TABLE {table} ADD COLUMN {column} {definition};"))
+fn table_exists(conn: &Connection, table: &str) -> StoreResult<bool> {
+    conn.prepare_cached("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?;")
+        .ctx("prepare table_exists")?
+        .exists(params![table])
+        .ctx("table_exists")
 }
 
 impl SqliteStore {
@@ -282,187 +274,68 @@ impl SqliteStore {
         let conn = &self.conn;
         exec(conn, "PRAGMA journal_mode=WAL;")?;
         exec(conn, "PRAGMA foreign_keys=ON;")?;
-        exec(conn, CREATE_AGENTS)?;
-        for (column, definition) in AGENT_COLUMN_MIGRATIONS {
-            add_column_if_missing(conn, "agents", column, definition)?;
+        // ADR-0023: an earlier release's database has agents and users but no
+        // tenants. Nothing is added to it: its old tables would stay beside the
+        // new ones, holding users, password hashes and agent keys.
+        if !table_exists(conn, "tenants")? && (table_exists(conn, "agents")? || table_exists(conn, "users")?) {
+            return Err(StoreError::failed(EARLIER_DATABASE));
         }
-        // Schema break in 0.3.0: metrics column changed from JSON TEXT to CBOR BLOB.
-        // Existing 0.2.x dev databases drop and recreate the metrics table on first start.
-        if column_exists(conn, "metrics", "metrics_json")? && !column_exists(conn, "metrics", "metrics_cbor")? {
-            exec(conn, "DROP TABLE metrics;")?;
+        for sql in [
+            CREATE_TENANTS,
+            CREATE_GROUPS,
+            CREATE_USERS,
+            CREATE_USER_GROUPS,
+            CREATE_AGENTS,
+            CREATE_METRICS,
+            CREATE_SESSIONS,
+            CREATE_STATUS_HISTORY,
+            CREATE_PENDING_STATUS,
+            CREATE_ALERTS,
+            CREATE_MAINTENANCE_WINDOWS,
+            CREATE_SERVER_SETTINGS,
+            CREATE_SILENCES,
+            CREATE_LOG_MATCHES,
+            CREATE_VIEWS,
+            CREATE_RUNBOOKS,
+        ] {
+            exec(conn, sql)?;
         }
-        exec(conn, CREATE_METRICS)?;
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_metrics_agent_ts ON metrics(agent_id, timestamp_ms DESC);",
-        )?;
-        // The retention prune filters on timestamp alone, across all agents.
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_metrics_ts ON metrics(timestamp_ms);",
-        )?;
-        exec(conn, CREATE_GROUPS)?;
-        exec(conn, CREATE_USERS)?;
-        exec(conn, CREATE_USER_GROUPS)?;
-        exec(conn, CREATE_AGENT_GROUPS)?;
-        exec(conn, CREATE_SESSIONS)?;
-        exec(conn, CREATE_STATUS_HISTORY)?;
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_status_history_agent_indicator ON status_history(agent_id, indicator, \
-             created_at DESC);",
-        )?;
-        exec(conn, CREATE_PENDING_STATUS)?;
-        exec(conn, CREATE_ALERTS)?;
-        add_column_if_missing(conn, "alerts", "note", "TEXT NOT NULL DEFAULT ''")?;
-        add_column_if_missing(conn, "alerts", "escalated_at", "INTEGER NOT NULL DEFAULT 0")?;
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_alerts_active ON alerts(deleted_at, acknowledged_at, created_at DESC);",
-        )?;
-        // Indexes for the hot paths (#77): the offline/heartbeat alert lookups,
-        // the ON DELETE CASCADE from groups, and session expiry/revocation.
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_alerts_agent_indicator ON alerts(agent_id, indicator, deleted_at);",
-        )?;
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_agent_groups_group ON agent_groups(group_id);",
-        )?;
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_user_groups_group ON user_groups(group_id);",
-        )?;
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);",
-        )?;
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);",
-        )?;
-        exec(conn, CREATE_MAINTENANCE_WINDOWS)?;
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_maint_windows_time ON maintenance_windows(start_ms, end_ms);",
-        )?;
-        exec(conn, CREATE_SERVER_SETTINGS)?;
-        exec(conn, CREATE_SILENCES)?;
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_silences_until ON silences(until_ms);",
-        )?;
-        exec(conn, CREATE_LOG_MATCHES)?;
-        exec(
-            conn,
-            "CREATE INDEX IF NOT EXISTS idx_log_matches_agent_ts ON log_matches(agent_id, created_at DESC);",
-        )?;
-        exec(conn, CREATE_VIEWS)?;
-        add_column_if_missing(conn, "views", "group_id", "INTEGER NOT NULL DEFAULT 0")?;
-        exec(conn, CREATE_RUNBOOKS)?;
-        add_column_if_missing(conn, "runbooks", "agent_id", "TEXT NOT NULL DEFAULT ''")?;
-        add_column_if_missing(conn, "runbooks", "markdown", "TEXT NOT NULL DEFAULT ''")?;
-        add_column_if_missing(conn, "alerts", "runbook_url", "TEXT NOT NULL DEFAULT ''")?;
+        for sql in CREATE_INDEXES {
+            exec(conn, sql)?;
+        }
         Ok(())
     }
 
-    /// Sessions now hold the SHA-256 of their token, so rows written by older
-    /// versions (raw tokens) can never match a lookup again. They are deleted
-    /// once, and the marker row is inserted in the same transaction: the
-    /// marker's presence means "rows are hashed", so a later start never
-    /// deletes again, and a crash between the two statements rolls both back.
-    /// A database with no marker yet is either an old one (rows deleted) or a
-    /// new one (no rows).
-    pub(super) fn migrate_session_tokens(&mut self) -> StoreResult<()> {
+    /// Creates the global tenant, its three groups and the built-in
+    /// `thewatcher` in its admin group, in one transaction, as PostgreSQL
+    /// does: a failure (or a crash) part way leaves none of them, so the next
+    /// start creates them whole. The admin's first password comes from
+    /// `initial_admin_password`, and its hash is recorded in the same
+    /// transaction (ADR-0016).
+    pub(super) fn bootstrap_defaults(&mut self, initial_admin_password: InitialAdminPassword<'_>) -> StoreResult<()> {
         let tx = tx_begin(&mut self.conn, "sqlite exec")?;
-        let inserted = tx
-            .prepare_cached("INSERT OR IGNORE INTO server_settings(key,value) VALUES(?,'1');")
-            .ctx("prepare migrate_session_tokens marker")?
-            .execute(params![SESSION_TOKENS_HASHED_SETTING])
-            .ctx("step migrate_session_tokens marker")?;
-        if inserted == 0 {
-            // Already migrated: the transaction rolls back (nothing was written).
+        let global_exists = tx
+            .prepare_cached("SELECT 1 FROM tenants WHERE tenant_id=?;")
+            .ctx("prepare global tenant lookup")?
+            .exists(params![GLOBAL_TENANT_ID])
+            .ctx("bootstrap_defaults")?;
+        if global_exists {
             return Ok(());
         }
-        exec(&tx, "DELETE FROM sessions;")?;
-        let cleared = tx.changes();
+        let hash = hash_initial_admin_password(initial_admin_password)?;
+        create_tenant_rows(&tx, Some(GLOBAL_TENANT_ID), GLOBAL_TENANT_NAME, true, store_now_ms())?
+            .ok_or_else(|| StoreError::failed("the global tenant could not be created"))?;
+        let admin_id = create_user_row(&tx, GLOBAL_TENANT_ID, BUILT_IN_ADMIN_LOGIN, &hash, Level::Admin)?
+            .ok_or_else(|| StoreError::failed("the built-in admin's login is already taken"))?;
+        exec(&tx, &format!("UPDATE users SET built_in=1 WHERE user_id={admin_id};"))?;
+        tx.prepare_cached(
+            "INSERT INTO server_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value;",
+        )
+        .ctx("prepare initial admin password record")?
+        .execute(params![INITIAL_ADMIN_PASSWORD_HASH_SETTING, hash])
+        .ctx("step initial admin password record")?;
         tx_commit(tx, "sqlite exec")?;
-        if cleared > 0 {
-            log::info!("Session tokens are now stored hashed: cleared {cleared} session(s), users sign in again once");
-        }
-        Ok(())
-    }
-
-    /// Views stored before group scoping keep their group only in config_json,
-    /// with group_id 0 in the column, so a filter on the column misses them.
-    /// Copy the group into the column once at startup; the column is then the
-    /// single source of truth.
-    fn backfill_view_groups(&mut self) -> StoreResult<()> {
-        let conn = &self.conn;
-        let mut fixes: Vec<(i64, i64)> = Vec::new();
-        {
-            let mut stmt = conn
-                .prepare("SELECT view_id,config_json FROM views WHERE group_id=0;")
-                .ctx("prepare backfill_view_groups")?;
-            let mut rows = stmt.query([]).ctx("backfill_view_groups")?;
-            while let Some(row) = rows.next().ctx("backfill_view_groups")? {
-                let config = json::parse(text(row, 1).ctx("backfill_view_groups")?.as_bytes());
-                let group = config.ok().and_then(|cfg| {
-                    let group = cfg.get("group_id")?;
-                    if cfg.is_object() && json::is_number_integer(group) {
-                        json::get::<i64>(group).ok().filter(|id| *id > 0)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(group_id) = group {
-                    fixes.push((super::int(row, 0).ctx("backfill_view_groups")?, group_id));
-                }
-            }
-        }
-        for (view_id, group_id) in fixes {
-            conn.prepare_cached("UPDATE views SET group_id=? WHERE view_id=? AND group_id=0;")
-                .ctx("prepare backfill_view_groups update")?
-                .execute(params![group_id, view_id])
-                .ctx("step backfill_view_groups update")?;
-        }
-        Ok(())
-    }
-
-    /// Creates the built-in Admins group and `thewatcher` admin in one
-    /// transaction, as PostgreSQL does: a failure (or a crash) part way leaves
-    /// no admin behind, so the next start creates it whole, built in and in
-    /// Admins. A half-created one would be an ordinary user, and the next
-    /// start would see it and never finish it. The admin's first password
-    /// comes from `initial_admin_password`, and its hash is recorded in the
-    /// same transaction (ADR-0016).
-    pub(super) fn bootstrap_defaults(&mut self, initial_admin_password: InitialAdminPassword<'_>) -> StoreResult<()> {
-        self.backfill_view_groups()?;
-        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
-        let admin_group = create_group_row(&tx, "Admins")?;
-        let admin_exists = tx
-            .prepare_cached("SELECT user_id FROM users WHERE username='thewatcher';")
-            .ctx("prepare default admin lookup")?
-            .exists([])
-            .ctx("bootstrap_defaults")?;
-        if !admin_exists {
-            let hash = hash_initial_admin_password(initial_admin_password)?;
-            let admin_id = create_user_row(&tx, "thewatcher", &hash, "global_admin")?;
-            replace_user_groups(&tx, admin_id, &[admin_group])?;
-            exec(&tx, "UPDATE users SET built_in=1 WHERE username='thewatcher';")?;
-            tx.prepare_cached(
-                "INSERT INTO server_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value;",
-            )
-            .ctx("prepare initial admin password record")?
-            .execute(params![INITIAL_ADMIN_PASSWORD_HASH_SETTING, hash])
-            .ctx("step initial admin password record")?;
-        }
-        exec(&tx, "UPDATE groups SET built_in=1 WHERE name='Admins';")?;
-        tx_commit(tx, "sqlite exec")?;
-        if !admin_exists {
-            log::info!("Bootstrapped default admin user thewatcher");
-        }
+        log::info!("Bootstrapped the global tenant and the built-in admin {BUILT_IN_ADMIN_LOGIN}");
         Ok(())
     }
 }

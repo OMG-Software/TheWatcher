@@ -4,7 +4,7 @@
 mod support;
 
 use serde_json::Value;
-use support::api::ApiFixture;
+use support::api::{ApiFixture, Level};
 use support::api_config::{AccessWorld, add_alert, approved_agent};
 
 struct Listing {
@@ -16,7 +16,7 @@ struct Listing {
 /// when `acknowledge_first`, and an admin session.
 fn five_alerts(acknowledge_first: bool) -> Listing {
     let fx = ApiFixture::new();
-    fx.add_user("admin", "global_admin", &[]);
+    fx.add_user("admin", Level::Admin);
     fx.store.upsert_agent(&approved_agent("a1")).unwrap();
     let ids: Vec<i64> = (1..=5).map(|i| add_alert(fx.store.as_ref(), "a1", i * 100)).collect();
     if acknowledge_first {
@@ -91,19 +91,36 @@ fn given_an_archived_alert_when_listed_with_and_without_include_archived_then_on
 }
 
 #[test]
-fn given_alerts_of_two_groups_when_a_group_viewer_lists_then_only_their_groups_alerts_come_back() {
-    // GIVEN an alert on a group A agent and one on a group B agent
+fn given_alerts_of_two_tenants_when_viewers_list_then_each_sees_only_their_own_tenants_alerts() {
+    // GIVEN an alert on a tenant A agent, one on a tenant B agent
+    let w = AccessWorld::new();
+    let alert_a = add_alert(w.store(), "agent-a", 100);
+    let alert_b = add_alert(w.store(), "agent-b", 200);
+
+    // WHEN a tenant A viewer, a tenant B operator and a global viewer list the alerts
+    let tenant_a = w.fx.request("GET", "/api/alerts", "a_viewer", None);
+    let tenant_b = w.fx.request("GET", "/api/alerts", "b_op", None);
+    let global = w.fx.request("GET", "/api/alerts", "global_viewer", None);
+
+    // THEN each sees only their tenant's alert, and the global viewer (no agents there) none
+    assert_eq!(alert_ids(&tenant_a.body), vec![alert_a]);
+    assert_eq!(alert_ids(&tenant_b.body), vec![alert_b]);
+    assert!(global.body.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn given_alerts_of_two_tenants_when_unacknowledged_ones_are_listed_then_only_the_callers_tenant_comes_back() {
+    // GIVEN an unacknowledged alert on each tenant's agent
     let w = AccessWorld::new();
     let alert_a = add_alert(w.store(), "agent-a", 100);
     add_alert(w.store(), "agent-b", 200);
 
-    // WHEN a group A viewer and a global viewer list the alerts
-    let group = w.fx.request("GET", "/api/alerts", "a_viewer", None);
-    let global = w.fx.request("GET", "/api/alerts", "global_viewer", None);
+    // WHEN a tenant A viewer lists the unacknowledged alerts, archived ones included
+    let res =
+        w.fx.request("GET", "/api/alerts/unacknowledged?include_archived=1", "a_viewer", None);
 
-    // THEN the group viewer sees only their alert and the global viewer both
-    assert_eq!(alert_ids(&group.body), vec![alert_a]);
-    assert_eq!(global.body.as_array().unwrap().len(), 2);
+    // THEN only the tenant A alert comes back
+    assert_eq!(alert_ids(&res.body), vec![alert_a]);
 }
 
 #[test]

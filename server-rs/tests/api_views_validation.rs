@@ -4,13 +4,13 @@
 mod support;
 
 use serde_json::json;
-use support::api::ApiFixture;
+use support::api::{ApiFixture, GLOBAL_TENANT_ID, Level};
 use support::api_config::approved_agent;
 use thewatcher_server::store::ViewRecord;
 
 fn admin_with_agent() -> ApiFixture {
     let fx = ApiFixture::new();
-    fx.add_user("admin", "global_admin", &[]);
+    fx.add_user("admin", Level::Admin);
     fx.store.upsert_agent(&approved_agent("a1")).unwrap();
     fx
 }
@@ -18,8 +18,9 @@ fn admin_with_agent() -> ApiFixture {
 fn stored_view(fx: &ApiFixture, name: &str, agent_ids: Vec<String>) -> i64 {
     fx.store
         .create_view(&ViewRecord {
+            tenant_id: GLOBAL_TENANT_ID,
             name: name.to_string(),
-            owner_user_id: 1,
+            owner_user_id: fx.store.get_user_by_login("admin").unwrap().unwrap().user_id,
             created_at: 1,
             agent_ids,
             ..ViewRecord::default()
@@ -80,15 +81,14 @@ struct ViewWorld {
     path: String,
 }
 
-fn view_in_a_group() -> ViewWorld {
-    // GIVEN an admin, one real agent and one real group
+fn view_with_an_agent() -> ViewWorld {
+    // GIVEN an admin and one real agent
     let fx = admin_with_agent();
-    let group = fx.add_group("G");
     let created = fx.request(
         "POST",
         "/api/views",
         "admin",
-        Some(&json!({ "name": "ok", "agent_ids": ["a1"], "group_id": group })),
+        Some(&json!({ "name": "ok", "agent_ids": ["a1"] })),
     );
     assert_eq!(created.status, 201);
     let view_id = created.body["view_id"].as_i64().unwrap();
@@ -100,10 +100,10 @@ fn view_in_a_group() -> ViewWorld {
 }
 
 #[test]
-fn given_a_view_when_one_is_created_with_an_unknown_agent_or_group_then_it_is_404() {
-    let v = view_in_a_group();
+fn given_a_view_when_one_is_created_with_an_unknown_agent_then_it_is_404_and_a_group_id_is_ignored() {
+    let v = view_with_an_agent();
 
-    // WHEN creating a view with an unknown agent or group
+    // WHEN creating a view with an unknown agent, and one with a group_id that names no group
     let agent = v.fx.request(
         "POST",
         "/api/views",
@@ -117,25 +117,22 @@ fn given_a_view_when_one_is_created_with_an_unknown_agent_or_group_then_it_is_40
         Some(&json!({ "name": "v", "group_id": 98765 })),
     );
 
-    // THEN it is 404
+    // THEN the unknown agent is 404 and the group_id is ignored (views have no group)
     assert_eq!(agent.status, 404);
     assert_eq!(agent.body["error"], "agent ghost not found");
-    assert_eq!(group.status, 404);
+    assert_eq!(group.status, 201);
 }
 
 #[test]
-fn given_a_view_when_it_is_updated_to_an_unknown_agent_or_group_then_it_is_404_and_unchanged() {
-    let v = view_in_a_group();
+fn given_a_view_when_it_is_updated_to_an_unknown_agent_then_it_is_404_and_unchanged() {
+    let v = view_with_an_agent();
 
-    // WHEN updating a view to an unknown agent or group
+    // WHEN updating a view to an unknown agent
     let agent =
         v.fx.request("PUT", &v.path, "admin", Some(&json!({ "agent_ids": ["ghost"] })));
-    let group =
-        v.fx.request("PUT", &v.path, "admin", Some(&json!({ "group_id": 98765 })));
 
     // THEN it is 404 and the view is unchanged
     assert_eq!(agent.status, 404);
-    assert_eq!(group.status, 404);
     assert_eq!(
         v.fx.store.get_view(v.view_id).unwrap().unwrap().agent_ids,
         vec!["a1".to_string()]
@@ -144,7 +141,7 @@ fn given_a_view_when_it_is_updated_to_an_unknown_agent_or_group_then_it_is_404_a
 
 #[test]
 fn given_a_view_when_agent_ids_is_not_an_array_then_create_and_update_are_400() {
-    let v = view_in_a_group();
+    let v = view_with_an_agent();
 
     // WHEN agent_ids is a string
     let create = v.fx.request(
@@ -164,7 +161,7 @@ fn given_a_view_when_agent_ids_is_not_an_array_then_create_and_update_are_400() 
 
 #[test]
 fn given_a_view_with_a_stale_agent_id_when_it_is_renamed_then_it_still_works() {
-    let v = view_in_a_group();
+    let v = view_with_an_agent();
 
     // WHEN renaming a view that holds an old stale agent id
     let stale_id = stored_view(&v.fx, "stale", vec!["long-gone".into()]);

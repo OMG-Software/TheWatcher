@@ -16,6 +16,46 @@ the prebuilt packages:
 This page is the reference for build outputs, the Windows installer internals
 and upgrades from older installers.
 
+## Upgrading to 0.13.0 from an earlier release
+
+Release 0.13.0 makes the server multi-tenant and starts from an empty
+database: it does not read a database an earlier release made, and stops at
+start with a message that says so, leaving that database untouched
+([ADR-0023](adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md)).
+Upgrading therefore means a new database, a new password for `thewatcher`, and
+approving every agent again. Metrics, alerts, history, users, silences,
+maintenance windows, runbooks and views stay in the old database, which 0.13.0
+never reads; set up again what you still need.
+
+1. Install the 0.13.0 server package or installer as for any upgrade. Keep the
+   server config: it holds the server's CURVE key, which the agents have
+   pinned.
+2. Stop the server service and move the old database aside, keeping it for a
+   rollback:
+   - **SQLite** (`DB_PATH`, `thewatcher.db` beside the config by default):
+     rename the file, together with its `-wal` and `-shm` files when they are
+     there, or point `DB_PATH` at a new file.
+   - **PostgreSQL**: create an empty schema (`CREATE SCHEMA thewatcher13;`,
+     owned by the server's role) and select it in `POSTGRES_DSN` with
+     `options=-csearch_path=thewatcher13`, or point the DSN at a new database.
+3. Delete `initial-admin-password.txt` beside the config if it is still there
+   (it is when the first password was never changed): a file that is there is
+   used as the new database's first password.
+4. Start the server. It creates the global tenant and `thewatcher`, and writes a
+   new first password to `initial-admin-password.txt`. Sign in as
+   `thewatcher` with it and choose a new password
+   ([Authentication](configuration.md#authentication-and-rbac)).
+5. Restart every agent's service. An agent asks to enroll each time it starts,
+   with the key it already has, so it appears under **Pending enrollments**;
+   approve it there. Its config needs no change while the server keeps its
+   key. If the server config, and with it the server key, was replaced, first
+   remove `SERVER_PUBLIC_KEY` and `SERVER_PUBLIC_KEY_FINGERPRINT` from the
+   agent config: the agent refuses a server key other than the one it pinned.
+6. Create the users again, with their email addresses as logins.
+
+To roll back, install the earlier release again and point it at the database
+you moved aside in step 2.
+
 ## Prerequisites
 
 ### Server

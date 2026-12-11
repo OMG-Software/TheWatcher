@@ -26,6 +26,7 @@ use std::time::Duration;
 use thewatcher::log_settings::LogLevel;
 use thewatcher::secure_file::{create_private_file_atomic, remove_stale_temp_files, write_private_file_atomic};
 
+use crate::access::BUILT_IN_ADMIN_LOGIN;
 use crate::sodium;
 use crate::store::{INITIAL_ADMIN_PASSWORD_HASH_SETTING, Store, StoreResult};
 use crate::validation::limits;
@@ -42,9 +43,6 @@ const _: () = assert!(ALPHABET.len() == 32);
 /// Six groups of four characters of five bits each: 120 random bits.
 const GROUPS: usize = 6;
 const GROUP_LENGTH: usize = 4;
-
-/// The account the store creates (`bootstrap_defaults`).
-const ADMIN_USERNAME: &str = "thewatcher";
 
 /// The first password could not be read, written or deleted, or the file
 /// holds no usable password. The message names the file.
@@ -216,7 +214,7 @@ pub fn reconcile(store: &dyn Store, path: &Path) -> StoreResult<()> {
     remove_unfinished_writes(path);
     let recorded = store.get_setting(INITIAL_ADMIN_PASSWORD_HASH_SETTING, "")?;
     let current = store
-        .get_user_by_username(ADMIN_USERNAME)?
+        .get_user_by_login(BUILT_IN_ADMIN_LOGIN)?
         .map(|user| user.password_hash);
     let unchanged = !recorded.is_empty() && current.as_deref() == Some(recorded.as_str());
     if !recorded.is_empty() && !unchanged {

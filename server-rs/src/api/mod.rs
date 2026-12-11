@@ -23,10 +23,11 @@
 //!    integer) or `req.path_param("id")`.
 //! 2. Add `mod <group>;` below and one line `<group>::register(&mut routes);`
 //!    in [`build_routes`].
-//! 3. In a handler: `let session = api.require_role(req, "viewer")?;` (or
-//!    `"operator"`, `"admin"`; 401/403 are returned by `?`) or
-//!    `api.require_agent_access(req, "operator", &agent_id)?` (403 outside the
-//!    user's groups, 404 for an unknown agent). Parse the body with
+//! 3. In a handler: `let session = api.require_level(req, Level::Viewer)?;` (or
+//!    `Level::Operator`, `Level::Admin`; 401/403 are returned by `?`) or
+//!    `api.require_agent_access(req, Level::Operator, &agent_id)?` (403 for
+//!    another tenant's agent, 404 for an unknown one). Every record a handler
+//!    reads or changes must belong to `session.tenant_id`. Parse the body with
 //!    `parse_json_body(req)?` (415/400) and read fields with
 //!    `crate::json::get_at/value`; `?` turns `ValidationError`, `JsonError`
 //!    and `StoreError` into the C++ responses. Return `Err(ApiError::new(404,
@@ -83,9 +84,7 @@ use crate::store::Store;
 use crate::zap::ZapHandler;
 
 pub use audit::{audit_line, sanitize_audit_text};
-pub use auth::{
-    can_administer_users, can_manage_groups, can_operate, check_refusal, is_global_role, is_valid_role, normalize_role,
-};
+pub use auth::{can_modify_view, check_refusal, view_visible_to_session};
 pub use commands::{ConnectivityCheck, PendingCommand};
 pub use error::{ApiError, HandlerResult};
 pub use helpers::{now_ms, parse_json_body, parse_optional_json_body};
@@ -359,7 +358,7 @@ impl Api {
             // The audit line still records the denial with an unknown user when
             // the session cannot be read.
             let user = match self.current_session(request) {
-                Ok(Some(session)) => session.username,
+                Ok(Some(session)) => session.login,
                 _ => "-".to_string(),
             };
             self.audit(

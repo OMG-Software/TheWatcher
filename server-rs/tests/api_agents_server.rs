@@ -62,11 +62,7 @@ fn given_an_approved_agent_holding_a_key_when_a_pending_agent_with_the_same_key_
     let w = key_world();
 
     // WHEN an admin approves the agent with the duplicated key
-    let res = post(
-        &w.fx,
-        "/api/agents/duplicate-agent/approve",
-        &json!({ "group_ids": [] }),
-    );
+    let res = post(&w.fx, "/api/agents/duplicate-agent/approve", &json!({}));
 
     // THEN the request is refused with 409 and nothing is rebound
     assert_eq!(res.status, 409);
@@ -108,7 +104,7 @@ fn given_a_pending_agent_whose_key_is_unused_when_it_is_approved_then_the_key_is
     let w = key_world();
 
     // WHEN an admin approves it
-    let res = post(&w.fx, "/api/agents/unique-agent/approve", &json!({ "group_ids": [] }));
+    let res = post(&w.fx, "/api/agents/unique-agent/approve", &json!({}));
 
     // THEN the approval succeeds and the key is bound to that agent
     assert_eq!(res.status, 200);

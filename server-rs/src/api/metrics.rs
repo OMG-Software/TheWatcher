@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use crate::access::Level;
 use crate::json::float;
 use crate::validation::limits;
 
@@ -23,7 +24,7 @@ pub(super) fn register(routes: &mut Routes) {
 /// GET /api/metrics: latest snapshot for every agent. A row that cannot be
 /// decoded is logged and skipped so it cannot blank the dashboard.
 fn latest_metrics(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
+    let session = api.require_level(req, Level::Viewer)?;
     let rows = api.store().latest_metrics()?;
     log::trace!("GET /api/metrics returned {} latest row(s)", rows.len());
     let mut list = Vec::new();
@@ -42,7 +43,7 @@ fn latest_metrics(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
 /// GET /api/metrics/:id?limit=N: history for one agent.
 fn metrics_history(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let id = req.path_param("id");
-    api.require_agent_access(req, "viewer", id)?;
+    api.require_agent_access(req, Level::Viewer, id)?;
     let limit = query_limit(req, "limit", limits::DEFAULT_HISTORY_LIMIT, limits::MAX_METRICS_LIMIT)?;
     let rows = api.store().get_metrics(id, limit)?;
     log::trace!(
@@ -57,7 +58,7 @@ fn metrics_history(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
 /// GET /api/uptime/:id?days=N: uptime percentage for one agent.
 fn uptime(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let id = req.path_param("id");
-    api.require_agent_access(req, "viewer", id)?;
+    api.require_agent_access(req, Level::Viewer, id)?;
     let Some(agent) = api.store().get_agent(id)? else {
         return Err(ApiError::not_found("agent not found"));
     };

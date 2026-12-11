@@ -7,6 +7,7 @@ mod support;
 use std::sync::Arc;
 
 use support::engine::memory_store;
+use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::alert_pipeline::{AlertOutcome, AlertPipeline, AlertRequest};
 use thewatcher_server::offline_alerts::{OfflineAlerts, effective_offline_timeout_seconds};
 use thewatcher_server::status_engine::StatusEngine;
@@ -406,6 +407,7 @@ fn window_fixture() -> (Arc<dyn Store>, Arc<AlertPipeline>, StatusEngine) {
             reason: "patching".to_string(),
             created_by: "admin".to_string(),
             created_at: 1,
+            tenant_id: GLOBAL_TENANT_ID,
             ..MaintenanceWindowRecord::default()
         })
         .expect("create a window");

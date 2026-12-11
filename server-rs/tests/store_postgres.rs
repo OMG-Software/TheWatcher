@@ -1,5 +1,5 @@
-//! PostgreSQL-specific store behaviour: migration, reconnection, schema
-//! handling and multi-node use (port of `server_tests/store_postgres_test.cpp`).
+//! PostgreSQL-specific store behaviour: the fresh schema and the refusal of an
+//! earlier release's, reconnection, locking and multi-node use (port of `server_tests/store_postgres_test.cpp`).
 //! The shared Store contract is run against PostgreSQL by the backend-generic
 //! store suite.
 //!
@@ -20,12 +20,13 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use support::postgres::{TestSchema, query_scalar, run_sql};
-use thewatcher_server::session_token::{SESSION_TOKENS_HASHED_SETTING, hash_session_token};
+use thewatcher_server::access::{BUILT_IN_ADMIN_LOGIN, GLOBAL_TENANT_ID, GLOBAL_TENANT_NAME, Level};
+use thewatcher_server::session_token::hash_session_token;
 use thewatcher_server::store::postgres::PostgresStore;
 use thewatcher_server::store::postgres::raii::Connection;
 use thewatcher_server::store::{
-    AgentConfigUpdate, AgentRecord, AlertCursor, AlertQuery, AlertRecord, Backend, LogMatchRecord, MetricsRow,
-    PasswordChangeStatus, SessionRecord, Store, StoreError, Synchronized, UserScope, ViewRecord, WallClock,
+    AgentConfigUpdate, AgentRecord, AlertCursor, AlertQuery, AlertRecord, Backend, EARLIER_DATABASE, LAST_ADMIN,
+    LogMatchRecord, MetricsRow, PasswordChangeStatus, SessionRecord, Store, StoreError, Synchronized, WallClock,
 };
 
 /// A PostgreSQL test needs a schema of its own; without a server it skips.
@@ -189,8 +190,40 @@ fn make_session(user_id: i64, token: &str, expires_at: i64) -> SessionRecord {
     }
 }
 
-fn unrestricted() -> UserScope {
-    UserScope::default()
+/// A viewer of the global tenant on a plain store (the user ids the tests
+/// below need are the store's own).
+fn add_user(store: &mut PostgresStore, login: &str, password_hash: &str) -> i64 {
+    store
+        .create_user(GLOBAL_TENANT_ID, login, password_hash, Level::Viewer)
+        .unwrap()
+        .expect("a free login")
+}
+
+/// As [`add_user`], on a store shared between threads.
+fn add_shared_user(store: &dyn Store, login: &str, password_hash: &str) -> i64 {
+    store
+        .create_user(GLOBAL_TENANT_ID, login, password_hash, Level::Viewer)
+        .unwrap()
+        .expect("a free login")
+}
+
+/// A tenant of a plain store, with a unique name.
+fn add_tenant(store: &mut PostgresStore) -> i64 {
+    store
+        .create_tenant(&format!("tenant-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free tenant name")
+}
+
+/// The id of the tenant's group of `level`.
+fn group_of(store: &mut PostgresStore, tenant_id: i64, level: Level) -> i64 {
+    store
+        .list_groups(tenant_id)
+        .unwrap()
+        .into_iter()
+        .find(|group| group.level == level)
+        .expect("every tenant has a group of each level")
+        .group_id
 }
 
 fn hashed(token: &str) -> String {
@@ -311,103 +344,137 @@ fn given_a_dsn_pointing_at_a_closed_port_when_a_store_is_opened_then_it_fails_in
     assert!(store.is_err());
 }
 
-// ── Migration ────────────────────────────────────────────────────────────────
+// ── The fresh schema ─────────────────────────────────────────────────────────
 
-/// A legacy schema whose tables lack the newer columns, holding one row each.
-fn create_legacy_schema(schema: &TestSchema) {
+#[test]
+fn given_a_schema_an_earlier_release_made_when_a_store_is_opened_then_it_is_refused_and_nothing_is_created() {
+    let schema = schema_or_skip!();
+    // GIVEN a schema with the users and agents tables of an earlier release and no tenants
     let n = schema.name();
     run_sql(&format!(
-        "CREATE TABLE {n}.agents (agent_id TEXT PRIMARY KEY, hostname TEXT NOT NULL DEFAULT '', \
-         platform TEXT NOT NULL DEFAULT '', curve_public_key_z85 TEXT NOT NULL DEFAULT '', \
-         approved BOOLEAN NOT NULL DEFAULT FALSE, first_seen BIGINT NOT NULL DEFAULT 0, \
-         last_seen BIGINT NOT NULL DEFAULT 0)"
+        "CREATE TABLE {n}.users (user_id BIGSERIAL PRIMARY KEY, username TEXT NOT NULL UNIQUE, \
+         password_hash TEXT NOT NULL, role TEXT NOT NULL)"
     ))
     .unwrap();
+    run_sql(&format!("CREATE TABLE {n}.agents (agent_id TEXT PRIMARY KEY)")).unwrap();
     run_sql(&format!(
-        "INSERT INTO {n}.agents(agent_id,hostname,approved,first_seen,last_seen) \
-         VALUES('old-agent','old-host',TRUE,5,6)"
+        "INSERT INTO {n}.users(username,password_hash,role) VALUES('thewatcher','hash','global_admin')"
     ))
     .unwrap();
-    run_sql(&format!(
-        "CREATE TABLE {n}.alerts (alert_id BIGSERIAL PRIMARY KEY, \
-         agent_id TEXT NOT NULL REFERENCES {n}.agents(agent_id) ON DELETE CASCADE, \
-         indicator TEXT NOT NULL, old_status TEXT NOT NULL, new_status TEXT NOT NULL, \
-         message TEXT NOT NULL DEFAULT '', created_at BIGINT NOT NULL, \
-         acknowledged_by TEXT NOT NULL DEFAULT '', acknowledged_at BIGINT NOT NULL DEFAULT 0, \
-         deleted_at BIGINT NOT NULL DEFAULT 0)"
-    ))
-    .unwrap();
-    run_sql(&format!(
-        "INSERT INTO {n}.alerts(agent_id,indicator,old_status,new_status,created_at) \
-         VALUES('old-agent','cpu','green','red',7)"
-    ))
-    .unwrap();
-    run_sql(&format!(
-        "CREATE TABLE {n}.runbooks (runbook_id BIGSERIAL PRIMARY KEY, \
-         indicator TEXT NOT NULL DEFAULT '*', status TEXT NOT NULL, url TEXT NOT NULL, \
-         notes TEXT NOT NULL DEFAULT '', created_by TEXT NOT NULL DEFAULT '', \
-         created_at BIGINT NOT NULL DEFAULT 0)"
-    ))
-    .unwrap();
-    run_sql(&format!(
-        "INSERT INTO {n}.runbooks(indicator,status,url) VALUES('cpu','red','http://old')"
-    ))
-    .unwrap();
+
+    // WHEN a store is opened on it
+    let error = match PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password) {
+        Ok(_) => panic!("an earlier release's schema must be refused"),
+        Err(error) => error.to_string(),
+    };
+
+    // THEN it is refused with the message that says what to do (ADR-0023)
+    assert_eq!(error, EARLIER_DATABASE);
+    // AND nothing was created beside the old tables, and the old rows are as they were
+    for table in ["tenants", "groups", "user_groups", "sessions", "server_settings"] {
+        assert_eq!(
+            query_scalar(&format!(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema='{n}' AND table_name='{table}'"
+            )),
+            "0",
+            "table {table}"
+        );
+    }
+    assert_eq!(query_scalar(&format!("SELECT count(*) FROM {n}.users")), "1");
 }
 
 #[test]
-fn given_a_legacy_schema_lacking_the_newer_columns_when_a_store_is_opened_then_the_old_rows_survive_with_default_columns()
- {
+fn given_a_schema_with_only_an_earlier_agents_table_when_a_store_is_opened_then_it_is_refused() {
     let schema = schema_or_skip!();
-    // GIVEN a legacy schema whose tables lack the newer columns, holding one row each
-    create_legacy_schema(&schema);
+    // GIVEN a schema with the agents table of an earlier release only
+    run_sql(&format!(
+        "CREATE TABLE {}.agents (agent_id TEXT PRIMARY KEY)",
+        schema.name()
+    ))
+    .unwrap();
 
+    // WHEN a store is opened on it
+    let result = PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password);
+
+    // THEN it is refused
+    assert!(result.is_err());
+}
+
+#[test]
+fn given_an_empty_schema_when_a_store_is_opened_then_it_holds_the_global_tenant_its_groups_and_the_built_in_admin() {
+    let schema = schema_or_skip!();
+    // GIVEN an empty schema
     // WHEN a store is opened on it
     let mut store = open(&schema);
 
-    // THEN the old rows survive and the new columns carry their defaults
-    let agent = store.get_agent("old-agent").unwrap().expect("the old agent survives");
-    assert_eq!(agent.hostname, "old-host");
-    assert!(agent.approved);
-    assert_eq!(agent.collection_interval, 30);
-    assert!(agent.runbook_markdown.is_empty());
-
-    let alerts = store.list_alerts(false).unwrap();
-    assert_eq!(alerts.len(), 1);
-    assert!(alerts[0].note.is_empty());
-    assert_eq!(alerts[0].escalated_at, 0);
-
-    let runbooks = store.list_runbooks().unwrap();
-    assert_eq!(runbooks.len(), 1);
-    assert!(runbooks[0].agent_id.is_empty());
-    assert_eq!(runbooks[0].url, "http://old");
+    // THEN there is the global tenant with its three groups, and the built-in admin in the admin group
+    let tenants = store.list_tenants().unwrap();
+    assert_eq!(tenants.len(), 1);
+    assert_eq!(tenants[0].tenant_id, GLOBAL_TENANT_ID);
+    assert_eq!(tenants[0].name, GLOBAL_TENANT_NAME);
+    assert!(tenants[0].is_global);
+    let admin = store
+        .get_user_by_login(BUILT_IN_ADMIN_LOGIN)
+        .unwrap()
+        .expect("the built-in admin");
+    assert!(admin.built_in);
+    assert_eq!(admin.level, Level::Admin);
+    let admins = group_of(&mut store, GLOBAL_TENANT_ID, Level::Admin);
+    assert_eq!(store.get_user_groups(admin.user_id).unwrap(), vec![admins]);
+    assert_eq!(
+        query_scalar(&format!(
+            "SELECT count(*) FROM {}.server_settings WHERE key='initial_admin_password_hash'",
+            schema.name()
+        )),
+        "1"
+    );
 }
 
 #[test]
-fn given_a_migrated_legacy_schema_when_the_database_is_opened_again_then_the_migration_is_idempotent() {
+fn given_a_bootstrapped_database_when_tenants_are_created_then_their_ids_follow_the_global_tenants_even_after_a_reopen()
+{
     let schema = schema_or_skip!();
-    // GIVEN a legacy schema that a store has migrated
-    create_legacy_schema(&schema);
-    let _first = open(&schema);
+    // GIVEN a bootstrapped database (the global tenant took its id 1 by hand)
+    let mut store = open(&schema);
 
-    // WHEN the migrated database is opened again
-    let second = PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password);
+    // WHEN a tenant is created, the store reopened, and another tenant created
+    let first = store.create_tenant("First", 1).unwrap().expect("a free name");
+    drop(store);
+    let mut reopened = open(&schema);
+    let second = reopened.create_tenant("Second", 1).unwrap().expect("a free name");
 
-    // THEN the migration is idempotent
-    let mut again = second.expect("the second open succeeds");
-    assert!(again.get_agent("old-agent").unwrap().is_some());
+    // THEN neither is handed the global tenant's id, and they differ
+    assert_ne!(first, GLOBAL_TENANT_ID);
+    assert_ne!(second, GLOBAL_TENANT_ID);
+    assert_ne!(first, second);
+    assert_eq!(reopened.list_tenants().unwrap().len(), 3);
 }
 
 #[test]
-fn given_a_private_search_path_when_the_store_is_opened_twice_then_the_second_open_does_not_re_add_existing_columns() {
+fn given_a_store_already_opened_when_it_is_opened_again_then_the_schema_creation_is_idempotent_and_the_bootstrap_kept()
+{
     let schema = schema_or_skip!();
-    // GIVEN a DSN whose search_path is a private schema
-    // WHEN the store is opened twice (the second open re-runs every migration)
+    // GIVEN a schema a store has created
     let mut first = open(&schema);
+    let admin = first
+        .get_user_by_login(BUILT_IN_ADMIN_LOGIN)
+        .unwrap()
+        .expect("the built-in admin");
     first.upsert_agent(&make_agent("schema-agent")).unwrap();
 
-    // THEN the second open does not fail trying to re-add existing columns
-    assert!(PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password).is_ok());
+    // WHEN it is opened again (the second open re-runs every CREATE ... IF NOT EXISTS)
+    let mut second = PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password)
+        .expect("the second open succeeds");
+
+    // THEN the data and the same built-in admin are there, and no second tenant or admin was made
+    assert!(second.get_agent("schema-agent").unwrap().is_some());
+    let again = second
+        .get_user_by_login(BUILT_IN_ADMIN_LOGIN)
+        .unwrap()
+        .expect("the built-in admin");
+    assert_eq!(again.user_id, admin.user_id);
+    assert_eq!(again.password_hash, admin.password_hash);
+    assert_eq!(second.list_tenants().unwrap().len(), 1);
 }
 
 #[test]
@@ -433,18 +500,19 @@ fn given_a_private_search_path_when_the_store_is_opened_then_the_tables_are_in_t
 }
 
 #[test]
-fn given_a_freshly_migrated_store_when_the_indexes_are_listed_then_the_hot_path_indexes_exist() {
+fn given_a_freshly_created_store_when_the_indexes_are_listed_then_the_hot_path_indexes_exist() {
     let schema = schema_or_skip!();
-    // GIVEN a freshly migrated store
+    // GIVEN a freshly created store
     let _store = open(&schema);
 
     // WHEN the indexes of its schema are listed
-    // THEN the indexes for pruning, alert lookups, group cascades and sessions exist
+    // THEN the indexes for pruning, alert lookups, group cascades, tenants and sessions exist
     for index in [
         "idx_metrics_ts",
         "idx_alerts_agent_indicator",
-        "idx_agent_groups_group",
         "idx_user_groups_group",
+        "idx_users_tenant",
+        "idx_agents_tenant",
         "idx_sessions_expires",
         "idx_sessions_user",
     ] {
@@ -460,7 +528,7 @@ fn given_a_freshly_migrated_store_when_the_indexes_are_listed_then_the_hot_path_
 }
 
 #[test]
-fn given_an_empty_schema_when_four_nodes_start_at_once_then_none_fails_and_there_is_one_default_admin_and_group() {
+fn given_an_empty_schema_when_four_nodes_start_at_once_then_none_fails_and_there_is_one_global_tenant_and_admin() {
     let schema = schema_or_skip!();
     // GIVEN an empty schema and four nodes starting together
     let go = Barrier::new(4);
@@ -482,16 +550,16 @@ fn given_an_empty_schema_when_four_nodes_start_at_once_then_none_fails_and_there
         }
     });
 
-    // THEN no node fails and there is exactly one default admin and one Admins group
+    // THEN no node fails and there is exactly one global tenant, its three groups and one built-in admin
     let errors = errors.into_inner().unwrap_or_else(|poisoned| poisoned.into_inner());
     assert!(errors.is_empty(), "first node error: {errors:?}");
     let n = schema.name();
+    assert_eq!(query_scalar(&format!("SELECT count(*) FROM {n}.tenants")), "1");
+    assert_eq!(query_scalar(&format!("SELECT count(*) FROM {n}.groups")), "3");
     assert_eq!(
-        query_scalar(&format!("SELECT count(*) FROM {n}.users WHERE username='thewatcher'")),
-        "1"
-    );
-    assert_eq!(
-        query_scalar(&format!("SELECT count(*) FROM {n}.groups WHERE name='Admins'")),
+        query_scalar(&format!(
+            "SELECT count(*) FROM {n}.users WHERE login='{BUILT_IN_ADMIN_LOGIN}'"
+        )),
         "1"
     );
     assert_eq!(query_scalar(&format!("SELECT count(*) FROM {n}.user_groups")), "1");
@@ -604,34 +672,33 @@ fn given_a_store_idle_when_its_connection_is_cut_when_a_read_is_issued_then_it_s
 }
 
 #[test]
-fn given_a_connection_cut_inside_a_transaction_when_the_group_list_is_replaced_then_the_call_fails_and_the_old_membership_is_intact()
+fn given_a_connection_cut_inside_a_transaction_when_a_user_is_created_then_the_call_fails_and_no_half_made_user_remains()
  {
     let schema = schema_or_skip!();
-    // GIVEN an agent in one group and a transaction that moves it to another
+    // GIVEN a store whose connection dies inside the transaction that creates a user
     let application = format!("tw_txn_{}", schema.name());
     let mut store = PostgresStore::connect(
         &schema.dsn_for_application(&application),
         &crate::support::initial_admin_password,
     )
     .unwrap();
-    store.upsert_agent(&make_agent("txn-agent")).unwrap();
-    let old_group = store.create_group("txn-old").unwrap();
-    let new_group = store.create_group("txn-new").unwrap();
-    store.set_agent_groups("txn-agent", &[old_group]).unwrap();
-    // BEGIN and the DELETE have run; the connection dies before the INSERT.
-    let fired = cut_connection_at(&mut store, &application, "INSERT INTO agent_groups");
+    // BEGIN and the INSERT of the user have run; the connection dies before its group is added.
+    let fired = cut_connection_at(&mut store, &application, "INSERT INTO user_groups");
 
-    // WHEN the group list is replaced
-    // THEN the call fails, the old membership is intact, and the store works again
+    // WHEN the user is created
+    // THEN the call fails, no user without a group remains, and the store works again
     // (the one injected fault is consumed by this first call)
     assert!(matches!(
-        store.set_agent_groups("txn-agent", &[new_group]),
+        store.create_user(GLOBAL_TENANT_ID, "cut@example.test", "hash", Level::Operator),
         Err(StoreError::Failed(_))
     ));
     assert_eq!(fired.load(Ordering::SeqCst), 1);
-    assert_eq!(store.get_agent_groups("txn-agent").unwrap(), vec![old_group]);
-    store.set_agent_groups("txn-agent", &[new_group]).unwrap();
-    assert_eq!(store.get_agent_groups("txn-agent").unwrap(), vec![new_group]);
+    assert!(store.get_user_by_login("cut@example.test").unwrap().is_none());
+    let user_id = store
+        .create_user(GLOBAL_TENANT_ID, "cut@example.test", "hash", Level::Operator)
+        .unwrap()
+        .expect("the login is free again");
+    assert_eq!(store.get_user(user_id).unwrap().expect("user").level, Level::Operator);
 }
 
 // ── Multiple nodes ───────────────────────────────────────────────────────────
@@ -826,12 +893,20 @@ fn given_an_agent_when_a_heartbeat_alert_is_inserted_twice_then_the_first_return
 fn given_a_shared_store_when_eight_threads_mix_transactional_and_plain_calls_then_no_call_fails_and_the_state_is_consistent()
  {
     let schema = schema_or_skip!();
-    // GIVEN a shared store with an agent and two groups
+    // GIVEN a shared store with an agent and a viewer who is also added to and taken out of operator
     let (store, _pid) = open_shared(&schema);
     let id = "pg-concurrent";
     store.upsert_agent(&make_agent(id)).unwrap();
-    let group_a = store.create_group("pg-conc-A").unwrap();
-    let group_b = store.create_group("pg-conc-B").unwrap();
+    let user = add_shared_user(store.as_ref(), "concurrent@example.test", "hash");
+    let groups = store.list_groups(GLOBAL_TENANT_ID).unwrap();
+    let group_of = |level: Level| {
+        groups
+            .iter()
+            .find(|group| group.level == level)
+            .expect("group")
+            .group_id
+    };
+    let (viewers, operators) = (group_of(Level::Viewer), group_of(Level::Operator));
     let errors = AtomicI32::new(0);
 
     // WHEN threads mix transactional and plain calls
@@ -840,10 +915,11 @@ fn given_a_shared_store_when_eight_threads_mix_transactional_and_plain_calls_the
             let (store, errors) = (&store, &errors);
             scope.spawn(move || {
                 for i in 0..25_i32 {
-                    let result = match (t + i) % 3 {
-                        0 if i % 2 == 1 => store.set_agent_groups(id, &[group_a]),
-                        0 => store.set_agent_groups(id, &[group_a, group_b]),
+                    let result = match (t + i) % 4 {
+                        0 if i % 2 == 1 => store.remove_group_member(GLOBAL_TENANT_ID, operators, user).map(|_| ()),
+                        0 => store.add_group_member(GLOBAL_TENANT_ID, operators, user).map(|_| ()),
                         1 => store.touch_agent(id, i64::from(i), true, ""),
+                        2 => store.get_user_groups(user).map(|_| ()),
                         _ => store.get_agent(id).map(|_| ()),
                     };
                     if result.is_err() {
@@ -854,13 +930,10 @@ fn given_a_shared_store_when_eight_threads_mix_transactional_and_plain_calls_the
         }
     });
 
-    // THEN no call fails and the final state is consistent
+    // THEN no call fails and the final state is consistent: viewer is never taken away
     assert_eq!(errors.load(Ordering::SeqCst), 0);
-    let groups = store.get_agent_groups(id).unwrap();
-    assert!(
-        groups == vec![group_a] || groups == vec![group_a, group_b],
-        "{groups:?}"
-    );
+    let held = store.get_user_groups(user).unwrap();
+    assert!(held == vec![viewers] || held == vec![viewers, operators], "{held:?}");
 }
 
 // ── #145: sessions and credentials ───────────────────────────────────────────
@@ -876,9 +949,7 @@ struct LoginFixture {
 fn login_fixture(store: &dyn Store, prefix: &str) -> LoginFixture {
     let suffix = unique_suffix();
     let old_hash = format!("old-hash-{suffix}");
-    let user_id = store
-        .create_user(&format!("{prefix}-{suffix}"), &old_hash, "global_viewer")
-        .unwrap();
+    let user_id = add_shared_user(store, &format!("{prefix}-{suffix}"), &old_hash);
     let session = make_session(user_id, &format!("{prefix}-token-{suffix}"), FAR_FUTURE_MS);
     LoginFixture {
         user_id,
@@ -938,13 +1009,7 @@ fn given_a_disable_not_yet_committed_when_a_login_runs_then_it_waits_and_creates
 /// A user with one session, on a plain store.
 fn user_with_session(store: &mut PostgresStore, prefix: &str) -> (i64, SessionRecord, String) {
     let suffix = unique_suffix();
-    let user_id = store
-        .create_user(
-            &format!("{prefix}-{suffix}"),
-            &format!("hash-{suffix}"),
-            "global_viewer",
-        )
-        .unwrap();
+    let user_id = add_user(store, &format!("{prefix}-{suffix}"), &format!("hash-{suffix}"));
     let session = make_session(user_id, &format!("{prefix}-token-{suffix}"), FAR_FUTURE_MS);
     store.create_session(&session).unwrap();
     (user_id, session, suffix)
@@ -966,7 +1031,7 @@ fn given_a_user_with_a_session_when_the_password_is_replaced_then_the_session_is
     assert_eq!(revoked, Some(1));
     assert!(store.get_session(&session.token, 1).unwrap().is_none());
     let user = store
-        .get_user_by_username(&format!("rev-{suffix}"))
+        .get_user_by_login(&format!("rev-{suffix}"))
         .unwrap()
         .expect("user");
     assert_eq!(user.password_hash, format!("new-{suffix}"));
@@ -994,7 +1059,7 @@ fn given_a_user_with_a_session_when_the_user_is_disabled_then_the_user_is_disabl
 
     // WHEN the user is disabled
     let affected = store
-        .disable_user_and_revoke_sessions(user_id, &unrestricted())
+        .disable_user_and_revoke_sessions(user_id, GLOBAL_TENANT_ID)
         .unwrap();
 
     // THEN the user is disabled and the session is gone
@@ -1018,9 +1083,7 @@ fn order_fixture(schema: &TestSchema) -> OrderFixture {
     let (change_store, waiter_pid) = open_shared(schema);
     let suffix = unique_suffix();
     let old_hash = format!("old-hash-{suffix}");
-    let user_id = change_store
-        .create_user(&format!("order-{suffix}"), &old_hash, "global_viewer")
-        .unwrap();
+    let user_id = add_shared_user(change_store.as_ref(), &format!("order-{suffix}"), &old_hash);
     let session = make_session(user_id, &format!("order-token-{suffix}"), FAR_FUTURE_MS);
     // The same lock-then-insert a login performs, but left open so the
     // change can start while the login is still in flight.
@@ -1087,7 +1150,7 @@ fn given_a_committed_login_when_the_user_is_disabled_afterwards_then_the_session
     );
     let affected = fixture
         .change_store
-        .disable_user_and_revoke_sessions(fixture.user_id, &unrestricted())
+        .disable_user_and_revoke_sessions(fixture.user_id, GLOBAL_TENANT_ID)
         .unwrap();
 
     // THEN the session is revoked
@@ -1141,7 +1204,7 @@ fn given_a_login_holding_the_row_lock_when_a_password_reset_starts_then_it_waits
     );
     let user = fixture
         .change_store
-        .get_user_by_username(&format!("order-{}", fixture.suffix))
+        .get_user_by_login(&format!("order-{}", fixture.suffix))
         .unwrap()
         .expect("user");
     assert_eq!(user.password_hash, format!("new-{}", fixture.suffix));
@@ -1162,7 +1225,7 @@ fn given_a_login_holding_the_row_lock_when_a_disable_starts_then_it_waits_and_st
     run(&mut login_tx, &fixture.held_login);
     {
         let (store, user_id) = (Arc::clone(&fixture.change_store), fixture.user_id);
-        disable.start(move || store.disable_user_and_revoke_sessions(user_id, &UserScope::default()));
+        disable.start(move || store.disable_user_and_revoke_sessions(user_id, GLOBAL_TENANT_ID));
     }
     let blocked = wait_until_blocked_by(&mut observer, fixture.waiter_pid, holder_pid) && disable.running();
     run(&mut login_tx, "COMMIT");
@@ -1186,9 +1249,7 @@ fn given_a_login_holding_the_row_lock_when_a_disable_starts_then_it_waits_and_st
 fn hashed_session_fixture(schema: &TestSchema) -> (PostgresStore, i64, String, String) {
     let mut store = open(schema);
     let suffix = unique_suffix();
-    let user_id = store
-        .create_user(&format!("hash-{suffix}"), "hash-of-password", "global_viewer")
-        .unwrap();
+    let user_id = add_user(&mut store, &format!("hash-{suffix}"), "hash-of-password");
     let first = format!("raw-first-{suffix}");
     let second = format!("raw-second-{suffix}");
     store
@@ -1317,9 +1378,7 @@ fn given_a_verified_login_when_a_session_is_created_after_the_credentials_check_
     let mut store = open(&schema);
     let suffix = unique_suffix();
     let password_hash = format!("login-hash-{suffix}");
-    let user_id = store
-        .create_user(&format!("login-{suffix}"), &password_hash, "global_viewer")
-        .unwrap();
+    let user_id = add_user(&mut store, &format!("login-{suffix}"), &password_hash);
     let token = format!("login-token-{suffix}");
 
     // WHEN create_session_if_credentials_current succeeds
@@ -1335,127 +1394,204 @@ fn given_a_verified_login_when_a_session_is_created_after_the_credentials_check_
     assert_eq!(found.token, token);
 }
 
-/// A database from before token hashing, holding a raw-token session.
-fn pre_hashing_database(schema: &TestSchema) -> (i64, String) {
-    let suffix = unique_suffix();
-    let user_id = {
-        let mut store = open(schema);
-        store
-            .create_user(&format!("migrate-{suffix}"), "hash-of-password", "global_viewer")
-            .unwrap()
-    };
-    // A pre-upgrade database has no migration marker and raw token rows.
-    let mut side = side_connection(schema);
-    run(
-        &mut side,
-        &format!("DELETE FROM server_settings WHERE key='{SESSION_TOKENS_HASHED_SETTING}'"),
-    );
-    run(
-        &mut side,
-        &format!(
-            "INSERT INTO sessions(token,user_id,created_at,expires_at) VALUES('legacy-raw-{suffix}',{user_id},1,4000000000000)"
-        ),
-    );
-    assert_eq!(
-        stored_session_tokens(&schema.dsn(), user_id),
-        vec![format!("legacy-raw-{suffix}")]
-    );
-    (user_id, suffix)
+// ── Concurrent membership and account changes ───────────────────────────────
+
+/// Runs `first` and `second` at the same moment, each on its own connection.
+fn in_lock_step<A: Send, B: Send>(first: impl FnOnce() -> A + Send, second: impl FnOnce() -> B + Send) -> (A, B) {
+    let gate = Barrier::new(2);
+    thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            gate.wait();
+            first()
+        });
+        let b = scope.spawn(|| {
+            gate.wait();
+            second()
+        });
+        (a.join().expect("first call"), b.join().expect("second call"))
+    })
 }
 
 #[test]
-fn given_a_database_from_before_token_hashing_when_the_upgraded_server_opens_it_then_the_old_session_is_gone() {
-    let schema = schema_or_skip!();
-    // GIVEN a database from before token hashing holding a raw-token session
-    let (user_id, suffix) = pre_hashing_database(&schema);
-
-    // WHEN the upgraded server opens it
-    let mut upgraded = open(&schema);
-
-    // THEN the old session is gone and its raw token no longer authenticates
-    assert!(stored_session_tokens(&schema.dsn(), user_id).is_empty());
-    assert!(
-        upgraded
-            .get_session(&format!("legacy-raw-{suffix}"), 5000)
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn given_an_upgraded_database_when_a_session_is_created_and_the_server_restarted_then_the_migration_does_not_run_again()
-{
-    let schema = schema_or_skip!();
-    // GIVEN a database from before token hashing holding a raw-token session
-    let (user_id, suffix) = pre_hashing_database(&schema);
-    // AND the upgraded server opened it
-    let mut upgraded = open(&schema);
-
-    // WHEN a new session is created and the server is restarted
-    upgraded
-        .create_session(&make_session(user_id, &format!("fresh-{suffix}"), FAR_FUTURE_MS))
-        .unwrap();
-    let mut restarted = open(&schema);
-
-    // THEN the migration does not run again and the new session survives
-    assert!(
-        restarted
-            .get_session(&format!("fresh-{suffix}"), 5000)
-            .unwrap()
-            .is_some()
-    );
-    assert_eq!(
-        stored_session_tokens(&schema.dsn(), user_id),
-        vec![hashed(&format!("fresh-{suffix}"))]
-    );
-}
-
-// ── Concurrent membership replacement ─────────────────────────────────────────
-
-#[test]
-fn given_an_agent_and_a_user_without_groups_when_two_connections_replace_the_memberships_in_lock_step_then_every_round_ends_with_one_set()
+fn given_a_user_in_two_groups_when_two_connections_take_away_one_group_each_in_lock_step_then_the_user_always_keeps_a_group()
  {
     let schema = schema_or_skip!();
-    // GIVEN an agent and a user with no groups, and two connections
+    // GIVEN a user in the viewer and operator groups, and two connections
     let mut first = open(&schema);
     let mut second = open(&schema);
-    let suffix = unique_suffix();
-    let agent_id = format!("pg-union-{suffix}");
-    first.upsert_agent(&make_agent(&agent_id)).unwrap();
-    let user_id = first
-        .create_user(&format!("union-{suffix}"), "hash", "global_viewer")
-        .unwrap();
-    let group_a = first.create_group(&format!("union-A-{suffix}")).unwrap();
-    let group_b = first.create_group(&format!("union-B-{suffix}")).unwrap();
+    let tenant = add_tenant(&mut first);
+    let user = first
+        .create_user(tenant, "two-groups@example.test", "hash", Level::Operator)
+        .unwrap()
+        .expect("a free login");
+    let viewers = group_of(&mut first, tenant, Level::Viewer);
+    let operators = group_of(&mut first, tenant, Level::Operator);
 
-    // WHEN each connection replaces the memberships with a different set, many times in lock step
-    let mut unions = 0;
-    let errors = AtomicI32::new(0);
+    // WHEN each connection takes away a different one of the two groups, many times in lock step
+    let mut empty = 0;
     for _round in 0..150 {
-        first.set_agent_groups(&agent_id, &[]).unwrap();
-        first.set_user_groups(user_id, &[]).unwrap();
-        let gate = Barrier::new(2);
-        let run_replacement = |store: &mut PostgresStore, group: i64| {
-            gate.wait();
-            let outcome = store
-                .set_agent_groups(&agent_id, &[group])
-                .and_then(|()| store.set_user_groups(user_id, &[group]));
-            if outcome.is_err() {
-                errors.fetch_add(1, Ordering::SeqCst);
-            }
-        };
-        thread::scope(|scope| {
-            scope.spawn(|| run_replacement(&mut first, group_a));
-            scope.spawn(|| run_replacement(&mut second, group_b));
-        });
-        if first.get_agent_groups(&agent_id).unwrap().len() != 1 || first.get_user_groups(user_id).unwrap().len() != 1 {
-            unions += 1;
+        first.add_group_member(tenant, viewers, user).unwrap();
+        first.add_group_member(tenant, operators, user).unwrap();
+        let (a, b) = in_lock_step(
+            || first.remove_group_member(tenant, viewers, user),
+            || second.remove_group_member(tenant, operators, user),
+        );
+        a.expect("the first removal");
+        b.expect("the second removal");
+        if first.get_user_groups(user).unwrap().is_empty() {
+            empty += 1;
         }
     }
 
-    // THEN every round ends with exactly one of the requested sets
-    assert_eq!(errors.load(Ordering::SeqCst), 0);
-    assert_eq!(unions, 0);
+    // THEN no round ends with the user in no group (the removals ran one after the other)
+    assert_eq!(empty, 0);
+}
+
+#[test]
+fn given_a_tenant_with_two_admins_when_two_connections_remove_one_each_in_lock_step_then_exactly_one_is_refused_as_the_last()
+ {
+    let schema = schema_or_skip!();
+    // GIVEN a tenant with two enabled admins, and two connections
+    let mut first = open(&schema);
+    let mut second = open(&schema);
+    let tenant = add_tenant(&mut first);
+    let one = first
+        .create_user(tenant, "one@example.test", "hash", Level::Admin)
+        .unwrap()
+        .expect("a free login");
+    let two = first
+        .create_user(tenant, "two@example.test", "hash", Level::Admin)
+        .unwrap()
+        .expect("a free login");
+    let admins = group_of(&mut first, tenant, Level::Admin);
+
+    // WHEN each connection removes a different admin, in a different way, many times in lock step
+    for round in 0..150 {
+        let (a, b) = if round % 2 == 0 {
+            in_lock_step(
+                || first.disable_user(one, tenant),
+                || second.disable_user_and_revoke_sessions(two, tenant),
+            )
+        } else {
+            in_lock_step(
+                || first.disable_user(one, tenant),
+                || second.remove_group_member(tenant, admins, two),
+            )
+        };
+        let (a, b) = (a.expect("the first removal"), b.expect("the second removal"));
+
+        // THEN exactly one of the two went through, and the tenant keeps an enabled admin
+        assert!(
+            (a == 1 && b == LAST_ADMIN) || (a == LAST_ADMIN && b == 1),
+            "round {round}: {a} and {b}"
+        );
+        let enabled_admins = first
+            .list_users(tenant)
+            .unwrap()
+            .iter()
+            .filter(|user| !user.disabled && user.level == Level::Admin)
+            .count();
+        assert_eq!(enabled_admins, 1, "round {round}");
+
+        // Put the tenant back: two enabled admins.
+        for id in [one, two] {
+            first.enable_user(id, tenant).unwrap();
+            first.add_group_member(tenant, admins, id).unwrap();
+        }
+    }
+}
+
+#[test]
+fn given_two_connections_creating_the_same_login_in_other_capitals_in_lock_step_then_exactly_one_creates_it() {
+    let schema = schema_or_skip!();
+    // GIVEN two tenants and two connections
+    let mut first = open(&schema);
+    let mut second = open(&schema);
+    let one = add_tenant(&mut first);
+    let two = add_tenant(&mut first);
+
+    // WHEN each connection creates the same login, in other capitals, in its own tenant, many times in lock step
+    for round in 0..100 {
+        let (a, b) = in_lock_step(
+            || first.create_user(one, &format!("Race{round}@Example.test"), "hash", Level::Viewer),
+            || second.create_user(two, &format!("race{round}@example.TEST"), "hash", Level::Admin),
+        );
+        let (a, b) = (a.expect("the first creation"), b.expect("the second creation"));
+
+        // THEN exactly one of them got the login, and there is one account with its key
+        assert!(a.is_some() != b.is_some(), "round {round}: {a:?} and {b:?}");
+        assert_eq!(
+            query_scalar(&format!(
+                "SELECT count(*) FROM {}.users WHERE login_key='race{round}@example.test'",
+                schema.name()
+            )),
+            "1",
+            "round {round}"
+        );
+    }
+}
+
+#[test]
+fn given_two_connections_creating_the_same_tenant_name_in_lock_step_then_exactly_one_creates_it_with_its_groups() {
+    let schema = schema_or_skip!();
+    // GIVEN two connections
+    let mut first = open(&schema);
+    let mut second = open(&schema);
+
+    // WHEN both create a tenant of the same name, many times in lock step
+    for round in 0..100 {
+        let name = format!("Raced {round}");
+        let (a, b) = in_lock_step(|| first.create_tenant(&name, 1), || second.create_tenant(&name, 1));
+        let (a, b) = (a.expect("the first creation"), b.expect("the second creation"));
+
+        // THEN exactly one created it, and it has its three groups
+        assert!(a.is_some() != b.is_some(), "round {round}: {a:?} and {b:?}");
+        let tenant_id = a.or(b).expect("one id");
+        assert_eq!(first.list_groups(tenant_id).unwrap().len(), 3, "round {round}");
+    }
+}
+
+#[test]
+fn given_a_held_admin_group_lock_when_an_admin_is_disabled_then_the_disable_waits_for_the_lock_and_then_goes_ahead() {
+    let schema = schema_or_skip!();
+    // GIVEN a tenant with two enabled admins
+    let (store, waiter_pid) = open_shared(&schema);
+    let tenant = store
+        .create_tenant(&format!("locked-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    let one = store
+        .create_user(tenant, "lock-one@example.test", "hash", Level::Admin)
+        .unwrap()
+        .expect("a free login");
+    store
+        .create_user(tenant, "lock-two@example.test", "hash", Level::Admin)
+        .unwrap()
+        .expect("a free login");
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut disable: BackgroundCall<Result<i32, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(&schema);
+    let mut observer = side_connection(&schema);
+    let holder_pid = holder.backend_pid();
+
+    // WHEN another transaction holds the tenant's admin group row (as a removal in flight does)
+    run(&mut holder, "BEGIN");
+    run(
+        &mut holder,
+        &format!("SELECT 1 FROM groups WHERE tenant_id={tenant} AND level=3 FOR NO KEY UPDATE"),
+    );
+    {
+        let store = Arc::clone(&store);
+        disable.start(move || store.disable_user(one, tenant));
+    }
+    let blocked = wait_until_blocked_by(&mut observer, waiter_pid, holder_pid) && disable.running();
+    run(&mut holder, "COMMIT");
+    let changed = disable.get().unwrap();
+
+    // THEN the disable waited for it and then went ahead
+    assert!(blocked);
+    assert_eq!(changed, 1);
+    assert!(store.get_user(one).unwrap().expect("user").disabled);
 }
 
 // ── Self-service password change and enable (#145) ───────────────────────────
@@ -1464,7 +1600,7 @@ fn given_an_agent_and_a_user_without_groups_when_two_connections_replace_the_mem
 struct SelfServiceFixture {
     store: PostgresStore,
     user_id: i64,
-    username: String,
+    login: String,
     old_hash: String,
     new_hash: String,
     keep: String,
@@ -1475,8 +1611,8 @@ fn self_service_fixture(schema: &TestSchema) -> SelfServiceFixture {
     let mut store = open(schema);
     let suffix = unique_suffix();
     let old_hash = format!("old-{suffix}");
-    let username = format!("own-{suffix}");
-    let user_id = store.create_user(&username, &old_hash, "global_viewer").unwrap();
+    let login = format!("own-{suffix}");
+    let user_id = add_user(&mut store, &login, &old_hash);
     let keep = format!("own-keep-{suffix}");
     let other = format!("own-other-{suffix}");
     store
@@ -1488,7 +1624,7 @@ fn self_service_fixture(schema: &TestSchema) -> SelfServiceFixture {
     SelfServiceFixture {
         store,
         user_id,
-        username,
+        login,
         old_hash,
         new_hash: format!("new-{suffix}"),
         keep,
@@ -1511,7 +1647,7 @@ impl SelfServiceFixture {
 
     fn stored_hash(&mut self) -> String {
         self.store
-            .get_user_by_username(&self.username)
+            .get_user_by_login(&self.login)
             .unwrap()
             .expect("user")
             .password_hash
@@ -1570,7 +1706,7 @@ fn given_a_user_disabled_with_sessions_revoked_when_the_self_service_change_runs
     // WHEN the user was disabled, and their sessions revoked, after the password was verified
     assert_eq!(
         f.store
-            .disable_user_and_revoke_sessions(f.user_id, &unrestricted())
+            .disable_user_and_revoke_sessions(f.user_id, GLOBAL_TENANT_ID)
             .unwrap(),
         1
     );
@@ -1592,13 +1728,13 @@ fn given_a_user_disabled_and_enabled_again_when_the_self_service_change_runs_the
     // WHEN the user was disabled and enabled again after the password was verified
     assert_eq!(
         f.store
-            .disable_user_and_revoke_sessions(f.user_id, &unrestricted())
+            .disable_user_and_revoke_sessions(f.user_id, GLOBAL_TENANT_ID)
             .unwrap(),
         1
     );
     assert!(
         f.store
-            .enable_user_and_revoke_sessions(f.user_id, &unrestricted())
+            .enable_user_and_revoke_sessions(f.user_id, GLOBAL_TENANT_ID)
             .unwrap()
             .is_some()
     );
@@ -1618,7 +1754,7 @@ fn given_a_user_disabled_without_revoking_sessions_when_the_self_service_change_
     let mut f = self_service_fixture(&schema);
 
     // WHEN the user was disabled without their sessions being revoked
-    assert_eq!(f.store.disable_user(f.user_id, &unrestricted()).unwrap(), 1);
+    assert_eq!(f.store.disable_user(f.user_id, GLOBAL_TENANT_ID).unwrap(), 1);
     let result = f.change(&fixed_clock(5000));
 
     // THEN nothing changes or is revoked while the user is disabled
@@ -1626,7 +1762,7 @@ fn given_a_user_disabled_without_revoking_sessions_when_the_self_service_change_
     assert_eq!(result.revoked, 0);
     assert_eq!(f.stored_hash(), f.old_hash);
     // Re-enabled without a revoke, both sessions are still there.
-    assert_eq!(f.store.enable_user(f.user_id, &unrestricted()).unwrap(), 1);
+    assert_eq!(f.store.enable_user(f.user_id, GLOBAL_TENANT_ID).unwrap(), 1);
     let (keep, other) = (f.keep.clone(), f.other.clone());
     assert!(f.has_session(&keep));
     assert!(f.has_session(&other));
@@ -1711,7 +1847,7 @@ fn given_a_session_that_expires_after_the_first_clock_reading_when_the_change_ru
 /// caller's session was in flight.
 struct SignOutOutcome {
     store: Arc<Synchronized<PostgresStore>>,
-    username: String,
+    login: String,
     old_hash: String,
     new_hash: String,
     mine: String,
@@ -1723,7 +1859,7 @@ struct SignOutOutcome {
 impl SignOutOutcome {
     fn stored_hash(&self) -> String {
         self.store
-            .get_user_by_username(&self.username)
+            .get_user_by_login(&self.login)
             .unwrap()
             .expect("user")
             .password_hash
@@ -1746,8 +1882,8 @@ fn change_while_sign_out_is_in_flight(
     let suffix = unique_suffix();
     let old_hash = format!("old-{suffix}");
     let new_hash = format!("new-{suffix}");
-    let username = format!("out-{suffix}");
-    let user_id = store.create_user(&username, &old_hash, "global_viewer").unwrap();
+    let login = format!("out-{suffix}");
+    let user_id = add_shared_user(store.as_ref(), &login, &old_hash);
     let mine = format!("out-mine-{suffix}");
     let other = format!("out-other-{suffix}");
     // The caller's session expires at 10'000 on the clock the change reads;
@@ -1790,7 +1926,7 @@ fn change_while_sign_out_is_in_flight(
 
     SignOutOutcome {
         store,
-        username,
+        login,
         old_hash,
         new_hash,
         mine,
@@ -1868,9 +2004,7 @@ fn given_an_expired_session_locked_by_another_transaction_when_a_purge_runs_then
     // GIVEN a user with two expired sessions, one of them locked by another transaction
     let (store, _pid) = open_shared(&schema);
     let suffix = unique_suffix();
-    let user_id = store
-        .create_user(&format!("purge-{suffix}"), "hash", "global_viewer")
-        .unwrap();
+    let user_id = add_shared_user(store.as_ref(), &format!("purge-{suffix}"), "hash");
     let held = format!("purge-held-{suffix}");
     store.create_session(&make_session(user_id, &held, 2_000)).unwrap();
     store
@@ -2047,10 +2181,8 @@ fn given_a_dsn_making_serializable_the_default_when_a_statement_runs_outside_a_t
 fn disabled_user_with_leftover_session(schema: &TestSchema) -> (PostgresStore, i64, String) {
     let mut store = open(schema);
     let suffix = unique_suffix();
-    let user_id = store
-        .create_user(&format!("en-{suffix}"), "hash", "global_viewer")
-        .unwrap();
-    store.disable_user(user_id, &unrestricted()).unwrap();
+    let user_id = add_user(&mut store, &format!("en-{suffix}"), "hash");
+    store.disable_user(user_id, GLOBAL_TENANT_ID).unwrap();
     store
         .create_session(&make_session(user_id, &format!("en-old-{suffix}"), FAR_FUTURE_MS))
         .unwrap();
@@ -2065,11 +2197,15 @@ fn given_a_disabled_user_with_a_leftover_session_when_enabled_and_retried_then_o
     let (mut store, user_id, suffix) = disabled_user_with_leftover_session(&schema);
 
     // WHEN the user is enabled, a session is created and the enable is retried
-    let first = store.enable_user_and_revoke_sessions(user_id, &unrestricted()).unwrap();
+    let first = store
+        .enable_user_and_revoke_sessions(user_id, GLOBAL_TENANT_ID)
+        .unwrap();
     store
         .create_session(&make_session(user_id, &format!("en-new-{suffix}"), FAR_FUTURE_MS))
         .unwrap();
-    let retry = store.enable_user_and_revoke_sessions(user_id, &unrestricted()).unwrap();
+    let retry = store
+        .enable_user_and_revoke_sessions(user_id, GLOBAL_TENANT_ID)
+        .unwrap();
 
     // THEN the first revokes the leftover, the retry revokes nothing and the new session survives
     assert_eq!(first, Some(1));
@@ -2085,7 +2221,7 @@ fn given_a_store_when_an_unknown_user_is_enabled_then_the_store_reports_no_such_
     let (mut store, _user_id, _suffix) = disabled_user_with_leftover_session(&schema);
 
     // WHEN an unknown user is enabled
-    let result = store.enable_user_and_revoke_sessions(-1, &unrestricted()).unwrap();
+    let result = store.enable_user_and_revoke_sessions(-1, GLOBAL_TENANT_ID).unwrap();
 
     // THEN the store reports no such user
     assert_eq!(result, None);
@@ -2137,120 +2273,22 @@ fn given_three_alerts_two_sharing_a_created_at_when_the_cursor_is_the_later_tied
 }
 
 #[test]
-fn given_a_store_when_a_group_is_created_twice_if_absent_then_the_first_returns_the_id_and_the_second_reports_it_exists()
- {
+fn given_a_store_when_a_tenant_is_created_twice_then_the_first_returns_the_id_and_the_second_reports_it_exists() {
     let schema = schema_or_skip!();
     // GIVEN a PostgresStore
     let mut store = open(&schema);
-    let name = format!("pg-test-group-{}", unique_suffix());
+    let name = format!("pg-test-tenant-{}", unique_suffix());
 
-    // WHEN the group is created twice
-    let first = store.create_group_if_absent(&name).unwrap();
-    let second = store.create_group_if_absent(&name).unwrap();
+    // WHEN the tenant is created twice
+    let first = store.create_tenant(&name, 1).unwrap();
+    let second = store.create_tenant(&name, 2).unwrap();
 
     // THEN the first create returns the id and the second reports it exists
     assert!(first.is_some());
     assert!(second.is_none());
 }
 
-// ── User access and agent address (issues #64, #65) ──────────────────────────
-
-/// A fresh group and a fresh group viewer.
-fn group_and_viewer(schema: &TestSchema) -> (PostgresStore, i64, String, i64) {
-    let mut store = open(schema);
-    let group = store
-        .create_group(&format!("pg-access-group-{}", unique_suffix()))
-        .unwrap();
-    let username = format!("pg-access-user-{}", unique_suffix());
-    let id = store.create_user(&username, "hash", "group_viewer").unwrap();
-    (store, group, username, id)
-}
-
-#[test]
-fn given_a_group_viewer_when_role_and_groups_are_updated_together_then_both_are_stored() {
-    let schema = schema_or_skip!();
-    // GIVEN a PostgresStore, a fresh group and a fresh group viewer
-    let (mut store, group, username, id) = group_and_viewer(&schema);
-
-    // WHEN role and groups are updated together
-    assert_eq!(
-        store
-            .update_user_access(id, Some("group_operator"), Some(&[group]), &unrestricted())
-            .unwrap(),
-        1
-    );
-
-    // THEN both are stored
-    assert_eq!(
-        store.get_user_by_username(&username).unwrap().expect("user").role,
-        "group_operator"
-    );
-    assert_eq!(store.get_user_groups(id).unwrap(), vec![group]);
-}
-
-#[test]
-fn given_a_group_viewer_when_the_groups_include_one_that_does_not_exist_then_the_update_fails_and_the_role_is_unchanged()
- {
-    let schema = schema_or_skip!();
-    // GIVEN a PostgresStore, a fresh group and a fresh group viewer
-    let (mut store, _group, username, id) = group_and_viewer(&schema);
-
-    // WHEN the groups include one that does not exist
-    let result = store.update_user_access(id, Some("group_operator"), Some(&[-5]), &unrestricted());
-
-    // THEN the update fails and the role is unchanged
-    assert!(result.is_err());
-    assert_eq!(
-        store.get_user_by_username(&username).unwrap().expect("user").role,
-        "group_viewer"
-    );
-}
-
-#[test]
-fn given_the_built_in_admin_when_its_role_is_changed_then_nothing_changes() {
-    let schema = schema_or_skip!();
-    // GIVEN a PostgresStore, a fresh group and a fresh group viewer
-    let (mut store, _group, _username, _id) = group_and_viewer(&schema);
-
-    // WHEN the built-in admin's role is changed
-    let built_in = store
-        .get_user_by_username("thewatcher")
-        .unwrap()
-        .expect("the built-in admin");
-
-    // THEN nothing changes
-    assert_eq!(
-        store
-            .update_user_access(built_in.user_id, Some("group_viewer"), None, &unrestricted())
-            .unwrap(),
-        0
-    );
-    assert_eq!(
-        store.get_user_by_username("thewatcher").unwrap().expect("user").role,
-        "global_admin"
-    );
-}
-
-#[test]
-fn given_an_extra_global_admin_when_it_is_demoted_or_deleted_then_both_succeed_because_the_built_in_admin_remains() {
-    let schema = schema_or_skip!();
-    // GIVEN a PostgresStore, a fresh group and a fresh group viewer
-    let (mut store, _group, username, _id) = group_and_viewer(&schema);
-
-    // WHEN an extra global admin is created and removed
-    let extra = store
-        .create_user(&format!("{username}-admin"), "hash", "global_admin")
-        .unwrap();
-
-    // THEN it can be demoted or deleted because the built-in admin remains enabled
-    assert_eq!(
-        store
-            .update_user_access(extra, Some("group_viewer"), None, &unrestricted())
-            .unwrap(),
-        1
-    );
-    assert_eq!(store.delete_user(extra, &unrestricted()).unwrap(), 1);
-}
+// ── Agent address (issues #64, #65) ──────────────────────────────────────────
 
 #[test]
 fn given_an_agent_with_an_address_when_an_update_carries_no_address_then_the_last_known_address_is_kept() {
@@ -2288,57 +2326,41 @@ fn given_an_agent_with_an_address_when_it_connects_from_a_new_address_then_the_n
     assert_eq!(store.get_agent(id).unwrap().expect("agent").ip_address, "198.51.100.2");
 }
 
-// ── Approval, views and configuration saves (#62, #63, #112) ─────────────────
+// ── Approval and configuration saves (#62, #63, #112) ────────────────────────
 
-/// A pending agent and a group.
-fn pending_agent_and_group(schema: &TestSchema) -> (PostgresStore, i64) {
+/// A pending agent.
+fn pending_agent(schema: &TestSchema) -> PostgresStore {
     let mut store = open(schema);
-    let group = store.create_group("pg-approve-group").unwrap();
     store.upsert_agent(&make_agent("pg-approve-agent")).unwrap();
-    (store, group)
+    store
 }
 
 #[test]
-fn given_a_pending_agent_when_it_is_approved_with_a_group_that_does_not_exist_then_the_call_fails_and_it_is_still_pending()
- {
+fn given_a_pending_agent_when_it_is_approved_then_it_is_approved_and_can_no_longer_be_approved_or_rejected() {
     let schema = schema_or_skip!();
-    // GIVEN a pending agent and a group
-    let (mut store, group) = pending_agent_and_group(&schema);
+    // GIVEN a pending agent
+    let mut store = pending_agent(&schema);
 
-    // WHEN it is approved with a group that does not exist
-    let result = store.approve_pending_agent("pg-approve-agent", &[group, 987_654_321]);
+    // WHEN it is approved
+    assert!(store.approve_pending_agent("pg-approve-agent").unwrap());
 
-    // THEN the call fails and the agent is still pending with no groups
-    assert!(result.is_err());
-    assert!(!store.get_agent("pg-approve-agent").unwrap().expect("agent").approved);
-    assert!(store.get_agent_groups("pg-approve-agent").unwrap().is_empty());
-}
-
-#[test]
-fn given_a_pending_agent_when_it_is_approved_into_a_group_then_it_is_approved_and_can_no_longer_be_approved_or_rejected()
- {
-    let schema = schema_or_skip!();
-    // GIVEN a pending agent and a group
-    let (mut store, group) = pending_agent_and_group(&schema);
-
-    // WHEN it is approved into the group
-    assert!(store.approve_pending_agent("pg-approve-agent", &[group]).unwrap());
-
-    // THEN it is approved, in that group, and can no longer be approved or rejected
-    assert!(store.get_agent("pg-approve-agent").unwrap().expect("agent").approved);
-    assert_eq!(store.get_agent_groups("pg-approve-agent").unwrap(), vec![group]);
-    assert!(!store.approve_pending_agent("pg-approve-agent", &[]).unwrap());
+    // THEN it is approved, still in its tenant, and can no longer be approved or rejected
+    let agent = store.get_agent("pg-approve-agent").unwrap().expect("agent");
+    assert!(agent.approved);
+    assert_eq!(agent.tenant_id, GLOBAL_TENANT_ID);
+    assert!(!store.approve_pending_agent("pg-approve-agent").unwrap());
     assert!(!store.reject_agent("pg-approve-agent").unwrap());
+    assert!(!store.approve_pending_agent("pg-no-such-agent").unwrap());
 }
 
 #[test]
-fn given_an_approved_agent_when_its_configure_fields_and_groups_are_saved_together_then_both_are_stored() {
+fn given_an_approved_agent_when_its_configure_fields_are_saved_then_they_are_stored_and_an_unknown_agent_is_reported() {
     let schema = schema_or_skip!();
-    // GIVEN a pending agent and a group, approved into the group
-    let (mut store, group) = pending_agent_and_group(&schema);
-    assert!(store.approve_pending_agent("pg-approve-agent", &[group]).unwrap());
+    // GIVEN an approved agent
+    let mut store = pending_agent(&schema);
+    assert!(store.approve_pending_agent("pg-approve-agent").unwrap());
 
-    // WHEN its Configure fields and groups are saved together
+    // WHEN its Configure fields are saved
     let current = store.get_agent("pg-approve-agent").unwrap().expect("agent");
     let update = AgentConfigUpdate {
         collection_interval: 77,
@@ -2346,22 +2368,21 @@ fn given_an_approved_agent_when_its_configure_fields_and_groups_are_saved_togeth
         process_limit: current.process_limit,
         collector_config: current.collector_config.clone(),
         runbook_markdown: Some("steps".to_string()),
-        group_ids: Some(Vec::new()),
     };
     assert!(store.save_agent_configuration("pg-approve-agent", &update).unwrap());
 
-    // THEN both are stored
+    // THEN they are stored, and saving them for an unknown agent changes nothing and says so
     let saved = store.get_agent("pg-approve-agent").unwrap().expect("agent");
     assert_eq!(saved.collection_interval, 77);
     assert_eq!(saved.runbook_markdown, "steps");
-    assert!(store.get_agent_groups("pg-approve-agent").unwrap().is_empty());
+    assert!(!store.save_agent_configuration("pg-no-such-agent", &update).unwrap());
 }
 
 #[test]
 fn given_a_pending_agent_when_it_is_rejected_then_reject_agent_reports_true_once_and_then_false() {
     let schema = schema_or_skip!();
     // GIVEN a pending agent
-    let (mut store, _group) = pending_agent_and_group(&schema);
+    let mut store = pending_agent(&schema);
     store.upsert_agent(&make_agent("pg-reject-agent")).unwrap();
 
     // WHEN a pending agent is rejected
@@ -2372,41 +2393,42 @@ fn given_a_pending_agent_when_it_is_rejected_then_reject_agent_reports_true_once
 }
 
 #[test]
-fn given_a_legacy_view_with_its_group_only_in_its_config_when_the_store_is_opened_again_then_the_group_members_list_includes_it()
- {
+fn given_a_suspended_tenant_when_its_users_session_is_read_or_a_login_creates_one_then_neither_is_allowed() {
     let schema = schema_or_skip!();
-    // GIVEN a view stored with group_id 0 and the group in its config
-    let (member_id, view_id) = {
-        let mut store = open(&schema);
-        let group = store.create_group("pg-legacy-view-group").unwrap();
-        let member_id = store
-            .create_user(&format!("pg-legacy-member-{group}"), "hash", "group_viewer")
-            .unwrap();
-        store.set_user_groups(member_id, &[group]).unwrap();
-        let view = ViewRecord {
-            name: "pg-legacy".to_string(),
-            owner_user_id: 1,
-            group_id: group,
-            created_at: 1,
-            ..ViewRecord::default()
-        };
-        (member_id, store.create_view(&view).unwrap())
-    };
-    {
-        // Simulate a row written before group scoping: the column is 0.
-        let mut side = side_connection(&schema);
-        run(
-            &mut side,
-            &format!("UPDATE views SET group_id=0 WHERE view_id={view_id};"),
-        );
-    }
-
-    // WHEN the store is opened again
+    // GIVEN a user of a tenant, with a session
     let mut store = open(&schema);
+    let tenant = add_tenant(&mut store);
+    let hash = "tenant-hash";
+    let user_id = store
+        .create_user(tenant, "member@suspended.test", hash, Level::Operator)
+        .unwrap()
+        .expect("a free login");
+    store
+        .create_session(&make_session(user_id, "member-token", FAR_FUTURE_MS))
+        .unwrap();
+    let session = store
+        .get_session("member-token", 5000)
+        .unwrap()
+        .expect("the session is live");
+    assert_eq!(
+        (session.tenant_id, session.global, session.level),
+        (tenant, false, Level::Operator)
+    );
 
-    // THEN the group member's list includes the view
-    let views = store.list_views(member_id).unwrap();
-    assert!(views.iter().any(|view| view.view_id == view_id));
+    // WHEN the tenant is suspended
+    run_sql(&format!(
+        "UPDATE {}.tenants SET suspended=TRUE WHERE tenant_id={tenant}",
+        schema.name()
+    ))
+    .unwrap();
+
+    // THEN its session reads as none, and a login cannot create another
+    assert!(store.get_session("member-token", 5000).unwrap().is_none());
+    assert!(
+        !store
+            .create_session_if_credentials_current(&make_session(user_id, "second-token", FAR_FUTURE_MS), hash)
+            .unwrap()
+    );
 }
 
 #[test]

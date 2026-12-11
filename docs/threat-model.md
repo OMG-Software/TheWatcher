@@ -8,15 +8,20 @@ working document for audit, design review, and regression testing.
 - Server CURVE secret key and approved agent public keys.
 - Agent CURVE secret keys and pinned server public-key fingerprints.
 - Dashboard session cookies and user password hashes.
-- Monitoring data, alert history, maintenance state, runbooks, and group
-  assignments.
+- Monitoring data, alert history, maintenance state, runbooks, views, and
+  each tenant's users and group memberships.
+- The separation between tenants: one tenant's users must not read or change
+  another tenant's records.
 - Server database contents and local configuration files.
 - Outbound webhook destinations for alerts and scheduled reports.
 
 ## Actors
 
-- Global administrators and operators with fleet-wide privileges.
-- Group administrators, operators, and viewers scoped to assigned groups.
+- Admins, operators and viewers of a tenant, whose level comes from the
+  tenant's three built-in groups and who act only inside their tenant.
+- Users of the global tenant, which also holds the server-wide settings and
+  the built-in admin `thewatcher`.
+- A user of one tenant trying to read or change another tenant's records.
 - Approved agents with a server-approved CURVE public key.
 - Pending agents on the plaintext enrollment endpoint.
 - Unauthenticated network clients that can reach the API, enrollment socket, or
@@ -86,15 +91,23 @@ working document for audit, design review, and regression testing.
   exist.
 - Dashboard user spoofing is mitigated by libsodium password hashes and random
   256-bit session tokens. Only the SHA-256 of a token is stored, so a copy of
-  the database or a backup holds no usable logins, once no writer of raw
-  tokens remains: an old server during a rolling PostgreSQL upgrade still
-  stores raw tokens until it is upgraded (they expire within eight hours).
+  the database or a backup holds no usable logins. Logins are email addresses
+  ([ADR-0020](adr/0020-users-sign-in-with-an-email-address.md)), unique on the
+  whole server without regard to capitals, so `Ann@x.test` cannot be created
+  beside `ann@x.test` to be mistaken for it.
 
 ### Tampering
 
-- API mutations require authenticated roles and group checks.
-- Group-scoped users cannot mutate global users, groups, settings, pending
-  enrollment, or legacy global runbook links.
+- API mutations require an authenticated session of a high enough level, and
+  every record they name must belong to the session's tenant (403 otherwise).
+  The tenant check for users and group membership runs inside the store's
+  write transaction, so a record cannot change hands between the check and
+  the write.
+- Only the global tenant's operators and admins change the server settings
+  and send reports; other tenants' users get 403.
+- An agent's tenant is set when its record is created and never changed by a
+  heartbeat or a re-enrollment, so an agent cannot move itself into another
+  tenant.
 - SQL writes use parameter binding in SQLite and PostgreSQL stores.
 - Config files are KEY=VALUE only and are bounded by size during parsing.
 - All agent-supplied timestamps are advisory: metric rows, alert times and
@@ -108,12 +121,13 @@ working document for audit, design review, and regression testing.
   truncates, so an agent cannot forge log lines or inject terminal escapes.
   retention pruning run on the server's receive clock.
 - Log-monitor paths, journal units, Event Log channels and patterns are
-  validated server-side, restricted to global admins, and enforced against
+  validated server-side, restricted to admins, and enforced against
   agent-local allowlists the server cannot change (`LOG_ALLOWED_DIRS`,
   `LOG_ALLOWED_JOURNAL_UNITS`, `LOG_ALLOWED_EVENT_CHANNELS`).
-- Store integrity: group membership saves are transactional, so a failed save
-  cannot leave an agent or user with no groups (which would hide the agent
-  from, or lock out, group-scoped users). A database read error is an
+- Store integrity: a user is created together with their first group, and a
+  membership change that takes away a user's last group puts them in `viewer`
+  in the same transaction, so no user is ever left without a group. A database
+  read error is an
   exception, never "no rows": a locked database cannot make `is_silenced`
   return false or `get_session` log a user out silently. Heartbeats use
   narrow updates, so a stale snapshot cannot revert maintenance state or a
@@ -123,12 +137,13 @@ working document for audit, design review, and regression testing.
 ### Repudiation
 
 - Alerts, silences, maintenance windows, runbooks, and user operations store the
-  acting username where the current API contract supports it.
+  acting login where the current API contract supports it.
 - Logs record security-relevant actions such as login failures, agent approval,
   command queueing, and webhook rejection.
 - Authentication and authorization events (login success, failure and
-  lockout, logout, every 403, user create/disable/enable/delete, password
-  changes and session revocation) are written as `AUDIT` lines at NOTICE with
+  lockout, logout, every 403, user create/disable/enable/delete, group
+  membership changes, password changes and session revocation) are written as
+  `AUDIT` lines at NOTICE with
   the acting user, client address and target. Client-supplied values are
   sanitised so they cannot forge log lines. See `docs/logging.md`.
 - Log files are appended to and rotated by size (`LOG_MAX_SIZE_MB`,
@@ -139,19 +154,26 @@ working document for audit, design review, and regression testing.
 ### Information Disclosure
 
 - Session cookies are HttpOnly, SameSite=Strict, Secure, and scoped to `/`.
-- Group-scoped API queries filter agents, agent history, alerts, metrics,
-  runbooks (agent-scoped entries), views and view agent ids by shared group
-  membership. A view returned to a group user lists only the agents that user
-  can access, even when a global admin put agents of other groups in it
-  (#163). Separately, a public ungrouped view (no group) is readable by every
-  signed-in user without sharing a group with its owner; the agent-id filter
-  above still applies to what it lists. The full role-by-route policy and its test matrix are in
-  [authorization.md](authorization.md).
-- Agent approval must name its groups and is one store transaction: a bad
-  request leaves the agent pending, and there is no default group. An agent
-  approved with no group is visible to global roles only (#63).
-- Pending enrollments, which belong to no group, are readable by global
-  roles only; group roles are refused (#66).
+- Every list the API returns is filtered by the session's tenant: users,
+  agents, pending enrollments, metrics, agent history, alerts, silences,
+  maintenance windows, runbooks and views. Alerts are filtered inside the
+  database through their agent's tenant. A view may only name agents of its
+  own tenant, and it is visible to its owner or, when public, to its tenant;
+  never to another tenant. The full level-by-route policy and its test matrix
+  are in [authorization.md](authorization.md).
+- A `*` silence or maintenance window, and a generic runbook, apply only to
+  agents of the tenant that created them, so one tenant cannot silence or
+  annotate another tenant's alerts. The status engine and `is_silenced`
+  compare the tenant of the entry with the agent's.
+- A record of another tenant is answered 403, an unknown id 404. A user can
+  therefore learn that an id (an agent name, or a numeric id of an alert,
+  user, group, silence, window, runbook or view) exists in some other tenant,
+  but not read or change it. This is accepted: agent names are visible host
+  names and the numeric ids are small sequential integers, so hiding them
+  would hide little, and one rule is easier to test.
+- One public key is bound to at most one approved agent across all tenants
+  ([ADR-0022](adr/0022-tenants-share-the-servers-one-curve-key.md)), so a key
+  approved in one tenant cannot be approved again in another.
 - PostgreSQL DSNs are logged with password values redacted (`redact_dsn`: keyword/value strings including quoted passwords, and `postgresql://` URIs). `make_store` logs only the redacted DSN. Residual risk: a password inside an unrecognised DSN form would be logged; the DSN lives in the server config, which is owner-only.
 - The generated server config is written atomically with owner-only
   permissions on non-Windows platforms, and the load path warns when an
@@ -168,8 +190,10 @@ working document for audit, design review, and regression testing.
 
 ### Denial Of Service
 
-- Login failures are rate-limited per username (fixed window that resets on
-  expiry) and throttled per source IP across all usernames. An IPv6 source
+- Login failures are rate-limited per login (fixed window that resets on
+  expiry), counted by the lower-cased login so that changing its capitals
+  does not give a fresh allowance, and throttled per source IP across all
+  logins. An IPv6 source
   counts as its /64 network, since one host can use any address in it.
 - The client address used for throttling is taken from forwarding headers
   only when the TCP peer matches `TRUSTED_PROXIES` (addresses or CIDR ranges).
@@ -194,10 +218,10 @@ working document for audit, design review, and regression testing.
   statement), so a login that races a password reset or a disable cannot
   create a session after the old ones were revoked. The password update and
   the session revocation are one atomic store operation.
-- Unknown and disabled usernames are verified against a dummy Argon2 hash
+- Unknown and disabled logins are verified against a dummy Argon2 hash
   (random password hashed at startup with the real parameters), so
   the response time of those paths is close to a real failure, which reduces
-  (but does not eliminate) timing-based username enumeration.
+  (but does not eliminate) timing-based login enumeration.
 - Sessions are revoked when a user's password changes (all of the user's
   sessions, except the caller's own on a self-service change), when a user is
   disabled (one atomic store operation, so re-enabling cannot restore old
@@ -217,10 +241,10 @@ working document for audit, design review, and regression testing.
   PostgreSQL the purge skips rows another transaction holds
   (`FOR UPDATE SKIP LOCKED`); a skipped row is already expired, so no request
   accepts it, and a later purge removes it.
-- A username containing a NUL byte is rejected (400) at login and user
+- A login containing a NUL byte is rejected (400) at login and user
   creation, before the throttle keys are built. The stores bind names as C
   strings, so otherwise `admin\0x` would reach `admin` under fresh throttle
-  keys and sidestep the per-pair and per-username limits.
+  keys and sidestep the per-pair and per-login limits.
 - A self-service password change is applied only while the stored hash is
   still the one the current password was verified against, the user is still
   enabled and the session that sent the request still exists and has not
@@ -251,12 +275,12 @@ working document for audit, design review, and regression testing.
   Handlers that audit their own 403 mark the response, and the post-routing
   hook then skips its generic `permission_denied` line; every other 403 is
   still audited there.
-- Changing your own password (any role, including a global admin) needs the
+- Changing your own password (any level, including an admin) needs the
   current password: a missing or non-string `current_password` is 400 and a
   wrong one is 403 with nothing changed and no session revoked. An admin reset
   of another user needs none. A wrong guess takes a slot in the same throttle
   counters as a failed login, under the same keys (client address plus the
-  caller's username, the username alone, and the address alone), and is
+  caller's login, the login alone, and the address alone), and is
   audited as `password_change` `failure`. Once a limit is reached the route
   answers 429 whatever the password. A stolen session therefore cannot
   brute-force the password any faster than a login can, and cannot lock the
@@ -265,10 +289,9 @@ working document for audit, design review, and regression testing.
   hash inside every method that takes a token, and `get_session` returns the
   caller's raw token, so a value read back from the store is never hashed
   twice. Tokens carry 256 bits of randomness, so an unsalted hash is enough.
-  Upgrading from a version that stored raw tokens deletes all existing
-  sessions once (everyone signs in again), marked by the `session_tokens_hashed`
-  row in `server_settings` that is written in the same transaction as the
-  delete, so the upgrade can neither hash a row twice nor run again.
+  A database made by a release before 0.13.0 is refused at start
+  ([ADR-0023](adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md)),
+  so no raw tokens from an earlier release can be present.
 - Every ZMQ socket caps inbound message size (`ZMQ_MAXMSGSIZE`: 64 KiB
   enrollment, 4 MiB data plane) and bounds the connection handshake
   (`ZMQ_HANDSHAKE_IVL`); enrollment replies use a send timeout so a stalled
@@ -327,12 +350,10 @@ working document for audit, design review, and regression testing.
 - REST API inputs are bounded by one set of limits (`server-rs/src/validation.rs`,
   listed in [api.md](api.md)): string lengths, list sizes, numeric ranges and
   timestamps, so oversized records cannot bloat the database or the dashboard
-  poll. Ids are parsed strictly (400 for malformed, 404 for unknown; a group user gets
-  403 for an agent outside their groups, including one that does not exist, so
-  they cannot tell the two apart) and errors
-  never carry exception text. Alert lists are filtered, scoped to the caller's
-  groups and paged inside the database, so one request cannot load the whole
-  alerts table.
+  poll. Ids are parsed strictly (400 for malformed, 404 for unknown, 403 for
+  another tenant's) and errors never carry exception text. Alert lists are
+  filtered, scoped to the caller's tenant and paged inside the database, so
+  one request cannot load the whole alerts table.
 - Deleting an agent also deletes its silences, maintenance windows, runbooks and
   view references in one transaction, so a re-enrolled agent with the same id
   cannot inherit a silence that suppresses its alerts.
@@ -350,13 +371,18 @@ working document for audit, design review, and regression testing.
 
 ### Elevation Of Privilege
 
-- Role checks distinguish global and group-scoped privileges.
+- A session's level is the highest of its user's groups, read from the
+  database with the session on every request, so taking a user out of a group
+  takes effect on their next request without ending their sessions. Each
+  tenant has only the three built-in groups; users cannot create groups or
+  give a group more rights.
 - Browser-origin checks reject credentialed cross-origin unsafe methods when an
   `Origin` or absolute `Referer` header is present. The comparison uses the
   browser origin tuple of scheme, host, and default-normalized port; local
   loopback dashboard ports are the only allowed different-port exception.
-- Global runbook links require `global_admin` because they are attached to every
-  agent's alerts; agent-scoped links need an operator with access to that agent.
+- Generic runbook links require an admin because they are attached to the
+  alerts of every agent of the tenant; agent-scoped links need an operator of
+  the agent's tenant.
 - Runbook URLs are validated on write (absolute http/https, no whitespace or
   control characters, 2048 bytes) and re-checked when attached to an alert or
   rendered, so a `javascript:` URL in an old database is neither sent to webhook
@@ -364,7 +390,7 @@ working document for audit, design review, and regression testing.
   site an authorised operator chooses.
 - Log monitors make an agent read local files, journal units or Event Log
   channels and surface their contents on the dashboard, so configuring them
-  requires `global_admin`; the agent additionally only reads regular files
+  requires an admin of the agent's tenant; the agent additionally only reads regular files
   inside its local `LOG_ALLOWED_DIRS`, units in `LOG_ALLOWED_JOURNAL_UNITS` and
   channels in `LOG_ALLOWED_EVENT_CHANNELS`. A unit or channel name is checked
   against a fixed character set on both sides, so it cannot name a file
@@ -385,23 +411,20 @@ working document for audit, design review, and regression testing.
 - The built-in first-run admin account cannot be disabled or deleted on either
   storage backend, and no-op disable/delete requests return an error instead
   of `{"ok":true}`.
-- User management is scoped. A group admin can edit, disable, enable and delete
-  only group-scoped users in their own groups, can set only group roles, and
-  can only assign their own groups (`PUT /api/users/:id`, #64). An account
-  change reaches every group of the user, so it needs all of them to be the
-  admin's own; a group edit touches only the admin's own memberships. The scope
-  check is not done by the API: the actor's group ids are passed to the store,
-  which re-reads the target's role and groups inside the write transaction
-  (`BEGIN IMMEDIATE` on SQLite; row locks plus the user-admin advisory lock on
-  PostgreSQL) and answers out-of-scope with 403. A target moved to another group
-  between the request and the write is therefore refused, and a membership merge
-  never overwrites a group added concurrently. The actor's own group list is
-  still read when the request starts.
-- The last enabled global admin cannot be disabled, deleted or demoted. The
-  check runs inside the same SQL statement (SQLite) or a transaction holding an
-  advisory lock (PostgreSQL) as the write, so two concurrent requests cannot
-  both pass it; the API answers 409. Sessions hold only the user id, so a role
-  or group change applies to the user's live sessions on their next request.
+- User management is scoped to the tenant. An admin creates, disables,
+  enables and deletes users of their own tenant and changes their group
+  membership; a user or group of another tenant is refused with 403. The
+  scope check is done by the store inside the write transaction, which reads
+  the target's tenant and groups again there (`BEGIN IMMEDIATE` on SQLite;
+  row locks on PostgreSQL), so the answer reflects the state the write sees.
+- Each tenant keeps at least one enabled admin: taking the last one out of
+  the admin group, disabling or deleting them is refused with 409. The check
+  runs in the same transaction as the write, under SQLite's single write lock
+  or, on PostgreSQL, after locking the tenant's admin group row, so two
+  concurrent requests removing two different admins, on one server or on two
+  sharing the database, cannot both pass it. The built-in admin `thewatcher` never
+  leaves the global tenant's admin group, so the global tenant, and with it
+  the server settings, always has an admin.
 
 ## Webhook SSRF Controls
 
@@ -445,7 +468,7 @@ still worth doing when webhooks are enabled.
   identity before approval; with `ENROLLMENT_TOKEN` unset, any reachable host
   can create pending records (bounded by rate limits and the queue cap).
 - An attacker who can reach the login endpoint can repeatedly lock a single
-  username out for 15 minutes at a time; per-source-IP throttling slows this
+  login out for 15 minutes at a time; per-source-IP throttling slows this
   but cannot prevent it from a distributed position.
 - Behind a trusted proxy, `X-Real-IP` is believed as sent. A proxy that does
   not overwrite it lets clients choose their throttling bucket, so configure
@@ -458,9 +481,13 @@ still worth doing when webhooks are enabled.
   the password, or when an admin disables the account. There is no "sign out
   everywhere" action. Audit lines share the server log file and are not tamper
   proof.
-- During a rolling upgrade on a shared PostgreSQL database, a server still on
-  the old version stores raw tokens that upgraded servers do not recognise;
-  those users sign in again, and the raw rows expire after eight hours.
+- A tenant's users can learn that an agent name or a numeric id exists in
+  another tenant (403 rather than 404), though not read or change it; see
+  Information Disclosure.
+- Every enrolled agent joins the global tenant in this release, and only the
+  global tenant's operators approve it; per-tenant enrollment tokens
+  ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)) come
+  later.
 - The agent IP address shown on the dashboard is the peer address the server
   saw (ZeroMQ `Peer-Address`). Behind a NAT or proxy it is that device's
   address, and an agent can be reached from several addresses over time (the

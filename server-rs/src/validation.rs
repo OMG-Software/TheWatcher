@@ -18,12 +18,14 @@ pub mod limits {
     use super::*;
 
     pub const AGENT_ID_BYTES: usize = 128;
-    /// Group, user and view names.
+    /// Tenant and view names.
     pub const NAME_BYTES: usize = 64;
     /// Indicator names in silences and runbooks: a kind with its qualifier,
     /// such as a disk's mount path, which can be longer than a name.
     pub const INDICATOR_BYTES: usize = 256;
-    pub const USERNAME_BYTES: usize = 64;
+    /// A login is an email address: at most 254 bytes, the longest path a
+    /// mail server accepts (RFC 5321) less its angle brackets (ADR-0020).
+    pub const LOGIN_BYTES: usize = 254;
     pub const PASSWORD_BYTES: usize = 256;
     /// The fewest characters (not bytes) a new password may have.
     pub const MIN_PASSWORD_CHARS: usize = 15;
@@ -35,9 +37,8 @@ pub mod limits {
     /// Agent runbook text.
     pub const MARKDOWN_BYTES: usize = 65536;
 
-    /// Bulk alert ids, view agents, group ids.
+    /// Bulk alert ids, view agents.
     pub const MAX_IDS_PER_REQUEST: usize = 1000;
-    pub const MAX_GROUP_IDS: usize = 256;
     /// Disks, networks, processes, logs.
     pub const MAX_COLLECTOR_ENTRIES: usize = 64;
 
@@ -153,6 +154,29 @@ pub fn check_new_password(field: &str, password: &str) -> Option<String> {
             (password.chars().count() < limits::MIN_PASSWORD_CHARS)
                 .then(|| format!("{field} must be at least {} characters", limits::MIN_PASSWORD_CHARS))
         })
+}
+
+/// An error message when `login` is not an email address a user can sign in
+/// with (ADR-0020): at most [`limits::LOGIN_BYTES`], exactly one `@` with
+/// something on each side, and no whitespace or control characters. Nothing
+/// more is asked: the server cannot send mail, so it never confirms an address,
+/// and a stricter shape would only refuse real ones. The built-in admin's
+/// login, `thewatcher`, is not an address and is never created through here.
+pub fn check_login(field: &str, login: &str) -> Option<String> {
+    if let Some(error) = check_length(field, login, limits::LOGIN_BYTES, true) {
+        return Some(error);
+    }
+    if login.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some(format!("{field} must not contain spaces or control characters"));
+    }
+    let mut parts = login.split('@');
+    let (Some(local), Some(domain), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Some(format!("{field} must be an email address"));
+    };
+    if local.is_empty() || domain.is_empty() {
+        return Some(format!("{field} must be an email address"));
+    }
+    None
 }
 
 /// An error message when `value` contains a NUL byte, otherwise `None`.
@@ -380,14 +404,13 @@ mod tests {
         // THEN they are the values of api_validation.hpp
         assert_eq!(limits::AGENT_ID_BYTES, 128);
         assert_eq!(limits::NAME_BYTES, 64);
-        assert_eq!(limits::USERNAME_BYTES, 64);
+        assert_eq!(limits::LOGIN_BYTES, 254);
         assert_eq!(limits::PASSWORD_BYTES, 256);
         assert_eq!(limits::REASON_BYTES, 1024);
         assert_eq!(limits::NOTE_BYTES, 4096);
         assert_eq!(limits::URL_BYTES, 2048);
         assert_eq!(limits::MARKDOWN_BYTES, 65536);
         assert_eq!(limits::MAX_IDS_PER_REQUEST, 1000);
-        assert_eq!(limits::MAX_GROUP_IDS, 256);
         assert_eq!(limits::MAX_COLLECTOR_ENTRIES, 64);
         assert_eq!(limits::MAX_READINGS, 1000);
         assert_eq!(limits::MAX_EXPECTED_PROCESSES, 10000);
@@ -421,5 +444,59 @@ mod tests {
         let error = check_text("reason", "before\u{0}after", 1024, false);
         // THEN it is refused: PostgreSQL cannot store it and SQLite would keep it
         assert_eq!(error.as_deref(), Some("reason must not contain NUL characters"));
+    }
+
+    #[test]
+    fn given_email_addresses_when_checked_as_logins_then_they_are_accepted() {
+        // GIVEN ordinary addresses, capitals, a + tag and a non-ASCII local part
+        // WHEN checked as logins
+        // THEN none is refused
+        for login in [
+            "a@b.c",
+            "Bob@Example.COM",
+            "bob+ops@example.com",
+            "éva@example.org",
+            "x@localhost",
+        ] {
+            assert_eq!(check_login("login", login), None, "{login}");
+        }
+    }
+
+    #[test]
+    fn given_text_that_is_not_an_address_when_checked_as_a_login_then_it_is_refused() {
+        // GIVEN text that is not an email address, including the built-in admin's name
+        // WHEN checked as a login
+        // THEN each is refused with a message naming the field
+        for login in [
+            "",
+            "thewatcher",
+            "a@",
+            "@b",
+            "a@@b",
+            "a@b@c",
+            "a b@c",
+            "a@b\tc",
+            "a@b\u{0}c",
+        ] {
+            let error = check_login("login", login);
+            assert!(
+                error.as_deref().is_some_and(|message| message.starts_with("login ")),
+                "{login:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn given_an_address_at_the_length_limit_when_checked_then_one_byte_more_is_refused() {
+        // GIVEN an address of exactly LOGIN_BYTES and one a byte longer
+        // WHEN checked
+        // THEN the first is accepted and the second refused
+        let at_limit = format!("{}@example.com", "a".repeat(limits::LOGIN_BYTES - "@example.com".len()));
+        assert_eq!(at_limit.len(), limits::LOGIN_BYTES);
+        assert_eq!(check_login("login", &at_limit), None);
+        assert_eq!(
+            check_login("login", &format!("a{at_limit}")),
+            Some(format!("login must be {} bytes or fewer", limits::LOGIN_BYTES))
+        );
     }
 }

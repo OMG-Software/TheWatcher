@@ -126,24 +126,6 @@ pub fn check_timestamp(field: &str, value: i64) -> Option<String> {
     validation::check_range(field, value, 1, limits::MAX_TIMESTAMP_MS)
 }
 
-/// Reads a JSON array of group ids; anything else is the caller's mistake.
-pub fn parse_group_ids(value: &Value) -> Result<Vec<i64>, ApiError> {
-    const MESSAGE: &str = "group_ids must be an array of group ids";
-    let Value::Array(items) = value else {
-        return Err(ApiError::bad_request(MESSAGE));
-    };
-    items
-        .iter()
-        .map(|item| {
-            if json::is_number_integer(item) {
-                Ok(json::get::<i64>(item)?)
-            } else {
-                Err(ApiError::bad_request(MESSAGE))
-            }
-        })
-        .collect()
-}
-
 /// Argon2 hash of a new password (a 500 when libsodium cannot hash it).
 pub fn hash_password(password: &str) -> Result<String, ApiError> {
     Ok(sodium::hash_password(password)?)

@@ -10,9 +10,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use support::api::{ADMIN_PASSWORD, ApiFixture, now_ms};
-use support::api_agents::{
-    collector_body, delete, get, online_agent, post, post_raw, queued, sign_in_default_admin, stored_agent,
-};
+use support::api_agents::{delete, get, online_agent, post, post_raw, queued, sign_in_default_admin, stored_agent};
 use support::store_backend::store_scenarios;
 use tempfile::TempDir;
 use thewatcher::collector_config::CollectorConfig;
@@ -109,7 +107,6 @@ fn given_an_admin_and_no_agents_when_agent_routes_get_an_unknown_agent_id_then_e
         &json!({ "description": "x" }),
     ));
     results.push(post(&fx, "/api/agents/ghost/runbook", &json!({ "markdown": "x" })));
-    results.push(post(&fx, "/api/agents/ghost/groups", &json!({ "group_ids": [] })));
     results.push(post(&fx, "/api/agents/ghost/approve", &json!({})));
     results.push(post(&fx, "/api/agents/ghost/reject", &json!({})));
     results.push(delete(&fx, "/api/agents/ghost"));
@@ -613,30 +610,6 @@ fn given_an_admin_and_an_agent_when_a_window_start_is_fractional_then_it_is_400(
     assert_eq!(res.status, 400);
 }
 
-// ── Collector group_ids ──────────────────────────────────────────────────────
-
-#[test]
-fn given_a_group_operator_and_an_admin_when_the_collector_save_names_an_unknown_group_then_both_get_404_and_the_groups_are_unchanged()
- {
-    // GIVEN a group operator with access to an agent, and a global admin
-    let fx = ApiFixture::new();
-    let group_a = fx.add_group("A");
-    fx.add_user("admin", "global_admin", &[]);
-    fx.store.upsert_agent(&online_agent("agent-a")).unwrap();
-    fx.store.set_agent_groups("agent-a", &[group_a]).unwrap();
-    fx.add_user("op", "group_operator", &[group_a]);
-    let body = collector_body(30, json!({ "group_ids": [98765] }));
-
-    // WHEN both save the collector config with an unknown group id
-    let operator = fx.request("POST", "/api/agents/agent-a/collector_config", "op", Some(&body));
-    let admin = fx.request("POST", "/api/agents/agent-a/collector_config", "admin", Some(&body));
-
-    // THEN an unknown group id is a 404 for the operator and the admin alike
-    assert_eq!(operator.status, 404);
-    assert_eq!(admin.status, 404);
-    assert_eq!(fx.store.get_agent_groups("agent-a").unwrap(), vec![group_a]);
-}
-
 // ── Content types ────────────────────────────────────────────────────────────
 
 #[test]
@@ -715,7 +688,7 @@ fn given_a_file_database_whose_sessions_table_is_gone_when_a_correct_login_is_po
     let login = post(
         &fx,
         "/api/login",
-        &json!({ "username": "thewatcher", "password": ADMIN_PASSWORD }),
+        &json!({ "login": "thewatcher", "password": ADMIN_PASSWORD }),
     );
     let malformed = post_raw(&fx, "/api/login", "application/json", "{not json");
 
@@ -734,24 +707,26 @@ fn put(fx: &ApiFixture, path: &str, body: &Value) -> support::api::HttpReply {
 }
 
 #[test]
-fn given_an_existing_user_and_group_when_they_are_created_again_then_each_is_a_409_with_a_json_error() {
-    // GIVEN an existing user and group
+fn given_an_existing_user_when_it_is_created_again_then_it_is_a_409_with_a_json_error() {
+    // GIVEN an existing user
     let mut fx = ApiFixture::new();
     sign_in_default_admin(&mut fx);
-    let user_body = json!({ "username": "dup", "password": "a-long-enough-password" });
-    let group_body = json!({ "name": "ops" });
+    let user_body = json!({ "login": "dup@example.com", "password": "a-long-enough-password" });
     assert_eq!(post(&fx, "/api/users", &user_body).status, 200);
-    assert_eq!(post(&fx, "/api/groups", &group_body).status, 200);
 
-    // WHEN they are created again
+    // WHEN it is created again, and again with the login in another case
     let user = post(&fx, "/api/users", &user_body);
-    let group = post(&fx, "/api/groups", &group_body);
+    let shouting = post(
+        &fx,
+        "/api/users",
+        &json!({ "login": "DUP@Example.com", "password": "a-long-enough-password" }),
+    );
 
-    // THEN each conflicts with a JSON error
+    // THEN each conflicts with a JSON error (logins are unique whatever their case)
     assert_eq!(user.status, 409);
     assert!(is_error_body(&user));
-    assert_eq!(group.status, 409);
-    assert!(is_error_body(&group));
+    assert_eq!(shouting.status, 409);
+    assert!(is_error_body(&shouting));
 }
 
 #[test]
@@ -776,13 +751,15 @@ fn given_an_admin_when_a_user_path_id_is_malformed_then_every_user_route_answers
 }
 
 #[test]
-fn given_an_admin_and_no_other_users_when_a_body_or_path_names_an_unknown_user_or_group_then_each_is_a_404_with_a_json_error()
- {
+fn given_an_admin_and_no_other_users_when_a_path_names_an_unknown_user_or_group_then_each_is_a_404_with_a_json_error() {
     // GIVEN an admin session and no user 12345 or group 777
     let mut fx = ApiFixture::new();
     sign_in_default_admin(&mut fx);
+    let admin_id = fx.store.get_user_by_login("thewatcher").unwrap().unwrap().user_id;
 
-    // WHEN enabling and setting a password for an unknown user, and creating a user in an unknown group
+    // WHEN enabling and setting a password for an unknown user, and changing the members of an unknown group
+    // or adding an unknown user to a group
+    let group = fx.store.list_groups(support::api::GLOBAL_TENANT_ID).unwrap()[0].group_id;
     let results = [
         put(&fx, "/api/users/12345/enable", &json!({})),
         put(
@@ -790,78 +767,125 @@ fn given_an_admin_and_no_other_users_when_a_body_or_path_names_an_unknown_user_o
             "/api/users/12345/password",
             &json!({ "password": "a-long-enough-password" }),
         ),
+        post(&fx, "/api/groups/777/members", &json!({ "user_id": admin_id })),
         post(
             &fx,
-            "/api/users",
-            &json!({ "username": "bob", "password": "a-long-enough-password", "group_ids": [777] }),
+            &format!("/api/groups/{group}/members"),
+            &json!({ "user_id": 12345 }),
         ),
+        delete(&fx, &format!("/api/groups/777/members/{admin_id}")),
     ];
 
     // THEN each answers 404 with a JSON error
-    for res in &results {
-        assert_eq!(res.status, 404);
-        assert!(is_error_body(res));
+    for (index, res) in results.iter().enumerate() {
+        assert_eq!(res.status, 404, "route #{index}");
+        assert!(is_error_body(res), "route #{index}");
     }
 }
 
 #[test]
-fn given_an_admin_when_group_ids_hold_a_fraction_then_creating_a_user_or_setting_agent_groups_is_400() {
-    // GIVEN an admin session, an agent and a group
+fn given_an_admin_when_a_new_users_group_is_not_one_of_the_three_names_then_it_is_a_400_and_no_user_is_created() {
+    // GIVEN an admin session
     let mut fx = ApiFixture::new();
-    fx.store.upsert_agent(&online_agent("a1")).unwrap();
-    let group = fx.add_group("ops");
     sign_in_default_admin(&mut fx);
 
-    // WHEN group_ids holds the group's id plus 0.9, which a lax conversion
-    // makes that group
-    #[allow(clippy::cast_precision_loss)]
-    let fraction = group as f64 + 0.9;
-    let user = post(
+    // WHEN a user is created in a group that is not viewer, operator or admin, or whose name is not text
+    let unknown = post(
         &fx,
         "/api/users",
-        &json!({ "username": "bob", "password": "a long enough password", "group_ids": [fraction] }),
+        &json!({ "login": "bob@example.com", "password": "a-long-enough-password", "group": "superuser" }),
     );
-    let agent = post(&fx, "/api/agents/a1/groups", &json!({ "group_ids": [fraction] }));
+    let number = post(
+        &fx,
+        "/api/users",
+        &json!({ "login": "bob@example.com", "password": "a-long-enough-password", "group": 3 }),
+    );
 
-    // THEN both are 400 and nothing changes
-    assert_eq!(user.status, 400);
-    assert_eq!(user.json()["error"], "group_ids must be an array of group ids");
-    assert!(fx.store.get_user_by_username("bob").unwrap().is_none());
-    assert_eq!(agent.status, 400);
-    assert_eq!(agent.json()["error"], "group_ids must be an array of group ids");
-    assert!(fx.store.get_agent_groups("a1").unwrap().is_empty());
+    // THEN both are 400 with a JSON error and nothing is stored
+    assert_eq!(unknown.status, 400);
+    assert!(is_error_body(&unknown));
+    assert_eq!(number.status, 400);
+    assert!(is_error_body(&number));
+    assert!(fx.store.get_user_by_login("bob@example.com").unwrap().is_none());
+}
+
+#[test]
+fn given_an_admin_when_a_new_users_login_is_not_an_email_address_then_it_is_a_400_and_no_user_is_created() {
+    // GIVEN an admin session
+    let mut fx = ApiFixture::new();
+    sign_in_default_admin(&mut fx);
+
+    // WHEN a user is created with a login that is not an email address
+    let res = post(
+        &fx,
+        "/api/users",
+        &json!({ "login": "bob", "password": "a-long-enough-password" }),
+    );
+
+    // THEN it is 400 with a JSON error and nothing is stored
+    assert_eq!(res.status, 400);
+    assert!(is_error_body(&res));
+    assert!(fx.store.get_user_by_login("bob").unwrap().is_none());
+}
+
+#[test]
+fn given_an_admin_when_a_member_user_id_holds_a_fraction_then_adding_it_to_a_group_is_400_and_nothing_changes() {
+    // GIVEN an admin session and a viewer of the global tenant
+    let mut fx = ApiFixture::new();
+    let viewer = fx.add_user("viewer@example.com", support::api::Level::Viewer);
+    sign_in_default_admin(&mut fx);
+    let operator_group = fx.group_id(support::api::GLOBAL_TENANT_ID, support::api::Level::Operator);
+
+    // WHEN user_id holds the viewer's id plus 0.9, which a lax conversion makes that user
+    #[allow(clippy::cast_precision_loss)]
+    let fraction = viewer as f64 + 0.9;
+    let res = post(
+        &fx,
+        &format!("/api/groups/{operator_group}/members"),
+        &json!({ "user_id": fraction }),
+    );
+
+    // THEN it is 400 and the viewer stays in its one group
+    assert_eq!(res.status, 400);
+    assert!(is_error_body(&res));
+    assert_eq!(
+        fx.store.get_user_groups(viewer).unwrap(),
+        vec![fx.group_id(support::api::GLOBAL_TENANT_ID, support::api::Level::Viewer)]
+    );
 }
 
 store_scenarios! {
-    given_a_store_when_a_group_is_created_twice_then_the_second_create_reports_it_already_exists_and_create_group_returns_the_first_id(store) {
+    given_a_store_when_a_tenant_is_created_twice_then_the_second_create_reports_the_name_taken(store) {
         // GIVEN a store
-        // WHEN a group is created, and created again
-        let first = store.create_group_if_absent("Ops").unwrap();
-        let second = store.create_group_if_absent("Ops").unwrap();
+        // WHEN a tenant is created, and created again with the same name
+        let first = store.create_tenant("Ops", 1).unwrap();
+        let second = store.create_tenant("Ops", 2).unwrap();
 
-        // THEN the first create returns the id and the second reports it already exists
+        // THEN the first create returns the id and the second reports the name taken
         let first = first.expect("the first create inserts");
         assert!(second.is_none());
-        assert_eq!(store.create_group("Ops").unwrap(), first);
+        assert_eq!(store.get_tenant(first).unwrap().expect("the tenant exists").name, "Ops");
     }
 }
 
 #[test]
-fn given_a_pending_agent_when_approve_gets_a_body_that_is_not_a_json_object_then_each_is_400_and_the_agent_stays_pending()
- {
-    // GIVEN an admin and a pending agent
+fn given_pending_agents_when_approve_gets_a_body_that_is_not_a_json_object_then_it_is_ignored_and_each_is_approved() {
+    // GIVEN an admin and one pending agent per body
     let mut fx = ApiFixture::new();
-    fx.store.upsert_agent(&stored_agent("p1", "p1-key", false)).unwrap();
+    let bodies = ["[]", "null", "\"x\"", "7"];
+    for index in 0..bodies.len() {
+        fx.store
+            .upsert_agent(&stored_agent(&format!("p{index}"), &format!("p{index}-key"), false))
+            .unwrap();
+    }
     sign_in_default_admin(&mut fx);
 
-    // WHEN approve gets a body that is not a JSON object
-    for body in ["[]", "null", "\"x\"", "7"] {
-        let res = post_raw(&fx, "/api/agents/p1/approve", "application/json", body);
+    // WHEN approve gets a body that is not a JSON object (approval takes no body)
+    for (index, body) in bodies.iter().enumerate() {
+        let res = post_raw(&fx, &format!("/api/agents/p{index}/approve"), "application/json", body);
 
-        // THEN it is 400
-        assert_eq!(res.status, 400, "body: {body}");
+        // THEN it is ignored and the agent is approved
+        assert_eq!(res.status, 200, "body: {body}");
+        assert!(fx.store.get_agent(&format!("p{index}")).unwrap().unwrap().approved);
     }
-
-    // AND the agent stays pending
-    assert!(!fx.store.get_agent("p1").unwrap().unwrap().approved);
 }

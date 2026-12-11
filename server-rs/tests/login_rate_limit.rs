@@ -46,8 +46,8 @@ fn plain(window_ms: i64, trusted_proxies: &[&str]) -> ApiFixture {
     })
 }
 
-fn attempt_login(client: &HttpClient, username: &str, password: &str, headers: &[(&str, &str)]) -> u16 {
-    let body = json!({ "username": username, "password": password }).to_string();
+fn attempt_login(client: &HttpClient, login: &str, password: &str, headers: &[(&str, &str)]) -> u16 {
+    let body = json!({ "login": login, "password": password }).to_string();
     client
         .post_json("/api/login", headers, &body)
         .expect("the server answers")
@@ -55,8 +55,8 @@ fn attempt_login(client: &HttpClient, username: &str, password: &str, headers: &
 }
 
 /// Login as seen through a trusted reverse proxy that reports `client_ip`.
-fn attempt_login_via_proxy(client: &HttpClient, client_ip: &str, username: &str, password: &str) -> u16 {
-    attempt_login(client, username, password, &[("X-Forwarded-For", client_ip)])
+fn attempt_login_via_proxy(client: &HttpClient, client_ip: &str, login: &str, password: &str) -> u16 {
+    attempt_login(client, login, password, &[("X-Forwarded-For", client_ip)])
 }
 
 fn fail_logins_for_ten_users(fx: &ApiFixture, forwarded: impl Fn(usize) -> Option<String>) {
@@ -152,16 +152,16 @@ fn given_five_bad_passwords_when_the_lockout_window_expires_then_five_more_lock_
 }
 
 #[test]
-fn given_ten_bad_logins_across_ten_usernames_when_the_next_one_arrives_then_it_is_throttled_regardless_of_username() {
+fn given_ten_bad_logins_across_ten_logins_when_the_next_one_arrives_then_it_is_throttled_regardless_of_login() {
     // GIVEN an API server with a short IP throttle window and the default admin
     let fx = plain(3000, &[]);
 
-    // WHEN ten bad logins arrive across ten different usernames (one failure
-    // per username: no username lockout can fire, so a 429 can only come from
+    // WHEN ten bad logins arrive across ten different logins (one failure
+    // per login: no login lockout can fire, so a 429 can only come from
     // the IP throttle)
     fail_logins_for_ten_users(&fx, |_| None);
 
-    // THEN the next attempt is throttled regardless of username
+    // THEN the next attempt is throttled regardless of login
     assert_eq!(attempt_login(&fx.client, "spray-user-11", "wrong-password", &[]), 429);
     // AND even the correct admin password is throttled from this address
     assert_eq!(attempt_login(&fx.client, "thewatcher", ADMIN_PASSWORD, &[]), 429);
@@ -169,7 +169,7 @@ fn given_ten_bad_logins_across_ten_usernames_when_the_next_one_arrives_then_it_i
 
 #[test]
 fn given_an_exhausted_ip_throttle_when_the_ip_window_expires_then_logins_work_again() {
-    // GIVEN ten bad logins across ten usernames
+    // GIVEN ten bad logins across ten logins
     let (clock_ms, clock) = manual_clock(1_000_000);
     let fx = fixture(3000, &[], |api| api.set_login_test_hooks(Some(clock), None));
     fail_logins_for_ten_users(&fx, |_| None);
@@ -233,7 +233,7 @@ fn given_a_locked_out_client_when_another_client_address_logs_in_then_it_succeed
 
 #[test]
 fn given_ten_failures_from_ten_addresses_in_one_ipv6_64_when_another_address_in_it_logs_in_then_it_is_throttled() {
-    // GIVEN a trusted proxy, and ten failed logins for ten usernames, each from
+    // GIVEN a trusted proxy, and ten failed logins for ten logins, each from
     // a different address in 2001:db8:1:2::/64 (one host can use them all)
     let fx = plain(60_000, &["127.0.0.1"]);
     fail_logins_for_ten_users(&fx, |i| Some(format!("2001:db8:1:2::{:x}", i + 1)));
@@ -352,13 +352,12 @@ fn given_no_trusted_proxies_when_bad_logins_for_one_account_claim_different_addr
 }
 
 #[test]
-fn given_fifty_clients_failing_once_for_one_username_when_a_fifty_first_tries_then_the_username_is_refused_account_wide()
- {
+fn given_fifty_clients_failing_once_for_one_login_when_a_fifty_first_tries_then_the_login_is_refused_account_wide() {
     // GIVEN an API server that trusts 127.0.0.1 as a reverse proxy
     let fx = plain(60_000, &["127.0.0.1"]);
 
-    // WHEN fifty different clients each fail once for the same username (the
-    // username does not exist, so no password hashing slows this down)
+    // WHEN fifty different clients each fail once for the same login (the
+    // login does not exist, so no password hashing slows this down)
     for i in 1..=50 {
         assert_eq!(
             attempt_login_via_proxy(&fx.client, &format!("192.0.2.{i}"), "ghost", "wrong-password"),
@@ -366,12 +365,12 @@ fn given_fifty_clients_failing_once_for_one_username_when_a_fifty_first_tries_th
         );
     }
 
-    // THEN a fifty-first client is refused for that username
+    // THEN a fifty-first client is refused for that login
     assert_eq!(
         attempt_login_via_proxy(&fx.client, "192.0.2.200", "ghost", "wrong-password"),
         429
     );
-    // AND other usernames are unaffected
+    // AND other logins are unaffected
     assert_eq!(
         attempt_login_via_proxy(&fx.client, "192.0.2.200", "thewatcher", ADMIN_PASSWORD),
         200
@@ -561,7 +560,7 @@ fn given_sixteen_concurrent_bad_logins_held_before_verification_when_they_race_t
         .map(|_| {
             let (unauthorized, throttled) = (Arc::clone(&unauthorized), Arc::clone(&throttled));
             thread::spawn(move || {
-                let body = json!({ "username": "thewatcher", "password": "wrong-password" }).to_string();
+                let body = json!({ "login": "thewatcher", "password": "wrong-password" }).to_string();
                 match HttpClient::new(port)
                     .post_json("/api/login", &[], &body)
                     .map(|reply| reply.status)
@@ -733,7 +732,7 @@ fn given_a_login_that_outlives_its_window_when_a_newer_window_counts_a_failure_t
     // WHEN a correct login is still verifying while the window expires and a new failure arrives
     let port = fx.api.port();
     let slow = thread::spawn(move || {
-        let body = json!({ "username": "thewatcher", "password": ADMIN_PASSWORD }).to_string();
+        let body = json!({ "login": "thewatcher", "password": ADMIN_PASSWORD }).to_string();
         HttpClient::new(port)
             .post_json("/api/login", &[], &body)
             .map_or(0, |reply| reply.status)
@@ -772,4 +771,72 @@ fn given_junk_left_of_the_client_address_when_ten_failures_arrive_then_they_are_
         attempt_login_via_proxy(&fx.client, "203.0.113.9", "thewatcher", ADMIN_PASSWORD),
         200
     );
+}
+
+// ── The throttle counts by the lower-cased login (ADR-0020) ─────────────────
+
+#[test]
+fn given_five_bad_passwords_in_different_capitals_when_the_login_is_tried_again_then_the_one_allowance_is_spent_and_it_is_locked_out()
+ {
+    // GIVEN an API server with a frozen clock
+    let fx = plain(60_000, &[]);
+
+    // WHEN five bad passwords arrive for the same address typed in different capitals
+    for login in ["Bob@x.test", "bob@x.test", "BOB@X.TEST", "bOb@x.test", "boB@X.test"] {
+        assert_eq!(attempt_login(&fx.client, login, "wrong-password", &[]), 401, "{login}");
+    }
+
+    // THEN every spelling is locked out: they share one allowance
+    for login in ["bob@x.test", "Bob@x.test", "BOB@X.TEST"] {
+        assert_eq!(attempt_login(&fx.client, login, "wrong-password", &[]), 429, "{login}");
+    }
+}
+
+#[test]
+fn given_fifty_clients_failing_once_in_different_capitals_when_a_fifty_first_tries_then_the_login_is_refused_account_wide()
+ {
+    // GIVEN an API server that trusts 127.0.0.1 as a reverse proxy
+    let fx = plain(60_000, &["127.0.0.1"]);
+
+    // WHEN fifty clients each fail once for one address, spelled differently by each
+    for i in 1..=50 {
+        let login = if i % 2 == 0 { "Ghost@x.test" } else { "gHOST@X.test" };
+        assert_eq!(
+            attempt_login_via_proxy(&fx.client, &format!("192.0.2.{i}"), login, "wrong-password"),
+            401
+        );
+    }
+
+    // THEN a fifty-first client is refused whatever its capitals
+    assert_eq!(
+        attempt_login_via_proxy(&fx.client, "192.0.2.200", "ghost@x.test", "wrong-password"),
+        429
+    );
+}
+
+#[test]
+fn given_logins_over_the_length_limit_when_they_are_sent_then_they_are_a_400_the_throttle_does_not_count_and_254_bytes_is_still_a_credential_failure()
+ {
+    // GIVEN an API server with a frozen clock
+    let fx = plain(60_000, &[]);
+    let at_limit = format!("{}@x.test", "a".repeat(254 - "@x.test".len()));
+    let over_limit = format!("{}@x.test", "a".repeat(255 - "@x.test".len()));
+    assert_eq!(at_limit.len(), 254);
+    assert_eq!(over_limit.len(), 255);
+
+    // WHEN twelve over-long logins are sent
+    // THEN each is a 400 "login or password invalid" and none counts against the throttle
+    for _ in 0..12 {
+        let body = json!({ "login": over_limit, "password": "wrong-password" }).to_string();
+        let reply = fx
+            .client
+            .post_json("/api/login", &[], &body)
+            .expect("the server answers");
+        assert_eq!(reply.status, 400);
+        assert_eq!(reply.json()["error"], "login or password invalid");
+    }
+    // AND a login of exactly 254 bytes is an ordinary failed sign-in
+    assert_eq!(attempt_login(&fx.client, &at_limit, "wrong-password", &[]), 401);
+    // AND the admin can still sign in from this address
+    assert_eq!(attempt_login(&fx.client, "thewatcher", ADMIN_PASSWORD, &[]), 200);
 }

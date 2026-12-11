@@ -1,6 +1,6 @@
 //! Self-service password changes, enabling users and the audit of failed
 //! password changes (port of the second half of
-//! `server_tests/auth_sessions_test.cpp`, from "A username containing a NUL
+//! `server_tests/auth_sessions_test.cpp`, from "A login containing a NUL
 //! byte" to the end).
 
 mod support;
@@ -9,10 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::json;
-use support::api::{ADMIN_PASSWORD, ApiFixture, now_ms};
+use support::api::{ADMIN_PASSWORD, ApiFixture, GLOBAL_TENANT_ID, Level, now_ms};
 use support::captured_log::CapturedLog;
 use thewatcher_server::sodium;
-use thewatcher_server::store::{PasswordChangeStatus, SessionRecord, Store, UserScope, make_store};
+use thewatcher_server::store::{PasswordChangeStatus, SessionRecord, Store, make_store};
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
@@ -28,10 +28,6 @@ fn make_session(token: &str, user_id: i64, expires_at: i64) -> SessionRecord {
         expires_at,
         ..SessionRecord::default()
     }
-}
-
-fn unrestricted() -> UserScope {
-    UserScope::default()
 }
 
 fn fixed_clock(ms: i64) -> impl Fn() -> i64 + Sync {
@@ -65,7 +61,7 @@ fn given_logins_naming_the_admin_with_a_nul_byte_when_sent_with_the_right_passwo
     let mut statuses = Vec::new();
     for i in 0..12 {
         let name = format!("thewatcher\0{i}");
-        let body = json!({ "username": name, "password": ADMIN_PASSWORD }).to_string();
+        let body = json!({ "login": name, "password": ADMIN_PASSWORD }).to_string();
         let reply = fx.client.post_json("/api/login", &[], &body).unwrap();
         statuses.push(reply.status);
         assert!(reply.header("Set-Cookie").is_empty());
@@ -83,12 +79,12 @@ fn given_an_admin_when_a_user_is_created_with_a_nul_byte_in_the_name_then_it_is_
     let admin = fx.login_default_admin();
 
     // WHEN a user is created with a NUL byte in the name
-    let body = json!({ "username": "evil\0x", "password": "pw-123456", "role": "global_viewer" }).to_string();
+    let body = json!({ "login": "evil\0x@x.test", "password": "pw-123456", "group": "viewer" }).to_string();
     let reply = fx.client.post_json("/api/users", &[("Cookie", &admin)], &body).unwrap();
 
     // THEN it is rejected and no account exists
     assert_eq!(reply.status, 400);
-    assert!(fx.store.get_user_by_username("evil").unwrap().is_none());
+    assert_eq!(fx.store.list_users(GLOBAL_TENANT_ID).unwrap().len(), 1);
 }
 
 // ── The store applies a self-service change only to the verified hash ───────
@@ -104,7 +100,10 @@ fn gina() -> Gina {
     // GIVEN a store with a user who has two sessions
     let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
     let old_hash = hash_for("old-password");
-    let user_id = store.create_user("gina", &old_hash, "global_viewer").unwrap();
+    let user_id = store
+        .create_user(GLOBAL_TENANT_ID, "gina@x.test", &old_hash, Level::Viewer)
+        .unwrap()
+        .unwrap();
     let expires = now_ms() + HOUR_MS;
     store.create_session(&make_session("gina-1", user_id, expires)).unwrap();
     store.create_session(&make_session("gina-2", user_id, expires)).unwrap();
@@ -130,7 +129,11 @@ impl Gina {
     }
 
     fn stored_hash(&self) -> String {
-        self.store.get_user_by_username("gina").unwrap().unwrap().password_hash
+        self.store
+            .get_user_by_login("gina@x.test")
+            .unwrap()
+            .unwrap()
+            .password_hash
     }
 
     fn has_session(&self, token: &str) -> bool {
@@ -172,7 +175,7 @@ fn given_a_user_disabled_with_sessions_revoked_after_verification_when_the_chang
     // WHEN the user was disabled, and their sessions revoked, after the password was verified
     assert_eq!(
         g.store
-            .disable_user_and_revoke_sessions(g.user_id, &unrestricted())
+            .disable_user_and_revoke_sessions(g.user_id, GLOBAL_TENANT_ID)
             .unwrap(),
         1
     );
@@ -189,13 +192,13 @@ fn given_a_user_disabled_and_enabled_again_after_verification_when_the_change_ru
     // WHEN the user was disabled and enabled again after the password was verified
     assert_eq!(
         g.store
-            .disable_user_and_revoke_sessions(g.user_id, &unrestricted())
+            .disable_user_and_revoke_sessions(g.user_id, GLOBAL_TENANT_ID)
             .unwrap(),
         1
     );
     assert!(
         g.store
-            .enable_user_and_revoke_sessions(g.user_id, &unrestricted())
+            .enable_user_and_revoke_sessions(g.user_id, GLOBAL_TENANT_ID)
             .unwrap()
             .is_some()
     );
@@ -210,14 +213,14 @@ fn given_a_user_disabled_and_enabled_again_after_verification_when_the_change_ru
 fn given_a_user_disabled_without_revoking_when_the_change_runs_then_nothing_changes_while_disabled() {
     let g = gina();
     // WHEN the user was disabled without their sessions being revoked
-    assert_eq!(g.store.disable_user(g.user_id, &unrestricted()).unwrap(), 1);
+    assert_eq!(g.store.disable_user(g.user_id, GLOBAL_TENANT_ID).unwrap(), 1);
     let result = g.change(&now_ms);
     // THEN nothing changes or is revoked while the user is disabled
     assert_eq!(result.status, PasswordChangeStatus::SessionEnded);
     assert_eq!(result.revoked, 0);
     assert_eq!(g.stored_hash(), g.old_hash);
     // Re-enabled without a revoke, both sessions are still there.
-    assert_eq!(g.store.enable_user(g.user_id, &unrestricted()).unwrap(), 1);
+    assert_eq!(g.store.enable_user(g.user_id, GLOBAL_TENANT_ID).unwrap(), 1);
     assert!(g.has_session("gina-1"));
     assert!(g.has_session("gina-2"));
 }
@@ -303,10 +306,10 @@ fn given_an_admin_reset_landing_mid_request_when_the_change_is_submitted_then_it
         })
     };
     let admin = fx.login_default_admin();
-    let id = fx.create_user(&admin, "carol", "carol-password-1", "global_viewer");
+    let id = fx.create_user(&admin, "carol@x.test", "carol-password-1", "viewer");
     carol_id.store(id, Ordering::SeqCst);
-    let carol_a = fx.login("carol", "carol-password-1");
-    let carol_b = fx.login("carol", "carol-password-1");
+    let carol_a = fx.login("carol@x.test", "carol-password-1");
+    let carol_b = fx.login("carol@x.test", "carol-password-1");
     let admin_chosen = hash_for("admin-chosen");
     *reset_hash.lock().unwrap_or_else(|p| p.into_inner()) = admin_chosen.clone();
     armed.store(true, Ordering::SeqCst);
@@ -325,7 +328,11 @@ fn given_an_admin_reset_landing_mid_request_when_the_change_is_submitted_then_it
     // (409, not 401: the hash changed, which says more than the ended session.)
     assert_eq!(reply.status, 409);
     assert_eq!(
-        fx.store.get_user_by_username("carol").unwrap().unwrap().password_hash,
+        fx.store
+            .get_user_by_login("carol@x.test")
+            .unwrap()
+            .unwrap()
+            .password_hash,
         admin_chosen
     );
     assert_eq!(fx.session_status(&carol_a), 401);
@@ -369,10 +376,10 @@ fn hank() -> Hank {
                 }
                 let mode = interference.load(Ordering::SeqCst);
                 if mode == 1 || mode == 2 {
-                    let _ = store.disable_user_and_revoke_sessions(user_id, &unrestricted());
+                    let _ = store.disable_user_and_revoke_sessions(user_id, GLOBAL_TENANT_ID);
                 }
                 if mode == 2 {
-                    let _ = store.enable_user_and_revoke_sessions(user_id, &unrestricted());
+                    let _ = store.enable_user_and_revoke_sessions(user_id, GLOBAL_TENANT_ID);
                 }
                 if mode == 3 {
                     let token = hank_token.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -383,12 +390,17 @@ fn hank() -> Hank {
         })
     };
     let admin = fx.login_default_admin();
-    let id = fx.create_user(&admin, "hank", "hank-password-1", "global_viewer");
+    let id = fx.create_user(&admin, "hank@x.test", "hank-password-1", "viewer");
     hank_id.store(id, Ordering::SeqCst);
-    let cookie = fx.login("hank", "hank-password-1");
+    let cookie = fx.login("hank@x.test", "hank-password-1");
     assert!(!cookie.is_empty());
     *hank_token.lock().unwrap_or_else(|p| p.into_inner()) = cookie[cookie.find('=').unwrap() + 1..].to_string();
-    let old_hash = fx.store.get_user_by_username("hank").unwrap().unwrap().password_hash;
+    let old_hash = fx
+        .store
+        .get_user_by_login("hank@x.test")
+        .unwrap()
+        .unwrap()
+        .password_hash;
     Hank {
         fx,
         interference,
@@ -415,7 +427,7 @@ impl Hank {
     fn stored_hash(&self) -> String {
         self.fx
             .store
-            .get_user_by_username("hank")
+            .get_user_by_login("hank@x.test")
             .unwrap()
             .unwrap()
             .password_hash
@@ -460,8 +472,8 @@ fn given_the_account_disabled_and_enabled_mid_request_when_the_change_is_sent_th
     assert_eq!(status, 401);
     assert_eq!(h.stored_hash(), h.old_hash);
     assert_eq!(h.fx.session_status(&h.cookie), 401);
-    assert!(!h.fx.login("hank", "hank-password-1").is_empty());
-    assert!(h.fx.login("hank", "hank-password-new").is_empty());
+    assert!(!h.fx.login("hank@x.test", "hank-password-1").is_empty());
+    assert!(h.fx.login("hank@x.test", "hank-password-new").is_empty());
 }
 
 #[test]
@@ -475,8 +487,8 @@ fn given_the_requesting_session_expiring_mid_request_when_the_change_is_sent_the
     // THEN the change is refused with 401: the old password still signs in and the new one does not
     assert_eq!(status, 401);
     assert_eq!(h.stored_hash(), h.old_hash);
-    assert!(!h.fx.login("hank", "hank-password-1").is_empty());
-    assert!(h.fx.login("hank", "hank-password-new").is_empty());
+    assert!(!h.fx.login("hank@x.test", "hank-password-1").is_empty());
+    assert!(h.fx.login("hank@x.test", "hank-password-new").is_empty());
 }
 
 #[test]
@@ -488,7 +500,7 @@ fn given_nothing_happening_to_the_account_when_the_change_is_sent_then_it_succee
     // THEN the change succeeds and the session that made it is kept
     assert_eq!(status, 200);
     assert_eq!(h.fx.session_status(&h.cookie), 200);
-    assert!(!h.fx.login("hank", "hank-password-new").is_empty());
+    assert!(!h.fx.login("hank@x.test", "hank-password-new").is_empty());
 }
 
 // ── Enabling a user ──────────────────────────────────────────────────────────
@@ -503,10 +515,16 @@ struct Dora {
 fn dora() -> Dora {
     // GIVEN a store with a disabled user holding a leftover session and an enabled user holding a session
     let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
-    let disabled = store.create_user("dora", &hash_for("pw"), "global_viewer").unwrap();
-    let enabled = store.create_user("eli", &hash_for("pw"), "global_viewer").unwrap();
+    let disabled = store
+        .create_user(GLOBAL_TENANT_ID, "dora@x.test", &hash_for("pw"), Level::Viewer)
+        .unwrap()
+        .unwrap();
+    let enabled = store
+        .create_user(GLOBAL_TENANT_ID, "eli@x.test", &hash_for("pw"), Level::Viewer)
+        .unwrap()
+        .unwrap();
     let expires = now_ms() + HOUR_MS;
-    store.disable_user(disabled, &unrestricted()).unwrap();
+    store.disable_user(disabled, GLOBAL_TENANT_ID).unwrap();
     store
         .create_session(&make_session("dora-old", disabled, expires))
         .unwrap();
@@ -525,11 +543,11 @@ fn given_a_disabled_user_with_a_leftover_session_when_enabled_then_the_user_is_e
     // WHEN the disabled user is enabled
     let revoked = d
         .store
-        .enable_user_and_revoke_sessions(d.disabled, &unrestricted())
+        .enable_user_and_revoke_sessions(d.disabled, GLOBAL_TENANT_ID)
         .unwrap();
     // THEN the user is enabled and the leftover session is gone
     assert_eq!(revoked, Some(1));
-    assert!(!d.store.get_user_by_username("dora").unwrap().unwrap().disabled);
+    assert!(!d.store.get_user_by_login("dora@x.test").unwrap().unwrap().disabled);
     assert!(d.store.get_session("dora-old", now_ms()).unwrap().is_none());
 }
 
@@ -538,7 +556,7 @@ fn given_an_enabled_user_when_the_enable_is_retried_after_a_new_session_then_the
  {
     let d = dora();
     d.store
-        .enable_user_and_revoke_sessions(d.disabled, &unrestricted())
+        .enable_user_and_revoke_sessions(d.disabled, GLOBAL_TENANT_ID)
         .unwrap();
     // WHEN a session is created and the enable is retried
     d.store
@@ -546,7 +564,7 @@ fn given_an_enabled_user_when_the_enable_is_retried_after_a_new_session_then_the
         .unwrap();
     let retry = d
         .store
-        .enable_user_and_revoke_sessions(d.disabled, &unrestricted())
+        .enable_user_and_revoke_sessions(d.disabled, GLOBAL_TENANT_ID)
         .unwrap();
     // THEN the retry succeeds and the new session survives
     assert_eq!(retry, Some(0));
@@ -559,7 +577,7 @@ fn given_an_already_enabled_user_when_enabled_then_it_succeeds_without_revoking_
     // WHEN an already enabled user is enabled
     let revoked = d
         .store
-        .enable_user_and_revoke_sessions(d.enabled, &unrestricted())
+        .enable_user_and_revoke_sessions(d.enabled, GLOBAL_TENANT_ID)
         .unwrap();
     // THEN it succeeds without revoking anything
     assert_eq!(revoked, Some(0));
@@ -573,7 +591,7 @@ fn given_an_unknown_user_when_enabled_then_the_store_reports_no_such_user() {
     // THEN the store reports no such user
     assert_eq!(
         d.store
-            .enable_user_and_revoke_sessions(987_654, &unrestricted())
+            .enable_user_and_revoke_sessions(987_654, GLOBAL_TENANT_ID)
             .unwrap(),
         None
     );
@@ -585,11 +603,11 @@ fn given_a_disabled_user_the_admin_enables_when_the_enable_is_repeated_over_http
     // GIVEN a disabled user the admin enables, who then signs in
     let fx = ApiFixture::new();
     let admin = fx.login_default_admin();
-    let user_id = fx.create_user(&admin, "carol", "carol-password-1", "global_viewer");
+    let user_id = fx.create_user(&admin, "carol@x.test", "carol-password-1", "viewer");
     let path = format!("/api/users/{user_id}");
     assert_eq!(fx.put(&admin, &format!("{path}/disable"), ""), 200);
     assert_eq!(fx.put(&admin, &format!("{path}/enable"), ""), 200);
-    let carol = fx.login("carol", "carol-password-1");
+    let carol = fx.login("carol@x.test", "carol-password-1");
     assert!(!carol.is_empty());
 
     // WHEN the admin repeats the enable
@@ -608,8 +626,8 @@ fn given_a_wrong_current_password_when_sent_then_only_the_password_change_failur
     let log = CapturedLog::new();
     let fx = ApiFixture::new();
     let admin = fx.login_default_admin();
-    let carol_id = fx.create_user(&admin, "carol", "carol-password-1", "global_viewer");
-    let carol = fx.login("carol", "carol-password-1");
+    let carol_id = fx.create_user(&admin, "carol@x.test", "carol-password-1", "viewer");
+    let carol = fx.login("carol@x.test", "carol-password-1");
 
     // WHEN the user sends a wrong current password
     let status = fx.put(
@@ -632,8 +650,8 @@ fn given_a_user_when_they_change_the_admin_password_then_the_authorization_denia
     let log = CapturedLog::new();
     let fx = ApiFixture::new();
     let admin = fx.login_default_admin();
-    fx.create_user(&admin, "carol", "carol-password-1", "global_viewer");
-    let carol = fx.login("carol", "carol-password-1");
+    fx.create_user(&admin, "carol@x.test", "carol-password-1", "viewer");
+    let carol = fx.login("carol@x.test", "carol-password-1");
 
     // WHEN the user tries to change the admin password
     let status = fx.put(

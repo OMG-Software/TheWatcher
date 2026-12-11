@@ -11,7 +11,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use support::api::{ApiFixture, HttpReply};
+use support::api::{ApiFixture, GLOBAL_TENANT_ID, HttpReply, Level};
 use support::captured_log::CapturedLog;
 use support::server_runner::make_in_memory_server_config;
 use support::{INITIAL_ADMIN_PASSWORD, initial_admin_password};
@@ -26,7 +26,7 @@ const NEW_PASSWORD: &str = "chosen-at-first-sign-in";
 
 fn admin_hash(store: &dyn Store) -> String {
     store
-        .get_user_by_username("thewatcher")
+        .get_user_by_login("thewatcher")
         .expect("read the built-in admin")
         .expect("the built-in admin exists")
         .password_hash
@@ -39,7 +39,7 @@ fn sign_in(fx: &ApiFixture, body: &Value) -> HttpReply {
 }
 
 fn initial_sign_in(fx: &ApiFixture, new_password: Option<&str>) -> HttpReply {
-    let mut body = json!({ "username": "thewatcher", "password": INITIAL_ADMIN_PASSWORD });
+    let mut body = json!({ "login": "thewatcher", "password": INITIAL_ADMIN_PASSWORD });
     if let Some(new_password) = new_password {
         body["new_password"] = json!(new_password);
     }
@@ -185,7 +185,7 @@ fn given_a_new_server_when_someone_signs_in_as_the_admin_with_the_published_pass
     // WHEN someone signs in as the admin with the published default password, choosing a new one
     let reply = sign_in(
         &fx,
-        &json!({ "username": "thewatcher", "password": DEFAULT_ADMIN_PASSWORD, "new_password": "taken-over-by-someone" }),
+        &json!({ "login": "thewatcher", "password": DEFAULT_ADMIN_PASSWORD, "new_password": "taken-over-by-someone" }),
     );
 
     // THEN it fails like a wrong password and the admin keeps its own
@@ -205,7 +205,7 @@ fn given_the_initial_password_when_the_admin_signs_in_with_a_new_one_then_it_sig
     // THEN it is signed in, the new password signs in without a change, and the initial one fails
     assert_eq!(reply.status, 200, "{}", reply.text());
     assert!(!reply.session_cookie().is_empty());
-    let again = sign_in(&fx, &json!({ "username": "thewatcher", "password": NEW_PASSWORD }));
+    let again = sign_in(&fx, &json!({ "login": "thewatcher", "password": NEW_PASSWORD }));
     assert_eq!(again.status, 200, "{}", again.text());
     assert_eq!(initial_sign_in(&fx, None).status, 401);
 }
@@ -233,10 +233,16 @@ fn given_another_account_with_the_same_password_when_it_signs_in_then_it_gets_a_
     // GIVEN a new server and an account given the same password as the admin's initial one
     let fx = ApiFixture::new();
     let hash = sodium::hash_password(INITIAL_ADMIN_PASSWORD).unwrap();
-    fx.store.create_user("dana", &hash, "global_viewer").unwrap();
+    fx.store
+        .create_user(GLOBAL_TENANT_ID, "dana@x.test", &hash, Level::Viewer)
+        .unwrap()
+        .unwrap();
 
     // WHEN that account signs in with it
-    let reply = sign_in(&fx, &json!({ "username": "dana", "password": INITIAL_ADMIN_PASSWORD }));
+    let reply = sign_in(
+        &fx,
+        &json!({ "login": "dana@x.test", "password": INITIAL_ADMIN_PASSWORD }),
+    );
 
     // THEN it is signed in: only the admin's own recorded hash asks for a change
     assert_eq!(reply.status, 200, "{}", reply.text());
@@ -285,7 +291,7 @@ fn given_a_password_file_when_a_sign_in_does_not_replace_the_password_then_the_f
     let without = initial_sign_in(&fx, None);
     let wrong = sign_in(
         &fx,
-        &json!({ "username": "thewatcher", "password": "wrong", "new_password": NEW_PASSWORD }),
+        &json!({ "login": "thewatcher", "password": "wrong", "new_password": NEW_PASSWORD }),
     );
     let same = initial_sign_in(&fx, Some(INITIAL_ADMIN_PASSWORD));
 
@@ -373,7 +379,7 @@ fn given_the_admin_changed_its_initial_password_when_the_server_is_created_then_
     drop(Server::new(server_config_with_database(&db_path), &file).expect("construct the server"));
     {
         let store = reopen(&db_path);
-        let admin = store.get_user_by_username("thewatcher").unwrap().unwrap();
+        let admin = store.get_user_by_login("thewatcher").unwrap().unwrap();
         let hash = sodium::hash_password(NEW_PASSWORD).unwrap();
         store.update_user_password(admin.user_id, &hash).unwrap();
     }

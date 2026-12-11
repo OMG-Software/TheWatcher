@@ -173,7 +173,7 @@ fn given_a_route_with_a_json_body_when_the_content_type_is_not_json_then_it_is_4
             "POST",
             "/api/login",
             &[],
-            Some(("text/plain", br#"{"username":"a","password":"b"}"#)),
+            Some(("text/plain", br#"{"login":"a","password":"b"}"#)),
         )
         .unwrap();
 
@@ -204,7 +204,7 @@ fn given_a_json_body_with_a_missing_field_when_posted_then_it_is_400_naming_the_
     let fx = ApiFixture::new();
 
     // WHEN a login body lacks the password
-    let reply = fx.client.post_json("/api/login", &[], r#"{"username":"a"}"#).unwrap();
+    let reply = fx.client.post_json("/api/login", &[], r#"{"login":"a"}"#).unwrap();
 
     // THEN it is 400 with nlohmann's out_of_range text
     assert_eq!(reply.status, 400);
@@ -296,11 +296,11 @@ fn given_a_body_of_exactly_1_mib_when_it_is_sent_then_it_reaches_the_route() {
     let body = format!("{}{{}}", " ".repeat(MAX_BODY_BYTES - 2));
     let reply = fx.client.post_json("/api/login", &[], &body).unwrap();
 
-    // THEN the route reads it and answers that the username is missing
+    // THEN the route reads it and answers that the login is missing
     assert_eq!(reply.status, 400);
     assert_eq!(
         reply.text(),
-        r#"{"error":"[json.exception.out_of_range.403] key 'username' not found"}"#
+        r#"{"error":"[json.exception.out_of_range.403] key 'login' not found"}"#
     );
 }
 
@@ -558,7 +558,7 @@ fn given_the_default_admin_when_a_browser_on_another_origin_posts_their_credenti
             &[("Origin", "http://evil.example")],
             Some((
                 "application/json",
-                format!(r#"{{"username":"thewatcher","password":"{INITIAL_ADMIN_PASSWORD}"}}"#).as_bytes(),
+                format!(r#"{{"login":"thewatcher","password":"{INITIAL_ADMIN_PASSWORD}"}}"#).as_bytes(),
             )),
         )
         .unwrap();
@@ -577,7 +577,7 @@ fn given_the_default_admin_when_the_dashboard_on_the_api_origin_logs_in_then_it_
     let origin = format!("http://127.0.0.1:{}", fx.api.port());
 
     // WHEN the dashboard served from the API's own origin logs in
-    let body = json!({ "username": "thewatcher", "password": ADMIN_PASSWORD }).to_string();
+    let body = json!({ "login": "thewatcher", "password": ADMIN_PASSWORD }).to_string();
     let reply = fx
         .client
         .send(
@@ -608,7 +608,7 @@ fn given_a_route_with_a_json_body_when_a_second_content_type_header_is_not_json_
             "/api/login",
             // The listed header is written first, the body's after it.
             &[("Content-Type", "application/json")],
-            Some(("text/plain", br#"{"username":"a","password":"b"}"#)),
+            Some(("text/plain", br#"{"login":"a","password":"b"}"#)),
         )
         .unwrap();
 
@@ -629,7 +629,7 @@ fn given_a_route_with_a_json_body_when_its_only_content_type_header_is_empty_the
             "POST",
             "/api/login",
             &[],
-            Some(("", br#"{"username":"a","password":"b"}"#)),
+            Some(("", br#"{"login":"a","password":"b"}"#)),
         )
         .unwrap();
 
@@ -651,7 +651,7 @@ fn given_a_route_with_a_json_body_when_a_second_content_type_header_is_empty_the
             "/api/login",
             // The listed header is written first, the body's (empty) after it.
             &[("Content-Type", "application/json")],
-            Some(("", br#"{"username":"a","password":"b"}"#)),
+            Some(("", br#"{"login":"a","password":"b"}"#)),
         )
         .unwrap();
 

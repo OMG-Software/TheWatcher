@@ -10,6 +10,7 @@ use std::sync::Arc;
 use support::engine::{configure_agent, insert_approved_agent, memory_store, metrics_with_cpu};
 use support::faulty_sqlite::FaultySqlite;
 use thewatcher::collector_config::ProcessWatchConfig;
+use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::status_engine::StatusEngine;
 use thewatcher_server::store::{AlertRecord, MaintenanceWindowRecord, Store};
 
@@ -72,6 +73,7 @@ impl Harness {
                 start_ms,
                 end_ms,
                 reason: reason.to_string(),
+                tenant_id: GLOBAL_TENANT_ID,
                 ..MaintenanceWindowRecord::default()
             })
             .expect("create a window");

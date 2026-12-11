@@ -5,6 +5,7 @@
 mod support;
 
 use support::store_backend::{db_path, store_scenarios};
+use thewatcher_server::access::{GLOBAL_TENANT_ID, Level};
 use thewatcher_server::store::sqlite::SqliteStore;
 use thewatcher_server::store::{
     AgentRecord, LogMatchRecord, METRICS_WINDOW_LIMIT, MaintenanceWindowRecord, MetricsRow, PRUNE_BATCH_ROWS,
@@ -144,30 +145,25 @@ store_scenarios! {
         assert_eq!(rows[1].agent_id, "lm-b");
     }
 
-    given_names_differing_in_case_when_groups_and_users_are_listed_then_they_are_in_byte_order(store) {
-        // GIVEN groups and users whose names differ in case
-        store.create_group("zeta").unwrap();
-        store.create_group("Beta").unwrap();
-        store.create_group("alpha").unwrap();
-        store.create_user("zed", "hash", "viewer").unwrap();
-        store.create_user("Amy", "hash", "viewer").unwrap();
-        store.create_user("bob", "hash", "viewer").unwrap();
+    given_logins_differing_in_case_when_users_are_listed_then_they_are_in_lower_case_order(store) {
+        // GIVEN users whose logins differ in case
+        for login in ["Zed@example.test", "amy@example.test", "Bob@example.test"] {
+            store.create_user(GLOBAL_TENANT_ID, login, "hash", Level::Viewer).unwrap().unwrap();
+        }
         // WHEN they are listed
-        let groups = store.list_groups().unwrap();
-        let users = store.list_users().unwrap();
-        // THEN capital letters sort before lower case, regardless of the database collation
-        let group_names: Vec<String> = groups.into_iter().map(|g| g.name).collect();
-        assert!(group_names.is_sorted());
-        assert_eq!(group_names.first().unwrap(), "Admins");
-        assert_eq!(group_names.last().unwrap(), "zeta");
-        let user_names: Vec<String> = users.into_iter().map(|u| u.username).collect();
-        assert!(user_names.is_sorted());
-        assert_eq!(user_names.first().unwrap(), "Amy");
+        let users = store.list_users(GLOBAL_TENANT_ID).unwrap();
+        // THEN they are ordered by the lower-cased login, regardless of the database collation
+        let logins: Vec<String> = users.into_iter().map(|u| u.login).collect();
+        assert_eq!(
+            logins,
+            ["amy@example.test", "Bob@example.test", "thewatcher", "Zed@example.test"]
+        );
     }
 
     given_three_overlapping_windows_when_the_active_windows_are_read_then_the_newest_start_is_first(store) {
         // GIVEN three overlapping windows
         let mut window = MaintenanceWindowRecord {
+            tenant_id: GLOBAL_TENANT_ID,
             agent_id: "*".into(),
             end_ms: 10000,
             start_ms: 100,
@@ -189,7 +185,7 @@ store_scenarios! {
 
     given_a_stored_session_when_another_is_created_with_the_same_token_then_the_new_expiry_applies(store) {
         // GIVEN a stored session
-        let admin = store.get_user_by_username("thewatcher").unwrap().unwrap();
+        let admin = store.get_user_by_login("thewatcher").unwrap().unwrap();
         let mut session = SessionRecord {
             token: "dup-token".into(),
             user_id: admin.user_id,
@@ -262,11 +258,12 @@ fn given_a_file_backed_store_when_the_catalogue_is_read_then_the_hot_path_indexe
         .map(Result::unwrap)
         .collect();
 
-    // THEN the indexes for pruning, alert lookups, group cascades and sessions exist
+    // THEN the indexes for pruning, alert lookups, group cascades, tenant scopes and sessions exist
     for index in [
         "idx_metrics_ts",
         "idx_alerts_agent_indicator",
-        "idx_agent_groups_group",
+        "idx_users_tenant",
+        "idx_agents_tenant",
         "idx_user_groups_group",
         "idx_sessions_expires",
         "idx_sessions_user",

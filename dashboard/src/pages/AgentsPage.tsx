@@ -9,13 +9,12 @@ import { PendingEnrollments } from '../components/PendingEnrollments';
 import { StatusDot } from '../components/StatusDot';
 import { useNow } from '../hooks/useNow';
 import type { RunAction } from '../hooks/useRunAction';
-import type { DashboardAgent, GroupRecord } from '../models';
+import type { DashboardAgent } from '../models';
 import { hostStatusLabel } from '../status';
 
 export function AgentsPage({
   agents,
   canDelete,
-  groups,
   isBusy,
   onConfigure,
   operator,
@@ -26,7 +25,6 @@ export function AgentsPage({
 }: {
   agents: DashboardAgent[];
   canDelete: boolean;
-  groups: GroupRecord[];
   isBusy: (key: string) => boolean;
   onConfigure: (agentId: string) => void;
   operator: boolean;
@@ -67,7 +65,7 @@ export function AgentsPage({
           title="Enter maintenance"
         />
       ) : null}
-      {showPending ? <PendingEnrollments agents={pending} isBusy={isBusy} groups={groups} loadFailed={pendingLoadFailed} runAction={runAction} /> : null}
+      {showPending ? <PendingEnrollments agents={pending} isBusy={isBusy} loadFailed={pendingLoadFailed} runAction={runAction} /> : null}
       <div className="management-header"><h1>Agent Management</h1></div>
       <div className="table-container">
         <table className="management-table">
@@ -78,7 +76,6 @@ export function AgentsPage({
               <th>Platform</th>
               <th>State</th>
               <th>Last Seen</th>
-              <th>Groups</th>
               <th>Actions</th>
             </tr>
           </thead>
@@ -111,7 +108,6 @@ export function AgentsPage({
                   <td>{agent.platform}</td>
                   <td><StatusDot color={agent.status} label={hostStatusLabel(agent)} /></td>
                   <td className="uptime">{agent.lastSeen > 0 ? `${Math.max(0, Math.floor((now - agent.lastSeen) / 60000))}m` : 'never'}</td>
-                  <td className="wrap">{agent.groupIds.map((id) => groups.find((group) => group.group_id === id)?.name ?? id).join(', ') || 'No group'}</td>
                   <td>
                     <div className="button-row command-buttons">
                       <ActionButton busy={isBusy(`${agent.id}:${maintenanceCommand}`)} disabled={!manageable} icon={agent.maintenance ? <Play size={14} /> : <Pause size={14} />} label={maintenanceActionLabel(agent)} onClick={() => (agent.maintenance ? void runAction(`${agent.id}:${maintenanceCommand}`, () => resumeAgent(agent.id)) : setConfirming({ kind: 'maintenance', agent }))} />

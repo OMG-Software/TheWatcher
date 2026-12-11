@@ -18,16 +18,16 @@ Current capabilities:
   ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md));
 - monitoring view of agent health and latest metrics;
 - approved-agent-only monitoring;
-- pending enrollment approval/rejection on the Agents page (each pending row
-  has a group picker; approving with "No group (global users only)" is valid
-  and assigns no group);
+- pending enrollment approval/rejection on the Agents page;
 - hostname-based alert notifications, alert acknowledgement (with a note) and
   archive workflow;
 - custom Views, Silences, Maintenance windows and Settings pages;
-- six-role user and group access control;
+- sign-in with an email address, and access by tenant and level (`viewer`,
+  `operator`, `admin`): a user sees only their own tenant's agents and
+  records ([Authorization](authorization.md));
 - per-agent collector configuration for poll interval, process limit, CPU,
   memory, disk, network, process watches, consecutive-reading counts,
-  heartbeat interval, group assignment, and markdown runbooks;
+  heartbeat interval, log watches, and markdown runbooks;
 - enter or resume maintenance mode for one agent;
 - restart collectors;
 - request immediate status;
@@ -44,7 +44,7 @@ dashboard/src/components/       shared components and modals (Modal, ActionButto
                                 AgentConfigModal, AcknowledgeModal, RunbookModal, ...)
 dashboard/src/hooks/            usePolling, useDashboardData, useRunAction, useSession, useActiveView
 dashboard/src/testing/          fake REST server and native-dialog model for UI tests
-dashboard/src/permissions.ts    role helpers: isGlobal, canOperate, canManageUsers, canManageGroups
+dashboard/src/permissions.ts    level helpers: canOperate, canManageUsers, canViewSettings, ...
 dashboard/src/api.ts            REST client
 dashboard/src/models.ts         API row types
 dashboard/src/status.ts         health classification and view models
@@ -52,17 +52,17 @@ dashboard/src/uiLogic.ts        navigation, labels and markdown helpers
 dashboard/src/styles.css        all styling
 ```
 
-Roles decide which controls are shown (the server enforces every permission):
+The session's level, and whether its tenant is the global one, decide which
+controls are shown (the server enforces every permission):
 
 | Helper | True for |
 | --- | --- |
-| `isGlobal` | `global_admin`, `global_operator`, `global_viewer` |
-| `canOperate` | admins and operators, global or group |
-| `canManageUsers` | `global_admin`, `group_admin` |
-| `canManageGroups` | `global_admin` |
-| `canEditMembership(role, ownGroupIds, user)` | global admin for any user but the built-in one; group admin for group-scoped users who share one of their groups |
-| `canManageAccount(role, ownGroupIds, user)` | same as `canEditMembership`, but a group admin needs every group of the user to be their own |
-| `canChangePassword(role, isSelf)` | global admin, or the user themselves (the server's rule) |
+| `canOperate(level)` | operators and admins |
+| `canManageUsers(level)`, `canDeleteAgents(level)`, `canChangeLogMonitors(level)`, `canWriteGenericRunbooks(level)` | admins |
+| `canViewSettings(session)` | operators and admins of the global tenant |
+| `canEditWebhooks(session)` | admins of the global tenant |
+| `canManageAccount(level, user)` | admins, for any user of the tenant but the built-in one |
+| `canChangePassword(level, sessionUserId, userId)` (`passwordForm.ts`) | admins, or the user themselves (the server's rule) |
 
 ## Linting
 
@@ -144,10 +144,10 @@ cookie is `Secure`. Set
   fails, the page is replaced by "Could not load dashboard data" with Retry. If
   a later refresh fails, the old data stays under a "Could not refresh" banner.
   Optional sections (alerts, silences, maintenance windows, users, views,
-  pending enrollments, groups) load independently: a 403 means the role may not
+  pending enrollments, groups) load independently: a 403 means the level may not
   see them (empty); any other failure is flagged and the last good data is kept.
-  A failed group list is flagged on every page that uses groups (Monitoring,
-  Views, Agents, Users). A page that loads for itself (runbooks, settings,
+  A failed group list is flagged on the Users page, which names each user's
+  groups. A page that loads for itself (runbooks, settings,
   archived alerts) shows "Loading..." until its first request settles, never
   its empty state. The Monitoring detail row loads metric history and log
   matches independently, each with its own error.
@@ -214,15 +214,15 @@ npm.cmd test
 
 The current tests cover health thresholds, alert display enrichment,
 worst-status summary counts, missing-metrics behavior, maintenance state, agent
-management API calls, grouped views, role helpers, navigation and label logic,
-and role-aware user/group API calls. Tests are collected from
+management API calls, views, level helpers, navigation and label logic,
+and level-aware user and group membership API calls. Tests are collected from
 `src/**/*.test.ts(x)` only; `tsc` never writes into `src`.
 
 UI behaviour tests (`*.test.tsx`) use Vitest with jsdom and React Testing
 Library. `src/testing/fakeApi.ts` is a fake REST server: routes are keyed
 `"METHOD /path"`, unlisted routes answer an empty list, and `calls` records
 requests. Tests are written as GIVEN/WHEN/THEN `describe`/`it` names. They cover
-role gating, action and load errors, 401 to login, the polling guard and
+level gating, action and load errors, 401 to login, the polling guard and
 hidden-tab pause (fake timers), Settings after a failed load and forms after a
 failed save. These dev dependencies install without install scripts
 (`npm ci --ignore-scripts`, as CI does).
@@ -242,15 +242,8 @@ make the page inert, so Tab behaviour is not tested in jsdom.
 The Monitoring view shows approved agents only. It joins `/api/agents`,
 `/api/metrics`, and `/api/alerts/unacknowledged` by `agent_id`.
 
-Approved agents are grouped by their assigned group names. Global account types
-see all approved agents they can access, with each group rendered as a section
-heading above its agents. Agents that belong to multiple groups appear in each
-matching group section. Agents without an assigned or visible group appear in
-the `Ungrouped` section. Group account types do not get cross-group filters or
-ungrouped options; the API only returns their assigned group data.
-
-The group filter can show all groups, a single group, or only ungrouped agents
-for global account types.
+The list holds the approved agents of the user's tenant, sorted by name. A
+saved view (see Views) narrows it to the view's agents.
 
 The line under each server name is its IP address. An address the agent reported
 from a non-loopback interface wins; otherwise it is the address the server saw the
@@ -310,35 +303,35 @@ is offline or has never sent a heartbeat, and blue during maintenance.
 
 Unacknowledged alerts appear between the top counters and the Monitoring table.
 Each alert is rendered as its own severity-themed item using the known hostname
-as primary text and the agent id as smaller secondary text. Non-global users
-only see alerts for agents assigned to their groups; changing an agent's group
-changes which users can see its alerts.
+as primary text and the agent id as smaller secondary text. Users see the
+alerts of their own tenant's agents only.
 
 ### Agents
 
-The Agents view starts with Pending Enrollments for global operators and global
-admins, then shows Agent Management below it.
+The Agents view starts with Pending Enrollments for operators and admins, then
+shows Agent Management below it. In this release every enrolling agent joins
+the global tenant, so pending enrollments appear to the global tenant's users.
 
-Pending enrollment rows show unapproved agents awaiting approval. Each row has
-a Group picker; it starts at "No group (global users only)". Approving with that
-choice is valid and sends an empty group list; the operator picks a group only
-when the agent should belong to one, because the approval names its groups
-explicitly. Reject marks the enrollment rejected. Approve/Reject buttons disappear once an
+Pending enrollment rows show unapproved agents awaiting approval. Approve sends
+no body: the agent joins the tenant it enrolled into. Reject marks the
+enrollment rejected. Approve/Reject buttons disappear once an
 enrollment is decided.
 
 Agent Management handles approved agents:
 
-- the Configure modal's Access section lists one checkbox per group, so an agent
-  in several groups keeps every membership when saved; group users see them
-  read-only. Saving sends the `config_revision` the modal opened with; if
+- saving the Configure modal sends the `config_revision` it opened with; if
   someone else saved the agent in the meantime the server answers 409 and the
   modal shows the message (close and reopen it to load their changes);
 - approved agents show command buttons, then Configure, then Delete (Delete is
-  shown to global and group admins only; operators do not see it);
+  shown to admins only; operators do not see it);
+- the Configure modal's Log Watches table is read-only below admin, with a
+  note saying only an admin can change log watches: they make the agent read
+  files, journals and Event Log channels on its host. An operator's save keeps
+  them as they were;
 - approved agent identity shows the hostname, primary non-loopback IP address,
   and agent id;
 - the Configure modal updates heartbeat interval, poll interval, process sample
-  limit, group assignment, per-agent markdown runbook, CPU and memory absolute
+  limit, per-agent markdown runbook, CPU and memory absolute
   percentage thresholds, fixed disk thresholds, network interface Mbps
   thresholds, process watches, and consecutive-reading counts;
 - each Configure field has an info tooltip that describes the setting;
@@ -367,8 +360,8 @@ Agent Management handles approved agents:
 
 ### Alerts
 
-The Alerts view lists active, non-deleted alerts visible to the current user's
-groups. Operators and admins can acknowledge alerts (with an optional note),
+The Alerts view lists the active, non-deleted alerts of the current user's
+tenant. Operators and admins can acknowledge alerts (with an optional note),
 acknowledge and archive them in one step, or archive them; the list supports
 agent and status filters, bulk selection, and a Show archived toggle. Archiving
 is a soft delete on the server. An empty list reads "No alerts." Show archived
@@ -403,26 +396,26 @@ alerts per request, newest first, each page continuing after the last alert of
 the previous one with the `before_created_at`/`before_alert_id` cursor), so a
 list is never cut short.
 
-### Users & Groups
+### Users
 
-The Users & Groups view lists users, account Type values, groups, and state
-visible to the current user. Global admins can create groups and any account
-type. Group admins can create users only inside their own groups and cannot
-assign global account types. Global and group operators have read-only user
-access.
+The Users view lists the users of the current user's tenant: login (an email
+address, or `thewatcher`), level, the names of their groups, and state. Admins
+create users with an Email, a Password and a Starting group (`viewer`,
+`operator` or `admin`; `viewer` by default), and disable, enable and delete any
+user of the tenant but the built-in one. Operators and viewers see the list
+read-only. A login already taken, in any tenant and whatever its capitals, is
+refused with 409 and shown on the form.
 
-Edit opens a dialog with the account type and the group memberships and saves only what
-changed (`PUT /api/users/:id`). Group admins see Edit, Disable, Enable and Delete only
-for group-scoped users in their groups: Disable, Enable, Delete and the account type
-need every group of the user to be the admin's own, while the group checkboxes edit only
-the admin's own groups and leave the user's other memberships alone.
-A change that would remove or demote the last enabled global admin is refused with 409
-and shown in the dialog.
+A user's level is the highest of their groups. Group membership is changed
+through `POST /api/groups/:id/members` and `DELETE /api/groups/:id/members/:user_id`;
+the Groups tab that edits it, one group at a time, comes in a later release
+([ADR-0019](adr/0019-permissions-come-from-three-built-in-groups-in-each-tenant.md)).
+Disabling or deleting the tenant's last enabled admin is refused with 409.
 
-The Password button opens a change-password form. Every role sees it on its
-own row; only a global admin sees it on other users' rows, because the API
-refuses anyone else with 403. On your own account (any role, including a
-global admin) the form asks for the Current password as well as the New
+The Password button opens a change-password form. Every level sees it on its
+own row; only an admin sees it on other users' rows, because the API
+refuses anyone else with 403. On your own account (any level, including an
+admin) the form asks for the Current password as well as the New
 password, and Save stays disabled until both are filled in. The form stays open
 until the server accepts the change, and a refusal is shown inside the form
 with the server's reason. After a wrong current password (403) or a throttle
@@ -437,41 +430,30 @@ Both fields are cleared on success or Cancel. While a change is saving, both
 fields are locked. Closing the form before the server answers is final: the
 answer is discarded, so a refusal does not reopen the form and a late answer
 never touches a form opened since. Closing does not cancel a request already
-sent, so the change may still have been applied. A global admin resetting
+sent, so the change may still have been applied. An admin resetting
 another user's password is asked only for the new password.
 
 A self-service change keeps the session that made it and signs out your other
-sessions; a global admin's reset signs out all of that user's sessions.
+sessions; an admin's reset signs out all of that user's sessions.
 
-Account types:
+Levels, in the user's own tenant:
 
-| Type | Scope |
+| Level | Scope |
 | --- | --- |
-| `global_admin` | Full access to every agent, view, alert, setting, user, and group. |
-| `global_operator` | Full operational access; users and groups are read-only. |
-| `global_viewer` | Read-only access to everything. |
-| `group_admin` | Full access inside assigned groups plus user creation inside those groups. |
-| `group_operator` | Operational access inside assigned groups; users are read-only. |
-| `group_viewer` | Read-only access inside assigned groups. |
+| `admin` | Everything an operator can do, plus users, deleting agents, generic runbooks and log watches. |
+| `operator` | Operational access: agents, enrollment, alerts, silences, maintenance, agent runbooks and views; Settings in the global tenant, with webhook URLs masked. |
+| `viewer` | Read-only access. |
 
 ### Views
 
-The Views page lists the custom views the API returns for the current user,
-with name, owner, agent count, Public/Private flag, group and creation date.
-Open applies the view as a filter on the Monitoring page (the URL hash becomes
-`#view-<id>`, so it can be bookmarked). Operators can create views (name,
-agents, Public flag, group). Edit and Delete are shown to operators and admins
-only: global operators and admins for every view, and group admins and
-operators for views they own and for views of their own groups. A viewer who owns
-a legacy ungrouped view can open it but not edit or delete it. Editing a view
-keeps its group; a legacy ungrouped view offers "Keep ungrouped" and group users
-cannot create new ungrouped views.
-
-The Views page supports group assignment when a view is created or edited.
-Global account types can see all views and all group choices ("No group" is
-only offered to them). Group account types see the views of their groups, and
-public or own views that have no group; public views of another group are not
-shown. The agent list of a view only contains the agents the user can access.
+The Views page lists the views the current user can see, their own and their
+tenant's public ones, with name, owner (login), agent count, Public/Private
+flag and creation date. Open applies the view as a filter on the Monitoring
+page (the URL hash becomes `#view-<id>`, so it can be bookmarked). Operators
+and admins create views (name, agents, and a "Public (whole tenant)" flag).
+Edit and Delete are shown to a view's owner, and to every operator and admin
+for a public view; a viewer who owns a view can open it but not edit or
+delete it. A view names only the tenant's agents.
 A `#view-<id>` bookmark to a view that no longer exists, or that the user cannot
 open, is dropped with a notice instead of filtering the page to nothing. The
 full policy is in [authorization.md](authorization.md).
@@ -479,7 +461,7 @@ full policy is in [authorization.md](authorization.md).
 ### Silences
 
 Visible to operators and admins. A silence suppresses alerts for one agent (or
-all agents, global accounts only) and one indicator (or all indicators) for a
+all of the tenant's agents) and one indicator (or all indicators) for a
 number of hours, with a reason. The table lists agent, indicator, reason,
 expiry and creator; operators can delete a silence.
 
@@ -495,8 +477,9 @@ dashboards under `heartbeat` or `processes` still match.
 ### Runbooks
 
 Visible to operators and admins. A runbook link attaches a documentation URL to
-an indicator and status (`yellow`, `amber` or `red`). Global admins add global
-links (agent "All agents"); operators add links for agents in their groups.
+an indicator and status (`yellow`, `amber` or `red`). Admins add generic
+links (agent "All agents", for every agent of the tenant); operators add links
+for one agent.
 The indicator may be an exact name (`disk:/`), a kind (`disk`) or `*`.
 
 When an alert is raised its link is chosen by this precedence, first match wins:
@@ -504,14 +487,15 @@ When an alert is raised its link is chosen by this precedence, first match wins:
 1. this agent's link for the exact indicator
 2. this agent's link for the indicator kind
 3. this agent's `*` link
-4. a global link for the exact indicator
-5. a global link for the kind
-6. the global `*` link
+4. a generic link of the agent's tenant for the exact indicator
+5. a generic link of the agent's tenant for the kind
+6. the tenant's generic `*` link
 
-An agent's own link therefore always beats a global one. The link is stored on
+An agent's own link therefore always beats a generic one, and another tenant's
+links are never used. The link is stored on
 the alert (`runbook_url`). Independently, the agent's markdown runbook (edited in
-the Configure modal, `POST /api/agents/:id/runbook`, operators in the agent's
-groups) is returned as `runbook_markdown` on alerts and in webhook payloads.
+the Configure modal, `POST /api/agents/:id/runbook`, operators of the agent's
+tenant) is returned as `runbook_markdown` on alerts and in webhook payloads.
 The legacy global `runbooks` table is kept as the store for these links: it
 already holds the indicator/status/URL data the issue asks for, existing rows
 keep working unchanged, and per-agent rows use its `agent_id` column.
@@ -528,7 +512,7 @@ at most 2048 bytes. `javascript:`, `data:` and other schemes are rejected.
 ### Maintenance
 
 Visible to operators and admins. Schedules a maintenance window for one agent
-(or all agents, global accounts only) from a start date and time for a number
+(or all of the tenant's agents) from a start date and time for a number
 of hours, with a reason. The table lists agent, start, end, reason and creator;
 operators can delete a window. Times are entered and shown in the browser's
 local time zone.
@@ -555,37 +539,35 @@ leaves the webhook fields out of the request.
 
 ## API Contract
 
-[api.md](api.md) is the full reference (roles, bodies, error codes, limits).
+[api.md](api.md) is the full reference (levels, bodies, error codes, limits).
 The dashboard consumes:
 
 | Endpoint | Purpose |
 | --- | --- |
-| `POST /api/login` | Create a session for a local SQLite user. |
+| `POST /api/login` | Create a session from a login (email address) and password. |
 | `POST /api/logout` | Delete the current session. |
-| `GET /api/session` | Return the current authenticated session. |
-| `GET /api/agents` | Approved agent identity, connection, maintenance, settings, groups, timestamps, the `ip_address` the server saw, and `indicator_status` (the status engine's latest status per indicator, the newest row per indicator however long ago it changed, read for all agents in
+| `GET /api/session` | Return the current session: login, level, tenant and whether it is the global tenant. |
+| `GET /api/agents` | Approved agent identity, connection, maintenance, settings, timestamps, the `ip_address` the server saw, and `indicator_status` (the status engine's latest status per indicator, the newest row per indicator however long ago it changed, read for all agents in
 one query). |
-| `GET /api/pending-enrollments` | Pending enrollment records (with `ip_address`) for global operators and admins. |
+| `GET /api/pending-enrollments` | The tenant's pending enrollment records (with `ip_address`); shown to operators and admins. |
 | `GET /api/metrics` | Latest metrics snapshot per agent. |
-| `GET /api/groups` | List groups. |
-| `POST /api/groups` | Create a group. |
-| `GET /api/users` | List users and group memberships. |
-| `POST /api/users` | Create a user with hashed password, role, and group memberships. |
-| `PUT /api/users/:id` | Change a user's role and/or group memberships. |
+| `GET /api/groups` | List the tenant's three groups (names for the Users page). |
+| `POST /api/groups/:id/members`, `DELETE /api/groups/:id/members/:user_id` | Put a user in a group or take them out of one (`addGroupMember`, `removeGroupMember` in `api.ts`; no page uses them yet). |
+| `GET /api/users` | List the tenant's users with their level and group ids. |
+| `POST /api/users` | Create a user: `login`, `password` and a starting `group`. |
 | `PUT /api/users/:id/disable`, `PUT /api/users/:id/enable`, `DELETE /api/users/:id` | Disable, re-enable or delete a user. |
-| `PUT /api/users/:id/password` | Change a password. Own account (any role): body needs `password` and `current_password` (400 if missing, 403 if wrong, 429 when throttled). A global admin resetting another user sends only `password` (only a global admin may reset another user; 403 otherwise). A self-service change keeps the requesting session and revokes the account's others (409 if an admin reset landed first; 401 if the account was disabled or the requesting session ended or expired first, and nothing changes); an admin reset revokes all of the target's sessions. |
+| `PUT /api/users/:id/password` | Change a password. Own account (any level): body needs `password` and `current_password` (400 if missing, 403 if wrong, 429 when throttled). An admin resetting another user of the tenant sends only `password` (only an admin may reset another user; 403 otherwise). A self-service change keeps the requesting session and revokes the account's others (409 if an admin reset landed first; 401 if the account was disabled or the requesting session ended or expired first, and nothing changes); an admin reset revokes all of the target's sessions. |
 | `GET /api/alerts` | List active, non-deleted alerts. |
 | `GET /api/alerts/unacknowledged` | List active unacknowledged alerts. |
 | `POST /api/alerts/:id/ack` | Acknowledge an alert. |
 | `DELETE /api/alerts/:id` | Soft-delete an alert. |
-| `POST /api/agents/:id/approve` | Approve pending enrollment and assign groups. |
+| `POST /api/agents/:id/approve` | Approve pending enrollment (no body). |
 | `POST /api/agents/:id/reject` | Reject pending enrollment. |
-| `POST /api/agents/:id/groups` | Replace an approved agent's group memberships. |
-| `DELETE /api/agents/:id` | Delete agent and metrics, and revoke its key; admins only (group admins for agents of their groups). |
+| `DELETE /api/agents/:id` | Delete agent and metrics, and revoke its key; admins only. |
 | `POST /api/agents/:id/set_interval` | Legacy endpoint for poll interval update. |
 | `POST /api/agents/:id/set_process_limit` | Legacy endpoint for process limit update. |
 | `POST /api/agents/:id/thresholds` | Legacy endpoint for old threshold rows. |
-| `POST /api/agents/:id/collector_config` | Persist collection interval, heartbeat interval, process limit, groups, runbook, and full collector configuration. |
+| `POST /api/agents/:id/collector_config` | Persist collection interval, heartbeat interval, process limit, runbook, and full collector configuration (log watches: admins only). |
 | `POST /api/agents/:id/runbook` | Persist the agent markdown runbook. |
 | `POST /api/agents/:id/maintenance` | Enter maintenance with optional reason and expiry. |
 | `POST /api/agents/:id/pause` | Queue maintenance pause. |
@@ -593,12 +575,12 @@ one query). |
 | `POST /api/agents/:id/restart_collectors` | Queue collector restart. |
 | `POST /api/agents/:id/get_status` | Queue immediate metrics report. |
 | `GET /api/views` | List views visible to the current user. |
-| `POST /api/views` | Create a view with optional `group_id`. |
+| `POST /api/views` | Create a private or tenant-wide public view. |
 | `GET /api/views/:id` | Read a visible view. |
-| `PUT /api/views/:id` | Update a view's name, agents, visibility, or group. |
+| `PUT /api/views/:id` | Update a view's name, agents or visibility. |
 | `DELETE /api/views/:id` | Delete an editable view. |
-| `GET /api/runbooks` | List runbook links visible to the user (global ones, plus agent-scoped ones for visible agents). |
-| `POST /api/runbooks` | Create a runbook link (`indicator`, `status`, `url`, `notes`, optional `agent_id`). Global (no `agent_id`): `global_admin`. Agent-scoped: operator with access to the agent (403 outside their groups, 404 unknown agent, 400 invalid URL). |
+| `GET /api/runbooks` | List the tenant's runbook links (generic ones and agent-scoped ones). |
+| `POST /api/runbooks` | Create a runbook link (`indicator`, `status`, `url`, `notes`, optional `agent_id`). Generic (no `agent_id`): admins. Agent-scoped: operators (403 another tenant's agent, 404 unknown agent, 400 invalid URL). |
 | `DELETE /api/runbooks/:id` | Delete a runbook link; same permissions as creating it. 404 when it does not exist. |
 | `GET /api/indicators` | List the indicator kinds alerts are raised on: `name`, `label`, `qualifier`. |
 
@@ -623,7 +605,6 @@ collector_config
 thresholds
 first_seen
 last_seen
-group_ids
 ```
 
 Metric rows include:
