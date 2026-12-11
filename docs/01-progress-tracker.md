@@ -69,8 +69,7 @@ Status: in progress.
   [ADR-0011](adr/0011-the-rust-server-reaches-postgresql-through-libpq.md),
   [ADR-0012](adr/0012-the-rust-server-uses-libsodium-for-passwords-hashes-and-tokens.md)).
 - Installing a package or installer sets the service up with no manual steps:
-  service user, config (`--init-config`: CURVE keys, loopback API, generated
-  enrollment token), systemd unit, OpenRC script, rc.d script or Windows
+  service user, config (`--init-config`: CURVE keys, loopback API), systemd unit, OpenRC script, rc.d script or Windows
   service, enabled and started, with the agent ports opened in a running Linux
   firewall or the Windows firewall (see [Installation](installation.md)).
 

@@ -74,6 +74,31 @@ pub fn sha256_hex(data: &[u8]) -> Result<String, SodiumError> {
     Ok(to_hex(&sha256(data)?))
 }
 
+/// Lowercase hex of libsodium's generic hash of `data`: unkeyed BLAKE2b with a
+/// 32-byte digest (`crypto_generichash`). Enrollment tokens are looked up by
+/// it (ADR-0021), so a lookup's time says nothing about the stored tokens.
+pub fn generic_hash_hex(data: &[u8]) -> Result<String, SodiumError> {
+    init()?;
+    let mut digest = [0u8; 32];
+    // SAFETY: `digest` holds the 32 bytes asked for (crypto_generichash_BYTES,
+    // within its 16 to 64 range); `data` is valid for reads of its length; a
+    // null key with length 0 means unkeyed.
+    let status = unsafe {
+        ffi::crypto_generichash(
+            digest.as_mut_ptr(),
+            digest.len(),
+            data.as_ptr(),
+            data.len() as c_ulonglong,
+            std::ptr::null(),
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(SodiumError("crypto_generichash failed".to_string()));
+    }
+    Ok(to_hex(&digest))
+}
+
 /// Constant-time equality (`sodium_memcmp`). Lengths are compared first and
 /// are not secret; for equal lengths the time does not depend on the content.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -162,6 +187,23 @@ mod tests {
         assert!(!verify_password("", ""));
         assert!(!verify_password("not a hash", "not a hash"));
         assert!(!verify_password(&too_long, "x"));
+    }
+
+    #[test]
+    fn given_known_input_when_hashed_with_the_generic_hash_then_the_digest_is_blake2b_256() {
+        // GIVEN the empty text and "abc"
+        // WHEN their generic hashes are computed
+        // THEN they are BLAKE2b with a 32-byte digest (as Python's hashlib.blake2b(digest_size=32) gives),
+        // not SHA-256
+        assert_eq!(
+            generic_hash_hex(b"").unwrap(),
+            "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8"
+        );
+        assert_eq!(
+            generic_hash_hex(b"abc").unwrap(),
+            "bddd813c634239723171ef3fee98579b94964e3bb1cb3e427262c8c068d52319"
+        );
+        assert_ne!(generic_hash_hex(b"abc").unwrap(), sha256_hex(b"abc").unwrap());
     }
 
     #[test]

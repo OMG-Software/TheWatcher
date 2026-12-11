@@ -11,7 +11,9 @@ change.
 - It takes the same command line (`--config`, `--log-level`, `--genkey`,
   `--init-config`, `--db-path`, `--service`, `--service-name`,
   `--install-service`, `--uninstall-service`, `--version`, `--help`; see
-  [Running](running.md)) and exits with the same status codes.
+  [Running](running.md)) and exits with the same status codes. 0.13.0 adds
+  `--print-enrollment-token`, which prints the global tenant's enrollment
+  token ([Configuration](configuration.md#server-cli-options)).
 - On Windows it registers the same service, under the same name, with the same
   arguments ([Service Installation](service-installation.md)).
 - The REST API was the same: paths, JSON, status codes, error messages, roles
@@ -184,8 +186,10 @@ binary, so a skipped test never looks like a pass. CI runs both.
 
 Run it as in [Running](running.md): the foreground binary with
 `--config <path>`, or the service. `--init-config` creates a first config (a
-CURVE keypair, `API_HOST=127.0.0.1` and a random `ENROLLMENT_TOKEN`) and leaves
-an existing one alone.
+CURVE keypair and `API_HOST=127.0.0.1`; no enrollment token, as each tenant's is
+in the database) and leaves an existing one alone. `--print-enrollment-token`
+prints the global tenant's token and exits; it needs a database a server has
+started on.
 
 ```bash
 ./target/release/TheWatcherServer --init-config --config /tmp/tw/TheWatcherServer.conf

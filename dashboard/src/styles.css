@@ -882,6 +882,23 @@ td > .agent-identity {
   margin-bottom: 18px;
 }
 
+/* The enrollment token (ADR-0021): the token, its buttons and the copy status on one line when they fit. */
+.enrollment-token-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.enrollment-token {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
 .button-row {
   display: flex;
   flex-wrap: wrap;

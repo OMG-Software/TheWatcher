@@ -68,7 +68,12 @@ fn given_a_running_server_with_an_empty_store_when_an_unknown_agent_sends_its_fi
     // WHEN an unknown agent sends its first enrollment request
     let response = enroll(
         &runner.config.enrollment_address,
-        &make_enroll_request("pending-agent", PLACEHOLDER_KEY, "pending-host"),
+        &make_enroll_request(
+            "pending-agent",
+            PLACEHOLDER_KEY,
+            "pending-host",
+            &runner.enrollment_token(),
+        ),
     )
     .expect("the server answers the enrollment");
 
@@ -234,7 +239,12 @@ fn given_numeric_settings_holding_text_when_the_periodic_checks_have_run_more_th
     // THEN the server is still serving
     let response = enroll(
         &runner.config.enrollment_address,
-        &make_enroll_request("survivor", PLACEHOLDER_KEY, "enroll-test-host"),
+        &make_enroll_request(
+            "survivor",
+            PLACEHOLDER_KEY,
+            "enroll-test-host",
+            &runner.enrollment_token(),
+        ),
     );
     assert!(response.is_some(), "the enrollment socket did not answer");
 }
@@ -322,7 +332,7 @@ fn given_a_server_asked_for_os_assigned_ports_when_startup_succeeds_then_a_clien
     // THEN a client gets an enrollment reply on the reported enrollment endpoint
     let response = enroll(
         running.server.enrollment_endpoint(),
-        &make_enroll_request("os-port-agent", PLACEHOLDER_KEY, "os-port-host"),
+        &make_enroll_request("os-port-agent", PLACEHOLDER_KEY, "os-port-host", ""),
     )
     .expect("the server answers on its reported enrollment endpoint");
     assert!(!response.approved);
@@ -359,7 +369,7 @@ fn given_two_servers_with_os_assigned_ports_when_both_have_started_then_each_ans
     for runner in [&first, &second] {
         let response = enroll(
             runner.server.enrollment_endpoint(),
-            &make_enroll_request("side-by-side", PLACEHOLDER_KEY, "host"),
+            &make_enroll_request("side-by-side", PLACEHOLDER_KEY, "host", &runner.enrollment_token()),
         );
         assert!(
             response.is_some(),

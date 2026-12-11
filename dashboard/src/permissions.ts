@@ -19,6 +19,11 @@ export function canDeleteAgents(level: UserLevel): boolean {
   return level === 'admin';
 }
 
+/** Only admins see, copy and regenerate their tenant's enrollment token (ADR-0021). */
+export function canManageEnrollmentToken(level: UserLevel): boolean {
+  return level === 'admin';
+}
+
 /** Only admins may change an agent's log monitors. */
 export function canChangeLogMonitors(level: UserLevel): boolean {
   return level === 'admin';

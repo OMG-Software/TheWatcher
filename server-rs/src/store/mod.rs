@@ -87,8 +87,10 @@ pub const EARLIER_DATABASE: &str = "This database was made by a TheWatcher relea
 
 /// The schema version this build makes and reads, kept in `server_settings`
 /// under [`SCHEMA_VERSION_SETTING`]. The first multi-tenant builds wrote no
-/// version: their databases count as version 1 and are refused.
-pub const SCHEMA_VERSION: i64 = 2;
+/// version: their databases count as version 1 and are refused. Version 2 had
+/// no enrollment tokens (they were in the server config); version 3 keeps one
+/// per tenant (ADR-0021).
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// The `server_settings` key that holds the schema version.
 pub const SCHEMA_VERSION_SETTING: &str = "schema_version";
@@ -98,6 +100,20 @@ pub const OLDER_SCHEMA: &str = "This database was made by an earlier build of Th
 
 /// The refusal for a database a newer release made.
 pub const NEWER_SCHEMA: &str = "This database was made by a newer TheWatcher release, and this release cannot read it. Run the release that made it, or point this one at an empty database.";
+
+/// The refusal for a database no server has set up yet, from a command that
+/// only reads one (`--print-enrollment-token`).
+pub const UNSET_DATABASE: &str = "This database has not been set up yet: start the server on it once, then try again.";
+
+/// What a database already holds, judged before anything is written to it
+/// (ADR-0023). A database this build refuses is an error instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExistingSchema {
+    /// No tables yet: a new database.
+    Empty,
+    /// This build's multi-tenant schema.
+    Current,
+}
 
 /// Whether a database whose `server_settings` holds `stored` (None when the
 /// key or the table is missing) may be opened: Err carries the refusal.
@@ -287,6 +303,40 @@ pub(crate) fn hash_initial_admin_password(initial_admin_password: InitialAdminPa
         ));
     }
     sodium::hash_password(&password).map_err(|_| StoreError::failed("Unable to hash the first admin password"))
+}
+
+/// How many random bytes an enrollment token has: 48 hex characters, the
+/// form `--init-config` used to write into the server config.
+pub const ENROLLMENT_TOKEN_BYTES: usize = 24;
+
+/// A tenant's enrollment token and when it was made (ADR-0021). Shown to the
+/// tenant's admins, who copy it into install scripts, so it is kept readable;
+/// lookups use its hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrollmentToken {
+    pub token: String,
+    pub created_at: i64,
+}
+
+/// The tenant an enrollment token belongs to, as enrollment needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnrollmentTenant {
+    pub tenant_id: i64,
+    /// A suspended tenant's token enrolls nothing.
+    pub suspended: bool,
+}
+
+/// The hash an enrollment token is stored and looked up by: libsodium's
+/// generic hash, in hex.
+pub fn enrollment_token_hash(token: &str) -> StoreResult<String> {
+    sodium::generic_hash_hex(token.as_bytes()).map_err(|error| StoreError::failed(error.to_string()))
+}
+
+/// A new random enrollment token and its hash.
+pub(crate) fn new_enrollment_token() -> StoreResult<(String, String)> {
+    let token = sodium::random_hex(ENROLLMENT_TOKEN_BYTES).map_err(|error| StoreError::failed(error.to_string()))?;
+    let hash = enrollment_token_hash(&token)?;
+    Ok((token, hash))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -580,6 +630,9 @@ store_interface! {
     fn list_agents(&self) -> StoreResult<Vec<AgentRecord>>;
     fn list_approved_agents(&self) -> StoreResult<Vec<AgentRecord>>;
     fn list_pending_agents(&self) -> StoreResult<Vec<AgentRecord>>;
+    /// How many of the tenant's agents are pending (neither approved nor
+    /// rejected): each tenant holds at most 1,000 (ADR-0021).
+    fn count_pending_agents(&self, tenant_id: i64) -> StoreResult<i64>;
     fn approve_agent(&self, agent_id: &str) -> StoreResult<()>;
     /// Rejects a pending agent. Returns false, changing nothing, when the agent
     /// is unknown or not pending (already approved or rejected).
@@ -631,6 +684,17 @@ store_interface! {
         password_hash: &str,
         created_at: i64,
     ) -> StoreResult<NewTenant>;
+    /// The tenant's enrollment token; `None` for an unknown tenant. Every
+    /// tenant gets one when it is created (ADR-0021).
+    fn get_enrollment_token(&self, tenant_id: i64) -> StoreResult<Option<EnrollmentToken>>;
+    /// Gives the tenant a new enrollment token, dated `created_at`, in place of
+    /// its old one, which finds nothing from then on. `None`, changing nothing,
+    /// for an unknown tenant.
+    fn replace_enrollment_token(&self, tenant_id: i64, created_at: i64) -> StoreResult<Option<EnrollmentToken>>;
+    /// The tenant whose enrollment token this is, found by the token's hash
+    /// ([`enrollment_token_hash`]) rather than by comparing tokens; `None`
+    /// when no tenant has it.
+    fn find_enrollment_tenant(&self, token: &str) -> StoreResult<Option<EnrollmentTenant>>;
     /// 1 renamed (or already so named), 0 unknown tenant, [`NAME_TAKEN`].
     fn rename_tenant(&self, tenant_id: i64, name: &str) -> StoreResult<i32>;
     /// Suspends or resumes a tenant: 1 done, 0 unknown, [`BUILT_IN_TENANT`]
@@ -934,6 +998,30 @@ pub fn make_store(
         "postgres" => Ok(Arc::new(Synchronized::new(postgres::PostgresStore::connect(
             db_path_or_dsn,
             initial_admin_password,
+        )?))),
+        other => anyhow::bail!("Unsupported db_type: {other}"),
+    }
+}
+
+/// Opens the existing database named by `db_type` on `db_path_or_dsn` to read
+/// it, for commands that must change nothing (`--print-enrollment-token`).
+/// Unlike [`make_store`] it creates no file, table or row and migrates
+/// nothing: a missing SQLite file, a database no server has set up
+/// ([`UNSET_DATABASE`]) and one this build refuses (ADR-0023) are errors.
+pub fn open_existing_store(db_type: &str, db_path_or_dsn: &str) -> anyhow::Result<Arc<dyn Store>> {
+    let logged_target = if db_type == "postgres" {
+        redact_dsn(db_path_or_dsn)
+    } else {
+        db_path_or_dsn.to_string()
+    };
+    log::debug!("Opening the existing store db_type={db_type} target={logged_target}");
+    match db_type {
+        "sqlite" => Ok(Arc::new(Synchronized::new(sqlite::SqliteStore::open_existing(
+            db_path_or_dsn,
+        )?))),
+        #[cfg(feature = "postgres")]
+        "postgres" => Ok(Arc::new(Synchronized::new(postgres::PostgresStore::open_existing(
+            db_path_or_dsn,
         )?))),
         other => anyhow::bail!("Unsupported db_type: {other}"),
     }

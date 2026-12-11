@@ -275,6 +275,10 @@ const ROWS: &[Row] = &[
     row("DELETE", "/api/views/{view_del_private}", "", OTHER),
     row("DELETE", "/api/views/{view_other_public}", "", OTHER),
     row("DELETE", "/api/views/999999", "", UNKNOWN_READ),
+    // ── Enrollment token ──────────────────────────────────────────────────
+    // The acting tenant's own token (ADR-0021): its admins read and replace it.
+    row("GET", "/api/enrollment-token", "", ADMIN),
+    row("POST", "/api/enrollment-token", "", ADMIN),
     // ── Tenants and Control Panel ─────────────────────────────────────────
     // Everyone reads the tenants they may view; only the global tenant's admins,
     // acting in it, change tenants or read every agent and user on the server.

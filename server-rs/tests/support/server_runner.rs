@@ -5,10 +5,12 @@
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
+use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::config::ServerConfig;
 use thewatcher_server::initial_password;
 use thewatcher_server::server::Server;
 use thewatcher_server::server::startup_signal::StartupSignal;
+use thewatcher_server::store::Store;
 
 /// Minimal server configuration for transport-level tests: OS-assigned local
 /// ZeroMQ ports, no CURVE keys and an in-memory store. The REST API is not
@@ -90,6 +92,21 @@ impl ServerRunner {
             runner.config.api_port = i32::from(runner.server.api_port());
         }
         runner
+    }
+
+    /// The server's own store, for setting up and checking what a test needs.
+    pub fn store(&self) -> &dyn Store {
+        self.server.api().store()
+    }
+
+    /// The global tenant's enrollment token, which the store made with the
+    /// database (ADR-0021).
+    pub fn enrollment_token(&self) -> String {
+        self.store()
+            .get_enrollment_token(GLOBAL_TENANT_ID)
+            .expect("read the global tenant's enrollment token")
+            .expect("the global tenant has an enrollment token")
+            .token
     }
 
     /// The failure `run()` ended with, if it did.

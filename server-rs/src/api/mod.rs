@@ -51,6 +51,7 @@ mod alerts;
 mod audit;
 mod auth;
 mod commands;
+mod enrollment_token;
 mod error;
 mod groups;
 pub mod helpers;
@@ -417,6 +418,7 @@ fn build_routes() -> Routes {
     views::register(&mut routes);
     runbooks::register(&mut routes);
     tenants::register(&mut routes);
+    enrollment_token::register(&mut routes);
     routes
 }
 

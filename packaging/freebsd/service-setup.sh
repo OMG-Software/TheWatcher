@@ -48,7 +48,8 @@
 #
 # The agent needs the address of the server, which only the administrator knows:
 #   THEWATCHER_SERVER=<host>   host name or IP address of the TheWatcher server
-#   ENROLLMENT_TOKEN=<token>   the server's ENROLLMENT_TOKEN, if it sets one
+#   ENROLLMENT_TOKEN=<token>   the enrollment token of the tenant the agent joins
+#                              (its admins see it on the dashboard's Agents page)
 # are read from the environment, or an existing config is used. Without either,
 # the agent is enabled but not started, and the message printed says how to
 # finish. pkg may not pass the environment to its scripts, so run
@@ -186,10 +187,11 @@ prepare_files() {
 # $1 is how far the service got: "enabled, but not started" unless something else is said.
 tell_agent_how_to_finish() {
     say "${1:-enabled, but not started}: no server address is set."
-    echo "  To finish, run this with your server's address (and its enrollment token, if it has one):"
+    echo "  To finish, run this with your server's address and the enrollment token of the agent's"
+    echo "  tenant (its admins see it on the dashboard's Agents page):"
     echo "    THEWATCHER_SERVER=YOUR_SERVER ENROLLMENT_TOKEN=YOUR_TOKEN ${helper_path} ${component} setup"
-    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER (and a line"
-    echo "  ENROLLMENT_TOKEN=YOUR_TOKEN if the server has an enrollment token) and run:"
+    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER and a line"
+    echo "  ENROLLMENT_TOKEN=YOUR_TOKEN, and run:"
     echo "    service ${service} onestart"
 }
 

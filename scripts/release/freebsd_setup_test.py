@@ -449,7 +449,9 @@ class GivenAnAgentPackageOnFreeBSD(HostCase):
         self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent setup", output)
         # onestart: a plain start is refused by rc.subr while the service is not enabled.
         self.assertIn("service thewatcher_agent onestart", output)
-        self.assertRegex(output, r"or create [^\n]*\n[^\n]*ENROLLMENT_TOKEN=YOUR_TOKEN if the server has an enrollment token")
+        self.assertRegex(output, r"or create [^\n]*\n[^\n]*ENROLLMENT_TOKEN=YOUR_TOKEN, and run:")
+        # Every tenant has a token, and the message says where its admins find it (ADR-0021).
+        self.assertIn("the dashboard's Agents page", output)
 
     def test_when_the_agent_has_no_server_address_then_the_command_it_prints_is_safe_to_paste(self):
         result = self.host.run("agent", "setup")

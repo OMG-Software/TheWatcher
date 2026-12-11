@@ -26,11 +26,12 @@ use crate::json::{self, ToJson};
 use crate::session_token::{hash_kept_session_token, hash_session_token};
 use crate::sodium;
 use crate::store::{
-    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, BUILT_IN_TENANT, Backend, GroupRecord,
-    IndicatorStatusRow, InitialAdminPassword, LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow,
-    NAME_TAKEN, NewTenant, ONLY_GROUP, OUT_OF_SCOPE, PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus,
-    PendingStatusRecord, RunbookRecord, SessionRecord, SilenceRecord, StatusHistoryRow, StoreError, StoreResult,
-    TENANT_IN_USE, TenantRecord, UserRecord, ViewRecord, WallClock,
+    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, BUILT_IN_TENANT, Backend,
+    EnrollmentTenant, EnrollmentToken, ExistingSchema, GroupRecord, IndicatorStatusRow, InitialAdminPassword,
+    LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, NAME_TAKEN, NewTenant, ONLY_GROUP, OUT_OF_SCOPE,
+    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, SessionRecord,
+    SilenceRecord, StatusHistoryRow, StoreError, StoreResult, TENANT_IN_USE, TenantRecord, UNSET_DATABASE, UserRecord,
+    ViewRecord, WallClock, enrollment_token_hash, new_enrollment_token,
 };
 use crate::view_config::remove_agent_from_view_config;
 use raii::{Connection, PgResult, StatementHook, Transaction};
@@ -364,9 +365,10 @@ const LAST_ADMIN_CHECK: &str = "SELECT 1 FROM users u JOIN user_groups ug ON ug.
     (SELECT COUNT(*) FROM user_groups m JOIN users mu ON mu.user_id=m.user_id \
     WHERE m.group_id=g.group_id AND mu.disabled=FALSE) <= 1;";
 
-/// Creates a tenant and its three groups; the caller owns the transaction.
-/// `tenant_id` fixes the id (the global tenant's); `None` lets the database
-/// choose. Returns `None`, creating nothing, when the name is taken.
+/// Creates a tenant, its three groups and its enrollment token (ADR-0021); the
+/// caller owns the transaction. `tenant_id` fixes the id (the global
+/// tenant's); `None` lets the database choose. Returns `None`, creating
+/// nothing, when the name is taken.
 pub(crate) fn create_tenant_rows(
     conn: &mut Connection,
     tenant_id: Option<i64>,
@@ -377,18 +379,21 @@ pub(crate) fn create_tenant_rows(
     // ON CONFLICT DO NOTHING returns no row when the name exists, so one
     // statement decides who inserted, even when two connections race on a name:
     // the second waits for the first's transaction and then finds the name taken.
+    let (token, token_hash) = new_enrollment_token()?;
     let res = match tenant_id {
         Some(tenant_id) => conn.exec_params(
             "create_tenant",
-            "INSERT INTO tenants(tenant_id,name,is_global,created_at) VALUES($1,$2,$3::boolean,$4) \
-             ON CONFLICT(name) DO NOTHING RETURNING tenant_id;",
-            params![tenant_id, name, is_global, created_at],
+            "INSERT INTO tenants(tenant_id,name,is_global,created_at,\
+             enrollment_token,enrollment_token_hash,enrollment_token_created_at) \
+             VALUES($1,$2,$3::boolean,$4,$5,$6,$4) ON CONFLICT(name) DO NOTHING RETURNING tenant_id;",
+            params![tenant_id, name, is_global, created_at, token, token_hash],
         )?,
         None => conn.exec_params(
             "create_tenant",
-            "INSERT INTO tenants(name,is_global,created_at) VALUES($1,$2::boolean,$3) \
-             ON CONFLICT(name) DO NOTHING RETURNING tenant_id;",
-            params![name, is_global, created_at],
+            "INSERT INTO tenants(name,is_global,created_at,\
+             enrollment_token,enrollment_token_hash,enrollment_token_created_at) \
+             VALUES($1,$2::boolean,$3,$4,$5,$3) ON CONFLICT(name) DO NOTHING RETURNING tenant_id;",
+            params![name, is_global, created_at, token, token_hash],
         )?,
     };
     if res.rows() == 0 {
@@ -653,6 +658,19 @@ impl PostgresStore {
         Ok(Self { conn })
     }
 
+    /// Connects to a database a server has set up, to read it: no table or
+    /// row is created and nothing is migrated. One with no tables
+    /// ([`UNSET_DATABASE`]) and one this build refuses (ADR-0023) are errors.
+    pub fn open_existing(dsn: &str) -> anyhow::Result<Self> {
+        let mut conn = Connection::open(dsn)?;
+        sodium::init().map_err(|_| anyhow::anyhow!("libsodium initialization failed"))?;
+        if schema::existing_schema(&mut conn)? == ExistingSchema::Empty {
+            anyhow::bail!(UNSET_DATABASE);
+        }
+        log::debug!("Opened the existing PostgreSQL store dsn={}", redact_dsn(dsn));
+        Ok(Self { conn })
+    }
+
     /// Process ID of the server backend serving this store's connection
     /// (PQbackendPID). For diagnostics and for tests that must name exactly
     /// which backend is waiting on a lock (pg_blocking_pids). Not part of Store.
@@ -778,6 +796,15 @@ impl Backend for PostgresStore {
             &format!("{AGENT_SELECT} WHERE approved=FALSE AND rejected=FALSE ORDER BY first_seen DESC,agent_id;"),
         )?;
         collect(&res, row_to_agent)
+    }
+
+    fn count_pending_agents(&mut self, tenant_id: i64) -> StoreResult<i64> {
+        let res = self.conn.exec_params(
+            "count_pending_agents",
+            "SELECT COUNT(*) FROM agents WHERE tenant_id=$1 AND approved=FALSE AND rejected=FALSE;",
+            params![tenant_id],
+        )?;
+        res.int64(0, 0)
     }
 
     fn approve_agent(&mut self, agent_id: &str) -> StoreResult<()> {
@@ -1094,6 +1121,48 @@ impl Backend for PostgresStore {
             Err(StoreError::UniqueViolation(_)) => Ok(NAME_TAKEN),
             Err(error) => Err(error),
         }
+    }
+
+    fn get_enrollment_token(&mut self, tenant_id: i64) -> StoreResult<Option<EnrollmentToken>> {
+        let res = self.conn.exec_params(
+            "get_enrollment_token",
+            "SELECT enrollment_token,enrollment_token_created_at FROM tenants WHERE tenant_id=$1;",
+            params![tenant_id],
+        )?;
+        if res.rows() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(EnrollmentToken {
+            token: res.text(0, 0),
+            created_at: res.int64(0, 1)?,
+        }))
+    }
+
+    fn replace_enrollment_token(&mut self, tenant_id: i64, created_at: i64) -> StoreResult<Option<EnrollmentToken>> {
+        let (token, token_hash) = new_enrollment_token()?;
+        let res = self.conn.exec_params(
+            "replace_enrollment_token",
+            "UPDATE tenants SET enrollment_token=$1,enrollment_token_hash=$2,enrollment_token_created_at=$3 \
+             WHERE tenant_id=$4 RETURNING tenant_id;",
+            params![token.as_str(), token_hash, created_at, tenant_id],
+        )?;
+        Ok((res.rows() > 0).then_some(EnrollmentToken { token, created_at }))
+    }
+
+    fn find_enrollment_tenant(&mut self, token: &str) -> StoreResult<Option<EnrollmentTenant>> {
+        let token_hash = enrollment_token_hash(token)?;
+        let res = self.conn.exec_params(
+            "find_enrollment_tenant",
+            "SELECT tenant_id,suspended FROM tenants WHERE enrollment_token_hash=$1;",
+            params![token_hash],
+        )?;
+        if res.rows() == 0 {
+            return Ok(None);
+        }
+        Ok(Some(EnrollmentTenant {
+            tenant_id: res.int64(0, 0)?,
+            suspended: res.boolean(0, 1),
+        }))
     }
 
     fn set_tenant_suspended(&mut self, tenant_id: i64, suspended: bool) -> StoreResult<i32> {

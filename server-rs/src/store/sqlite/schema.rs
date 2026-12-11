@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use super::{Ctx, SqliteStore, create_tenant_rows, create_user_row, tx_begin, tx_commit};
 use crate::access::{BUILT_IN_ADMIN_LOGIN, GLOBAL_TENANT_ID, GLOBAL_TENANT_NAME, Level};
 use crate::store::{
-    EARLIER_DATABASE, INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, SCHEMA_VERSION,
+    EARLIER_DATABASE, ExistingSchema, INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, SCHEMA_VERSION,
     SCHEMA_VERSION_SETTING, StoreError, StoreResult, check_schema_version, hash_initial_admin_password, store_now_ms,
 };
 
@@ -25,7 +25,12 @@ const CREATE_TENANTS: &str = "
         name       TEXT NOT NULL UNIQUE,
         is_global  INTEGER NOT NULL DEFAULT 0,
         suspended  INTEGER NOT NULL DEFAULT 0,
-        created_at INTEGER NOT NULL
+        created_at INTEGER NOT NULL,
+        -- ADR-0021: the tenant's one enrollment token, readable for its
+        -- admins, and its generic hash, which enrollment looks it up by.
+        enrollment_token            TEXT NOT NULL,
+        enrollment_token_hash       TEXT NOT NULL UNIQUE,
+        enrollment_token_created_at INTEGER NOT NULL
     );";
 
 /// Each tenant's three groups (ADR-0019); `level` is `Level::rank`.
@@ -286,22 +291,13 @@ fn stored_schema_version(conn: &Connection) -> StoreResult<Option<String>> {
         .ctx("schema version")
 }
 
-/// What a database file already holds, as `existing_schema` judges it.
-#[derive(Debug, PartialEq, Eq)]
-enum ExistingSchema {
-    /// No tables yet: a new file.
-    Empty,
-    /// This build's multi-tenant schema.
-    Current,
-}
-
 /// Judges the database a file already holds, reading only (ADR-0023). A
 /// multi-tenant database must record this build's schema version: the first
 /// builds recorded none, and a newer release's schema may not be what this
 /// one expects. An earlier release's database has agents and users but no
 /// tenants, and is refused whole: its old tables would stay beside the new
 /// ones, holding users, password hashes and agent keys.
-fn existing_schema(conn: &Connection) -> StoreResult<ExistingSchema> {
+pub(super) fn existing_schema(conn: &Connection) -> StoreResult<ExistingSchema> {
     if table_exists(conn, "tenants")? {
         check_schema_version(stored_schema_version(conn)?.as_deref())?;
         return Ok(ExistingSchema::Current);

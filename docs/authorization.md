@@ -37,9 +37,11 @@ status stated there. A new route needs a row in that test and a line here.
   header holds.
 - A suspended tenant's users cannot sign in and its sessions are ended; a
   global user may still name it, to delete its agents before the tenant.
-- Every agent enrolled in this release joins the global tenant. Per-tenant
-  enrollment tokens come later
-  ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
+- A new agent joins the tenant whose enrollment token it sends, and its
+  pending enrollment is that tenant's
+  ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)). A
+  tenant's admins read and replace its token, and so do global admins working
+  in it.
 
 ## Levels
 
@@ -203,6 +205,7 @@ the caller's tenant gets the status in the column, one of another tenant gets
 | `GET /api/alerts`, `/unacknowledged` | 401 | 200 | 200 | 200 |
 | `POST /api/alerts/:id/ack`, `DELETE /api/alerts/:id`, `bulk-ack`, `bulk-archive` (scoped) | 401 | 200 | 200 | 403 |
 | `GET /api/pending-enrollments` | 401 | 200 | 200 | 200 |
+| `GET /api/enrollment-token`, `POST /api/enrollment-token` (the acting tenant's) | 401 | 200 | 403 | 403 |
 | `POST /api/agents/:id/approve`, `/reject` (scoped) | 401 | 200 (409 not pending) | 200 (409 not pending) | 403 |
 | `GET /api/agents`, `GET /api/metrics` | 401 | 200 | 200 | 200 |
 | `DELETE /api/agents/:id` (scoped) | 401 | 200 | 403 | 403 |

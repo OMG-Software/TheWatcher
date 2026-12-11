@@ -20,7 +20,8 @@ C++ agent; see [Installation](installation.md#linux-and-bsd).
 > ports 5555 and 5556 in a running `ufw` or `firewalld`; see
 > [Installing a package](installation.md#installing-a-package). An agent package
 > does the same **when it is told the server's address** (`THEWATCHER_SERVER`, and
-> `ENROLLMENT_TOKEN` if the server sets one, in the environment of the install).
+> `ENROLLMENT_TOKEN`, the enrollment token of the tenant the agent joins, in the
+> environment of the install).
 > Without an address it creates the user and the unit and enables the service, but
 > writes no config and does not start it: do step 3.2 to write the config, then
 > start it. After a package install, skip the rest of the manual steps (2.1 to 2.4,
@@ -131,11 +132,6 @@ API_PORT=8080
 
 # Keep the database out of the config directory.
 DB_PATH=/var/lib/thewatcher/thewatcher.db
-
-# Optional but recommended: agents must present this token to enroll, so
-# arbitrary hosts cannot create pending-agent records. Generate one with:
-#   openssl rand -hex 24
-ENROLLMENT_TOKEN=<long-random-token>
 
 # Only with a reverse proxy: the proxy address(es) whose X-Real-IP /
 # X-Forwarded-For headers are believed for login throttling.
@@ -269,8 +265,9 @@ sudo install -d -m 0700 -o thewatcher-agent -g thewatcher-agent /etc/thewatcher-
 
 ```text
 THEWATCHER_SERVER=monitor.example.internal
-# Only when the server sets ENROLLMENT_TOKEN:
-ENROLLMENT_TOKEN=<the same token>
+# The enrollment token of the tenant this agent joins (an admin sees it on the
+# dashboard's Agents page):
+ENROLLMENT_TOKEN=<the tenant's token>
 ```
 
 ```bash
@@ -281,7 +278,12 @@ sudoedit /etc/thewatcher-agent/TheWatcherAgent.conf
 `THEWATCHER_SERVER` is a host name or IP address; the agent derives
 `tcp://<host>:5555` and `tcp://<host>:5556` from it. The agent generates its
 `AGENT_ID` and CURVE key pair on first start and learns the server's public key
-when you approve it, so those lines do not belong in the file. Other options
+when you approve it, so those lines do not belong in the file. Each tenant has
+its own enrollment token, kept in the database and not in the server config. The
+global tenant's is on the server host with
+`sudo -u thewatcher /usr/bin/TheWatcherServer --print-enrollment-token --config /etc/thewatcher/TheWatcherServer.conf`,
+once the server has started. See
+[ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md). Other options
 (intervals, log level, explicit endpoints) are in
 [Configuration](configuration.md#agent-config).
 
@@ -341,8 +343,8 @@ The agent enrolls and then keeps retrying until an operator approves it.
 
 1. Sign in to the dashboard.
 2. Open **Pending Enrollments** and check that the host name and address are
-   the machine you expect. Enrollment is trust-on-first-use, which is why the
-   `ENROLLMENT_TOKEN` above is recommended.
+   the machine you expect. Enrollment is trust-on-first-use; the tenant's
+   enrollment token only lets a host ask, and you decide here.
 3. Approve it and assign a group.
 4. Within a few seconds the agent writes `SERVER_PUBLIC_KEY` and
    `SERVER_PUBLIC_KEY_FINGERPRINT` into its config, reconnects over CURVE and
@@ -414,7 +416,7 @@ Package removal leaves config and data in place. Delete `/etc/thewatcher*`,
 | --- | --- |
 | Server exits at start naming a directory and a reason | The config directory (or one above it) is writable by another user. `sudo chown thewatcher:thewatcher /etc/thewatcher && sudo chmod 700 /etc/thewatcher`. |
 | `Address already in use` | Something else holds `5555`, `5556` or `8080`: `sudo ss -ltnp`. Change `BIND_ADDRESS`, `ENROLLMENT_ADDRESS` or `API_PORT`. |
-| Agent stays pending forever | Nobody approved it, or the `ENROLLMENT_TOKEN` values differ. Check the agent log for a token rejection. |
+| Agent stays pending forever | Nobody approved it, or the server refuses its token. The server log says `Enrollment rejected: unknown enrollment token` or `no enrollment token`, and the agent keeps retrying. Copy the token from the dashboard's Agents page into the agent's `ENROLLMENT_TOKEN` (a regenerated token replaces the old one) and restart it. |
 | Agent cannot reach the server | `nc -vz monitor.example.internal 5555` and `5556` from the agent host; check the firewall. |
 | Agent log says the enrollment reply has no key | The server runs without CURVE because its config has no key pair. Step 2.2 does not repair this: it loads an existing config as it is and generates keys only when there is no file. Stop the server, move the config aside (`sudo mv /etc/thewatcher/TheWatcherServer.conf /etc/thewatcher/TheWatcherServer.conf.bak`), run the step 2.2 command to generate a new one, reapply the settings from 2.3, and start the server. If you have a backup of the original config, restore its `SERVER_PUBLIC_KEY` and `SERVER_SECRET_KEY` into the new file instead of keeping new keys, and agents carry on. With new keys, an agent that already pinned the old key rejects the new one: delete `SERVER_PUBLIC_KEY` and `SERVER_PUBLIC_KEY_FINGERPRINT` from its `TheWatcherAgent.conf` and restart it, and it enrolls again and learns the new key (approve it again if it shows as pending). Do not use `--insecure` as a fix. |
 | Dashboard signs you out at once or every save fails with 403 | Not using HTTPS, or the proxy is not forwarding `Host` and `X-Forwarded-Proto`. See [Reverse proxy](reverse-proxy.md#troubleshooting). |

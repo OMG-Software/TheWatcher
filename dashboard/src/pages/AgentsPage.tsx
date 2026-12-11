@@ -5,6 +5,7 @@ import { deleteAgent, requestAgentStatus, restartAgentCollectors, resumeAgent, s
 import { ActionButton } from '../components/ActionButton';
 import { AgentIdentity } from '../components/AgentIdentity';
 import { ConfirmDialog } from '../components/ConfirmDialog';
+import { EnrollmentTokenPanel } from '../components/EnrollmentTokenPanel';
 import { PendingEnrollments } from '../components/PendingEnrollments';
 import { StatusDot } from '../components/StatusDot';
 import { useNow } from '../hooks/useNow';
@@ -20,6 +21,7 @@ export function AgentsPage({
   operator,
   pending,
   pendingLoadFailed,
+  showEnrollmentToken,
   showPending,
   runAction,
 }: {
@@ -30,6 +32,7 @@ export function AgentsPage({
   operator: boolean;
   pending: DashboardAgent[];
   pendingLoadFailed: boolean;
+  showEnrollmentToken: boolean;
   showPending: boolean;
   runAction: RunAction;
 }) {
@@ -65,6 +68,7 @@ export function AgentsPage({
           title="Enter maintenance"
         />
       ) : null}
+      {showEnrollmentToken ? <EnrollmentTokenPanel isBusy={isBusy} runAction={runAction} /> : null}
       {showPending ? <PendingEnrollments agents={pending} isBusy={isBusy} loadFailed={pendingLoadFailed} runAction={runAction} /> : null}
       <div className="management-header"><h1>Agent Management</h1></div>
       <div className="table-container">
