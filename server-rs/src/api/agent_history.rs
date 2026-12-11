@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use crate::access::Level;
 use crate::validation::limits;
 
 use super::Api;
@@ -21,7 +22,7 @@ pub(super) fn register(routes: &mut Routes) {
 /// GET /api/agents/:id/log-matches?limit=N
 fn log_matches(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let id = req.path_param("id");
-    api.require_agent_access(req, "viewer", id)?;
+    api.require_agent_access(req, Level::Viewer, id)?;
     let limit = query_limit(req, "limit", 200, limits::MAX_LOG_MATCH_LIMIT)?;
     let list: Vec<Value> = api
         .store()
@@ -49,7 +50,7 @@ fn status_history(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     // SEC-11: history carries indicator transitions and alert
     // messages for one agent — enforce the same group scoping as
     // every other per-agent endpoint.
-    api.require_agent_access(req, "viewer", id)?;
+    api.require_agent_access(req, Level::Viewer, id)?;
     let limit = query_limit(req, "limit", limits::DEFAULT_HISTORY_LIMIT, limits::MAX_HISTORY_LIMIT)?;
     let list: Vec<Value> = api
         .store()

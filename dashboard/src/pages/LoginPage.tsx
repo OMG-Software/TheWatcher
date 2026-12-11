@@ -8,11 +8,11 @@ import { isInsecureOrigin } from '../uiLogic';
  *
  * A password meant only for the first sign-in opens no session: the one generated at installation
  * (ADR-0016), or the published default one an older release's database may still have (ADR-0014).
- * When the server asks for a new one, the form keeps the username and password it was given and asks
- * for the new password twice, then signs in again with it (`login(username, password, newPassword)`).
+ * When the server asks for a new one, the form keeps the email address and password it was given and asks
+ * for the new password twice, then signs in again with it (`login(email, password, newPassword)`).
  */
 export function LoginPage({ notice = null, onLogin }: { notice?: string | null; onLogin: (session: SessionInfo) => void }) {
-  const [username, setUsername] = React.useState('');
+  const [email, setEmail] = React.useState('');
   const [password, setPassword] = React.useState('');
   const [changingPassword, setChangingPassword] = React.useState(false);
   const [newPassword, setNewPassword] = React.useState('');
@@ -21,7 +21,7 @@ export function LoginPage({ notice = null, onLogin }: { notice?: string | null; 
 
   const signIn = () => {
     setError(null);
-    void login(username, password)
+    void login(email, password)
       .then(onLogin)
       .catch((err: unknown) => {
         if (err instanceof ApiError && err.passwordChangeRequired) {
@@ -38,7 +38,7 @@ export function LoginPage({ notice = null, onLogin }: { notice?: string | null; 
       return;
     }
     setError(null);
-    void login(username, password, newPassword)
+    void login(email, password, newPassword)
       .then(onLogin)
       .catch((err: unknown) => setError(errorMessage(err, 'Login failed')));
   };
@@ -79,12 +79,12 @@ export function LoginPage({ notice = null, onLogin }: { notice?: string | null; 
         ) : null}
         {error ? <div className="banner error" role="alert">Login failed: {error}</div> : null}
         <label>
-          Username
+          Email
           <input
             autoComplete="username"
             readOnly={changingPassword}
-            value={username}
-            onChange={(event) => setUsername(event.target.value)}
+            value={email}
+            onChange={(event) => setEmail(event.target.value)}
           />
         </label>
         {changingPassword ? (

@@ -7,14 +7,14 @@
 
 use serde_json::{Value, json};
 
+use crate::access::{GLOBAL_TENANT_ID, login_key};
 use crate::initial_password;
 use crate::json;
 use crate::sodium;
 use crate::store::{DEFAULT_ADMIN_PASSWORD, INITIAL_ADMIN_PASSWORD_HASH_SETTING, SessionRecord};
-use crate::validation;
+use crate::validation::{self, limits};
 
 use super::Api;
-use super::auth::normalize_role;
 use super::error::{ApiError, HandlerResult};
 use super::helpers::{hash_password, now_ms, parse_json_body};
 use super::origin::rejects_unsafe_browser_origin;
@@ -41,16 +41,22 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         return Err(ApiError::forbidden("cross-origin request rejected"));
     }
     let body = parse_json_body(req)?;
-    let username: String = json::get_at(&body, "username")?;
+    // ADR-0020: an email address, or `thewatcher` for the built-in admin. Its
+    // form is not checked here: any login that is not an account fails like a
+    // wrong password.
+    let login: String = json::get_at(&body, "login")?;
     let password: String = json::get_at(&body, "password")?;
 
     // M-2: Reject absurdly long credentials before hashing. A NUL byte would
     // pass the throttle as its own key but be cut off where the store binds
-    // the name as a C string, so the same account would be guessed under fresh
-    // keys. Refuse it like any bad name.
-    if username.len() > 64 || password.len() > 256 || username.contains('\0') {
-        return Err(ApiError::bad_request("username or password invalid"));
+    // the login as a C string, so the same account would be guessed under
+    // fresh keys. Refuse it like any bad login.
+    if login.len() > limits::LOGIN_BYTES || password.len() > limits::PASSWORD_BYTES || login.contains('\0') {
+        return Err(ApiError::bad_request("login or password invalid"));
     }
+    // The throttle counts by the login's key, the lower case the account is
+    // found by, so other capitals earn no fresh allowance (ADR-0020).
+    let key = login_key(&login);
     // Optional: a new password that replaces the current one as part of the
     // sign-in. Checked before the throttle and the slow hash, like the
     // credentials, against the rules for any new password. Setting the current
@@ -73,10 +79,10 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // M-1 + SEC-12: login rate limiting. Fixed windows that RESET on expiry
     // (previously the lockout could never re-arm, allowing unlimited guessing
     // after the first 15 minutes):
-    //  - per (client IP, username): 5 failures, so one client cannot lock an
+    //  - per (client IP, login): 5 failures, so one client cannot lock an
     //    account out for everybody else;
-    //  - per client IP across all usernames: 10 failures (spraying);
-    //  - per username across all IPs: 50 failures, a high ceiling against
+    //  - per client IP across all logins: 10 failures (spraying);
+    //  - per login across all IPs: 50 failures, a high ceiling against
     //    distributed guessing.
     // The client IP honours X-Forwarded-For / X-Real-IP only from trusted
     // proxies (see client_ip). An IPv6 client counts as its /64 network
@@ -90,27 +96,27 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let now = api.login_now();
     let remote = api.client_ip(req);
     api.purge_expired_sessions_if_due(now);
-    let mut reservation = LoginReservation::new(api, &username, &remote);
+    let mut reservation = LoginReservation::new(api, &key, &remote);
     if let Some(denial) = api.reserve_login_attempt(&mut reservation, now) {
-        api.audit("login", "locked_out", &username, &remote, "");
+        api.audit("login", "locked_out", &login, &remote, "");
         res.status = 429;
         res.set_header("Retry-After", denial.retry_after);
         res.set_json(&json!({ "error": denial.message }));
         return Ok(());
     }
 
-    api.after_reservation(&username);
+    api.after_reservation(&key);
 
     // Issue #154: unknown and disabled users are verified against a dummy hash
     // so every failure path pays for one Argon2 run and response time does not
-    // reveal which usernames exist.
-    let user = api.store().get_user_by_username(&username)?;
+    // reveal which logins exist.
+    let user = api.store().get_user_by_login(&login)?;
     let usable = user.as_ref().filter(|user| !user.disabled);
     let hash = usable.map_or(api.dummy_password_hash.as_str(), |user| user.password_hash.as_str());
     let verified = sodium::verify_password(hash, &password);
     let Some(user) = usable.filter(|_| verified) else {
         reservation.keep(); // a genuine credential failure stays counted
-        api.audit("login", "failure", &username, &remote, "");
+        api.audit("login", "failure", &login, &remote, "");
         return Err(ApiError::unauthorized("invalid credentials"));
     };
     // Correct password: give back only this attempt's slot, so other in-flight
@@ -129,7 +135,7 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let initial = api.store().get_setting(INITIAL_ADMIN_PASSWORD_HASH_SETTING, "")?;
     let first_password = !initial.is_empty() && initial == user.password_hash;
     if new_password.is_none() && (published || first_password) {
-        api.audit("login", "password_change_required", &user.username, &remote, "");
+        api.audit("login", "password_change_required", &user.login, &remote, "");
         // Already audited; the post-routing step must not add a
         // permission_denied line for the same 403.
         res.mark_audited();
@@ -145,8 +151,10 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let session = SessionRecord {
         token: sodium::random_hex(32)?,
         user_id: user.user_id,
-        username: user.username.clone(),
-        role: user.role.clone(),
+        login: user.login.clone(),
+        tenant_id: user.tenant_id,
+        global: user.tenant_id == GLOBAL_TENANT_ID,
+        level: user.level,
         created_at: now,
         expires_at: now + SESSION_LIFETIME_MS,
     };
@@ -171,20 +179,20 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         }
     };
     let Some(revoked) = started else {
-        api.audit("login", "failure", &username, &remote, "");
+        api.audit("login", "failure", &login, &remote, "");
         return Err(ApiError::unauthorized("invalid credentials"));
     };
     if new_password.is_some() {
-        api.audit("password_change", "success", &user.username, &remote, &user.username);
+        api.audit("password_change", "success", &user.login, &remote, &user.login);
         if revoked > 0 {
-            api.audit("session_revoke", "success", &user.username, &remote, &user.username);
+            api.audit("session_revoke", "success", &user.login, &remote, &user.login);
         }
         // ADR-0016: the copy kept for the first sign-in has done its job.
         if first_password && let Some(file) = api.initial_password_file() {
             initial_password::delete_once_replaced(&file);
         }
     }
-    api.audit("login", "success", &user.username, &remote, "");
+    api.audit("login", "success", &user.login, &remote, "");
     res.set_header(
         "Set-Cookie",
         &format!(
@@ -192,11 +200,19 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
             session.token
         ),
     );
-    res.set_json(&json!({
-        "username": user.username,
-        "role": normalize_role(&user.role),
-    }));
+    res.set_json(&session_to_json(&session));
     Ok(())
+}
+
+/// Who is signed in: the login, the level, the tenant and whether it is the
+/// global one.
+fn session_to_json(session: &SessionRecord) -> Value {
+    json!({
+        "login": session.login,
+        "level": session.level.name(),
+        "tenant_id": session.tenant_id,
+        "global": session.global,
+    })
 }
 
 fn logout(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
@@ -210,7 +226,7 @@ fn logout(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         api.store().delete_session(&token)?;
         // Recorded only once the session is really gone.
         if let Some(session) = session {
-            api.audit("logout", "success", &session.username, &api.client_ip(req), "");
+            api.audit("logout", "success", &session.login, &api.client_ip(req), "");
         }
     }
     res.set_header(
@@ -225,9 +241,6 @@ fn session(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let session = api
         .current_session(req)?
         .ok_or_else(|| ApiError::unauthorized("authentication required"))?;
-    res.set_json(&json!({
-        "username": session.username,
-        "role": normalize_role(&session.role),
-    }));
+    res.set_json(&session_to_json(&session));
     Ok(())
 }

@@ -12,7 +12,6 @@ import type { DashboardAgent, SilenceRecord } from '../models';
 
 export function SilencesPage({
   agents,
-  global,
   isBusy,
   loadFailed = false,
   operator,
@@ -20,16 +19,13 @@ export function SilencesPage({
   silences,
 }: {
   agents: DashboardAgent[];
-  global: boolean;
   isBusy: (key: string) => boolean;
   loadFailed?: boolean;
   operator: boolean;
   runAction: RunAction;
   silences: SilenceRecord[];
 }) {
-  const [agentChoice, setAgentId] = React.useState('*');
-  // A group user cannot target "all agents", so fall back to their first agent.
-  const agentId = !global && agentChoice === '*' && agents.length > 0 ? agents[0].id : agentChoice;
+  const [agentId, setAgentId] = React.useState('*');
   const [indicator, setIndicator] = React.useState('*');
   const [qualifier, setQualifier] = React.useState('');
   // The indicator names come from the server, which is what raises the alerts.
@@ -61,7 +57,7 @@ export function SilencesPage({
             <Field label="Agent">
               {(id) => (
                 <select id={id} value={agentId} onChange={(e) => setAgentId(e.target.value)}>
-                  {global ? <option value="*">All agents</option> : null}
+                  <option value="*">All agents</option>
                   {agents.map((a) => (
                     <option key={a.id} value={a.id}>{a.name || a.id}</option>
                   ))}

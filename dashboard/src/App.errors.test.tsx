@@ -16,7 +16,7 @@ const goTo = (label: string) => fireEvent.click(within(screen.getByRole('navigat
 const alertRecord = { alert_id: 9, agent_id: 'agent-1', indicator: 'cpu', old_status: 'green', new_status: 'red', message: 'cpu high', created_at: 1000, acknowledged_by: '', acknowledged_at: 0, deleted_at: 0, note: '', escalated_at: 0 };
 const settings = { webhook_url: '', offline_after_seconds: 45, escalation_timeout_seconds: 600, metrics_retention_days: 7, reports_enabled: false, reports_schedule: 'daily', reports_hour: 8, reports_day_of_week: 1, reports_webhook_url: '' };
 
-const alertsApi = () => new FakeApi('global_admin').on('GET /api/alerts', ok([alertRecord])).on('GET /api/alerts/unacknowledged', ok([alertRecord]));
+const alertsApi = () => new FakeApi('admin').on('GET /api/alerts', ok([alertRecord])).on('GET /api/alerts/unacknowledged', ok([alertRecord]));
 const ackModal = () => screen.getByRole('heading', { name: 'Acknowledge alert' }).closest('.modal-panel') as HTMLElement;
 
 afterEach(() => {
@@ -31,7 +31,7 @@ describe('GIVEN agent history and log matches loading independently', () => {
   const logRow = { match_id: 1, agent_id: 'agent-1', indicator_name: 'syslog', severity: 'red', path: '/var/log/syslog', matched_line: 'disk failure', created_at: 1000 };
 
   it('WHEN only the metric history fails THEN the log matches still show and the error names the history', async () => {
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/metrics/agent-1?limit=20', fail(500, 'metrics db locked'))
       .on('GET /api/agents/agent-1/log-matches?limit=20', ok([logRow]));
     await openDashboard(api);
@@ -43,7 +43,7 @@ describe('GIVEN agent history and log matches loading independently', () => {
   });
 
   it('WHEN only the log matches fail THEN the history error is not shown and the log error names the matches', async () => {
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/metrics/agent-1?limit=20', ok([]))
       .on('GET /api/agents/agent-1/log-matches?limit=20', fail(500, 'log db locked'));
     await openDashboard(api);
@@ -57,7 +57,7 @@ describe('GIVEN agent history and log matches loading independently', () => {
 describe('GIVEN a settings save that is still in flight', () => {
   it('WHEN the save is pending THEN the form is disabled so no edit can be lost, and it re-enables afterwards', async () => {
     const reply = deferred<FakeReply>();
-    const api = new FakeApi('global_admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', () => reply.promise);
+    const api = new FakeApi('admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', () => reply.promise);
     await openDashboard(api);
     goTo('Settings');
     const offline = await screen.findByLabelText('Offline after (seconds)');
@@ -74,7 +74,7 @@ describe('GIVEN a settings save that is still in flight', () => {
 describe('GIVEN a settings save whose reload fails', () => {
   it('WHEN the save succeeds but the reload fails THEN the saved values stay visible with a refresh warning', async () => {
     let gets = 0;
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/settings', () => (++gets === 1 ? ok(settings) : fail(500, 'config unreadable')))
       .on('PUT /api/settings', ok());
     await openDashboard(api);
@@ -112,7 +112,7 @@ describe('GIVEN a dialog whose request is still running', () => {
 
   it('WHEN the agent configuration is saving THEN its Close and Cancel buttons are disabled', async () => {
     const reply = deferred<FakeReply>();
-    const api = new FakeApi('global_admin').on('POST /api/agents/agent-1/collector_config', () => reply.promise);
+    const api = new FakeApi('admin').on('POST /api/agents/agent-1/collector_config', () => reply.promise);
     await openDashboard(api);
     goTo('Agents');
     fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
@@ -142,8 +142,8 @@ describe('GIVEN a dialog that showed a failure', () => {
   });
 
   it('WHEN the password dialog is cancelled and reopened THEN the old error is gone', async () => {
-    const api = new FakeApi('global_admin')
-      .on('GET /api/users', ok([{ user_id: 2, username: 'bob', role: 'group_viewer', group_ids: [], disabled: false, built_in: false }]))
+    const api = new FakeApi('admin')
+      .on('GET /api/users', ok([{ user_id: 2, login: 'bob@example.com', level: 'viewer', group_ids: [], disabled: false, built_in: false }]))
       .on('PUT /api/users/2/password', fail(400, 'password too short'));
     await openDashboard(api);
     goTo('Users');
@@ -159,7 +159,7 @@ describe('GIVEN a dialog that showed a failure', () => {
   });
 
   it('WHEN the agent configuration is cancelled and reopened THEN the old error is gone', async () => {
-    const api = new FakeApi('global_admin').on('POST /api/agents/agent-1/collector_config', fail(400, 'interval out of range'));
+    const api = new FakeApi('admin').on('POST /api/agents/agent-1/collector_config', fail(400, 'interval out of range'));
     await openDashboard(api);
     goTo('Agents');
     fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
@@ -174,10 +174,10 @@ describe('GIVEN a dialog that showed a failure', () => {
 });
 
 describe('GIVEN groups that fail to load', () => {
-  it.each(['Monitoring', 'Views'])('WHEN the %s page shows THEN it says groups could not be loaded', async (page) => {
-    const api = new FakeApi('global_admin').on('GET /api/groups', fail(500, 'groups db locked'));
+  it('WHEN the Users page shows THEN it says groups could not be loaded', async () => {
+    const api = new FakeApi('admin').on('GET /api/groups', fail(500, 'groups db locked'));
     await openDashboard(api);
-    if (page !== 'Monitoring') goTo(page);
+    goTo('Users');
 
     expect(await screen.findByText(/Could not load groups: groups db locked/)).toBeInTheDocument();
   });
@@ -186,7 +186,7 @@ describe('GIVEN groups that fail to load', () => {
 describe('GIVEN the runbooks page before its first load settles', () => {
   it('WHEN the request is pending THEN it shows loading, not "No runbooks configured."', async () => {
     const reply = deferred<FakeReply>();
-    new FakeApi('global_admin').on('GET /api/runbooks', () => reply.promise).install();
+    new FakeApi('admin').on('GET /api/runbooks', () => reply.promise).install();
     render(<RunbooksPage runAction={vi.fn()} />);
 
     expect(screen.getByText(/Loading runbooks/)).toBeInTheDocument();
@@ -200,7 +200,7 @@ describe('GIVEN the runbooks page before its first load settles', () => {
 describe('GIVEN a successful settings save', () => {
   it('WHEN the page reloads THEN settings are fetched exactly once more, and a failing reload keeps the saved values', async () => {
     let gets = 0;
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/settings', () => (++gets === 1 ? ok(settings) : fail(500, 'config unreadable')))
       .on('PUT /api/settings', ok());
     await openDashboard(api);
@@ -276,12 +276,12 @@ describe('GIVEN the archived alerts list', () => {
 });
 
 describe('GIVEN a view whose save is still running', () => {
-  const view = (id: number, name: string) => ({ view_id: id, name, owner_user_id: 1, owner_username: 'tester', is_public: false, group_id: 0, agent_ids: [], created_at: 1000 });
+  const view = (id: number, name: string) => ({ view_id: id, name, owner_user_id: 1, owner_login: 'tester', is_public: false, agent_ids: [], created_at: 1000 });
 
   it('WHEN another action starts meanwhile THEN Cancel stays disabled until the save settles', async () => {
     const save = deferred<FakeReply>();
     const removal = deferred<FakeReply>();
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/views', ok([view(1, 'first'), view(2, 'second')]))
       .on('PUT /api/views/1', () => save.promise)
       .on('DELETE /api/views/2', () => removal.promise);
@@ -305,7 +305,7 @@ describe('GIVEN a view whose save is still running', () => {
 describe('GIVEN settings where only one field was edited', () => {
   it('WHEN the save succeeds, the reload fails and another admin changes a different field THEN Retry shows the new server value and keeps the edit', async () => {
     let gets = 0;
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/settings', () => {
         gets += 1;
         if (gets === 1) return ok(settings);
@@ -326,7 +326,7 @@ describe('GIVEN settings where only one field was edited', () => {
   });
 
   it('WHEN a field is edited and saved THEN the unedited fields are sent with their server values', async () => {
-    const api = new FakeApi('global_admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', ok());
+    const api = new FakeApi('admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', ok());
     await openDashboard(api);
     goTo('Settings');
     fireEvent.change(await screen.findByLabelText('Offline after (seconds)'), { target: { value: '90' } });
@@ -340,7 +340,7 @@ describe('GIVEN settings where only one field was edited', () => {
 
 describe('GIVEN a sign-out the server does not confirm', () => {
   it('WHEN the request fails THEN the dashboard stays, says the session is still active, and a retry signs out', async () => {
-    const api = new FakeApi('global_admin').on('POST /api/logout', fail(500, 'session store down'));
+    const api = new FakeApi('admin').on('POST /api/logout', fail(500, 'session store down'));
     await openDashboard(api);
 
     fireEvent.click(screen.getByRole('button', { name: 'Log out' }));
@@ -358,7 +358,7 @@ describe('GIVEN a sign-out the server does not confirm', () => {
   });
 
   it('WHEN the server answers 401 THEN the session was already over and the login screen shows without an error', async () => {
-    const api = new FakeApi('global_admin').on('POST /api/logout', fail(401, 'authentication required'));
+    const api = new FakeApi('admin').on('POST /api/logout', fail(401, 'authentication required'));
     await openDashboard(api);
 
     fireEvent.click(screen.getByRole('button', { name: 'Log out' }));

@@ -1,19 +1,20 @@
 //! The agent routes: `GET /api/pending-enrollments`, `GET /api/agents`,
-//! `POST /api/agents/:id/{approve,reject,groups,description,runbook}` and
-//! `DELETE /api/agents/:id` (port of those routes in `server/api.cpp`).
+//! `POST /api/agents/:id/{approve,reject,description,runbook}` and
+//! `DELETE /api/agents/:id` (port of those routes in `server/api.cpp`). Each
+//! works on the agents of the session's tenant only (ADR-0018).
 
 use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 
+use crate::access::Level;
 use crate::json;
 use crate::validation::{self, limits};
 
 use super::Api;
 use super::agent_config::agent_config_revision;
-use super::auth::is_global_role;
 use super::error::{ApiError, HandlerResult};
-use super::helpers::{is_json_content_type, parse_group_ids, parse_json_body};
+use super::helpers::{is_json_content_type, parse_json_body};
 use super::render::agent_to_json;
 use super::request::Request;
 use super::response::Response;
@@ -24,7 +25,6 @@ pub(super) fn register(routes: &mut Routes) {
     routes.get("/api/agents", list_agents);
     routes.post("/api/agents/:id/approve", approve_agent);
     routes.post("/api/agents/:id/reject", reject_agent);
-    routes.post("/api/agents/:id/groups", set_agent_groups);
     routes.delete("/api/agents/:id", delete_agent);
     routes.post("/api/agents/:id/description", set_description);
     routes.post("/api/agents/:id/runbook", set_runbook);
@@ -35,19 +35,23 @@ fn ok(res: &mut Response) -> HandlerResult {
     Ok(())
 }
 
+/// GET /api/pending-enrollments: the tenant's agents waiting for approval.
 fn list_pending_enrollments(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
-    if !is_global_role(&session.role) {
-        return Err(ApiError::forbidden("permission denied"));
-    }
-    let agents: Vec<Value> = api.store().list_pending_agents()?.iter().map(agent_to_json).collect();
+    let session = api.require_level(req, Level::Viewer)?;
+    let agents: Vec<Value> = api
+        .store()
+        .list_pending_agents()?
+        .iter()
+        .filter(|agent| agent.tenant_id == session.tenant_id)
+        .map(agent_to_json)
+        .collect();
     res.set_json(&Value::Array(agents));
     Ok(())
 }
 
-/// GET /api/agents: the approved agents the session may see.
+/// GET /api/agents: the tenant's approved agents.
 fn list_agents(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
+    let session = api.require_level(req, Level::Viewer)?;
     let agents = api.store().list_approved_agents()?;
     // agent_id -> {indicator: status}
     let mut indicator_statuses: HashMap<String, Map<String, Value>> = HashMap::new();
@@ -59,20 +63,15 @@ fn list_agents(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     }
     log::trace!("GET /api/agents returned {} agent(s)", agents.len());
     let mut list = Vec::new();
-    for agent in &agents {
-        if !api.can_access_agent(&session, &agent.agent_id)? {
-            continue;
-        }
+    for agent in agents.iter().filter(|agent| agent.tenant_id == session.tenant_id) {
         let mut item = agent_to_json(agent);
-        let group_ids = api.store().get_agent_groups(&agent.agent_id)?;
-        let revision = agent_config_revision(agent, group_ids.clone())?;
+        let revision = agent_config_revision(agent)?;
         // The status engine's verdict per indicator (issue #114), so the
         // dashboard shows what alerting acted on instead of re-deriving it.
         // The newest row of each indicator is its current status however
         // long ago it changed; the map is read once for the whole list.
         let indicator_status = indicator_statuses.get(&agent.agent_id).cloned().unwrap_or_default();
         if let Value::Object(map) = &mut item {
-            map.insert("group_ids".to_string(), json!(group_ids));
             map.insert("config_revision".to_string(), Value::String(revision));
             map.insert("indicator_status".to_string(), Value::Object(indicator_status));
         }
@@ -82,37 +81,15 @@ fn list_agents(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     Ok(())
 }
 
-/// The route's caller must hold an operator role that is global.
-fn require_global_operator(api: &Api, req: &Request) -> Result<(), ApiError> {
-    let session = api.require_role(req, "operator")?;
-    if !is_global_role(&session.role) {
-        return Err(ApiError::forbidden("permission denied"));
-    }
-    Ok(())
-}
-
+/// POST /api/agents/:id/approve: an operator approves a pending agent of
+/// their tenant. The agent joined the tenant when it enrolled; approval only
+/// lets it in.
 fn approve_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    require_global_operator(api, req)?;
     let id = req.path_param("id");
+    api.require_agent_access(req, Level::Operator, id)?;
     let Some(pending) = api.store().get_agent(id)? else {
         return Err(ApiError::not_found("agent not found"));
     };
-    // Validate everything before changing anything (issue #63). The
-    // body must name the groups explicitly: [] means "no group",
-    // visible to global roles only. There is no default group.
-    let body = parse_json_body(req)?;
-    if !json::contains(&body, "group_ids") {
-        return Err(ApiError::bad_request("group_ids is required (use [] for no group)"));
-    }
-    let group_ids = parse_group_ids(json::at(&body, "group_ids")?)?;
-    validation::require_valid(validation::check_count(
-        "group_ids",
-        group_ids.len(),
-        limits::MAX_GROUP_IDS,
-    ))?;
-    if let Some(missing) = api.first_missing_group(&group_ids)? {
-        return Err(ApiError::not_found(format!("group {missing} not found")));
-    }
     if pending.approved || pending.rejected {
         return Err(ApiError::conflict("agent is not pending"));
     }
@@ -121,9 +98,10 @@ fn approve_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
     // the original agent off. Enrollment already refuses duplicates;
     // this also covers records stored before that check existed. The
     // change lock makes the check, the approval and the ZAP binding one
-    // step against other approvals and deletions (and the role check against
-    // a role change).
-    let (_change_guard, ()) = api.change_lock_authorized(|| require_global_operator(api, req))?;
+    // step against other approvals and deletions (and the level check
+    // against a change of groups). Keys are checked across every tenant: ZAP
+    // binds a key to one agent on the whole server (ADR-0022).
+    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, Level::Operator, id))?;
     // The record is read again under the lock: one deleted while this request
     // waited, and enrolled again with another key, is approved with the key
     // it holds now, and that is the key bound in ZAP.
@@ -147,10 +125,9 @@ fn approve_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
         }
     }
     api.change_window("approve_agent", id);
-    log::info!("Approving agent id={id} group_count={}", group_ids.len());
-    // Approval and group membership are one store transaction; false
-    // means another request approved or rejected the agent first.
-    if !api.store().approve_pending_agent(id, &group_ids)? {
+    log::info!("Approving agent id={id} tenant_id={}", pending.tenant_id);
+    // False means another request approved or rejected the agent first.
+    if !api.store().approve_pending_agent(id)? {
         return Err(ApiError::conflict("agent is not pending"));
     }
     // SEC-04: bind the key to the agent it belongs to so ZAP can
@@ -160,15 +137,14 @@ fn approve_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
     ok(res)
 }
 
+/// POST /api/agents/:id/reject: an operator turns away a pending agent of
+/// their tenant.
 fn reject_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    require_global_operator(api, req)?;
     let id = req.path_param("id");
-    // The role is checked again under the change lock: an operator demoted
-    // while this request waited for it rejects nothing.
-    let (_change_guard, ()) = api.change_lock_authorized(|| require_global_operator(api, req))?;
-    if api.store().get_agent(id)?.is_none() {
-        return Err(ApiError::not_found("agent not found"));
-    }
+    api.require_agent_access(req, Level::Operator, id)?;
+    // The level is checked again under the change lock: an operator taken out
+    // of the operator group while this request waited rejects nothing.
+    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, Level::Operator, id))?;
     log::info!("Rejecting agent id={id}");
     // Only a pending agent can be rejected, and the store decides that
     // atomically. A pending agent has no ZAP key yet (approval adds it),
@@ -180,50 +156,17 @@ fn reject_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     ok(res)
 }
 
-/// POST /api/agents/:id/groups: replaces the agent's group membership.
-fn set_agent_groups(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    require_global_operator(api, req)?;
-    let id = req.path_param("id");
-    if api.store().get_agent(id)?.is_none() {
-        return Err(ApiError::not_found("agent not found"));
-    }
-    let body = parse_json_body(req)?;
-    let group_ids = parse_group_ids(json::at(&body, "group_ids")?)?;
-    validation::require_valid(validation::check_count(
-        "group_ids",
-        group_ids.len(),
-        limits::MAX_GROUP_IDS,
-    ))?;
-    if let Some(missing) = api.first_missing_group(&group_ids)? {
-        return Err(ApiError::not_found(format!("group {missing} not found")));
-    }
-    // A Configure save in progress writes the groups it read: the change
-    // lock keeps this replacement from landing between its read and write.
-    // The agent is looked up again under it, so an agent deleted while this
-    // request waited is a 404 rather than a change to an agent that is gone.
-    let (_change_guard, ()) = api.change_lock_authorized(|| {
-        require_global_operator(api, req)?;
-        match api.store().get_agent(id)? {
-            Some(_) => Ok(()),
-            None => Err(ApiError::not_found("agent not found")),
-        }
-    })?;
-    api.store().set_agent_groups(id, &group_ids)?;
-    log::info!("Updated agent groups id={id} group_count={}", group_ids.len());
-    ok(res)
-}
-
 /// DELETE /api/agents/:id: removes an agent with its silences, maintenance
 /// windows, runbooks and view references (one transaction in the store).
 fn delete_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let id = req.path_param("id");
-    // Admins only: deleting a host also revokes its key and erases its
+    // Admins of the tenant only: deleting a host also revokes its key and erases its
     // history. This is also how an approved agent is revoked.
-    api.require_agent_access(req, "admin", id)?;
+    api.require_agent_access(req, Level::Admin, id)?;
     // Held from reading the key to removing it from ZAP: an approval of
     // another agent with the same key cannot bind it in between and then
     // lose it to this removal. It also covers the views the store rewrites.
-    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, "admin", id))?;
+    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, Level::Admin, id))?;
     let Some(record) = api.store().get_agent(id)? else {
         return Err(ApiError::not_found("agent not found"));
     };
@@ -243,9 +186,9 @@ fn delete_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 
 /// POST /api/agents/:id/description: sets the agent description.
 fn set_description(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
+    let session = api.require_level(req, Level::Operator)?;
     let id = req.path_param("id");
-    api.require_agent_access(req, "operator", id)?;
+    api.require_agent_access(req, Level::Operator, id)?;
     if !is_json_content_type(req) {
         return Err(ApiError::UnsupportedMediaType(
             "Content-Type must be application/json".to_string(),
@@ -261,17 +204,17 @@ fn set_description(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
     ))?;
     // Access is checked again under the change lock, so nothing is written
     // for a caller whose access was revoked while it waited.
-    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
+    let (_change_guard, _) = api.change_lock_authorized(|| api.require_agent_access(req, Level::Operator, id))?;
     api.store().set_agent_description(id, &description)?;
-    log::info!("Set agent description agent_id={id} by={}", session.username);
+    log::info!("Set agent description agent_id={id} by={}", session.login);
     ok(res)
 }
 
 /// POST /api/agents/:id/runbook: sets the agent's runbook text.
 fn set_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    api.require_role(req, "operator")?;
+    api.require_level(req, Level::Operator)?;
     let id = req.path_param("id");
-    api.require_agent_access(req, "operator", id)?;
+    api.require_agent_access(req, Level::Operator, id)?;
     if !is_json_content_type(req) {
         return Err(ApiError::UnsupportedMediaType(
             "Content-Type must be application/json".to_string(),
@@ -287,8 +230,8 @@ fn set_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     ))?;
     // Same lock as the Configure save, which writes the runbook from a
     // record it read earlier: without it that save could revert this one.
-    let (_change_guard, session) = api.change_lock_authorized(|| api.require_agent_access(req, "operator", id))?;
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_agent_access(req, Level::Operator, id))?;
     api.store().set_agent_runbook(id, &markdown)?;
-    log::info!("Set agent runbook agent_id={id} by={}", session.username);
+    log::info!("Set agent runbook agent_id={id} by={}", session.login);
     ok(res)
 }

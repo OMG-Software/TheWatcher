@@ -1,165 +1,207 @@
 # API authorization policy
 
-Who may call what, per role. The table at the end is enforced by
-`server-rs/tests/api_authorization_matrix.rs`: every route registered in
-`server-rs/src/api/` is called once per role and must return the status stated
-there. A new route needs a row in that test and a line here.
+Who may call what. Every user belongs to one tenant and acts inside it
+([ADR-0018](adr/0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md)),
+and what they may do there is the level of their groups
+([ADR-0019](adr/0019-permissions-come-from-three-built-in-groups-in-each-tenant.md)).
+The table at the end is enforced by `server-rs/tests/api_authorization_matrix.rs`:
+every route registered in `server-rs/src/api/` is called once per level, against
+a record of the caller's tenant and one of another tenant, and must return the
+status stated there. A new route needs a row in that test and a line here.
 
-## Roles
+## Tenants
 
-| Role | Scope | Can change things |
-|------|-------|-------------------|
-| `global_admin` | every group | yes, plus users, groups, runbooks |
-| `global_operator` | every group | yes (agents, enrollment, settings, views, silences, windows) |
-| `global_viewer` | every group | no, read only |
-| `group_admin` | own groups | agents, alerts, views, silences, windows of own groups; users of own groups |
-| `group_operator` | own groups | as `group_admin` except user management |
-| `group_viewer` | own groups | no, read only |
+- A tenant owns its users, agents, silences, maintenance windows, runbooks and
+  views. Alerts belong to the tenant of their agent.
+- A session acts only inside its user's tenant (`session.tenant_id`): lists
+  hold that tenant's records only, and a route that names another tenant's
+  record answers 403.
+- The **global tenant** (id 1, "Global") holds the built-in admin
+  `thewatcher` and is the only tenant whose users may read and change the
+  server settings. In this release its users see only the global tenant's
+  records like any other tenant's users; choosing another tenant to work in
+  comes in a later release.
+- Every agent enrolled in this release joins the global tenant. Per-tenant
+  enrollment tokens come later
+  ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
 
-The legacy names `admin`, `operator` and `viewer` are stored as before and
-behave exactly as `global_admin`, `global_operator` and `global_viewer`.
+## Levels
+
+Each tenant has three built-in groups, `viewer`, `operator` and `admin`, and
+nothing else: groups are not created, renamed or deleted. A user's level is the
+highest of their groups. It is read with the session on every request, so
+adding a user to a group or taking them out of one applies to their next
+request without signing in again.
+
+| Level | Can change things in their tenant |
+|-------|-----------------------------------|
+| `admin` | everything an operator can, plus users and group membership, deleting agents, generic runbooks and the log monitors of an agent's collector configuration |
+| `operator` | agents (commands, settings, thresholds, collector configuration, enrollment), alerts, silences, maintenance windows, agent runbooks, views; the server settings in the global tenant |
+| `viewer` | nothing; reads the tenant's records |
+
+Membership rules, enforced by the store in the same transaction as the change:
+
+- A user is always in at least one group. Taking a user out of their last
+  group puts them in `viewer`; taking them out of `viewer` when it is their
+  only group is refused (409).
+- A tenant keeps at least one enabled admin: taking the last one out of
+  `admin`, disabling them or deleting them is refused (409). Disabled admins
+  do not count.
+- The built-in admin `thewatcher` always stays in the global tenant's `admin`
+  group (409), and cannot be disabled or deleted (404, as before).
+
+## Logins
+
+Every account signs in with an email address
+([ADR-0020](adr/0020-users-sign-in-with-an-email-address.md)), except the
+built-in `thewatcher`. A login is at most 254 bytes, has exactly one `@` with
+text on both sides, and no spaces or control characters. It is kept as typed
+and found without regard to capitals: `Ann@Example.com` and `ann@example.com`
+are the same account, and one address is one account on the whole server,
+whatever its tenant. The sign-in throttle counts by the same lower-cased login.
 
 ## Status codes
 
 | Status | Meaning |
 |--------|---------|
 | 401 | no valid session |
-| 403 | the role may never use the route, or the resource exists but is outside the caller's groups |
-| 404 | the id does not exist. Order: role first. Then, for alerts and views, existence (a missing alert id is 404 for every operator role, archived alerts count as existing) and then group scope. For per-agent routes, group scope comes before existence: an agent outside a group user's groups is 403 whether or not it exists. Silences and maintenance windows answer 403 for a group user's missing id as well. An agent or group id named in a request body that does not exist is a 404 too (`docs/api.md`). |
-| 400 | malformed body, or a value that is not allowed |
-| 409 | the request conflicts with current state: an agent that is not pending, a duplicate key, or a stale configuration revision |
+| 403 | the level is too low for the route, or the record exists but belongs to another tenant |
+| 404 | the id does not exist. Order: level first, then existence, then tenant: an unknown agent, alert, user, group, silence, window, runbook or view is 404 for every level the route allows. An agent named in a request body that does not exist is a 404 too (`docs/api.md`). |
+| 400 | malformed body, or a value that is not allowed (a view naming another tenant's agent is a 400) |
+| 409 | the request conflicts with current state: an agent that is not pending, a duplicate key or login, a stale configuration revision, or a membership change the rules above refuse |
 
-The API answers 403, not 404, for a resource that exists but is out of scope.
-Agent, alert, silence, window and view ids are small integers or visible
-names, so hiding existence would not hide much, and one rule is easier to
-test. Do not change a single route to 404 without changing the rule.
+The API answers 403, not 404, for a record that exists in another tenant.
+Agent ids are visible names and the other ids are small integers, so hiding
+existence would not hide much, and one rule is easier to test; the cost is
+that a user can learn that an id exists in some other tenant
+(`docs/threat-model.md`). Do not change a single route to 404 without changing
+the rule.
 
 ## Rules worth knowing
 
-- **Pending enrollments** belong to no group yet. Any global role may list
-  them (a global viewer included); group roles may not. Approving or
-  rejecting needs `global_operator` or `global_admin`.
-- **Approval names its groups.** `POST /api/agents/:id/approve` needs a JSON
-  body with `group_ids`; `[]` means "no group" and the agent is then visible to
-  global roles only. There is no default group. The request is validated first
-  (404 unknown agent or group, 400 a malformed group list, 409 not pending or key
-  already bound) and approval and groups are written in one transaction.
+- **Pending enrollments** are listed to any level of the tenant the agent will
+  join, which in this release is the global tenant. Approving or rejecting
+  needs `operator`. Approval takes no body (one sent is ignored): agents have
+  no groups any more. It is refused with 409 when the agent is not pending or
+  its key is already bound to another agent, checked across every tenant
+  ([ADR-0022](adr/0022-tenants-share-the-servers-one-curve-key.md)).
+- **Reject** applies to pending agents only: unknown is 404, already approved
+  or rejected is 409, and nothing changes in either case.
+- **Deleting an agent** needs `admin` of its tenant (404 for an unknown id).
+  Because reject applies to pending agents only, deleting is also how an
+  approved agent is revoked.
+- **Users.** Any level lists its tenant's users with their levels and group
+  ids. Creating, disabling, enabling and deleting users needs `admin`;
+  `POST /api/users` takes `{login, password, group}`, `group` being the new
+  user's first group (`viewer` when left out). A login already taken, in any
+  tenant, is a 409. A user's level changes only through group membership:
+  `POST /api/groups/:id/members` and `DELETE /api/groups/:id/members/:user_id`,
+  both `admin`.
 - **Passwords.** Permission is checked before the user is looked up: anyone but
-  a global admin gets 403 for every id except their own, whether or not it
-  exists. Only a global admin sees 404 for an unknown id.
+  an admin gets 403 for every id except their own, whether or not it exists.
+  An admin sees 404 for an unknown id and 403 for another tenant's user.
 - **First-sign-in passwords.** Two passwords open no session: the one
   generated for the built-in admin `thewatcher` when its database was created,
   while that account still has it
   ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)),
-  and the published default `look_at_me` that an older release gave it, for any
-  account that has it (the same ADR). A login with
-  either is answered 403 with `password_change_required`, after the password and
-  the account have been checked as for any login, so a wrong password or a
-  disabled account still gets 401. The login succeeds only when it also carries
-  `new_password`, which replaces the password and ends the account's other
-  sessions in the same transaction, under the change lock. A new password, here
-  or wherever one is chosen, must have at least 15 characters, must not be
-  `look_at_me` and must not be the current password, or it is refused with
-  400.
-- **Reject** applies to pending agents only: unknown is 404, already approved
-  or rejected is 409, and nothing changes in either case.
-- **Agent groups** are changed by global operators and admins only. The
-  Configure save (`collector_config`) accepts `group_ids` from a group user
-  only when it equals the agent's current groups; a different list is a 403.
-  Unknown group ids are a 404 everywhere.
+  and the published default `look_at_me`, for any account that has it (the
+  same ADR). A login with either is answered 403 with
+  `password_change_required`, after the password and the account have been
+  checked as for any login, so a wrong password or a disabled account still
+  gets 401. The login succeeds only when it also carries `new_password`,
+  which replaces the password and ends the account's other sessions in the
+  same transaction, under the change lock. A new password, here or wherever
+  one is chosen, must have at least 15 characters, must not be `look_at_me`
+  and must not be the current password, or it is refused with 400.
+- **Log monitors.** A collector configuration save that changes the agent's
+  log monitors needs `admin`: they name files and journals on the agent's
+  host. Operators may save every other part of the configuration.
 - **Configure saves and concurrent edits.** `GET /api/agents` returns a
   `config_revision` for each agent, a hash of the fields the Configure modal
   saves. `collector_config` accepts it back as `config_revision`; if the agent
   has changed since, the save is refused with 409 and nothing is written.
-  Leaving it out saves unconditionally. The revision is checked before the
-  group-membership rule, so an operator whose modal is out of date gets 409,
-  not a 403 for a membership change they did not make; a changed membership
-  list sent with the current revision, or with none, is still 403. The runbook
-  endpoint takes the same lock as the Configure save, so a runbook edit cannot
-  be silently reverted by a save that read the agent earlier.
-- **Access revoked while a request waits.** Every change of access (a user's
-  role or groups, creating, disabling, enabling or deleting a user, a password
-  change, an agent's groups or its deletion) holds that lock, as do the routes that
+  Leaving it out saves unconditionally. The runbook endpoint takes the same
+  lock as the Configure save, so a runbook edit cannot be silently reverted by
+  a save that read the agent earlier.
+- **Access revoked while a request waits.** Every change of access (a group
+  membership, creating, disabling, enabling or deleting a user, a password
+  change, an agent's deletion) holds the change lock, as do the routes that
   check and then change agents (their settings and thresholds included),
-  views and users. Those routes check the caller's role and groups again once
-  they hold it, so a request that waited while its access was revoked gets
-  the answer its new access gets (403 for an agent outside its groups or a
-  role too low) and changes nothing. A self-service password change is the
-  one exception: its store write itself applies only while the request's
-  session is still live.
+  views and users. Those routes check the caller's level and tenant again
+  once they hold it, so a request that waited while its access was revoked
+  gets the answer its new access gets (403 for a level now too low) and
+  changes nothing. A self-service password change is the one exception: its
+  store write itself applies only while the request's session is still live.
 - **Views.** Visibility is decided in one place in the API
-  (`view_visible_to_session`):
-  - global roles see every view;
-  - a view with a group is visible to members of that group (`is_public` does
-    not widen it);
-  - a view with no group (group 0, including views created before groups) is
-    visible to its owner, and to everyone when public.
+  (`view_visible_to_session`): a view is visible to its owner, and to every
+  user of its tenant when it is public. Its owner edits and deletes it at any
+  level (a viewer keeps a view made while they were an operator), and so does
+  any operator or admin of the tenant when it is public. Making a private view
+  public shows it to the whole tenant, so it needs an operator or admin, as
+  creating one does: a viewer who tries is refused with `403`. A view may name
+  only its tenant's agents. The agents a create names, and those an update
+  adds, are checked: an unknown one is a 404 and another tenant's a 400. Ids
+  the view already holds are not checked again, so a view can still be renamed
+  or saved with an id it holds even when that agent no longer exists. Deleting
+  an agent removes its id from every view in the same transaction.
+- **Maintenance windows and silences.** Operators manage them for their
+  tenant's agents. `*` means every agent of the tenant, never another
+  tenant's, and operators may create and delete it.
+- **Runbooks.** Operators create and delete runbooks for an agent of their
+  tenant. A generic runbook (no agent) applies to every agent of the tenant
+  and needs `admin`.
+- **Settings and reports are server-wide** and belong to the global tenant:
+  `operator` or `admin` of the global tenant, 403 for every other tenant.
+  **Webhook URLs are admin-only.** `GET /api/settings` returns the full
+  `webhook_url` and `reports_webhook_url` to an admin. An operator gets them
+  masked to scheme and host plus `/…` (credentials, path and query dropped;
+  an empty URL stays empty) and `webhooks_masked: true`. A `PUT` from an
+  operator that carries a webhook field other than its masked form, including
+  an empty value and the exact stored URL, is a 403 and writes nothing: the
+  value is never compared with the stored URL, so the answer cannot be used
+  to guess the secret. The masked form or an omitted field changes nothing,
+  and the masked form is never stored over a real URL, for any level (an
+  admin compares raw values). Other settings stay writable by operators.
 
-  Operators edit and delete a view when they are global, own it, or it belongs
-  to one of their groups. A view returned to a group user lists only the agents
-  that user can access; an edit by a group user keeps the agents they cannot
-  see.
-- **Maintenance windows and silences.** Group users manage entries for agents in
-  their groups. Windows for all agents (`*`) are listed to group users, read
-  only; creating or deleting `*` windows or silences needs a global operator.
-- **Deleting an agent is an admin action.** `global_admin` deletes any agent
-  (404 for an unknown id); `group_admin` deletes agents of their own groups
-  (403 outside them, and for an unknown id, because scope is checked before
-  existence). Operators and viewers get 403. Because reject now applies to
-  pending agents only, deleting is also how an approved agent is revoked, so a
-  global operator can no longer revoke an approved agent.
-- **Webhook URLs are admin-only.** `GET /api/settings` returns the full
-  `webhook_url` and `reports_webhook_url` to a `global_admin`. A
-  `global_operator` gets them masked to scheme and host plus `/…`
-  (credentials, path and query dropped; an empty URL stays empty) and
-  `webhooks_masked: true`. A `PUT` from a global operator that carries a
-  webhook field other than its masked form, including an empty value and the
-  exact stored URL, is a 403 and writes nothing: the value is never compared
-  with the stored URL, so the answer cannot be used to guess the secret. The
-  masked form or an omitted field changes nothing, and the masked form is
-  never stored over a real URL, for any role (a global admin compares raw
-  values). Other settings stay writable by global operators.
-- **Settings, reports, groups and runbooks** are global. Creating groups,
-  users with global roles, and runbooks needs `global_admin`.
+## Level x route table
 
-## Role x route table
+`-` means 401 (no session) for the first column. Columns: none, admin, operator,
+viewer, each acting in its own tenant. A "scoped" route names a record: one of
+the caller's tenant gets the status in the column, one of another tenant gets
+403, and an unknown id gets 404.
 
-`-` means 401 (no session) for the first column. Columns: none, global
-admin (GA), global operator (GO), global viewer (GV), group admin (GRA),
-group operator (GRO), group viewer (GRV). A "scoped" row has two cases: a
-resource in the caller's group (group users succeed per the role) and a
-resource in another group (group users get 403).
+| Route | none | admin | operator | viewer |
+|-------|------|-------|----------|--------|
+| `POST /api/login`, `POST /api/logout` | public | | | |
+| `GET /api/session` | 401 | 200 | 200 | 200 |
+| `GET /api/groups` | 401 | 200 | 200 | 200 |
+| `POST /api/groups/:id/members`, `DELETE /api/groups/:id/members/:user_id` (scoped: group and user) | 401 | 200 (409 by the membership rules) | 403 | 403 |
+| `GET /api/users` | 401 | 200 | 200 | 200 |
+| `POST /api/users` | 401 | 200 (409 login taken) | 403 | 403 |
+| `PUT /api/users/:id/disable`, `/enable`, `DELETE /api/users/:id` (scoped) | 401 | 200 (404 unknown or built-in, 409 last admin) | 403 | 403 |
+| `PUT /api/users/:id/password` | 401 | any user of the tenant (scoped) | own | own |
+| `GET /api/alerts`, `/unacknowledged` | 401 | 200 | 200 | 200 |
+| `POST /api/alerts/:id/ack`, `DELETE /api/alerts/:id`, `bulk-ack`, `bulk-archive` (scoped) | 401 | 200 | 200 | 403 |
+| `GET /api/pending-enrollments` | 401 | 200 | 200 | 200 |
+| `POST /api/agents/:id/approve`, `/reject` (scoped) | 401 | 200 (409 not pending) | 200 (409 not pending) | 403 |
+| `GET /api/agents`, `GET /api/metrics` | 401 | 200 | 200 | 200 |
+| `DELETE /api/agents/:id` (scoped) | 401 | 200 | 403 | 403 |
+| `GET /api/metrics/:id`, `/log-matches`, `/history`, `GET /api/uptime/:id` (scoped) | 401 | 200 | 200 | 200 |
+| `POST /api/agents/:id/` `command`, `set_interval`, `set_process_limit`, `thresholds`, `collector_config`, `maintenance`, `pause`, `resume`, `restart_collectors`, `disconnect`, `get_status`, `description`, `runbook` (scoped) | 401 | 200 | 200 (403 for a log monitor change) | 403 |
+| `GET /api/maintenance-windows`, `GET /api/silences`, `GET /api/indicators` | 401 | 200 | 200 | 200 |
+| `POST /api/maintenance-windows`, `POST /api/silences`, and `DELETE` of either (scoped; `*` allowed) | 401 | 200 | 200 | 403 |
+| `GET /api/settings`, `PUT /api/settings`, `POST /api/reports/send` | 401 | 200 in the global tenant, 403 elsewhere | 200 in the global tenant (webhook URLs masked, read-only), 403 elsewhere | 403 |
+| `GET /api/runbooks` | 401 | 200 | 200 | 200 |
+| `POST /api/runbooks`, `DELETE /api/runbooks/:id` (scoped) | 401 | 200/201 | 200/201 for an agent's runbook, 403 for a generic one | 403 |
+| `GET /api/views`, `GET /api/views/:id` | 401 | visible views | visible views | visible views |
+| `POST /api/views` | 401 | 201 | 201 | 403 |
+| `PUT` / `DELETE /api/views/:id` | 401 | own, or public | own, or public | own (403 to make it public) |
 
-| Route | none | GA | GO | GV | GRA | GRO | GRV |
-|-------|------|----|----|----|-----|-----|-----|
-| `POST /api/login`, `POST /api/logout` | public | | | | | | |
-| `GET /api/session` | 401 | 200 | 200 | 200 | 200 | 200 | 200 |
-| `GET /api/groups` | 401 | 200 | 200 | 200 | 200 | 200 | 200 |
-| `POST /api/groups` | 401 | 200 | 403 | 403 | 403 | 403 | 403 |
-| `GET /api/users` | 401 | 200 | 200 | 200 | 200 | 200 | 200 |
-| `POST /api/users` | 401 | 200 | 403 | 403 | 200 (own groups, group roles only) | 403 | 403 |
-| `PUT /api/users/:id/disable`, `/enable`, `DELETE /api/users/:id` | 401 | 200 | 403 | 403 | 403 | 403 | 403 |
-| `PUT /api/users/:id/password` | 401 | any user (404 unknown id) | own | own | own | own | own |
-| `GET /api/alerts`, `/unacknowledged` | 401 | 200 | 200 | 200 | 200 | 200 | 200 |
-| `POST /api/alerts/:id/ack`, `DELETE /api/alerts/:id`, `bulk-ack`, `bulk-archive` | 401 | 200 | 200 | 403 | scoped | scoped | 403 |
-| `GET /api/pending-enrollments` | 401 | 200 | 200 | 200 | 403 | 403 | 403 |
-| `POST /api/agents/:id/approve`, `/reject` | 401 | 200 (404 unknown, 409 not pending) | same | 403 | 403 | 403 | 403 |
-| `GET /api/agents`, `GET /api/metrics` | 401 | 200 | 200 | 200 | 200 | 200 | 200 |
-| `POST /api/agents/:id/groups` | 401 | 200 | 200 | 403 | 403 | 403 | 403 |
-| `DELETE /api/agents/:id` | 401 | 200 (404 unknown) | 403 | 403 | 200 for own groups, 403 otherwise | 403 | 403 |
-| `GET /api/metrics/:id`, `/log-matches`, `/history`, `GET /api/uptime/:id` | 401 | 200 | 200 | 200 | scoped | scoped | scoped |
-| `POST /api/agents/:id/` `command`, `set_interval`, `set_process_limit`, `thresholds`, `collector_config`, `maintenance`, `pause`, `resume`, `restart_collectors`, `disconnect`, `get_status`, `description`, `runbook` | 401 | 200 | 200 | 403 | scoped | scoped | 403 |
-| `GET /api/maintenance-windows`, `GET /api/silences` | 401 | 200 | 200 | 200 | 200 (own agents and, for windows, `*`) | same | same |
-| `POST /api/maintenance-windows`, `POST /api/silences`, and `DELETE` of either | 401 | 200 | 200 | 403 | scoped (never `*`) | scoped (never `*`) | 403 |
-| `GET /api/settings`, `PUT /api/settings`, `POST /api/reports/send` | 401 | 200 | 200 (webhook URLs masked, read-only) | 403 | 403 | 403 | 403 |
-| `GET /api/runbooks` | 401 | 200 | 200 | 200 | 200 | 200 | 200 |
-| `POST /api/runbooks`, `DELETE /api/runbooks/:id` | 401 | 200/201 | 403 | 403 | 403 | 403 | 403 |
-| `GET /api/views`, `GET /api/views/:id` | 401 | 200 | 200 | 200 | visible views | visible views | visible views |
-| `POST /api/views` | 401 | 201 | 201 | 403 | 201 (own group) | 201 (own group) | 403 |
-| `PUT` / `DELETE /api/views/:id` | 401 | 200 | 200 | 403 | own or own-group views | own or own-group views | 403 |
+Removed in 0.13.0, now 404 as unknown routes: `POST /api/groups` (groups are
+built in), `PUT /api/users/:id` (levels come from group membership) and
+`POST /api/agents/:id/groups` (agents belong to a tenant, not to groups).
 
-The exact per-row statuses, including the other-group and no-group cases, are
-in the test.
+The exact per-row statuses, including the other-tenant cases, are in the test.
 
 ## Known gaps (not changed here)
 

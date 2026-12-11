@@ -8,7 +8,8 @@ import {
   bulkArchiveAlerts,
   changeUserPassword,
   createView,
-  createGroup,
+  addGroupMember,
+  removeGroupMember,
   createMaintenanceWindow,
   createSilence,
   createUser,
@@ -55,14 +56,12 @@ describe('GIVEN agent management API actions', () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true }) });
     vi.stubGlobal('fetch', fetchMock);
 
-    await approveAgent('agent-1', [1]);
+    await approveAgent('agent-1');
     await rejectAgent('agent-1');
     await deleteAgent('agent-1');
 
     expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/agents/agent-1/approve', {
-      body: JSON.stringify({ group_ids: [1] }),
       credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
       method: 'POST',
     });
     expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/agents/agent-1/reject', {
@@ -271,24 +270,36 @@ describe('GIVEN agent management API actions', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
-  it('WHEN users and groups are created THEN admin payloads are sent to the backend', async () => {
+  it('WHEN a user is created THEN the email, password and starting group are sent', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ user_id: 7, group_id: 3 }) });
     vi.stubGlobal('fetch', fetchMock);
 
-    await createGroup('Production');
-    await createUser('operator1', 'secret', 'group_operator', [3]);
+    await createUser('operator1@example.com', 'secret', 'operator');
 
-    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/groups', {
-      body: JSON.stringify({ name: 'Production' }),
+    expect(fetchMock).toHaveBeenCalledWith('/api/users', {
+      body: JSON.stringify({ login: 'operator1@example.com', password: 'secret', group: 'operator' }),
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       method: 'POST',
     });
-    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/users', {
-      body: JSON.stringify({ username: 'operator1', password: 'secret', role: 'group_operator', group_ids: [3] }),
+  });
+
+  it('WHEN a group member is added or removed THEN the members endpoints are called', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ ok: true }) });
+    vi.stubGlobal('fetch', fetchMock);
+
+    await addGroupMember(3, 7);
+    await removeGroupMember(3, 7);
+
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/groups/3/members', {
+      body: JSON.stringify({ user_id: 7 }),
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       method: 'POST',
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/groups/3/members/7', {
+      credentials: 'include',
+      method: 'DELETE',
     });
   });
 
@@ -347,21 +358,21 @@ describe('GIVEN agent management API actions', () => {
     });
   });
 
-  it('WHEN views are created and updated THEN the selected group is included', async () => {
+  it('WHEN views are created and updated THEN no group is sent', async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ view_id: 1 }) });
     vi.stubGlobal('fetch', fetchMock);
 
-    await createView('Production', ['agent-1'], false, 7);
-    await updateView(1, 'Production Linux', ['agent-2'], false, 8);
+    await createView('Production', ['agent-1'], false);
+    await updateView(1, 'Production Linux', ['agent-2'], false);
 
     expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/views', {
-      body: JSON.stringify({ name: 'Production', agent_ids: ['agent-1'], is_public: false, group_id: 7 }),
+      body: JSON.stringify({ name: 'Production', agent_ids: ['agent-1'], is_public: false }),
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       method: 'POST',
     });
     expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/views/1', {
-      body: JSON.stringify({ name: 'Production Linux', agent_ids: ['agent-2'], is_public: false, group_id: 8 }),
+      body: JSON.stringify({ name: 'Production Linux', agent_ids: ['agent-2'], is_public: false }),
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       method: 'PUT',
@@ -497,11 +508,12 @@ describe('GIVEN read-only fetch endpoints', () => {
   });
 
   it('WHEN fetchSession is called THEN GET /api/session is called', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ username: 'admin', role: 'global_admin' }) });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ login: 'admin@example.com', level: 'admin', tenant_id: 1, global: true }) });
     vi.stubGlobal('fetch', fetchMock);
     const session = await fetchSession();
     expect(fetchMock).toHaveBeenCalledWith('/api/session', { credentials: 'include' });
-    expect(session.username).toBe('admin');
+    expect(session.login).toBe('admin@example.com');
+    expect(session.global).toBe(true);
   });
 
   it('WHEN logout is called THEN POST /api/logout is called', async () => {
@@ -512,11 +524,11 @@ describe('GIVEN read-only fetch endpoints', () => {
   });
 
   it('WHEN login is called with a new password THEN it is posted as new_password with the credentials', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ username: 'admin', role: 'global_admin' }) });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ login: 'admin@example.com', level: 'admin', tenant_id: 1, global: true }) });
     vi.stubGlobal('fetch', fetchMock);
-    await login('admin', 'secret', 'next-secret');
+    await login('admin@example.com', 'secret', 'next-secret');
     expect(fetchMock).toHaveBeenCalledWith('/api/login', {
-      body: JSON.stringify({ username: 'admin', password: 'secret', new_password: 'next-secret' }),
+      body: JSON.stringify({ login: 'admin@example.com', password: 'secret', new_password: 'next-secret' }),
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       method: 'POST',
@@ -524,11 +536,11 @@ describe('GIVEN read-only fetch endpoints', () => {
   });
 
   it('WHEN login is called THEN credentials are posted to /api/login', async () => {
-    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ username: 'admin', role: 'global_admin' }) });
+    const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => ({ login: 'admin@example.com', level: 'admin', tenant_id: 1, global: true }) });
     vi.stubGlobal('fetch', fetchMock);
-    await login('admin', 'secret');
+    await login('admin@example.com', 'secret');
     expect(fetchMock).toHaveBeenCalledWith('/api/login', {
-      body: JSON.stringify({ username: 'admin', password: 'secret' }),
+      body: JSON.stringify({ login: 'admin@example.com', password: 'secret' }),
       credentials: 'include',
       headers: { 'Content-Type': 'application/json' },
       method: 'POST',

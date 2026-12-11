@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import type { UserRole } from './models';
+import type { UserLevel } from './models';
 import { FakeApi, fail, ok } from './testing/fakeApi';
 
 async function openDashboard(api: FakeApi) {
@@ -17,36 +17,40 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('GIVEN a signed-in user, role gating', () => {
-  const tabs = (role: UserRole) => async () => {
-    await openDashboard(new FakeApi(role));
+describe('GIVEN a signed-in user, level gating', () => {
+  const tabs = (level: UserLevel, global = true) => async () => {
+    await openDashboard(new FakeApi(level, global));
     return within(screen.getByRole('navigation'))
       .getAllByRole('button')
       .map((button) => button.textContent);
   };
 
-  it('WHEN the role is a group viewer THEN operator-only and settings tabs are hidden', async () => {
-    const labels = await tabs('group_viewer')();
+  it('WHEN the level is viewer THEN operator-only and settings tabs are hidden', async () => {
+    const labels = await tabs('viewer')();
 
     expect(labels).not.toContain('Silences');
     expect(labels).not.toContain('Maintenance');
     expect(labels).not.toContain('Settings');
   });
 
-  it('WHEN the role is a group operator THEN silences and maintenance show but settings stays hidden', async () => {
-    const labels = await tabs('group_operator')();
+  it('WHEN an operator signs in to another tenant THEN silences and maintenance show but settings stays hidden', async () => {
+    const labels = await tabs('operator', false)();
 
     expect(labels).toContain('Silences');
     expect(labels).toContain('Maintenance');
     expect(labels).not.toContain('Settings');
   });
 
-  it('WHEN the role is a global operator THEN settings is available', async () => {
-    expect(await tabs('global_operator')()).toContain('Settings');
+  it('WHEN a global viewer signs in THEN settings stays hidden', async () => {
+    expect(await tabs('viewer', true)()).not.toContain('Settings');
+  });
+
+  it('WHEN the session is an operator of the global tenant THEN settings is available', async () => {
+    expect(await tabs('operator')()).toContain('Settings');
   });
 
   it('WHEN a viewer opens the agent list THEN the command buttons are disabled', async () => {
-    await openDashboard(new FakeApi('global_viewer'));
+    await openDashboard(new FakeApi('viewer'));
     goTo('Agents');
 
     const restart = await screen.findByRole('button', { name: 'Restart' });
@@ -57,7 +61,7 @@ describe('GIVEN a signed-in user, role gating', () => {
 
 describe('GIVEN an action that the server rejects', () => {
   it('WHEN the action fails THEN the page shows the server message', async () => {
-    const api = new FakeApi('global_admin').on('POST /api/agents/agent-1/restart_collectors', fail(500, 'agent is not connected'));
+    const api = new FakeApi('admin').on('POST /api/agents/agent-1/restart_collectors', fail(500, 'agent is not connected'));
     await openDashboard(api);
     goTo('Agents');
 
@@ -67,7 +71,7 @@ describe('GIVEN an action that the server rejects', () => {
   });
 
   it('WHEN the next action succeeds THEN the earlier error is cleared', async () => {
-    const api = new FakeApi('global_admin').on('POST /api/agents/agent-1/restart_collectors', fail(500, 'agent is not connected'));
+    const api = new FakeApi('admin').on('POST /api/agents/agent-1/restart_collectors', fail(500, 'agent is not connected'));
     await openDashboard(api);
     goTo('Agents');
     fireEvent.click(await screen.findByRole('button', { name: 'Restart' }));
@@ -82,7 +86,7 @@ describe('GIVEN an action that the server rejects', () => {
 
 describe('GIVEN data that fails to load', () => {
   it('WHEN the agent list cannot be loaded THEN an error is shown, not "no agents"', async () => {
-    const api = new FakeApi('global_admin').on('GET /api/agents', fail(500, 'store unavailable'));
+    const api = new FakeApi('admin').on('GET /api/agents', fail(500, 'store unavailable'));
     await openDashboard(api);
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not load dashboard data: store unavailable');
@@ -90,14 +94,14 @@ describe('GIVEN data that fails to load', () => {
   });
 
   it('WHEN the alerts list cannot be loaded THEN the monitoring page says so instead of showing a clear board', async () => {
-    const api = new FakeApi('global_admin').on('GET /api/alerts/unacknowledged', fail(500, 'database is locked'));
+    const api = new FakeApi('admin').on('GET /api/alerts/unacknowledged', fail(500, 'database is locked'));
     await openDashboard(api);
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Could not load alerts: database is locked');
   });
 
   it('WHEN silences cannot be loaded THEN the silences page does not claim there are none', async () => {
-    const api = new FakeApi('global_admin').on('GET /api/silences', fail(500, 'database is locked'));
+    const api = new FakeApi('admin').on('GET /api/silences', fail(500, 'database is locked'));
     await openDashboard(api);
     goTo('Silences');
 
@@ -109,7 +113,7 @@ describe('GIVEN data that fails to load', () => {
 describe('GIVEN an expired session', () => {
   it('WHEN a poll returns 401 THEN the login screen shows with an expiry notice and polling stops', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    const api = new FakeApi('global_admin');
+    const api = new FakeApi('admin');
     api.install();
     render(<App />);
     await screen.findByRole('navigation', { name: 'Dashboard views' });
@@ -126,7 +130,7 @@ describe('GIVEN an expired session', () => {
   });
 
   it('WHEN the user logs out on purpose THEN no expiry notice is shown', async () => {
-    const api = new FakeApi('global_admin');
+    const api = new FakeApi('admin');
     await openDashboard(api);
 
     fireEvent.click(screen.getByRole('button', { name: 'Log out' }));
@@ -138,7 +142,7 @@ describe('GIVEN an expired session', () => {
 
 describe('GIVEN the settings page', () => {
   it('WHEN settings fail to load THEN the form is not shown and defaults can never be saved', async () => {
-    const api = new FakeApi('global_admin').on('GET /api/settings', fail(500, 'config unreadable'));
+    const api = new FakeApi('admin').on('GET /api/settings', fail(500, 'config unreadable'));
     await openDashboard(api);
     goTo('Settings');
 
@@ -149,7 +153,7 @@ describe('GIVEN the settings page', () => {
 
   it('WHEN settings load THEN the real values fill the form and an edit is saved', async () => {
     const settings = { webhook_url: 'https://hooks.example.com/x', offline_after_seconds: 45, escalation_timeout_seconds: 600, metrics_retention_days: 7, reports_enabled: false, reports_schedule: 'daily', reports_hour: 8, reports_day_of_week: 1, reports_webhook_url: '' };
-    const api = new FakeApi('global_admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', ok());
+    const api = new FakeApi('admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', ok());
     await openDashboard(api);
     goTo('Settings');
 
@@ -161,7 +165,7 @@ describe('GIVEN the settings page', () => {
 
   it('WHEN a save fails THEN the edited values stay in the form with the server message', async () => {
     const settings = { webhook_url: '', offline_after_seconds: 45, escalation_timeout_seconds: 600, metrics_retention_days: 7, reports_enabled: false, reports_schedule: 'daily', reports_hour: 8, reports_day_of_week: 1, reports_webhook_url: '' };
-    const api = new FakeApi('global_admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', fail(400, 'offline_after_seconds out of range'));
+    const api = new FakeApi('admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', fail(400, 'offline_after_seconds out of range'));
     await openDashboard(api);
     goTo('Settings');
 
@@ -175,7 +179,7 @@ describe('GIVEN the settings page', () => {
 
 describe('GIVEN a form whose save fails', () => {
   it('WHEN adding a silence fails THEN the typed reason stays and the error is shown by the form', async () => {
-    const api = new FakeApi('global_admin').on('POST /api/silences', fail(400, 'until_ms must be in the future'));
+    const api = new FakeApi('admin').on('POST /api/silences', fail(400, 'until_ms must be in the future'));
     await openDashboard(api);
     goTo('Silences');
 
@@ -187,7 +191,7 @@ describe('GIVEN a form whose save fails', () => {
   });
 
   it('WHEN adding a silence succeeds THEN the reason is cleared', async () => {
-    const api = new FakeApi('global_admin').on('POST /api/silences', ok({ silence_id: 1 }));
+    const api = new FakeApi('admin').on('POST /api/silences', ok({ silence_id: 1 }));
     await openDashboard(api);
     goTo('Silences');
 
@@ -198,8 +202,8 @@ describe('GIVEN a form whose save fails', () => {
   });
 
   it('WHEN changing a password fails THEN the dialog stays open with the typed password', async () => {
-    const api = new FakeApi('global_admin')
-      .on('GET /api/users', ok([{ user_id: 2, username: 'bob', role: 'group_viewer', group_ids: [], disabled: false, built_in: false }]))
+    const api = new FakeApi('admin')
+      .on('GET /api/users', ok([{ user_id: 2, login: 'bob@example.com', level: 'viewer', group_ids: [], disabled: false, built_in: false }]))
       .on('PUT /api/users/2/password', fail(400, 'password must be at least 15 characters'));
     await openDashboard(api);
     goTo('Users');
@@ -213,8 +217,8 @@ describe('GIVEN a form whose save fails', () => {
   });
 
   it('WHEN the password dialog opens THEN it says what a new password needs', async () => {
-    const api = new FakeApi('global_admin')
-      .on('GET /api/users', ok([{ user_id: 2, username: 'bob', role: 'group_viewer', group_ids: [], disabled: false, built_in: false }]));
+    const api = new FakeApi('admin')
+      .on('GET /api/users', ok([{ user_id: 2, login: 'bob@example.com', level: 'viewer', group_ids: [], disabled: false, built_in: false }]));
     await openDashboard(api);
     goTo('Users');
 
@@ -223,86 +227,53 @@ describe('GIVEN a form whose save fails', () => {
     expect(screen.getByText('At least 15 characters, and not the current password.')).toBeInTheDocument();
   });
 
-  it('WHEN a global admin edits a user THEN only the changed role is sent and the dialog closes', async () => {
-    const api = new FakeApi('global_admin')
-      .on('GET /api/groups', ok([{ group_id: 1, name: 'Ops', built_in: false }]))
-      .on('GET /api/users', ok([{ user_id: 2, username: 'bob', role: 'group_viewer', group_ids: [1], disabled: false, built_in: false }]))
-      .on('PUT /api/users/2', ok());
+  it('WHEN the users page loads THEN each user shows the login, the level and the names of their groups', async () => {
+    const api = new FakeApi('admin')
+      .on('GET /api/groups', ok([{ group_id: 1, name: 'viewer' }, { group_id: 2, name: 'operator' }, { group_id: 3, name: 'admin' }]))
+      .on('GET /api/users', ok([{ user_id: 2, login: 'bob@example.com', level: 'operator', group_ids: [1, 2], disabled: false, built_in: false }]));
     await openDashboard(api);
     goTo('Users');
 
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
-    fireEvent.change(within(screen.getByRole('dialog', { name: 'Edit bob' })).getByLabelText('Account type'), { target: { value: 'group_operator' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    const row = (await screen.findByText('bob@example.com')).closest('tr') as HTMLElement;
 
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Edit bob' })).toBeNull());
-    expect(api.calls.find((call) => call.method === 'PUT' && call.path === '/api/users/2')?.body).toEqual({ role: 'group_operator' });
+    expect(within(row).getByText('Operator')).toBeInTheDocument();
+    expect(within(row).getByText('viewer, operator')).toBeInTheDocument();
+    expect(within(row).queryByRole('button', { name: 'Edit' })).toBeNull();
   });
 
-  it('WHEN the edit dialog is open THEN Cancel and the Close button both close it', async () => {
-    const api = new FakeApi('global_admin')
-      .on('GET /api/users', ok([{ user_id: 2, username: 'bob', role: 'group_viewer', group_ids: [], disabled: false, built_in: false }]));
-    await openDashboard(api);
-    goTo('Users');
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Edit bob' })).getByRole('button', { name: 'Close' }));
-    expect(screen.queryByRole('dialog', { name: 'Edit bob' })).toBeNull();
-
-    fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
-    fireEvent.click(within(screen.getByRole('dialog', { name: 'Edit bob' })).getByRole('button', { name: 'Cancel' }));
-    expect(screen.queryByRole('dialog', { name: 'Edit bob' })).toBeNull();
-  });
-
-  it('WHEN the server refuses to demote the last global admin THEN the dialog stays open with the message', async () => {
-    const api = new FakeApi('global_admin')
-      .on('GET /api/users', ok([{ user_id: 2, username: 'bob', role: 'global_admin', group_ids: [], disabled: false, built_in: false }]))
-      .on('PUT /api/users/2', fail(409, 'cannot remove or demote the last global admin'));
-    await openDashboard(api);
-    goTo('Users');
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
-    fireEvent.change(within(screen.getByRole('dialog', { name: 'Edit bob' })).getByLabelText('Account type'), { target: { value: 'group_viewer' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-
-    expect(await screen.findByRole('alert')).toHaveTextContent('cannot remove or demote the last global admin');
-    expect(screen.getByRole('dialog', { name: 'Edit bob' })).toBeInTheDocument();
-  });
-
-  it('WHEN a group admin views users THEN controls appear only for users inside their groups', async () => {
-    const user = (id: number, name: string, role: string, group_ids: number[]) => ({ user_id: id, username: name, role, group_ids, disabled: false, built_in: false });
-    const api = new FakeApi('group_admin')
-      .on('GET /api/groups', ok([{ group_id: 1, name: 'Ops', built_in: false }]))
-      .on('GET /api/users', ok([
-        user(1, 'tester', 'group_admin', [1]),
-        user(2, 'inside', 'group_viewer', [1]),
-        user(3, 'shared', 'group_viewer', [1, 2]),
-        user(4, 'global', 'global_operator', [1]),
-      ]));
+  it('WHEN an admin views users THEN Disable and Delete are offered for everyone but the built-in user', async () => {
+    const user = (id: number, login: string, built_in: boolean) => ({ user_id: id, login, level: 'viewer', group_ids: [], disabled: false, built_in });
+    const api = new FakeApi('admin').on('GET /api/users', ok([user(1, 'thewatcher', true), user(2, 'bob@example.com', false)]));
     await openDashboard(api);
     goTo('Users');
 
     const rowFor = async (name: string) => (await screen.findByText(name)).closest('tr') as HTMLElement;
-    const inside = within(await rowFor('inside'));
-    expect(inside.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
-    expect(inside.getByRole('button', { name: 'Disable' })).toBeInTheDocument();
-    expect(inside.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
-    // The server only lets a global admin or the user change a password.
-    expect(inside.queryByRole('button', { name: 'Password' })).toBeNull();
+    const bob = within(await rowFor('bob@example.com'));
+    expect(bob.getByRole('button', { name: 'Disable' })).toBeInTheDocument();
+    expect(bob.getByRole('button', { name: 'Delete' })).toBeInTheDocument();
+    expect(bob.getByRole('button', { name: 'Password' })).toBeInTheDocument();
 
-    const shared = within(await rowFor('shared'));
-    expect(shared.getByRole('button', { name: 'Edit' })).toBeInTheDocument();
-    expect(shared.queryByRole('button', { name: 'Disable' })).toBeNull();
-    expect(shared.queryByRole('button', { name: 'Delete' })).toBeNull();
+    const builtIn = within(await rowFor('thewatcher'));
+    expect(builtIn.queryByRole('button', { name: 'Disable' })).toBeNull();
+    expect(builtIn.queryByRole('button', { name: 'Delete' })).toBeNull();
+  });
 
-    const global = within(await rowFor('global'));
-    expect(global.queryByRole('button', { name: 'Edit' })).toBeNull();
-    expect(global.queryByRole('button', { name: 'Disable' })).toBeNull();
+  it('WHEN an operator views users THEN there are no account controls and no New User form', async () => {
+    const api = new FakeApi('operator').on('GET /api/users', ok([{ user_id: 2, login: 'bob@example.com', level: 'viewer', group_ids: [], disabled: false, built_in: false }]));
+    await openDashboard(api);
+    goTo('Users');
+
+    const row = (await screen.findByText('bob@example.com')).closest('tr') as HTMLElement;
+
+    expect(within(row).queryByRole('button', { name: 'Disable' })).toBeNull();
+    expect(within(row).queryByRole('button', { name: 'Delete' })).toBeNull();
+    expect(within(row).queryByRole('button', { name: 'Password' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Add User' })).toBeNull();
   });
 
   it('WHEN acknowledging an alert fails THEN the dialog stays open with the typed note', async () => {
     const alert = { alert_id: 9, agent_id: 'agent-1', indicator: 'cpu', old_status: 'green', new_status: 'red', message: 'cpu high', created_at: 1000, acknowledged_by: '', acknowledged_at: 0, deleted_at: 0, note: '', escalated_at: 0 };
-    const api = new FakeApi('global_admin')
+    const api = new FakeApi('admin')
       .on('GET /api/alerts', ok([alert]))
       .on('GET /api/alerts/unacknowledged', ok([alert]))
       .on('POST /api/alerts/9/ack', fail(409, 'alert already archived'));
@@ -321,7 +292,7 @@ describe('GIVEN a form whose save fails', () => {
 describe('GIVEN the alerts page with archived alerts shown', () => {
   it('WHEN the dashboard polls THEN archived alerts load once, not on every poll', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
-    const api = new FakeApi('global_admin');
+    const api = new FakeApi('admin');
     await openDashboard(api);
     goTo('Alerts');
     fireEvent.click(await screen.findByLabelText('Show archived'));

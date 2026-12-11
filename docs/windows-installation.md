@@ -256,7 +256,10 @@ The agent enrolls and then keeps retrying until an operator approves it.
 
 **Upgrade.** Run the newer installer. It stops its own service, replaces the
 files, registers the service again and starts it if it was running. Config,
-keys and the database in `C:\ProgramData\TheWatcher` are kept.
+keys and the database in `C:\ProgramData\TheWatcher` are kept. Upgrading the
+server from a release before 0.13.0 needs a new database and the agents
+approved again: follow
+[Upgrading to 0.13.0](installation.md#upgrading-to-0130-from-an-earlier-release).
 
 **Back up** the config and the database together. The server config holds the
 CURVE secret key: restoring a database with a new key pair means every agent

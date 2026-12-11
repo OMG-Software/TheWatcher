@@ -23,9 +23,9 @@ import { SilencesPage } from './pages/SilencesPage';
 import { UsersPage } from './pages/UsersPage';
 import { ViewsPage } from './pages/ViewsPage';
 import type { SessionInfo } from './models';
-import { canDeleteAgents, canEditWebhooks, canOperate, isGlobal } from './permissions';
-import { summaryCounts, toDisplayAlerts, type OverviewGroupFilter } from './status';
-import { NAV_ITEMS, accountTypeLabel, colorLabel, type DashboardView } from './uiLogic';
+import { canChangeLogMonitors, canDeleteAgents, canEditWebhooks, canOperate, canViewSettings, canWriteGenericRunbooks } from './permissions';
+import { summaryCounts, toDisplayAlerts } from './status';
+import { NAV_ITEMS, levelLabel, colorLabel, type DashboardView } from './uiLogic';
 
 /** Session gate: the login page until signed in, then the dashboard. */
 export function App() {
@@ -61,7 +61,6 @@ function Dashboard({
   const [view, setView] = React.useState<DashboardView>('monitoring');
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set());
   const [configAgentId, setConfigAgentId] = React.useState<string | null>(null);
-  const [overviewGroupFilter, setOverviewGroupFilter] = React.useState<OverviewGroupFilter>('all');
 
   const { agents, pending, groups, alerts, allAlerts, users, maintenanceWindows, silences, customViews, sectionErrors, loadedAt, error, loading, refresh } = useDashboardData();
   const { isBusy, runAction, clearFailure, context: failureState } = useRunAction(refresh);
@@ -70,8 +69,7 @@ function Dashboard({
 
   const counts = summaryCounts(agents);
   const displayAlerts = toDisplayAlerts(alerts, agents);
-  const global = isGlobal(session.role);
-  const operator = canOperate(session.role);
+  const operator = canOperate(session.level);
   const configAgent = agents.find((agent) => agent.id === configAgentId) ?? null;
   // Until the first load succeeds there is nothing real to show, so the pages
   // are replaced by "loading" or "load failed". Settings loads for itself.
@@ -93,7 +91,7 @@ function Dashboard({
         <nav className="nav-tabs" aria-label="Dashboard views">
           {NAV_ITEMS.map((item) => {
             if (item.requiresOperator && !operator) return null;
-            if (item.requiresGlobalOperator && !(global && operator)) return null;
+            if (item.requiresSettings && !canViewSettings(session)) return null;
             const label = item.view === 'views' ? `Views${customViews.length > 0 ? ` (${customViews.length})` : ''}` : item.label;
             return <NavTab key={item.view} view={view} target={item.view} setView={changeView} label={label} />;
           })}
@@ -103,7 +101,7 @@ function Dashboard({
             <strong>{loadedAt ? loadedAt.toUTCString().replace('GMT', 'UTC') : 'Not synced'}</strong>
           </span>
           <span>
-            {session.username} <strong>{accountTypeLabel(session.role)}</strong>
+            {session.login} <strong>{levelLabel(session.level)}</strong>
           </span>
           <button className="icon-button" onClick={retry} aria-label="Refresh dashboard">
             <RefreshCw size={14} />
@@ -140,7 +138,6 @@ function Dashboard({
       {!unloaded && view === 'monitoring' ? (
         <>
           {sectionErrors.alerts ? <LoadFailed what="alerts" message={sectionErrors.alerts} onRetry={retry} /> : null}
-          {sectionErrors.groups ? <LoadFailed what="groups" message={sectionErrors.groups} onRetry={retry} /> : null}
           {alerts.length > 0 ? (
             <div className="alert-strip">
               {displayAlerts.slice(0, 4).map((alert) => (
@@ -180,11 +177,7 @@ function Dashboard({
           <MonitoringPage
             agents={activeView ? agents.filter((a) => activeView.agent_ids.includes(a.id)) : agents}
             expanded={expanded}
-            groupFilter={overviewGroupFilter}
-            groups={groups}
-            global={global}
             setExpanded={setExpanded}
-            setGroupFilter={setOverviewGroupFilter}
           />
           ) : <div className="banner">Loading view...</div>}
         </>
@@ -192,7 +185,6 @@ function Dashboard({
       {!unloaded && view === 'views' ? (
         <>
           {sectionErrors.views ? <LoadFailed what="views" message={sectionErrors.views} onRetry={retry} /> : null}
-          {sectionErrors.groups ? <LoadFailed what="groups" message={sectionErrors.groups} onRetry={retry} /> : null}
           <ViewsPage
             agents={agents}
             isBusy={isBusy}
@@ -202,24 +194,21 @@ function Dashboard({
             session={session}
             views={customViews}
             onOpenView={(viewId) => { setActiveViewId(viewId); setView('monitoring'); }}
-            groups={groups}
           />
         </>
       ) : null}
       {!unloaded && view === 'agents' ? (
         <>
           {sectionErrors.pending ? <LoadFailed what="pending enrollments" message={sectionErrors.pending} onRetry={retry} /> : null}
-          {sectionErrors.groups ? <LoadFailed what="groups" message={sectionErrors.groups} onRetry={retry} /> : null}
           <AgentsPage
             agents={agents}
             isBusy={isBusy}
-            groups={groups}
             onConfigure={setConfigAgentId}
-            canDelete={canDeleteAgents(session.role)}
+            canDelete={canDeleteAgents(session.level)}
             operator={operator}
-            pending={global && operator ? pending : []}
+            pending={operator ? pending : []}
             pendingLoadFailed={Boolean(sectionErrors.pending)}
-            showPending={global && operator}
+            showPending={operator}
             runAction={runAction}
           />
         </>
@@ -229,10 +218,9 @@ function Dashboard({
           key={configAgent.id}
           agent={configAgent}
           busy={isBusy(`${configAgent.id}:collector_config`)}
+          canEditLogs={canChangeLogMonitors(session.level)}
           onClose={() => setConfigAgentId(null)}
           operator={operator && canManageAgent(configAgent)}
-          global={global}
-          groups={groups}
           runAction={runAction}
         />
       ) : null}
@@ -245,16 +233,16 @@ function Dashboard({
       {!unloaded && view === 'maintenance' ? (
         <>
           {sectionErrors.maintenanceWindows ? <LoadFailed what="maintenance windows" message={sectionErrors.maintenanceWindows} onRetry={retry} /> : null}
-          <MaintenancePage agents={agents} isBusy={isBusy} global={global} loadFailed={Boolean(sectionErrors.maintenanceWindows)} operator={operator} runAction={runAction} windows={maintenanceWindows} />
+          <MaintenancePage agents={agents} isBusy={isBusy} loadFailed={Boolean(sectionErrors.maintenanceWindows)} operator={operator} runAction={runAction} windows={maintenanceWindows} />
         </>
       ) : null}
       {!unloaded && view === 'silences' ? (
         <>
           {sectionErrors.silences ? <LoadFailed what="silence rules" message={sectionErrors.silences} onRetry={retry} /> : null}
-          <SilencesPage agents={agents} isBusy={isBusy} global={global} loadFailed={Boolean(sectionErrors.silences)} operator={operator} runAction={runAction} silences={silences} />
+          <SilencesPage agents={agents} isBusy={isBusy} loadFailed={Boolean(sectionErrors.silences)} operator={operator} runAction={runAction} silences={silences} />
         </>
       ) : null}
-      {!unloaded && view === 'runbooks' ? <RunbooksPage agents={agents} global={global} isBusy={isBusy} runAction={runAction} /> : null}
+      {!unloaded && view === 'runbooks' ? <RunbooksPage agents={agents} canWriteGeneric={canWriteGenericRunbooks(session.level)} isBusy={isBusy} runAction={runAction} /> : null}
       {!unloaded && view === 'users' ? (
         <>
           {sectionErrors.users ? <LoadFailed what="users" message={sectionErrors.users} onRetry={retry} /> : null}
@@ -262,7 +250,7 @@ function Dashboard({
           <UsersPage isBusy={isBusy} groups={groups} runAction={runAction} session={session} users={users} />
         </>
       ) : null}
-      {view === 'settings' ? <SettingsPage canEditWebhooks={canEditWebhooks(session.role)} runAction={runAction} /> : null}
+      {view === 'settings' ? <SettingsPage canEditWebhooks={canEditWebhooks(session)} runAction={runAction} /> : null}
       <AppFooter />
     </ActionFailureContext.Provider>
   );

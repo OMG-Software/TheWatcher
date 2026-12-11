@@ -44,8 +44,11 @@ Responsibilities:
   succeeded. These wildcard values are for tests; the config loader does not
   treat them specially.
 - Persist agents and metrics through the `Store` trait: `SqliteStore` (default) or `PostgresStore` (`DB_TYPE=postgres`).
-- Persist users, groups, sessions, status history, alerts, silences, views,
-  runbooks, maintenance windows, log matches, and server settings.
+- Persist tenants, their groups and users, sessions, status history, alerts,
+  silences, views, runbooks, maintenance windows, log matches, and server
+  settings.
+- Keep every tenant's records apart: a session reads and changes only its
+  own tenant's records ([Tenants](#tenants)).
 - Persist per-agent CPU, memory, disk, and network status thresholds.
 - Approve/reject/delete enrolled agents.
 - Dispatch queued commands to agents over the existing agent connection.
@@ -368,25 +371,62 @@ time; see [Rust server](rust-server.md#postgresql)) both persist:
 - connected and maintenance state;
 - maintenance reason and optional expiry;
 - collection interval and process limit;
-- agent and user group membership;
-- users, roles, password hashes, and sessions;
+- tenants, each with its three groups (`viewer`, `operator`, `admin`);
+- users (email logins), their group membership, password hashes, and sessions;
+- the tenant of every agent, silence, maintenance window, runbook and view;
 - status history and soft-deletable alerts;
 - runtime server settings such as thresholds and webhook URL;
 - first seen and last seen timestamps;
 - metric snapshots;
 - silences, saved views, runbooks, maintenance windows, and matched log lines.
 
-Schema migrations are additive and idempotent in both backends:
-the SQLite schema setup adds missing columns after a column check; the
-PostgreSQL one uses `ADD COLUMN IF NOT EXISTS` and
-`current_schema()`, so the store lives in whichever schema the connection's
-`search_path` selects (set it with `options=-csearch_path=myschema` in
-`POSTGRES_DSN`; the default is `public`). The PostgreSQL constructor runs the
-whole migration and the default-admin bootstrap in one transaction that holds
-`pg_advisory_xact_lock`, so server nodes starting together queue behind one
-another instead of racing, and a failed start leaves nothing half migrated.
+Both backends create their tables on first start (`CREATE TABLE IF NOT
+EXISTS`) and do not migrate: a database made by a release before 0.13.0 (it
+has `agents` or `users` but no `tenants`) is refused before anything is
+written, with an error that asks for an empty database
+([ADR-0023](adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md)).
+PostgreSQL uses `current_schema()`, so the store lives in whichever schema the
+connection's `search_path` selects (set it with `options=-csearch_path=myschema`
+in `POSTGRES_DSN`; the default is `public`). The bootstrap of a new database
+creates the global tenant (id 1), its three groups and the built-in admin
+`thewatcher` in its `admin` group, in one transaction. The PostgreSQL
+constructor runs the schema setup and that bootstrap in one transaction that
+holds `pg_advisory_xact_lock`, so server nodes starting together queue behind
+one another instead of racing, and a failed start leaves nothing half made.
 The lock is transaction-scoped on purpose: it also works behind pgBouncer in
 transaction pooling mode.
+
+### Tenants
+
+Every user belongs to one tenant, and so does every agent, silence,
+maintenance window, runbook and view; an alert belongs to its agent's tenant
+([ADR-0018](adr/0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md)).
+A session carries its user's tenant, level and whether that tenant is the
+global one; the store reads all three with the session on every request, the
+level being the highest of the user's groups
+([ADR-0019](adr/0019-permissions-come-from-three-built-in-groups-in-each-tenant.md)).
+
+- The API passes `session.tenant_id` to every store list (users, groups,
+  silences, maintenance windows, runbooks, views, alerts through
+  `AlertQuery.tenant_id`) and checks the tenant of every record a request names
+  (`api/auth.rs`: `require_agent_access`, `user_in_tenant`, and per-route
+  checks): another tenant's record is 403, an unknown id 404.
+- Membership and account changes take the acting tenant and refuse another
+  tenant's user or group inside their write transaction (`OUT_OF_SCOPE`); the
+  same transaction enforces that a user keeps a group (`ONLY_GROUP`), that a
+  tenant keeps an enabled admin (`LAST_ADMIN`) and that the built-in admin
+  stays one (`BUILT_IN_ADMIN`).
+- The status engine and the store's `is_silenced` and runbook lookup match a
+  `*` window, `*` silence or generic runbook only to agents of the same
+  tenant.
+- An agent's tenant is written when its record is created and never by
+  `upsert_agent` afterwards. In this release enrollment always uses the global
+  tenant; per-tenant enrollment tokens come later
+  ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
+- Logins are unique on the whole server by their lower-cased form
+  (`access::login_key`, a unique `users.login_key` column), computed in Rust so
+  that both backends agree
+  ([ADR-0020](adr/0020-users-sign-in-with-an-email-address.md)).
 
 ### SQLite and PostgreSQL behave the same
 
@@ -400,7 +440,8 @@ the contract is now:
 | `get_metrics_in_window` | Newest `limit` rows (default 2,880) in `[since, until]`, oldest first. |
 | Limit of 0 or less (`get_metrics`, `get_metrics_in_window`, `list_status_history`, `list_log_matches`) | Returns no rows. |
 | Status history, metrics, alerts, agents, silences, log matches, views, runbooks, maintenance windows | Ordered by the documented column, then by id (or agent id), so ties are deterministic. |
-| `list_groups`, `list_users` | Byte order of the name (PostgreSQL uses `COLLATE "C"`, not the database collation). |
+| `list_groups` | By level: `viewer`, `operator`, `admin`. |
+| `list_users` | Byte order of the lower-cased login (PostgreSQL uses `COLLATE "C"`, not the database collation). |
 | `latest_metrics` | One row per agent; the later insert wins a timestamp tie; sorted by agent id. |
 | `create_session` with an existing token | Replaces that session. |
 | `prune_metrics_before` | Deletes in batches of 5,000 rows, using `metrics(timestamp_ms)`. |
@@ -453,7 +494,7 @@ Files: `store/mod.rs` (`Synchronized`), `store/postgres/raii.rs`.
   rusqlite's transaction): it begins on construction, rolls back on drop unless
   `commit()` succeeded, and never fails from the drop, so the original error
   is kept. Do not start a transaction inside another one: share a private
-  helper that does not begin its own (see `replace_agent_groups`).
+  helper that does not begin its own (see `create_user_row`).
   PostgreSQL runs at READ COMMITTED whatever the DSN, role or database
   default says: `postgres::raii::Connection` sets it as the session default
   right after connecting (this covers single-statement writes such as the
@@ -463,6 +504,16 @@ Files: `store/mod.rs` (`Synchronized`), `store/postgres/raii.rs`.
   lock; under REPEATABLE READ or SERIALIZABLE (for example `options=-c
   default_transaction_isolation=serializable` in the DSN) those waits would
   end in serialization errors.
+  Locks are taken in one order: the tenant's admin `groups` row, then a
+  `users` row, then a `sessions` row. Every change that can take an enabled
+  member out of a tenant's admin group (disabling or deleting a user, taking a
+  user out of `admin`) first locks that group's row `FOR NO KEY UPDATE` and
+  only then runs the last-admin check, in a new statement that sees what the
+  previous holder committed, so two removals of two different admins cannot
+  both pass it. That lock does not conflict with the `FOR KEY SHARE` an insert
+  into `user_groups` takes, so adding members and creating users never wait
+  for it. Taking a user out of a group also locks the user's row, so two
+  removals of a user's last two groups cannot both leave them groupless.
   Transactions that lock both a `users` row and a `sessions` row take the
   `users` row first: a disable, an admin reset and a self-service password
   change (whose UPDATE locks the user and which then locks the caller's
@@ -504,7 +555,7 @@ Files: `store/mod.rs` (`Synchronized`), `store/postgres/raii.rs`.
 
 ## REST API
 
-Implemented in `server-rs/src/api/` (hyper 1 on tokio; see [Server threading](#server-threading)). The complete route list with roles, request
+Implemented in `server-rs/src/api/` (hyper 1 on tokio; see [Server threading](#server-threading)). The complete route list with levels, request
 and response shapes, error codes and input limits is in [api.md](api.md); the
 table below is a summary of the main endpoints.
 
@@ -515,15 +566,13 @@ table below is a summary of the main endpoints.
 | `GET /api/session` | Return the current session. |
 | `GET /api/agents` | List approved agents and runtime state, including `ip_address`. |
 | `GET /api/pending-enrollments` | List pending enrollment records, including `ip_address`. |
-| `POST /api/agents/:id/approve` | Approve enrollment, assign groups, and add the agent key to ZAP. |
+| `POST /api/agents/:id/approve` | Approve enrollment and add the agent key to ZAP. |
 | `POST /api/agents/:id/reject` | Reject enrollment and remove the key from ZAP. |
-| `POST /api/agents/:id/groups` | Replace an approved agent's group memberships. |
 | `DELETE /api/agents/:id` | Delete the agent and its metrics. |
-| `GET /api/groups` | List groups. |
-| `POST /api/groups` | Create a group. |
-| `GET /api/users` | List users. |
-| `POST /api/users` | Create a user with role and groups. |
-| `PUT /api/users/:id` | Change a user's role and/or groups (`{"role": ..., "group_ids": [...]}`; send only what changes). |
+| `GET /api/groups` | List the tenant's three groups. |
+| `POST /api/groups/:id/members`, `DELETE /api/groups/:id/members/:user_id` | Put a user in a group, or take them out of one. |
+| `GET /api/users` | List the tenant's users. |
+| `POST /api/users` | Create a user (`{login, password, group}`) in the caller's tenant. |
 | `PUT /api/users/:id/disable`, `PUT /api/users/:id/enable`, `DELETE /api/users/:id` | Disable, re-enable or delete a user. |
 | `PUT /api/users/:id/password` | Change a password; changing your own needs `current_password`, an admin reset of another user does not. |
 | `GET /api/alerts` | List active alerts. |
@@ -560,7 +609,7 @@ dashboard/src/styles.css
 ```
 
 The dashboard is a React + TypeScript + Vite app. It authenticates with the
-server API, polls approved agents, metrics, pending enrollments, groups, users,
+server API, polls the tenant's approved agents, metrics, pending enrollments, groups, users,
 and alerts, maps backend rows into dashboard view models, and provides operator
 controls for runtime settings, commands, maintenance, alert handling, and
 deletion.

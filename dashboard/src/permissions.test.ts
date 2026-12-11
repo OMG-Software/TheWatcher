@@ -1,67 +1,62 @@
 import { describe, expect, it } from 'vitest';
-import { canDeleteAgents, canEditMembership, canEditWebhooks, canManageAccount, canManageGroups, canManageUsers, canOperate, isGlobal } from './permissions';
-import type { UserRole } from './models';
+import {
+  canChangeLogMonitors,
+  canDeleteAgents,
+  canEditWebhooks,
+  canManageAccount,
+  canManageUsers,
+  canOperate,
+  canViewSettings,
+  canWriteGenericRunbooks,
+} from './permissions';
+import type { UserLevel } from './models';
 
-const ALL_ROLES: UserRole[] = ['global_admin', 'global_operator', 'global_viewer', 'group_admin', 'group_operator', 'group_viewer'];
+const ALL_LEVELS: UserLevel[] = ['viewer', 'operator', 'admin'];
 
-const rolesWhere = (predicate: (role: UserRole) => boolean) => ALL_ROLES.filter(predicate);
+const levelsWhere = (predicate: (level: UserLevel) => boolean) => ALL_LEVELS.filter(predicate);
 
-describe('GIVEN the role helpers in permissions', () => {
-  it('WHEN isGlobal is asked THEN only the global roles qualify', () => {
-    expect(rolesWhere(isGlobal)).toEqual(['global_admin', 'global_operator', 'global_viewer']);
-  });
-
+describe('GIVEN the level helpers in permissions', () => {
   it('WHEN canOperate is asked THEN admins and operators qualify but viewers do not', () => {
-    expect(rolesWhere(canOperate)).toEqual(['global_admin', 'global_operator', 'group_admin', 'group_operator']);
+    expect(levelsWhere(canOperate)).toEqual(['operator', 'admin']);
   });
 
   it('WHEN canManageUsers is asked THEN only admins qualify', () => {
-    expect(rolesWhere(canManageUsers)).toEqual(['global_admin', 'group_admin']);
+    expect(levelsWhere(canManageUsers)).toEqual(['admin']);
   });
 
-  it('WHEN canManageGroups is asked THEN only the global admin qualifies', () => {
-    expect(rolesWhere(canManageGroups)).toEqual(['global_admin']);
+  it('WHEN canDeleteAgents, canChangeLogMonitors or canWriteGenericRunbooks is asked THEN only admins qualify', () => {
+    expect(levelsWhere(canDeleteAgents)).toEqual(['admin']);
+    expect(levelsWhere(canChangeLogMonitors)).toEqual(['admin']);
+    expect(levelsWhere(canWriteGenericRunbooks)).toEqual(['admin']);
   });
 });
 
 describe('GIVEN the account management rules', () => {
-  const viewerInA = { built_in: false, group_ids: [1], role: 'group_viewer' as UserRole, user_id: 5 };
-  const viewerInAB = { ...viewerInA, group_ids: [1, 2] };
-  const viewerInB = { ...viewerInA, group_ids: [2] };
-  const globalOperator = { ...viewerInA, role: 'global_operator' as UserRole };
-  const builtIn = { ...viewerInA, built_in: true, role: 'global_admin' as UserRole };
+  const user = { built_in: false, user_id: 5 };
+  const builtIn = { built_in: true, user_id: 1 };
 
-  it('WHEN a global admin manages users THEN everyone but the built-in user qualifies', () => {
-    expect(canManageAccount('global_admin', [], viewerInB)).toBe(true);
-    expect(canManageAccount('global_admin', [], globalOperator)).toBe(true);
-    expect(canManageAccount('global_admin', [], builtIn)).toBe(false);
-  });
-
-  it('WHEN a group admin manages users THEN only group-scoped users wholly in their groups qualify', () => {
-    expect(canManageAccount('group_admin', [1], viewerInA)).toBe(true);
-    expect(canManageAccount('group_admin', [1], viewerInAB)).toBe(false);
-    expect(canManageAccount('group_admin', [1], viewerInB)).toBe(false);
-    expect(canManageAccount('group_admin', [1], globalOperator)).toBe(false);
-  });
-
-  it('WHEN a group admin edits membership THEN a user shared with another group still qualifies', () => {
-    expect(canEditMembership('group_admin', [1], viewerInAB)).toBe(true);
-    expect(canEditMembership('group_admin', [1], viewerInB)).toBe(false);
-    expect(canEditMembership('group_admin', [1], globalOperator)).toBe(false);
+  it('WHEN an admin manages users THEN everyone but the built-in user qualifies', () => {
+    expect(canManageAccount('admin', user)).toBe(true);
+    expect(canManageAccount('admin', builtIn)).toBe(false);
   });
 
   it('WHEN the session is not an admin THEN nothing qualifies', () => {
-    expect(canManageAccount('group_operator', [1], viewerInA)).toBe(false);
-    expect(canEditMembership('global_operator', [1], viewerInA)).toBe(false);
+    expect(canManageAccount('operator', user)).toBe(false);
+    expect(canManageAccount('viewer', user)).toBe(false);
   });
 });
 
-describe('GIVEN the agent delete and webhook helpers', () => {
-  it('WHEN canDeleteAgents is asked THEN only admins qualify', () => {
-    expect(rolesWhere(canDeleteAgents)).toEqual(['global_admin', 'group_admin']);
+describe('GIVEN settings and webhooks, which belong to the global tenant', () => {
+  it('WHEN a global session is asked THEN operators and admins may open Settings, viewers may not', () => {
+    expect(ALL_LEVELS.filter((level) => canViewSettings({ global: true, level }))).toEqual(['operator', 'admin']);
   });
 
-  it('WHEN canEditWebhooks is asked THEN only the global admin qualifies', () => {
-    expect(rolesWhere(canEditWebhooks)).toEqual(['global_admin']);
+  it('WHEN a session of another tenant is asked THEN nobody may open Settings', () => {
+    expect(ALL_LEVELS.filter((level) => canViewSettings({ global: false, level }))).toEqual([]);
+  });
+
+  it('WHEN canEditWebhooks is asked THEN only a global admin qualifies', () => {
+    expect(ALL_LEVELS.filter((level) => canEditWebhooks({ global: true, level }))).toEqual(['admin']);
+    expect(ALL_LEVELS.filter((level) => canEditWebhooks({ global: false, level }))).toEqual([]);
   });
 });

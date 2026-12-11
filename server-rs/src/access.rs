@@ -1,0 +1,124 @@
+//! The access model of a multi-tenant server (ADR-0018 to ADR-0020): tenants,
+//! the three built-in groups of each tenant and the level they give, and the
+//! form of a login.
+//!
+//! A user's groups decide what they may do in their tenant: the highest group
+//! wins, and a user is never in no group (removing the last one puts them in
+//! viewer). Every session acts in its user's own tenant, and a route reaches
+//! only that tenant's records. The global tenant differs in that its
+//! operators and admins also manage the server's settings.
+
+/// The tenant the first start of a new database creates (ADR-0018). Its
+/// operators and admins manage the server's settings. It is never suspended
+/// or deleted.
+pub const GLOBAL_TENANT_ID: i64 = 1;
+
+/// The global tenant's name in a new database.
+pub const GLOBAL_TENANT_NAME: &str = "Global";
+
+/// The built-in admin's login: the one login that is not an email address
+/// (ADR-0020). It is a member of the global tenant's admin group for good.
+pub const BUILT_IN_ADMIN_LOGIN: &str = "thewatcher";
+
+/// What a user may do in a tenant. The variants are ordered: a higher level
+/// has every right of the lower ones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum Level {
+    /// Reads the tenant (as `global_viewer` read the whole server).
+    #[default]
+    Viewer,
+    /// Also acts on agents, alerts, silences, windows, views and settings.
+    Operator,
+    /// Also manages users and groups, deletes agents, manages runbooks and
+    /// reads webhook URLs.
+    Admin,
+}
+
+impl Level {
+    /// Every level, lowest first: the three groups each tenant has.
+    pub const ALL: [Level; 3] = [Level::Viewer, Level::Operator, Level::Admin];
+
+    /// The name of the built-in group that gives this level, which is also
+    /// how the API names the level.
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Viewer => "viewer",
+            Level::Operator => "operator",
+            Level::Admin => "admin",
+        }
+    }
+
+    /// The level of a group or level name, or `None` for any other text.
+    pub fn from_name(name: &str) -> Option<Level> {
+        Level::ALL.into_iter().find(|level| level.name() == name)
+    }
+
+    /// The number the database stores for the level (`groups.level`), so a
+    /// user's level is the `MAX` of their groups' ranks.
+    pub fn rank(self) -> i64 {
+        match self {
+            Level::Viewer => 1,
+            Level::Operator => 2,
+            Level::Admin => 3,
+        }
+    }
+
+    /// The level of a stored rank, or `None` for a number no level has.
+    pub fn from_rank(rank: i64) -> Option<Level> {
+        Level::ALL.into_iter().find(|level| level.rank() == rank)
+    }
+}
+
+/// The key a login is unique and compared by: the login in lower case, so
+/// `Bob@example.com` and `bob@example.com` are one account (ADR-0020).
+/// Nothing else is rewritten: dots and `+` tags count. The sign-in limits are
+/// kept per key too, so other capitals earn no fresh allowance.
+pub fn login_key(login: &str) -> String {
+    login.to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn given_the_levels_when_compared_then_admin_is_above_operator_above_viewer() {
+        // GIVEN the three levels
+        // WHEN compared
+        // THEN they are ordered viewer < operator < admin, and the highest wins
+        assert!(Level::Viewer < Level::Operator);
+        assert!(Level::Operator < Level::Admin);
+        assert_eq!(
+            [Level::Viewer, Level::Admin, Level::Operator].into_iter().max(),
+            Some(Level::Admin)
+        );
+    }
+
+    #[test]
+    fn given_a_level_when_named_then_its_name_parses_back_and_other_names_do_not() {
+        // GIVEN each level
+        // WHEN its name is parsed back
+        // THEN it is the same level; role names and other text are not levels
+        for level in Level::ALL {
+            assert_eq!(Level::from_name(level.name()), Some(level));
+        }
+        assert_eq!(Level::from_name("global_admin"), None);
+        for level in Level::ALL {
+            assert_eq!(Level::from_rank(level.rank()), Some(level));
+        }
+        assert_eq!(Level::from_rank(0), None);
+        assert_eq!(Level::from_name("Admin"), None);
+        assert_eq!(Level::from_name(""), None);
+    }
+
+    #[test]
+    fn given_logins_differing_only_in_capitals_when_keyed_then_the_keys_are_equal() {
+        // GIVEN two logins that differ only in capitals, and one with a + tag
+        // WHEN keyed
+        // THEN the first two share a key, and the tag still counts
+        assert_eq!(login_key("Bob@Example.COM"), "bob@example.com");
+        assert_eq!(login_key("Bob@Example.COM"), login_key("bob@example.com"));
+        assert_ne!(login_key("bob+ops@example.com"), login_key("bob@example.com"));
+        assert_eq!(login_key("ÉVA@example.com"), "éva@example.com");
+    }
+}

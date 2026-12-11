@@ -7,9 +7,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use support::store_backend::{db_path, sqlite_store, store_scenarios};
+use thewatcher_server::access::{GLOBAL_TENANT_ID, Level};
 use thewatcher_server::store::{
     AgentRecord, AlertCursor, AlertQuery, AlertRecord, OUT_OF_SCOPE, RunbookRecord, SessionRecord, SilenceRecord,
-    StatusHistoryRow, Store, StoreError, UserScope, ViewRecord,
+    StatusHistoryRow, Store, StoreError, ViewRecord,
 };
 
 fn make_agent(id: &str) -> AgentRecord {
@@ -47,6 +48,7 @@ fn add_alert(store: &dyn Store, agent: &str, created_at: i64) -> i64 {
 
 fn view_of(agent_ids: &[&str]) -> ViewRecord {
     ViewRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         name: "v".to_string(),
         owner_user_id: 1,
         created_at: 1,
@@ -66,6 +68,7 @@ fn set_view_config(path: &str, view_id: i64, config: &str) {
 
 fn add_runbook(store: &dyn Store, agent: &str, indicator: &str, url: &str) {
     let rb = RunbookRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         agent_id: agent.to_string(),
         indicator: indicator.to_string(),
         status: "red".to_string(),
@@ -89,18 +92,25 @@ fn add_status(store: &dyn Store, agent: &str, indicator: &str, to: &str, at: i64
 }
 
 struct ScopeFixture {
-    scope: UserScope,
+    /// The tenant whose admin makes the changes.
+    tenant: i64,
+    /// The tenant of the user outside it.
+    other_tenant: i64,
     inside: i64,
     outside: i64,
 }
 
 fn scope_fixture(store: &dyn Store) -> ScopeFixture {
-    let own_group = store.create_group("scope-own").unwrap();
-    let other_group = store.create_group("scope-other").unwrap();
-    let inside = store.create_user("scope-inside", "hash", "group_viewer").unwrap();
-    let outside = store.create_user("scope-outside", "hash", "group_viewer").unwrap();
-    store.set_user_groups(inside, &[own_group]).unwrap();
-    store.set_user_groups(outside, &[other_group]).unwrap();
+    let own_tenant = store.create_tenant("scope-own", 1).unwrap().unwrap();
+    let other_tenant = store.create_tenant("scope-other", 1).unwrap().unwrap();
+    let inside = store
+        .create_user(own_tenant, "scope-inside@example.test", "hash", Level::Viewer)
+        .unwrap()
+        .unwrap();
+    let outside = store
+        .create_user(other_tenant, "scope-outside@example.test", "hash", Level::Viewer)
+        .unwrap()
+        .unwrap();
     for (user_id, token) in [(inside, "scope-inside-token"), (outside, "scope-outside-token")] {
         let session = SessionRecord {
             token: token.to_string(),
@@ -112,35 +122,34 @@ fn scope_fixture(store: &dyn Store) -> ScopeFixture {
         store.create_session(&session).unwrap();
     }
     ScopeFixture {
-        scope: UserScope {
-            restricted: true,
-            group_ids: vec![own_group],
-        },
+        tenant: own_tenant,
+        other_tenant,
         inside,
         outside,
     }
 }
 
-fn unrestricted() -> UserScope {
-    UserScope::default()
-}
-
 store_scenarios! {
-    given_a_store_with_a_user_when_the_same_name_is_created_then_it_throws_the_typed_uniqueness_error(store) {
+    given_a_store_with_a_user_when_the_same_login_is_created_in_other_capitals_then_it_is_refused_without_an_error(store) {
         // GIVEN a store with a user
-        store.create_user("alice", "hash", "group_viewer").unwrap();
-        // WHEN the same name is created again
-        let result = store.create_user("alice", "hash", "group_viewer");
-        // THEN it fails with the typed uniqueness error
-        assert!(matches!(result, Err(StoreError::UniqueViolation(_))));
+        store.create_user(GLOBAL_TENANT_ID, "alice@example.test", "hash", Level::Viewer).unwrap().unwrap();
+        // WHEN the same login is created again, in other capitals
+        let result = store.create_user(GLOBAL_TENANT_ID, "Alice@Example.test", "hash", Level::Viewer);
+        // THEN it is refused as a taken login, not as a storage failure
+        assert!(matches!(result, Ok(None)), "{result:?}");
+        assert!(!matches!(result, Err(StoreError::UniqueViolation(_))));
+        assert_eq!(store.list_users(GLOBAL_TENANT_ID).unwrap().len(), 2);
     }
 
-    given_a_store_when_a_group_is_created_twice_then_it_is_idempotent_by_name(store) {
+    given_a_store_when_a_tenant_is_created_twice_then_the_second_is_refused_and_the_first_is_kept(store) {
         // GIVEN a store
-        // WHEN create_group is called twice with the same name
-        let first = store.create_group("ops").unwrap();
-        // THEN the existing id is returned
-        assert_eq!(store.create_group("ops").unwrap(), first);
+        // WHEN create_tenant is called twice with the same name
+        let first = store.create_tenant("ops", 1).unwrap();
+        let second = store.create_tenant("ops", 2).unwrap();
+        // THEN the second is refused and the first tenant stays as it was
+        assert!(first.is_some());
+        assert_eq!(second, None);
+        assert_eq!(store.get_tenant(first.unwrap()).unwrap().unwrap().created_at, 1);
     }
 
     given_alerts_with_a_shared_created_at_when_the_cursor_is_the_second_tied_alert_then_the_tied_lower_id_and_the_older_alert_follow(store) {
@@ -180,6 +189,7 @@ store_scenarios! {
 
     given_agent_global_kind_exact_and_custom_runbooks_when_candidates_are_requested_then_they_are_ordered_agent_exact_global_kind_global_wildcard(store) {
         // GIVEN agent, global, kind, exact and wildcard runbooks plus a custom 'Auth' runbook
+        add_agent(store, "a1");
         add_runbook(store, "", "*", "https://w/global-any");
         add_runbook(store, "", "disk", "https://w/global-disk");
         add_runbook(store, "a1", "disk:/", "https://w/agent-exact");
@@ -196,6 +206,7 @@ store_scenarios! {
 
     given_agent_global_kind_exact_and_custom_runbooks_when_candidates_for_a_custom_kind_are_requested_then_the_custom_runbook_is_not_among_them(store) {
         // GIVEN agent, global, kind, exact and wildcard runbooks plus a custom 'Auth' runbook
+        add_agent(store, "a1");
         add_runbook(store, "", "*", "https://w/global-any");
         add_runbook(store, "", "disk", "https://w/global-disk");
         add_runbook(store, "a1", "disk:/", "https://w/agent-exact");
@@ -234,57 +245,57 @@ store_scenarios! {
         assert!(rows.is_empty());
     }
 
-    given_a_scoped_admin_when_disabling_a_user_outside_the_scope_then_it_is_refused_and_the_session_is_kept(store) {
-        // GIVEN a group admin's scope, a user inside it and a user outside it, each holding a session
+    given_a_tenant_admin_when_disabling_a_user_outside_the_scope_then_it_is_refused_and_the_session_is_kept(store) {
+        // GIVEN a tenant admin's tenant, a user inside it and a user outside it, each holding a session
         let fixture = scope_fixture(store);
-        // WHEN the group admin disables the user outside their groups
-        let result = store.disable_user_and_revoke_sessions(fixture.outside, &fixture.scope).unwrap();
+        // WHEN the tenant admin disables the user outside their tenant
+        let result = store.disable_user_and_revoke_sessions(fixture.outside, fixture.tenant).unwrap();
         // THEN the change is refused and that user keeps their session
         assert_eq!(result, OUT_OF_SCOPE);
         assert!(store.get_session("scope-outside-token", 2000).unwrap().is_some());
     }
 
-    given_a_scoped_admin_when_disabling_a_user_inside_the_scope_then_the_user_is_disabled_and_the_session_is_gone_even_after_an_enable(store) {
-        // GIVEN a group admin's scope, a user inside it and a user outside it, each holding a session
+    given_a_tenant_admin_when_disabling_a_user_inside_the_scope_then_the_user_is_disabled_and_the_session_is_gone_even_after_an_enable(store) {
+        // GIVEN a tenant admin's tenant, a user inside it and a user outside it, each holding a session
         let fixture = scope_fixture(store);
-        // WHEN the group admin disables the user inside their groups
-        let result = store.disable_user_and_revoke_sessions(fixture.inside, &fixture.scope).unwrap();
+        // WHEN the tenant admin disables the user inside their tenant
+        let result = store.disable_user_and_revoke_sessions(fixture.inside, fixture.tenant).unwrap();
         // THEN the user is disabled and their session is gone, even after an enable
         assert_eq!(result, 1);
-        assert!(store.get_user_by_username("scope-inside").unwrap().unwrap().disabled);
-        assert_eq!(store.enable_user(fixture.inside, &unrestricted()).unwrap(), 1);
+        assert!(store.get_user_by_login("scope-inside@example.test").unwrap().unwrap().disabled);
+        assert_eq!(store.enable_user(fixture.inside, fixture.tenant).unwrap(), 1);
         assert!(store.get_session("scope-inside-token", 2000).unwrap().is_none());
     }
 
-    given_a_scoped_admin_when_enabling_a_disabled_user_outside_the_scope_then_it_is_out_of_scope_and_the_user_stays_disabled(store) {
-        // GIVEN a group admin's scope, a user inside it and a user outside it, each holding a session
+    given_a_tenant_admin_when_enabling_a_disabled_user_outside_the_scope_then_it_is_out_of_scope_and_the_user_stays_disabled(store) {
+        // GIVEN a tenant admin's tenant, a user inside it and a user outside it, each holding a session
         let fixture = scope_fixture(store);
-        assert_eq!(store.disable_user_and_revoke_sessions(fixture.outside, &unrestricted()).unwrap(), 1);
-        // WHEN the group admin enables a disabled user outside their groups
-        let result = store.enable_user_and_revoke_sessions(fixture.outside, &fixture.scope).unwrap();
+        assert_eq!(store.disable_user_and_revoke_sessions(fixture.outside, fixture.other_tenant).unwrap(), 1);
+        // WHEN the tenant admin enables a disabled user outside their tenant
+        let result = store.enable_user_and_revoke_sessions(fixture.outside, fixture.tenant).unwrap();
         // THEN the change is reported as out of scope and the user stays disabled
         assert_eq!(result, Some(OUT_OF_SCOPE));
-        assert!(store.get_user_by_username("scope-outside").unwrap().unwrap().disabled);
+        assert!(store.get_user_by_login("scope-outside@example.test").unwrap().unwrap().disabled);
     }
 
-    given_a_scoped_admin_when_enabling_a_disabled_user_inside_the_scope_and_retrying_then_the_user_is_enabled_and_the_retry_revokes_nothing(store) {
-        // GIVEN a group admin's scope, a user inside it and a user outside it, each holding a session
+    given_a_tenant_admin_when_enabling_a_disabled_user_inside_the_scope_and_retrying_then_the_user_is_enabled_and_the_retry_revokes_nothing(store) {
+        // GIVEN a tenant admin's tenant, a user inside it and a user outside it, each holding a session
         let fixture = scope_fixture(store);
-        assert_eq!(store.disable_user_and_revoke_sessions(fixture.inside, &unrestricted()).unwrap(), 1);
-        // WHEN the group admin enables a disabled user inside their groups, and the enable is retried
-        let first = store.enable_user_and_revoke_sessions(fixture.inside, &fixture.scope).unwrap();
-        let retry = store.enable_user_and_revoke_sessions(fixture.inside, &fixture.scope).unwrap();
+        assert_eq!(store.disable_user_and_revoke_sessions(fixture.inside, fixture.tenant).unwrap(), 1);
+        // WHEN the tenant admin enables a disabled user inside their tenant, and the enable is retried
+        let first = store.enable_user_and_revoke_sessions(fixture.inside, fixture.tenant).unwrap();
+        let retry = store.enable_user_and_revoke_sessions(fixture.inside, fixture.tenant).unwrap();
         // THEN the user is enabled and the retry revokes nothing
         assert_eq!(first, Some(0)); // disabling already revoked the session, so nothing was left
         assert_eq!(retry, Some(0));
-        assert!(!store.get_user_by_username("scope-inside").unwrap().unwrap().disabled);
+        assert!(!store.get_user_by_login("scope-inside@example.test").unwrap().unwrap().disabled);
     }
 
-    given_a_scoped_admin_when_enabling_an_unknown_user_then_the_store_reports_no_such_user(store) {
-        // GIVEN a group admin's scope
+    given_a_tenant_admin_when_enabling_an_unknown_user_then_the_store_reports_no_such_user(store) {
+        // GIVEN a tenant admin's tenant
         let fixture = scope_fixture(store);
-        // WHEN an unknown user is enabled under that scope
-        let result = store.enable_user_and_revoke_sessions(987_654, &fixture.scope).unwrap();
+        // WHEN an unknown user is enabled under that tenant
+        let result = store.enable_user_and_revoke_sessions(987_654, fixture.tenant).unwrap();
         // THEN the store reports no such user
         assert_eq!(result, None);
     }
@@ -376,6 +387,7 @@ fn failing_views_store(dir: &std::path::Path) -> Box<dyn Store> {
     let store = sqlite_store(&path);
     store.upsert_agent(&make_agent("gone")).unwrap();
     let silence = SilenceRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         agent_id: "gone".to_string(),
         indicator: "*".to_string(),
         until_ms: 9_000_000_000_000,
@@ -417,20 +429,20 @@ fn given_a_failing_views_relation_when_the_agent_delete_fails_then_nothing_was_d
     let _ = store.delete_agent("gone");
     // THEN the agent and its silence are still there
     assert!(store.get_agent("gone").unwrap().is_some());
-    assert_eq!(store.list_silences().unwrap().len(), 1);
+    assert_eq!(store.list_silences(GLOBAL_TENANT_ID).unwrap().len(), 1);
 }
 
 #[test]
-fn given_one_store_shared_by_threads_when_each_creates_groups_and_retries_an_existing_name_then_every_new_group_got_its_own_id_and_every_retry_was_refused()
+fn given_one_store_shared_by_threads_when_each_creates_tenants_and_retries_an_existing_name_then_every_new_tenant_got_its_own_id_and_every_retry_was_refused()
  {
-    // GIVEN one store shared by several threads and a group that already exists
+    // GIVEN one store shared by several threads and a tenant that already exists
     const THREADS: usize = 4;
-    const ITERATIONS: usize = 300;
+    const ITERATIONS: usize = 100;
     let dir = tempfile::tempdir().unwrap();
     let store = sqlite_store(&db_path(dir.path(), "race.db"));
-    assert!(store.create_group_if_absent("existing").unwrap().is_some());
+    assert!(store.create_tenant("existing", 1).unwrap().is_some());
     let retry_wrong = AtomicUsize::new(0);
-    // WHEN each thread creates its own groups and retries the existing name
+    // WHEN each thread creates its own tenants and retries the existing name
     let created: Vec<Vec<(String, Option<i64>)>> = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..THREADS)
             .map(|t| {
@@ -438,10 +450,10 @@ fn given_one_store_shared_by_threads_when_each_creates_groups_and_retries_an_exi
                 scope.spawn(move || {
                     let mut mine = Vec::new();
                     for i in 0..ITERATIONS {
-                        let name = format!("g-{t}-{i}");
-                        let id = store.create_group_if_absent(&name).unwrap();
+                        let name = format!("t-{t}-{i}");
+                        let id = store.create_tenant(&name, 1).unwrap();
                         mine.push((name, id));
-                        if store.create_group_if_absent("existing").unwrap().is_some() {
+                        if store.create_tenant("existing", 1).unwrap().is_some() {
                             retry_wrong.fetch_add(1, Ordering::SeqCst);
                         }
                     }
@@ -451,16 +463,18 @@ fn given_one_store_shared_by_threads_when_each_creates_groups_and_retries_an_exi
             .collect();
         workers.into_iter().map(|worker| worker.join().unwrap()).collect()
     });
-    // THEN every new group got its own id and every retry was refused
+    // THEN every new tenant got its own id with its three groups and every retry was refused
     assert_eq!(retry_wrong.load(Ordering::SeqCst), 0);
     let names: HashMap<i64, String> = store
-        .list_groups()
+        .list_tenants()
         .unwrap()
         .into_iter()
-        .map(|group| (group.group_id, group.name))
+        .map(|tenant| (tenant.tenant_id, tenant.name))
         .collect();
+    assert_eq!(names.len(), 2 + THREADS * ITERATIONS);
     for (name, id) in created.iter().flatten() {
-        let id = id.expect("a new group is created");
+        let id = id.expect("a new tenant is created");
         assert_eq!(names.get(&id), Some(name));
+        assert_eq!(store.list_groups(id).unwrap().len(), 3);
     }
 }

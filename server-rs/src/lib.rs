@@ -7,6 +7,7 @@
 //! Rust differs (no exceptions, strings are always UTF-8) the module says how
 //! the C++ behaviour is reproduced.
 
+pub mod access;
 pub mod agent_id;
 pub mod alert_pipeline;
 pub mod api;

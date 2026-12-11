@@ -11,10 +11,11 @@ use rusqlite::{Result, Row};
 use thewatcher::collector_config::CollectorConfig;
 use thewatcher::text_safety::replace_invalid_utf8;
 
+use crate::access::Level;
 use crate::json::{self, ToJson};
 use crate::store::{
     AgentRecord, AlertRecord, GroupRecord, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, PendingStatusRecord,
-    RunbookRecord, SessionRecord, SilenceRecord, StatusHistoryRow, UserRecord, ViewRecord,
+    RunbookRecord, SessionRecord, SilenceRecord, StatusHistoryRow, TenantRecord, UserRecord, ViewRecord,
 };
 
 /// `sqlite3_column_text`: NULL is "", numbers are their text, invalid UTF-8 is
@@ -68,7 +69,7 @@ cpu_warning_pct_of_avg,cpu_degraded_pct_of_avg,cpu_critical_pct_of_avg,\
 memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,\
 disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,\
 network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,\
-collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address";
+collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address,tenant_id";
 
 pub(super) fn row_to_agent(row: &Row<'_>) -> Result<AgentRecord> {
     let mut r = AgentRecord {
@@ -113,6 +114,7 @@ pub(super) fn row_to_agent(row: &Row<'_>) -> Result<AgentRecord> {
     r.heartbeat_interval = int32(row, 28)?;
     r.runbook_markdown = text(row, 29)?;
     r.ip_address = text(row, 30)?;
+    r.tenant_id = int(row, 31)?;
     Ok(r)
 }
 
@@ -142,33 +144,61 @@ pub(super) fn row_to_metrics(row: &Row<'_>) -> Result<MetricsRow> {
     })
 }
 
+/// A stored level rank; one no level has (never written by the store) reads
+/// as the lowest level.
+fn level(row: &Row<'_>, idx: usize) -> Result<Level> {
+    Ok(Level::from_rank(int(row, idx)?).unwrap_or_default())
+}
+
+/// `tenant_id,name,is_global,suspended,created_at`.
+pub(super) const TENANT_COLUMNS: &str = "tenant_id,name,is_global,suspended,created_at";
+
+pub(super) fn row_to_tenant(row: &Row<'_>) -> Result<TenantRecord> {
+    Ok(TenantRecord {
+        tenant_id: int(row, 0)?,
+        name: text(row, 1)?,
+        is_global: flag(row, 2)?,
+        suspended: flag(row, 3)?,
+        created_at: int(row, 4)?,
+    })
+}
+
+/// `group_id,tenant_id,level`.
 pub(super) fn row_to_group(row: &Row<'_>) -> Result<GroupRecord> {
     Ok(GroupRecord {
         group_id: int(row, 0)?,
-        name: text(row, 1)?,
-        built_in: flag(row, 2)?,
+        tenant_id: int(row, 1)?,
+        level: level(row, 2)?,
     })
 }
+
+/// A user and the highest of their groups (viewer when they have none, which
+/// the store never leaves them with), read by `row_to_user` from `users u`.
+pub(super) const USER_SELECT: &str = "SELECT u.user_id,u.tenant_id,u.login,u.password_hash,COALESCE((SELECT MAX(g.level) FROM user_groups ug JOIN groups g ON g.group_id=ug.group_id WHERE ug.user_id=u.user_id),1),u.built_in,u.disabled FROM users u";
 
 pub(super) fn row_to_user(row: &Row<'_>) -> Result<UserRecord> {
     Ok(UserRecord {
         user_id: int(row, 0)?,
-        username: text(row, 1)?,
-        password_hash: text(row, 2)?,
-        role: text(row, 3)?,
-        built_in: flag(row, 4)?,
-        disabled: flag(row, 5)?,
+        tenant_id: int(row, 1)?,
+        login: text(row, 2)?,
+        password_hash: text(row, 3)?,
+        level: level(row, 4)?,
+        built_in: flag(row, 5)?,
+        disabled: flag(row, 6)?,
     })
 }
 
+/// `token,user_id,login,tenant_id,is_global,level,created_at,expires_at`.
 pub(super) fn row_to_session(row: &Row<'_>) -> Result<SessionRecord> {
     Ok(SessionRecord {
         token: text(row, 0)?,
         user_id: int(row, 1)?,
-        username: text(row, 2)?,
-        role: text(row, 3)?,
-        created_at: int(row, 4)?,
-        expires_at: int(row, 5)?,
+        login: text(row, 2)?,
+        tenant_id: int(row, 3)?,
+        global: flag(row, 4)?,
+        level: level(row, 5)?,
+        created_at: int(row, 6)?,
+        expires_at: int(row, 7)?,
     })
 }
 
@@ -218,6 +248,7 @@ pub(super) fn row_to_maintenance_window(row: &Row<'_>) -> Result<MaintenanceWind
         reason: text(row, 4)?,
         created_by: text(row, 5)?,
         created_at: int(row, 6)?,
+        tenant_id: int(row, 7)?,
     })
 }
 
@@ -230,6 +261,7 @@ pub(super) fn row_to_silence(row: &Row<'_>) -> Result<SilenceRecord> {
         until_ms: int(row, 4)?,
         created_by: text(row, 5)?,
         created_at: int(row, 6)?,
+        tenant_id: int(row, 7)?,
     })
 }
 
@@ -256,6 +288,7 @@ pub(super) fn row_to_runbook(row: &Row<'_>) -> Result<RunbookRecord> {
         notes: text(row, 6)?,
         created_by: text(row, 7)?,
         created_at: int(row, 8)?,
+        tenant_id: int(row, 9)?,
     })
 }
 
@@ -263,7 +296,6 @@ pub(super) fn row_to_runbook(row: &Row<'_>) -> Result<RunbookRecord> {
 pub(super) fn view_config_json(rec: &ViewRecord) -> String {
     json::dump(&serde_json::json!({
         "agent_ids": rec.agent_ids,
-        "group_id": rec.group_id,
     }))
 }
 
@@ -272,9 +304,9 @@ pub(super) fn row_to_view(row: &Row<'_>) -> Result<ViewRecord> {
         view_id: int(row, 0)?,
         name: text(row, 1)?,
         owner_user_id: int(row, 2)?,
-        owner_username: text(row, 3)?,
+        owner_login: text(row, 3)?,
         is_public: flag(row, 4)?,
-        group_id: int(row, 5)?,
+        tenant_id: int(row, 5)?,
         created_at: int(row, 6)?,
         agent_ids: Vec::new(),
     };
@@ -288,12 +320,6 @@ pub(super) fn row_to_view(row: &Row<'_>) -> Result<ViewRecord> {
         let Ok(agents) = agents else { return Ok(r) };
         if let Some(agents) = agents {
             r.agent_ids = agents;
-        }
-        if r.group_id == 0
-            && let Some(group) = cfg.get("group_id")
-            && let Ok(group_id) = json::get::<i64>(group)
-        {
-            r.group_id = group_id;
         }
     }
     Ok(r)

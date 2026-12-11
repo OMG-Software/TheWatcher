@@ -6,7 +6,6 @@ import type {
   ComponentHealth,
   CollectorConfig,
   DashboardAgent,
-  GroupRecord,
   HealthColor,
   MetricsSnapshot,
   NetworkMetrics,
@@ -17,14 +16,6 @@ import type {
 import { colorLabel } from './uiLogic';
 
 export type SummaryKey = 'green' | 'yellow' | 'amber' | 'red' | 'blue' | 'offline';
-export type OverviewGroupFilter = 'all' | 'ungrouped' | string;
-
-export interface OverviewAgentGroup {
-  id: string;
-  name: string;
-  agents: DashboardAgent[];
-}
-
 export interface DisplayAlert extends AlertRecord {
   agentName: string;
   agentId: string;
@@ -409,7 +400,6 @@ export function toDashboardAgents(
         uptimeSeconds: metrics?.uptime_seconds ?? 0,
         uptime: metrics ? formatDuration(metrics.uptime_seconds) : 'unknown',
         group: agent.maintenance ? 'Maintenance Agents' : 'Approved Agents',
-        groupIds: agent.group_ids ?? [],
         configRevision: agent.config_revision ?? '',
         status: 'green',
         alertColor: unacked.has(agent.agent_id) ? 'red' : 'green',
@@ -428,57 +418,6 @@ export function toDashboardAgents(
 
 export function agentStatus(agent: DashboardAgent): HealthColor {
   return agent.status;
-}
-
-export function groupOverviewAgents(
-  agents: DashboardAgent[],
-  groups: GroupRecord[],
-  filter: OverviewGroupFilter,
-): OverviewAgentGroup[] {
-  const groupNames = new Map(groups.map((group) => [group.group_id, group.name]));
-  const buckets = new Map<string, OverviewAgentGroup>();
-
-  const addToBucket = (id: string, name: string, agent: DashboardAgent) => {
-    const bucket = buckets.get(id) ?? { id, name, agents: [] };
-    bucket.agents.push(agent);
-    buckets.set(id, bucket);
-  };
-
-  agents.forEach((agent) => {
-    const groupIds = agent.groupIds.filter((id) => groupNames.has(id));
-    if (filter === 'ungrouped') {
-      if (groupIds.length === 0) addToBucket('ungrouped', 'Ungrouped', agent);
-      return;
-    }
-
-    if (filter !== 'all') {
-      const selected = Number.parseInt(filter, 10);
-      if (Number.isFinite(selected) && groupIds.includes(selected)) {
-        addToBucket(String(selected), groupNames.get(selected) ?? `Group ${selected}`, agent);
-      }
-      return;
-    }
-
-    if (groupIds.length === 0) {
-      addToBucket('ungrouped', 'Ungrouped', agent);
-      return;
-    }
-
-    groupIds.forEach((groupId) => {
-      addToBucket(String(groupId), groupNames.get(groupId) ?? `Group ${groupId}`, agent);
-    });
-  });
-
-  return [...buckets.values()]
-    .map((group) => ({
-      ...group,
-      agents: [...group.agents].sort((a, b) => a.name.localeCompare(b.name)),
-    }))
-    .sort((a, b) => {
-      if (a.id === 'ungrouped') return 1;
-      if (b.id === 'ungrouped') return -1;
-      return a.name.localeCompare(b.name);
-    });
 }
 
 export function summaryCounts(agents: DashboardAgent[]): Record<SummaryKey, number> {

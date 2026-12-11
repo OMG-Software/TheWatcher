@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use support::engine::{add_runbook, memory_store, metrics_with_cpu};
 use thewatcher::metrics::DiskMetrics;
+use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::alert_pipeline::{
     AlertOutcome, AlertPipeline, AlertRequest, build_webhook_payload, log_match_request,
 };
@@ -92,6 +93,7 @@ fn given_a_disk_kind_silence_when_the_disk_goes_critical_then_the_status_changes
             until_ms: 10_000_000,
             created_by: "admin".to_string(),
             created_at: 1,
+            tenant_id: GLOBAL_TENANT_ID,
             ..SilenceRecord::default()
         })
         .expect("create a silence");
@@ -517,6 +519,7 @@ fn given_a_disk_kind_silence_when_alerts_are_raised_then_the_pipelines_single_ch
             until_ms: 10_000_000,
             created_by: "admin".to_string(),
             created_at: 1,
+            tenant_id: GLOBAL_TENANT_ID,
             ..SilenceRecord::default()
         })
         .expect("create a silence");

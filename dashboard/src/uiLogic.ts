@@ -1,4 +1,4 @@
-import type { HealthColor, UserRole } from './models';
+import type { HealthColor, UserLevel } from './models';
 
 export type DashboardView =
   | 'monitoring'
@@ -15,7 +15,8 @@ export interface NavItem {
   view: DashboardView;
   label: string;
   requiresOperator?: boolean;
-  requiresGlobalOperator?: boolean;
+  /** Settings: a global session at operator level or above. */
+  requiresSettings?: boolean;
 }
 
 export const NAV_ITEMS: NavItem[] = [
@@ -27,20 +28,17 @@ export const NAV_ITEMS: NavItem[] = [
   { view: 'runbooks', label: 'Runbooks', requiresOperator: true },
   { view: 'agents', label: 'Agents' },
   { view: 'users', label: 'Users' },
-  { view: 'settings', label: 'Settings', requiresGlobalOperator: true },
+  { view: 'settings', label: 'Settings', requiresSettings: true },
 ];
 
-const ACCOUNT_TYPE_LABELS: Record<UserRole, string> = {
-  global_admin: 'Global admin',
-  global_operator: 'Global operator',
-  global_viewer: 'Global viewer',
-  group_admin: 'Group admin',
-  group_operator: 'Group operator',
-  group_viewer: 'Group viewer',
+const LEVEL_LABELS: Record<UserLevel, string> = {
+  viewer: 'Viewer',
+  operator: 'Operator',
+  admin: 'Admin',
 };
 
-export function accountTypeLabel(role: UserRole): string {
-  return ACCOUNT_TYPE_LABELS[role];
+export function levelLabel(level: UserLevel): string {
+  return LEVEL_LABELS[level];
 }
 
 export type MarkdownBlock =

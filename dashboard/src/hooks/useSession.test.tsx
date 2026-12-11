@@ -11,8 +11,8 @@ vi.mock('../api', async (importOriginal) => ({
 }));
 
 const api = await import('../api');
-const alice: SessionInfo = { username: 'alice', role: 'global_admin' };
-const bob: SessionInfo = { username: 'bob', role: 'global_viewer' };
+const alice: SessionInfo = { login: 'alice@example.com', level: 'admin', tenant_id: 1, global: true };
+const bob: SessionInfo = { login: 'bob@example.com', level: 'viewer', tenant_id: 1, global: true };
 
 afterEach(() => vi.clearAllMocks());
 

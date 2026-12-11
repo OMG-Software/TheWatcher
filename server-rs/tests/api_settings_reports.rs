@@ -1,6 +1,7 @@
 //! `POST /api/reports/send` (no C++ scenario covers the route beyond the role
 //! table of `api_authorization_matrix_test.cpp`; these pin its permissions and
-//! its answer without reaching the network).
+//! its answer without reaching the network). The report is a global-tenant
+//! feature: settings and reports belong to the whole server (ADR-0018).
 
 mod support;
 
@@ -9,11 +10,11 @@ use support::api_config::AccessWorld;
 use support::http_listener::HttpListener;
 
 #[test]
-fn given_no_report_webhook_when_a_global_admin_sends_a_report_then_sent_is_false_and_the_report_is_returned() {
+fn given_no_report_webhook_when_a_global_tenant_admin_sends_a_report_then_sent_is_false_and_the_report_is_returned() {
     // GIVEN no reports.webhook_url and one approved agent
     let w = AccessWorld::new();
 
-    // WHEN a global admin sends a report
+    // WHEN a global-tenant admin sends a report
     let res = w.fx.request("POST", "/api/reports/send", "admin", None);
 
     // THEN nothing was sent, and the generated report is in the answer
@@ -36,7 +37,7 @@ fn given_a_loopback_report_webhook_when_a_report_is_sent_then_it_is_refused_and_
         )
         .unwrap();
 
-    // WHEN a global operator sends a report
+    // WHEN a global-tenant operator sends a report
     let res = w.fx.request("POST", "/api/reports/send", "g_op", None);
 
     // THEN sent is false and the listener received no request
@@ -46,13 +47,13 @@ fn given_a_loopback_report_webhook_when_a_report_is_sent_then_it_is_refused_and_
 }
 
 #[test]
-fn given_the_roles_when_they_send_a_report_then_only_global_operators_and_admins_may() {
+fn given_the_users_when_they_send_a_report_then_only_global_tenant_operators_and_admins_may() {
     // GIVEN the access world
     let w = AccessWorld::new();
 
-    // WHEN each role sends a report
-    // THEN global viewers, group admins and group operators are refused with 403
-    for user in ["global_viewer", "a_admin", "a_op", "a_viewer"] {
+    // WHEN each user sends a report
+    // THEN a global viewer and every user of another tenant, whatever their level, is refused with 403
+    for user in ["global_viewer", "a_admin", "a_op", "a_viewer", "b_op"] {
         let res = w.fx.request("POST", "/api/reports/send", user, None);
         assert_eq!(res.status, 403, "{user}");
         assert_eq!(res.body, json!({ "error": "permission denied" }));

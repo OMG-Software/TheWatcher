@@ -1,21 +1,15 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import type { UserRole } from './models';
+import type { UserLevel } from './models';
 import { FakeApi, agentRecord, fail, ok } from './testing/fakeApi';
 
-const GROUPS = [
-  { group_id: 1, name: 'Prod', built_in: false },
-  { group_id: 2, name: 'Dev', built_in: false },
-];
-
-const view = (viewId: number, name: string, groupId: number, owner = 'someone-else') => ({
+const view = (viewId: number, name: string, owner = 'someone-else', isPublic = false) => ({
   view_id: viewId,
   name,
   owner_user_id: 9,
-  owner_username: owner,
-  is_public: false,
-  group_id: groupId,
+  owner_login: owner,
+  is_public: isPublic,
   agent_ids: [],
   created_at: 1,
 });
@@ -29,119 +23,186 @@ async function openDashboard(api: FakeApi) {
 // The Views tab gains a count once views load ("Views (3)"), so match by prefix.
 const goTo = (label: string) => fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: new RegExp(`^${label}`) }));
 
-const apiFor = (role: UserRole) => new FakeApi(role).on('GET /api/groups', ok(GROUPS));
+const apiFor = (level: UserLevel, global = true) => new FakeApi(level, global);
 
 afterEach(() => {
   vi.unstubAllGlobals();
   window.location.hash = '';
 });
 
-describe('GIVEN a pending enrollment and two groups', () => {
-  const pendingApi = () => apiFor('global_admin').on('GET /api/pending-enrollments', ok([{ ...agentRecord('new-host', 'new-host'), approved: false }]));
+describe('GIVEN a pending enrollment', () => {
+  const pendingApi = (id = 'new-host') => apiFor('operator').on('GET /api/pending-enrollments', ok([{ ...agentRecord(id, id), approved: false }]));
 
-  it('WHEN approving without choosing a group THEN the approval names no group', async () => {
+  it('WHEN approving THEN there is no group to choose and the request carries no body', async () => {
     const api = pendingApi();
+    await openDashboard(api);
+    goTo('Agents');
+
+    expect(await screen.findByRole('button', { name: 'Approve' })).toBeInTheDocument();
+    expect(screen.queryByLabelText('Group for new-host')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+
+    await waitFor(() => expect(api.count('POST /api/agents/new-host/approve')).toBe(1));
+    expect(api.calls.find((call) => call.path === '/api/agents/new-host/approve')?.body).toBeUndefined();
+  });
+
+  it('WHEN the agent id is an inherited object key THEN it is approved by that id', async () => {
+    const api = pendingApi('constructor');
     await openDashboard(api);
     goTo('Agents');
 
     fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
 
-    await waitFor(() => expect(api.count('POST /api/agents/new-host/approve')).toBe(1));
-    expect(api.calls.find((call) => call.path === '/api/agents/new-host/approve')?.body).toEqual({ group_ids: [] });
+    await waitFor(() => expect(api.count('POST /api/agents/constructor/approve')).toBe(1));
   });
 
-  it('WHEN the operator picks the second group THEN only that group is sent, not the first one', async () => {
-    const api = pendingApi();
-    await openDashboard(api);
+  it('WHEN the session is a viewer THEN pending enrollments are not shown', async () => {
+    await openDashboard(apiFor('viewer').on('GET /api/pending-enrollments', ok([{ ...agentRecord('new-host', 'new-host'), approved: false }])));
     goTo('Agents');
 
-    fireEvent.change(await screen.findByLabelText('Group for new-host'), { target: { value: '2' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Approve' }));
+    await screen.findByRole('button', { name: 'Configure' });
 
-    await waitFor(() => expect(api.count('POST /api/agents/new-host/approve')).toBe(1));
-    expect(api.calls.find((call) => call.path === '/api/agents/new-host/approve')?.body).toEqual({ group_ids: [2] });
+    expect(screen.queryByRole('button', { name: 'Approve' })).toBeNull();
   });
 });
 
-describe('GIVEN an agent that belongs to two groups', () => {
-  const multiGroupApi = (role: UserRole) =>
-    apiFor(role).on('GET /api/agents', ok([{ ...agentRecord('agent-1', 'web-01'), group_ids: [1, 2], config_revision: 'rev-1' }]));
+describe('GIVEN the agent Configure dialog', () => {
+  const configApi = (level: UserLevel) => apiFor(level).on('GET /api/agents', ok([{ ...agentRecord('agent-1', 'web-01'), config_revision: 'rev-1' }]));
 
   const openConfigure = async (api: FakeApi) => {
     await openDashboard(api);
     goTo('Agents');
     fireEvent.click(await screen.findByRole('button', { name: 'Configure' }));
-    await screen.findByRole('group', { name: 'Groups' });
+    await screen.findByRole('heading', { name: 'Collection' });
   };
 
-  it('WHEN the modal opens THEN both memberships are shown as checked', async () => {
-    await openConfigure(multiGroupApi('global_admin'));
+  it('WHEN the modal opens THEN there is no group section', async () => {
+    await openConfigure(configApi('admin'));
 
-    expect(screen.getByRole('checkbox', { name: 'Prod' })).toBeChecked();
-    expect(screen.getByRole('checkbox', { name: 'Dev' })).toBeChecked();
+    expect(screen.queryByRole('group', { name: 'Groups' })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'Access' })).toBeNull();
   });
 
-  it('WHEN a global admin saves unchanged THEN every membership and the opened revision are sent back', async () => {
-    const api = multiGroupApi('global_admin');
+  it('WHEN saved unchanged THEN the opened revision is sent back and no group_ids are', async () => {
+    const api = configApi('admin');
     await openConfigure(api);
 
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     await waitFor(() => expect(api.count('POST /api/agents/agent-1/collector_config')).toBe(1));
-    const body = api.calls.find((call) => call.path === '/api/agents/agent-1/collector_config')?.body as { group_ids: number[]; config_revision: string };
-    expect(body.group_ids).toEqual([1, 2]);
+    const body = api.calls.find((call) => call.path === '/api/agents/agent-1/collector_config')?.body as Record<string, unknown>;
     expect(body.config_revision).toBe('rev-1');
-  });
-
-  it('WHEN one membership is unticked THEN only that group is removed', async () => {
-    const api = multiGroupApi('global_admin');
-    await openConfigure(api);
-
-    fireEvent.click(screen.getByRole('checkbox', { name: 'Prod' }));
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-
-    await waitFor(() => expect(api.count('POST /api/agents/agent-1/collector_config')).toBe(1));
-    const body = api.calls.find((call) => call.path === '/api/agents/agent-1/collector_config')?.body as { group_ids: number[] };
-    expect(body.group_ids).toEqual([2]);
-  });
-
-  it('WHEN a group operator opens it THEN the group boxes are read-only', async () => {
-    await openConfigure(multiGroupApi('group_operator'));
-
-    expect(screen.getByRole('checkbox', { name: 'Prod' })).toBeDisabled();
+    expect(body).not.toHaveProperty('group_ids');
   });
 
   it('WHEN someone else saved first and the server answers 409 THEN the modal stays open with the message', async () => {
-    const api = multiGroupApi('global_admin').on('POST /api/agents/agent-1/collector_config', fail(409, 'changed by someone else'));
+    const api = configApi('admin').on('POST /api/agents/agent-1/collector_config', fail(409, 'changed by someone else'));
     await openConfigure(api);
 
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
 
     expect(await screen.findByText(/changed by someone else/)).toBeInTheDocument();
-    expect(screen.getByRole('group', { name: 'Groups' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { name: 'Collection' })).toBeInTheDocument();
   });
 });
 
-describe('GIVEN views in several groups', () => {
-  it('WHEN a group operator opens the views page THEN they can edit their own group views, not another group or a public one', async () => {
-    const api = apiFor('group_operator')
-      .on('GET /api/groups', ok([GROUPS[0]]))
-      .on('GET /api/views', ok([view(1, 'prod-view', 1), view(2, 'dev-view', 2), view(3, 'mine', 0, 'tester')]));
+describe('GIVEN views in the tenant', () => {
+  it('WHEN an operator opens the views page THEN they can edit their own views and public ones, not another user\'s private one', async () => {
+    const api = apiFor('operator', false).on('GET /api/views', ok([view(1, 'shared-view', 'someone-else', true), view(2, 'private-view'), view(3, 'mine', 'tester')]));
     await openDashboard(api);
     goTo('Views');
 
     const row = async (name: string) => (await screen.findByText(name)).closest('tr') as HTMLElement;
 
-    expect(within(await row('prod-view')).getByRole('button', { name: 'Edit' })).toBeInTheDocument();
+    expect(within(await row('shared-view')).getByRole('button', { name: 'Edit' })).toBeInTheDocument();
     expect(within(await row('mine')).getByRole('button', { name: 'Edit' })).toBeInTheDocument();
-    expect(within(await row('dev-view')).queryByRole('button', { name: 'Edit' })).toBeNull();
+    expect(within(await row('private-view')).queryByRole('button', { name: 'Edit' })).toBeNull();
+  });
+
+  it('WHEN a viewer opens the views page THEN they can edit and delete their own views, public or not, and no one else\'s', async () => {
+    const api = apiFor('viewer', false).on('GET /api/views', ok([view(1, 'shared-view', 'someone-else', true), view(2, 'mine', 'tester'), view(3, 'mine-public', 'tester', true)]));
+    await openDashboard(api);
+    goTo('Views');
+
+    const row = async (name: string) => (await screen.findByText(name)).closest('tr') as HTMLElement;
+
+    for (const name of ['mine', 'mine-public']) {
+      expect(within(await row(name)).getByRole('button', { name: 'Edit' })).toBeInTheDocument();
+      expect(within(await row(name)).getByRole('button', { name: 'Delete' })).toBeInTheDocument();
+    }
+    expect(within(await row('shared-view')).queryByRole('button', { name: 'Edit' })).toBeNull();
+    expect(within(await row('shared-view')).queryByRole('button', { name: 'Delete' })).toBeNull();
+  });
+
+  it('WHEN a viewer edits their private view THEN Public cannot be ticked and the view is saved private', async () => {
+    const api = apiFor('viewer', false).on('GET /api/views', ok([view(7, 'mine', 'tester')])).on('PUT /api/views/7', ok(view(7, 'renamed', 'tester')));
+    await openDashboard(api);
+    goTo('Views');
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    expect(screen.getByRole('checkbox', { name: 'Public (whole tenant)' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'About Visibility' })).toHaveAccessibleDescription('Only an operator or admin can make a view public.');
+    fireEvent.change(screen.getByDisplayValue('mine'), { target: { value: 'renamed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(api.count('PUT /api/views/7')).toBe(1));
+    expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ name: 'renamed', agent_ids: [], is_public: false });
+  });
+
+  it('WHEN a viewer edits their public view THEN they can make it private', async () => {
+    const api = apiFor('viewer', false).on('GET /api/views', ok([view(8, 'mine-public', 'tester', true)])).on('PUT /api/views/8', ok(view(8, 'mine-public', 'tester')));
+    await openDashboard(api);
+    goTo('Views');
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    const checkbox = screen.getByRole('checkbox', { name: 'Public (whole tenant)' });
+    expect(checkbox).toBeEnabled();
+    fireEvent.click(checkbox);
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(api.count('PUT /api/views/8')).toBe(1));
+    expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ name: 'mine-public', agent_ids: [], is_public: false });
+  });
+
+  it('WHEN the views list is shown THEN it names the owner by login and has no Group column', async () => {
+    await openDashboard(apiFor('operator').on('GET /api/views', ok([view(1, 'prod-view', 'ann@example.com')])));
+    goTo('Views');
+
+    expect(await screen.findByText('ann@example.com')).toBeInTheDocument();
+    expect(screen.queryByRole('columnheader', { name: 'Group' })).toBeNull();
+  });
+
+  it('WHEN an operator creates a view THEN there is no group field and none is sent', async () => {
+    const api = apiFor('operator').on('GET /api/views', ok([])).on('POST /api/views', ok(view(5, 'new')));
+    await openDashboard(api);
+    goTo('Views');
+
+    expect(screen.queryByLabelText('Group')).toBeNull();
+    fireEvent.change(await screen.findByPlaceholderText('View name'), { target: { value: 'new' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create View' }));
+
+    await waitFor(() => expect(api.count('POST /api/views')).toBe(1));
+    expect(api.calls.find((call) => call.method === 'POST' && call.path === '/api/views')?.body).toEqual({ name: 'new', agent_ids: [], is_public: false });
+  });
+
+  it('WHEN an owner renames their view THEN the update carries no group', async () => {
+    const api = apiFor('operator').on('GET /api/views', ok([view(7, 'mine', 'tester')])).on('PUT /api/views/7', ok(view(7, 'renamed', 'tester')));
+    await openDashboard(api);
+    goTo('Views');
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
+    fireEvent.change(screen.getByDisplayValue('mine'), { target: { value: 'renamed' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => expect(api.count('PUT /api/views/7')).toBe(1));
+    expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ name: 'renamed', agent_ids: [], is_public: false });
   });
 });
 
 describe('GIVEN a bookmark to a view that does not exist', () => {
   it('WHEN the page loads THEN the filter is cleared and a notice explains why', async () => {
     window.location.hash = '#view-99';
-    const api = apiFor('group_viewer').on('GET /api/views', ok([view(1, 'prod-view', 1)]));
+    const api = apiFor('viewer').on('GET /api/views', ok([view(1, 'prod-view')]));
     await openDashboard(api);
 
     expect(await screen.findByText(/View 99 was not found/)).toBeInTheDocument();
@@ -156,9 +217,9 @@ describe('GIVEN a bookmark to a view that does not exist', () => {
 });
 
 describe('GIVEN an approved agent', () => {
-  const agentsApi = (role: UserRole) => apiFor(role).on('GET /api/agents', ok([agentRecord('agent-1', 'web-01')]));
+  const agentsApi = (level: UserLevel) => apiFor(level).on('GET /api/agents', ok([agentRecord('agent-1', 'web-01')]));
 
-  it.each(['global_operator', 'group_operator'] as const)('WHEN a %s opens the agents page THEN there is no Delete button', async (role) => {
+  it.each(['operator'] as const)('WHEN an %s opens the agents page THEN there is no Delete button', async (role) => {
     await openDashboard(agentsApi(role));
     goTo('Agents');
 
@@ -167,7 +228,7 @@ describe('GIVEN an approved agent', () => {
     expect(screen.queryByRole('button', { name: 'Delete' })).toBeNull();
   });
 
-  it.each(['global_admin', 'group_admin'] as const)('WHEN a %s opens the agents page THEN Delete is offered', async (role) => {
+  it.each(['admin'] as const)('WHEN an %s opens the agents page THEN Delete is offered', async (role) => {
     await openDashboard(agentsApi(role));
     goTo('Agents');
 
@@ -190,7 +251,7 @@ describe('GIVEN webhook URLs on the settings page', () => {
   });
 
   it('WHEN a global operator saves THEN the webhook fields are read-only, explained, and not sent', async () => {
-    const api = apiFor('global_operator').on('GET /api/settings', ok(settings(true)));
+    const api = apiFor('operator').on('GET /api/settings', ok(settings(true)));
     await openDashboard(api);
     goTo('Settings');
 
@@ -209,7 +270,7 @@ describe('GIVEN webhook URLs on the settings page', () => {
   });
 
   it('WHEN a global admin saves THEN the real URL is editable and sent', async () => {
-    const api = apiFor('global_admin').on('GET /api/settings', ok(settings(false)));
+    const api = apiFor('admin').on('GET /api/settings', ok(settings(false)));
     await openDashboard(api);
     goTo('Settings');
 
@@ -223,23 +284,10 @@ describe('GIVEN webhook URLs on the settings page', () => {
   });
 });
 
-describe('GIVEN a pending agent whose id is an inherited object key', () => {
-  it('WHEN approving with no group chosen THEN no group is sent', async () => {
-    const api = apiFor('global_admin').on('GET /api/pending-enrollments', ok([{ ...agentRecord('constructor', 'odd-host'), approved: false }]));
-    await openDashboard(api);
-    goTo('Agents');
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Approve' }));
-
-    await waitFor(() => expect(api.count('POST /api/agents/constructor/approve')).toBe(1));
-    expect(api.calls.find((call) => call.path === '/api/agents/constructor/approve')?.body).toEqual({ group_ids: [] });
-  });
-});
-
 describe('GIVEN a bookmarked view while the views list cannot load', () => {
   it('WHEN Monitoring opens THEN it offers Retry instead of waiting forever, and the bookmark stays', async () => {
     window.location.hash = '#view-5';
-    const api = apiFor('group_viewer').on('GET /api/views', fail(500, 'views are down'));
+    const api = apiFor('viewer').on('GET /api/views', fail(500, 'views are down'));
     await openDashboard(api);
 
     expect(await screen.findByText(/views are down/)).toBeInTheDocument();
@@ -249,32 +297,3 @@ describe('GIVEN a bookmarked view while the views list cannot load', () => {
   });
 });
 
-describe('GIVEN a group operator editing a view that has no group', () => {
-  const ungrouped = { ...view(7, 'mine', 0, 'tester'), is_public: false };
-
-  it('WHEN they rename it THEN it stays ungrouped and the group is not changed', async () => {
-    const api = apiFor('group_operator')
-      .on('GET /api/groups', ok([GROUPS[0]]))
-      .on('GET /api/views', ok([ungrouped]));
-    await openDashboard(api);
-    goTo('Views');
-
-    fireEvent.click(await screen.findByRole('button', { name: 'Edit' }));
-    expect(screen.getByRole('option', { name: 'Keep ungrouped' })).toBeInTheDocument();
-    fireEvent.change(screen.getByDisplayValue('mine'), { target: { value: 'renamed' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
-
-    await waitFor(() => expect(api.count('PUT /api/views/7')).toBe(1));
-    expect((api.calls.find((call) => call.method === 'PUT')?.body as { group_id: number }).group_id).toBe(0);
-  });
-
-  it('WHEN they create a view THEN there is no ungrouped choice', async () => {
-    const api = apiFor('group_operator').on('GET /api/groups', ok([GROUPS[0]])).on('GET /api/views', ok([]));
-    await openDashboard(api);
-    goTo('Views');
-
-    await screen.findByRole('button', { name: 'Create View' });
-
-    expect(screen.queryByRole('option', { name: 'No group' })).toBeNull();
-  });
-});

@@ -28,7 +28,7 @@ const alertRecord = (extra: object) => ({
 });
 
 const alertsApi = (extra: object) =>
-  new FakeApi('global_admin')
+  new FakeApi('admin')
     .on('GET /api/alerts', ok([alertRecord(extra)]))
     .on('GET /api/alerts/unacknowledged', ok([alertRecord(extra)]));
 
@@ -81,13 +81,13 @@ describe('GIVEN the Silences page', () => {
   const indicatorOptions = () => within(screen.getByLabelText('Indicator')).getAllByRole('option').map((o) => o.getAttribute('value'));
 
   it('WHEN the server lists indicator kinds THEN the picker offers exactly those and "*", not the old plural names', async () => {
-    await openSilences(new FakeApi('global_admin').on('GET /api/indicators', ok(kinds)));
+    await openSilences(new FakeApi('admin').on('GET /api/indicators', ok(kinds)));
 
     await waitFor(() => expect(indicatorOptions()).toEqual(['*', 'cpu', 'memory', 'disk', 'network', 'process', 'Heartbeat']));
   });
 
   it('WHEN a per-mount kind is chosen with a mount point THEN the silence is created for the specific indicator', async () => {
-    const api = new FakeApi('global_admin').on('GET /api/indicators', ok(kinds)).on('POST /api/silences', ok({ silence_id: 1 }));
+    const api = new FakeApi('admin').on('GET /api/indicators', ok(kinds)).on('POST /api/silences', ok({ silence_id: 1 }));
     await openSilences(api);
     await waitFor(() => expect(indicatorOptions()).toContain('disk'));
 
@@ -101,7 +101,7 @@ describe('GIVEN the Silences page', () => {
   });
 
   it('WHEN a per-mount kind is chosen without a mount point THEN the whole kind is silenced', async () => {
-    const api = new FakeApi('global_admin').on('GET /api/indicators', ok(kinds)).on('POST /api/silences', ok({ silence_id: 1 }));
+    const api = new FakeApi('admin').on('GET /api/indicators', ok(kinds)).on('POST /api/silences', ok({ silence_id: 1 }));
     await openSilences(api);
     await waitFor(() => expect(indicatorOptions()).toContain('disk'));
 
@@ -113,7 +113,7 @@ describe('GIVEN the Silences page', () => {
   });
 
   it('WHEN the kinds cannot be loaded THEN the failure is shown and "All indicators" is still available', async () => {
-    await openSilences(new FakeApi('global_admin').on('GET /api/indicators', fail(500, 'boom')));
+    await openSilences(new FakeApi('admin').on('GET /api/indicators', fail(500, 'boom')));
 
     expect(await screen.findByText(/Could not load indicator names/)).toBeInTheDocument();
     expect(indicatorOptions()).toEqual(['*']);
@@ -121,13 +121,13 @@ describe('GIVEN the Silences page', () => {
 });
 
 describe('GIVEN the Runbooks page', () => {
-  it('WHEN the user is a group viewer THEN there is no Runbooks tab', async () => {
-    await openDashboard(new FakeApi('group_viewer'));
+  it('WHEN the user is a viewer THEN there is no Runbooks tab', async () => {
+    await openDashboard(new FakeApi('viewer'));
     expect(within(screen.getByRole('navigation')).queryByRole('button', { name: 'Runbooks' })).toBeNull();
   });
 
   it('WHEN a runbook is added for one agent THEN the request names the agent', async () => {
-    const api = new FakeApi('group_operator').on('POST /api/runbooks', ok({ runbook_id: 1 }));
+    const api = new FakeApi('operator').on('POST /api/runbooks', ok({ runbook_id: 1 }));
     await openDashboard(api);
     goTo('Runbooks');
 
@@ -142,8 +142,42 @@ describe('GIVEN the Runbooks page', () => {
     });
   });
 
+  it('WHEN the user is an operator THEN the agent picker has no "All agents" choice, but an admin has it', async () => {
+    await openDashboard(new FakeApi('operator'));
+    goTo('Runbooks');
+    expect(within(await screen.findByLabelText('Agent')).queryByRole('option', { name: 'All agents' })).toBeNull();
+  });
+
+  it('WHEN an operator\'s tenant has no agent THEN the form says why and sends nothing, since a runbook for every agent needs an admin', async () => {
+    const api = new FakeApi('operator').on('GET /api/agents', ok([])).on('POST /api/runbooks', ok({ runbook_id: 1 }));
+    await openDashboard(api);
+    goTo('Runbooks');
+
+    expect(await screen.findByText(/once the tenant has an approved agent/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Agent')).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Runbook URL'), { target: { value: 'https://wiki.example.com/cpu' } });
+    const add = screen.getByRole('button', { name: /Add Runbook/ });
+    expect(add).toBeDisabled();
+    fireEvent.submit(add.closest('form') as HTMLFormElement);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(api.count('POST /api/runbooks')).toBe(0);
+  });
+
+  it('WHEN the user is an admin THEN the agent picker offers "All agents" for a tenant-wide runbook', async () => {
+    await openDashboard(new FakeApi('admin'));
+    goTo('Runbooks');
+    expect(within(await screen.findByLabelText('Agent')).getByRole('option', { name: 'All agents' })).toBeInTheDocument();
+  });
+
+  it('WHEN an operator opens Silences THEN "All agents" is offered and means every agent of the tenant', async () => {
+    await openDashboard(new FakeApi('operator'));
+    goTo('Silences');
+    await screen.findByLabelText('Reason');
+    expect(within(screen.getByLabelText('Agent')).getByRole('option', { name: 'All agents' })).toBeInTheDocument();
+  });
+
   it('WHEN a stored runbook URL is not http(s) THEN it is shown as text, not as a link', async () => {
-    const api = new FakeApi('global_admin').on('GET /api/runbooks', ok([
+    const api = new FakeApi('admin').on('GET /api/runbooks', ok([
       { runbook_id: 1, agent_id: '', indicator: 'cpu', status: 'red', url: 'javascript:alert(1)', markdown: '', notes: '', created_by: 'x', created_at: 1 },
     ]));
     await openDashboard(api);

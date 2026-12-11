@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 
+use crate::access::Level;
 use crate::indicators;
 use crate::json;
 use crate::runbook::is_valid_runbook_url;
@@ -10,7 +11,6 @@ use crate::store::{RunbookRecord, SessionRecord};
 use crate::validation::{self, limits};
 
 use super::Api;
-use super::auth::{is_global_role, normalize_role};
 use super::error::{ApiError, HandlerResult};
 use super::helpers::{now_ms, parse_json_body};
 use super::render::runbook_to_json;
@@ -24,33 +24,27 @@ pub(super) fn register(routes: &mut Routes) {
     routes.delete("/api/runbooks/:id", delete_runbook);
 }
 
-/// GET /api/runbooks: list runbooks visible to the session (viewer+).
+/// GET /api/runbooks: the tenant's runbooks, generic and per agent (viewer+).
 fn list_runbooks(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "viewer")?;
-    let mut out = Vec::new();
-    for runbook in api.store().list_runbooks()? {
-        // SEC-11: generic runbooks (no agent_id) are shared knowledge;
-        // agent-specific ones are only visible to sessions that can
-        // already see that agent.
-        if runbook.agent_id.is_empty()
-            || is_global_role(&session.role)
-            || api.can_access_agent(&session, &runbook.agent_id)?
-        {
-            out.push(runbook_to_json(&runbook));
-        }
-    }
+    let session = api.require_level(req, Level::Viewer)?;
+    let out: Vec<Value> = api
+        .store()
+        .list_runbooks(session.tenant_id)?
+        .iter()
+        .map(runbook_to_json)
+        .collect();
     res.set_json(&Value::Array(out));
     Ok(())
 }
 
-/// POST /api/runbooks: create a runbook link. A global runbook (no
-/// agent_id) needs a global admin; one scoped to an agent needs an operator
-/// who can access that agent.
+/// POST /api/runbooks: create a runbook link. A generic runbook (no
+/// agent_id), which covers every agent of the tenant, needs an admin; one
+/// scoped to an agent needs an operator, and the agent must be the tenant's.
 fn create_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
+    let session = api.require_level(req, Level::Operator)?;
     let body = parse_json_body(req)?;
-    // SEC-11: an optional agent_id scopes the runbook to one agent;
-    // it is only shown to sessions that can see that agent.
+    // SEC-11: an optional agent_id scopes the runbook to one agent of the
+    // tenant.
     let agent_id: String = json::value(&body, "agent_id", String::new())?;
     // Refused before any lookup, as every other agent id in a body is: the
     // store cannot be asked for an id with a NUL byte (PostgreSQL cannot bind
@@ -59,12 +53,13 @@ fn create_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     validation::require_valid(validation::check_no_nul("agent_id", &agent_id))?;
     require_runbook_scope(api, &session, &agent_id)?;
     let mut rec = RunbookRecord {
+        tenant_id: session.tenant_id,
         agent_id,
         indicator: indicators::canonical(&json::value(&body, "indicator", "*".to_string())?),
         status: json::get_at(&body, "status")?,
         url: json::get_at(&body, "url")?,
         notes: json::value(&body, "notes", String::new())?,
-        created_by: session.username.clone(),
+        created_by: session.login.clone(),
         created_at: now_ms(),
         ..RunbookRecord::default()
     };
@@ -84,11 +79,11 @@ fn create_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     if !matches!(rec.status.as_str(), "yellow" | "amber" | "red") {
         return Err(ApiError::bad_request("status must be yellow, amber, or red"));
     }
-    // The permission is checked again under the change lock, on the role and
-    // groups as they are now: nothing is written on access revoked while the
-    // request waited.
+    // The permission is checked again under the change lock, on the level as
+    // it is now: nothing is written on access revoked while the request
+    // waited.
     let (_change_guard, ()) = api.change_lock_authorized(|| {
-        let session = api.require_role(req, "operator")?;
+        let session = api.require_level(req, Level::Operator)?;
         require_runbook_scope(api, &session, &rec.agent_id)
     })?;
     rec.runbook_id = api.store().create_runbook(&rec)?;
@@ -97,17 +92,17 @@ fn create_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     Ok(())
 }
 
-/// DELETE /api/runbooks/:id: delete a runbook. Same permissions as creating
-/// it: global admin for a global runbook, an operator with access to the
-/// agent for an agent-scoped one.
+/// DELETE /api/runbooks/:id: delete a runbook of the tenant. Same
+/// permissions as creating it: an admin for a generic runbook, an operator
+/// for an agent-scoped one.
 fn delete_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_role(req, "operator")?;
+    let session = api.require_level(req, Level::Operator)?;
     let runbook_id = req.path_id()?;
     require_deletable_runbook(api, &session, runbook_id)?;
     // Checked again under the change lock, on the runbook and the caller's
-    // role and groups as they are now.
+    // level as they are now.
     let (_change_guard, ()) = api.change_lock_authorized(|| {
-        let session = api.require_role(req, "operator")?;
+        let session = api.require_level(req, Level::Operator)?;
         require_deletable_runbook(api, &session, runbook_id)
     })?;
     api.store().delete_runbook(runbook_id)?;
@@ -115,42 +110,33 @@ fn delete_runbook(api: &Api, req: &Request, res: &mut Response) -> HandlerResult
     Ok(())
 }
 
-/// Who may create a runbook for `agent_id`: a global admin for a global one
-/// (empty `agent_id`), an operator with access to the agent otherwise (404
-/// when there is no such agent).
+/// Who may create a runbook for `agent_id`: an admin for a generic one
+/// (empty `agent_id`), an operator otherwise, for an agent of the tenant (404
+/// when there is no such agent, 403 for another tenant's).
 fn require_runbook_scope(api: &Api, session: &SessionRecord, agent_id: &str) -> Result<(), ApiError> {
     if agent_id.is_empty() {
-        if normalize_role(&session.role) != "global_admin" {
+        if session.level != Level::Admin {
             return Err(ApiError::forbidden("permission denied"));
         }
         return Ok(());
     }
-    if api.store().get_agent(agent_id)?.is_none() {
-        return Err(ApiError::not_found("agent not found"));
+    match api.store().get_agent(agent_id)? {
+        None => Err(ApiError::not_found("agent not found")),
+        Some(agent) if agent.tenant_id != session.tenant_id => Err(ApiError::forbidden("agent is outside your tenant")),
+        Some(_) => Ok(()),
     }
-    if !api.can_access_agent(session, agent_id)? {
-        return Err(ApiError::forbidden("agent is outside the user's groups"));
-    }
-    Ok(())
 }
 
-/// Runbook `runbook_id` exists (404) and `session` may delete it (403): the
-/// same permission as creating it.
+/// Runbook `runbook_id` exists (404), is the session's tenant's (403) and
+/// `session` may delete it (403): the same permission as creating it.
 fn require_deletable_runbook(api: &Api, session: &SessionRecord, runbook_id: i64) -> Result<(), ApiError> {
-    let Some(found) = api
-        .store()
-        .list_runbooks()?
-        .into_iter()
-        .find(|runbook| runbook.runbook_id == runbook_id)
-    else {
+    let Some(found) = api.store().get_runbook_by_id(runbook_id)? else {
         return Err(ApiError::not_found("runbook not found"));
     };
-    let allowed = if found.agent_id.is_empty() {
-        normalize_role(&session.role) == "global_admin"
-    } else {
-        api.can_access_agent(session, &found.agent_id)?
-    };
-    if !allowed {
+    if found.tenant_id != session.tenant_id {
+        return Err(ApiError::forbidden("runbook is outside your tenant"));
+    }
+    if found.agent_id.is_empty() && session.level != Level::Admin {
         return Err(ApiError::forbidden("permission denied"));
     }
     Ok(())

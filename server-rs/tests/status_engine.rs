@@ -14,6 +14,7 @@ use support::engine::{
 use support::faulty_sqlite::FaultySqlite;
 use thewatcher::collector_config::{DiskMonitorConfig, NetworkInterfaceConfig, ProcessWatchConfig};
 use thewatcher::metrics::{NetworkMetrics, SystemMetrics};
+use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::status_engine::{
     IndicatorStatus, StatusEngine, is_worse_status, status_from_string, status_to_string,
 };
@@ -382,6 +383,7 @@ fn given_an_active_global_silence_when_a_cpu_alert_would_fire_then_no_alert_is_g
             until_ms: now + 3_600_000,
             created_by: "admin".to_string(),
             created_at: now,
+            tenant_id: GLOBAL_TENANT_ID,
             ..SilenceRecord::default()
         })
         .expect("silence");

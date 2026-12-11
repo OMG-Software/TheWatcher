@@ -48,19 +48,20 @@ fn thresholds(warning: f64, degraded: f64, critical: f64) -> Value {
     })
 }
 
+/// A group: its id and its name, which is the level it gives.
 pub fn group_to_json(group: &GroupRecord) -> Value {
     json!({
         "group_id": group.group_id,
-        "name": group.name,
-        "built_in": group.built_in,
+        "name": group.name(),
     })
 }
 
+/// A user, with the highest of their groups as `level` and the groups' ids.
 pub fn user_to_json(user: &UserRecord, group_ids: &[i64]) -> Value {
     json!({
         "user_id": user.user_id,
-        "username": user.username,
-        "role": user.role,
+        "login": user.login,
+        "level": user.level.name(),
         "built_in": user.built_in,
         "disabled": user.disabled,
         "group_ids": group_ids,
@@ -162,11 +163,11 @@ mod tests {
 
     #[test]
     fn given_a_user_when_rendered_then_the_keys_are_the_api_ones_in_sorted_order() {
-        // GIVEN a user in two groups
+        // GIVEN an operator in two groups
         let user = UserRecord {
             user_id: 7,
-            username: "ann".into(),
-            role: "group_admin".into(),
+            login: "ann@example.com".into(),
+            level: crate::access::Level::Operator,
             ..UserRecord::default()
         };
         // WHEN it is rendered
@@ -174,7 +175,7 @@ mod tests {
         // THEN the keys are sorted like nlohmann's
         assert_eq!(
             text,
-            r#"{"built_in":false,"disabled":false,"group_ids":[1,2],"role":"group_admin","user_id":7,"username":"ann"}"#
+            r#"{"built_in":false,"disabled":false,"group_ids":[1,2],"level":"operator","login":"ann@example.com","user_id":7}"#
         );
     }
 }

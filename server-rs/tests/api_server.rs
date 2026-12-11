@@ -98,9 +98,9 @@ fn given_an_admin_when_an_unsafe_request_carries_an_origin_that_merely_starts_wi
     let reply = fx
         .client
         .post_json(
-            "/api/groups",
+            "/api/users",
             &[("Origin", "http://127.attacker.example")],
-            r#"{"name":"Spoofed"}"#,
+            r#"{"login":"spoofed@x.test","password":"spoofed-password-1"}"#,
         )
         .unwrap();
 
@@ -118,9 +118,9 @@ fn given_an_admin_when_a_loopback_dashboard_on_another_port_posts_then_it_is_all
     let reply = fx
         .client
         .post_json(
-            "/api/groups",
+            "/api/users",
             &[("Origin", "http://127.0.0.1:5173")],
-            r#"{"name":"Dev Dashboard"}"#,
+            r#"{"login":"dev-dashboard@x.test","password":"dev-dashboard-password-1"}"#,
         )
         .unwrap();
 

@@ -1,5 +1,5 @@
 import { vi } from 'vitest';
-import type { UserRole } from '../models';
+import type { UserLevel } from '../models';
 
 /** What a fake endpoint answers: a status and a JSON body. */
 export interface FakeReply {
@@ -29,8 +29,8 @@ export class FakeApi {
   readonly calls: { method: string; path: string; body: unknown }[] = [];
   private readonly routes = new Map<string, Handler>();
 
-  constructor(role: UserRole = 'global_admin') {
-    this.on('GET /api/session', ok({ username: 'tester', role }));
+  constructor(level: UserLevel = 'admin', global = true) {
+    this.on('GET /api/session', ok({ login: 'tester', level, tenant_id: 1, global }));
     this.on('GET /api/agents', ok([agentRecord('agent-1', 'web-01')]));
     this.on('GET /api/metrics', ok([]));
   }
@@ -77,7 +77,6 @@ export function agentRecord(id: string, hostname: string) {
     last_seen: Date.now(),
     description: '',
     runbook_markdown: '',
-    group_ids: [],
   };
 }
 

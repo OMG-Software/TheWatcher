@@ -5,8 +5,9 @@
 mod support;
 
 use support::store_backend::store_scenarios;
+use thewatcher_server::access::{GLOBAL_TENANT_ID, Level};
 use thewatcher_server::store::{
-    AgentRecord, AlertRecord, MaintenanceWindowRecord, SessionRecord, SilenceRecord, StatusHistoryRow, Store, UserScope,
+    AgentRecord, AlertRecord, MaintenanceWindowRecord, SessionRecord, SilenceRecord, StatusHistoryRow, Store,
 };
 
 fn approved_agent(store: &dyn Store, id: &str) {
@@ -56,17 +57,20 @@ fn agent_description(store: &dyn Store, id: &str) -> String {
 }
 
 fn user_by_name(store: &dyn Store, name: &str) -> Option<thewatcher_server::store::UserRecord> {
-    store.list_users().unwrap().into_iter().find(|u| u.username == name)
+    store
+        .list_users(GLOBAL_TENANT_ID)
+        .unwrap()
+        .into_iter()
+        .find(|u| u.login == name)
 }
 
 fn session(token: &str, created_at: i64, expires_at: i64) -> SessionRecord {
     SessionRecord {
         token: token.into(),
         user_id: 1,
-        username: "thewatcher".into(),
-        role: "global_admin".into(),
         created_at,
         expires_at,
+        ..SessionRecord::default()
     }
 }
 
@@ -106,6 +110,7 @@ const NOW: i64 = 1_000_000;
 
 fn global_silence(store: &dyn Store) -> i64 {
     let rec = SilenceRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         agent_id: "*".into(),
         indicator: "*".into(),
         reason: "planned maintenance".into(),
@@ -120,6 +125,7 @@ fn global_silence(store: &dyn Store) -> i64 {
 fn silence(store: &dyn Store, agent: &str, indicator: &str, reason: &str) {
     let now = 2_000_000;
     let rec = SilenceRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         agent_id: agent.into(),
         indicator: indicator.into(),
         reason: reason.into(),
@@ -194,6 +200,7 @@ store_scenarios! {
         // GIVEN windows in the past, present, and future
         for (agent, start, end, created) in [("*", 100, 500, 50), ("agent-x", 900, 2000, 800), ("*", 5000, 9000, 800)] {
             let rec = MaintenanceWindowRecord {
+                tenant_id: GLOBAL_TENANT_ID,
                 agent_id: agent.into(),
                 start_ms: start,
                 end_ms: end,
@@ -230,41 +237,41 @@ store_scenarios! {
 
     given_a_non_built_in_user_when_disabled_then_list_users_shows_it_disabled(store) {
         // GIVEN a store with a non-built-in user
-        let uid = store.create_user("operator1", "hash", "operator").unwrap();
+        let uid = store.create_user(GLOBAL_TENANT_ID, "operator1@example.test", "hash", Level::Operator).unwrap().unwrap();
         // WHEN the user is disabled
-        store.disable_user(uid, &UserScope::default()).unwrap();
+        store.disable_user(uid, GLOBAL_TENANT_ID).unwrap();
         // THEN list_users shows the user as disabled
-        assert!(user_by_name(store, "operator1").expect("user is listed").disabled);
+        assert!(user_by_name(store, "operator1@example.test").expect("user is listed").disabled);
     }
 
     given_a_disabled_user_when_re_enabled_then_list_users_shows_it_active(store) {
         // GIVEN a store with a non-built-in user
-        let uid = store.create_user("operator1", "hash", "operator").unwrap();
+        let uid = store.create_user(GLOBAL_TENANT_ID, "operator1@example.test", "hash", Level::Operator).unwrap().unwrap();
         // WHEN a disabled user is re-enabled
-        store.disable_user(uid, &UserScope::default()).unwrap();
-        store.enable_user(uid, &UserScope::default()).unwrap();
+        store.disable_user(uid, GLOBAL_TENANT_ID).unwrap();
+        store.enable_user(uid, GLOBAL_TENANT_ID).unwrap();
         // THEN list_users shows the user as active again
-        assert!(!user_by_name(store, "operator1").expect("user is listed").disabled);
+        assert!(!user_by_name(store, "operator1@example.test").expect("user is listed").disabled);
     }
 
     given_two_users_when_one_is_deleted_then_only_the_other_remains_listed(store) {
         // GIVEN a store with two users
-        let del_uid = store.create_user("to-delete", "h1", "viewer").unwrap();
-        store.create_user("to-keep", "h2", "viewer").unwrap();
+        let del_uid = store.create_user(GLOBAL_TENANT_ID, "to-delete@example.test", "h1", Level::Viewer).unwrap().unwrap();
+        store.create_user(GLOBAL_TENANT_ID, "to-keep@example.test", "h2", Level::Viewer).unwrap();
         // WHEN delete_user is called for the first user
-        store.delete_user(del_uid, &UserScope::default()).unwrap();
+        store.delete_user(del_uid, GLOBAL_TENANT_ID).unwrap();
         // THEN the user no longer appears in list_users and the other does
-        assert!(user_by_name(store, "to-delete").is_none());
-        assert!(user_by_name(store, "to-keep").is_some());
+        assert!(user_by_name(store, "to-delete@example.test").is_none());
+        assert!(user_by_name(store, "to-keep@example.test").is_some());
     }
 
     given_a_user_when_the_password_is_updated_then_the_new_hash_is_stored(store) {
         // GIVEN a store with a user
-        let uid = store.create_user("pwuser", "old-hash", "viewer").unwrap();
+        let uid = store.create_user(GLOBAL_TENANT_ID, "pwuser@example.test", "old-hash", Level::Viewer).unwrap().unwrap();
         // WHEN update_user_password is called with a new hash
         store.update_user_password(uid, "new-hash").unwrap();
         // THEN the stored password_hash reflects the new value
-        let user = user_by_name(store, "pwuser").expect("user is listed");
+        let user = user_by_name(store, "pwuser@example.test").expect("user is listed");
         assert_eq!(user.password_hash, "new-hash");
         assert_ne!(user.password_hash, "old-hash");
     }
@@ -296,8 +303,10 @@ store_scenarios! {
         let result = store.get_session("tok-abc", 5000).unwrap();
         // THEN the session record is returned with correct fields
         let result = result.expect("session is found");
-        assert_eq!(result.username, "thewatcher");
-        assert_eq!(result.role, "global_admin");
+        assert_eq!(result.login, "thewatcher");
+        assert_eq!(result.level, Level::Admin);
+        assert_eq!(result.tenant_id, GLOBAL_TENANT_ID);
+        assert!(result.global);
         assert_eq!(result.expires_at, 9999);
     }
 
@@ -362,86 +371,54 @@ store_scenarios! {
         assert_eq!(store.get_setting("offline_after_seconds", "").unwrap(), "300");
     }
 
-    given_a_fresh_store_when_a_group_is_created_then_it_is_listed_with_a_positive_id(store) {
-        // GIVEN a fresh store with only the built-in Admins group
-        let initial = store.list_groups().unwrap();
-        assert_eq!(initial.len(), 1);
-        assert_eq!(initial[0].name, "Admins");
-        assert!(initial[0].built_in);
-        // WHEN a new group is created
-        let new_id = store.create_group("Production").unwrap();
-        // THEN it appears in list_groups and the returned id is positive
-        assert!(new_id > 0);
-        let groups = store.list_groups().unwrap();
-        assert_eq!(groups.len(), 2);
-        assert!(groups.iter().any(|g| g.name == "Production" && !g.built_in));
+    given_a_fresh_store_when_a_tenant_is_created_then_it_has_its_own_three_groups_with_positive_ids(store) {
+        // GIVEN a fresh store with only the global tenant's three groups
+        let initial = store.list_groups(GLOBAL_TENANT_ID).unwrap();
+        assert_eq!(initial.len(), 3);
+        assert_eq!(initial.iter().map(|g| g.name()).collect::<Vec<_>>(), ["viewer", "operator", "admin"]);
+        // WHEN a new tenant is created
+        let tenant = store.create_tenant("Production", 1).unwrap().unwrap();
+        // THEN it has its own three groups with positive ids, and the global tenant's are unchanged
+        assert!(tenant > 0);
+        let groups = store.list_groups(tenant).unwrap();
+        assert_eq!(groups.len(), 3);
+        assert!(groups.iter().all(|g| g.group_id > 0 && g.tenant_id == tenant));
+        assert_eq!(store.list_groups(GLOBAL_TENANT_ID).unwrap(), initial);
     }
 
-    given_a_fresh_store_when_multiple_groups_are_created_then_list_groups_returns_all_of_them(store) {
-        // GIVEN a fresh store with only the built-in Admins group
-        assert_eq!(store.list_groups().unwrap().len(), 1);
-        // WHEN multiple groups are created
-        store.create_group("Group A").unwrap();
-        store.create_group("Group B").unwrap();
-        // THEN list_groups returns all of them (Admins + A + B)
-        assert_eq!(store.list_groups().unwrap().len(), 3);
+    given_a_fresh_store_when_multiple_tenants_are_created_then_list_tenants_returns_all_of_them(store) {
+        // GIVEN a fresh store with only the global tenant
+        assert_eq!(store.list_tenants().unwrap().len(), 1);
+        // WHEN multiple tenants are created
+        store.create_tenant("Tenant A", 1).unwrap().unwrap();
+        store.create_tenant("Tenant B", 2).unwrap().unwrap();
+        // THEN list_tenants returns all of them (Global + A + B)
+        assert_eq!(store.list_tenants().unwrap().len(), 3);
     }
 
-    given_an_agent_and_two_groups_when_assigned_to_both_then_both_ids_are_returned(store) {
-        // GIVEN a store with an agent and two groups
-        let (gid1, gid2) = agent_with_two_groups(store);
-        // WHEN the agent is assigned to both groups
-        store.set_agent_groups("grp-agent", &[gid1, gid2]).unwrap();
-        let groups = store.get_agent_groups("grp-agent").unwrap();
-        // THEN both group ids are returned
-        assert_eq!(groups.len(), 2);
-        assert!(groups.contains(&gid1));
-        assert!(groups.contains(&gid2));
-    }
-
-    given_an_agent_in_two_groups_when_the_assignment_is_replaced_then_only_the_new_group_is_retained(store) {
-        // GIVEN a store with an agent and two groups
-        let (gid1, gid2) = agent_with_two_groups(store);
-        // WHEN the agent's group assignment is replaced
-        store.set_agent_groups("grp-agent", &[gid1, gid2]).unwrap();
-        store.set_agent_groups("grp-agent", &[gid2]).unwrap();
-        let groups = store.get_agent_groups("grp-agent").unwrap();
-        // THEN only the new group is retained
-        assert_eq!(groups, vec![gid2]);
-    }
-
-    given_an_agent_in_a_group_when_assigned_to_no_groups_then_get_agent_groups_is_empty(store) {
-        // GIVEN a store with an agent and two groups
-        let (gid1, _) = agent_with_two_groups(store);
-        // WHEN the agent is assigned to no groups
-        store.set_agent_groups("grp-agent", &[gid1]).unwrap();
-        store.set_agent_groups("grp-agent", &[]).unwrap();
-        // THEN get_agent_groups returns an empty list
-        assert!(store.get_agent_groups("grp-agent").unwrap().is_empty());
-    }
-
-    given_a_user_and_two_groups_when_assigned_to_a_group_then_that_group_is_returned(store) {
-        // GIVEN a store with a user and two groups
-        let uid = store.create_user("viewer1", "hash", "viewer").unwrap();
-        let gid1 = store.create_group("TeamA").unwrap();
-        // WHEN the user is assigned to a group
-        store.set_user_groups(uid, &[gid1]).unwrap();
+    given_a_user_when_added_to_a_group_then_that_group_is_returned_beside_its_own(store) {
+        // GIVEN a store with a viewer
+        let uid = store.create_user(GLOBAL_TENANT_ID, "viewer1@example.test", "hash", Level::Viewer).unwrap().unwrap();
+        let operators = group_id(store, Level::Operator);
+        // WHEN the user is added to the operator group
+        store.add_group_member(GLOBAL_TENANT_ID, operators, uid).unwrap();
         let groups = store.get_user_groups(uid).unwrap();
-        // THEN that group is returned
-        assert_eq!(groups, vec![gid1]);
+        // THEN both groups are returned
+        assert_eq!(groups.len(), 2);
+        assert!(groups.contains(&operators));
+        assert!(groups.contains(&group_id(store, Level::Viewer)));
     }
 
-    given_a_user_in_a_group_when_the_assignment_is_replaced_then_only_the_new_group_is_retained(store) {
-        // GIVEN a store with a user and two groups
-        let uid = store.create_user("viewer1", "hash", "viewer").unwrap();
-        let gid1 = store.create_group("TeamA").unwrap();
-        let gid2 = store.create_group("TeamB").unwrap();
-        // WHEN the user's group assignment is replaced
-        store.set_user_groups(uid, &[gid1]).unwrap();
-        store.set_user_groups(uid, &[gid2]).unwrap();
+    given_a_user_in_a_group_when_moved_to_another_then_only_the_new_group_is_retained(store) {
+        // GIVEN a store with a viewer
+        let uid = store.create_user(GLOBAL_TENANT_ID, "viewer1@example.test", "hash", Level::Viewer).unwrap().unwrap();
+        let operators = group_id(store, Level::Operator);
+        // WHEN the user is added to operator and taken out of viewer
+        store.add_group_member(GLOBAL_TENANT_ID, operators, uid).unwrap();
+        store.remove_group_member(GLOBAL_TENANT_ID, group_id(store, Level::Viewer), uid).unwrap();
         let groups = store.get_user_groups(uid).unwrap();
         // THEN only the new group is retained
-        assert_eq!(groups, vec![gid2]);
+        assert_eq!(groups, vec![operators]);
     }
 
     given_two_cpu_transitions_when_the_latest_is_queried_then_the_most_recent_row_is_returned(store) {
@@ -552,7 +529,7 @@ store_scenarios! {
     given_an_empty_silences_table_when_listed_then_it_is_empty(store) {
         // GIVEN an empty silences table
         // WHEN list_silences is called
-        let list = store.list_silences().unwrap();
+        let list = store.list_silences(GLOBAL_TENANT_ID).unwrap();
         // THEN list_silences returns empty
         assert!(list.is_empty());
     }
@@ -562,7 +539,7 @@ store_scenarios! {
         // WHEN a global silence rule is created
         let id = global_silence(store);
         // THEN the rule is returned by list_silences
-        let list = store.list_silences().unwrap();
+        let list = store.list_silences(GLOBAL_TENANT_ID).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].silence_id, id);
         assert_eq!(list[0].agent_id, "*");
@@ -575,6 +552,8 @@ store_scenarios! {
     given_a_global_silence_when_checked_during_the_window_then_any_agent_and_indicator_is_silenced(store) {
         // GIVEN a global silence rule
         global_silence(store);
+        approved_agent(store, "agent-x");
+        approved_agent(store, "agent-y");
         // WHEN is_silenced is checked during the window
         // THEN it returns true for any agent/indicator
         assert!(store.is_silenced("agent-x", "cpu", NOW + 1000).unwrap());
@@ -584,6 +563,7 @@ store_scenarios! {
     given_a_global_silence_when_checked_after_the_window_then_nothing_is_silenced(store) {
         // GIVEN a global silence rule
         global_silence(store);
+        approved_agent(store, "agent-x");
         // WHEN is_silenced is checked after the window expires
         let silenced = store.is_silenced("agent-x", "cpu", NOW + 3_600_001).unwrap();
         // THEN it returns false
@@ -593,16 +573,18 @@ store_scenarios! {
     given_a_global_silence_when_deleted_then_it_is_removed_and_no_longer_silences(store) {
         // GIVEN a global silence rule
         let id = global_silence(store);
+        approved_agent(store, "agent-x");
         // WHEN the rule is deleted
         store.delete_silence(id).unwrap();
         // THEN it is removed
-        assert!(store.list_silences().unwrap().is_empty());
+        assert!(store.list_silences(GLOBAL_TENANT_ID).unwrap().is_empty());
         assert!(!store.is_silenced("agent-x", "cpu", NOW + 1000).unwrap());
     }
 
     given_an_agent_scoped_silence_when_checked_for_that_agent_then_it_is_silenced(store) {
         // GIVEN a silence rule scoped to a specific agent
         silence(store, "agent-alpha", "*", "agent-specific");
+        approved_agent(store, "agent-alpha");
         // WHEN is_silenced is checked for that agent
         // THEN it is true
         assert!(store.is_silenced("agent-alpha", "cpu", 2_000_000 + 1000).unwrap());
@@ -611,6 +593,8 @@ store_scenarios! {
     given_an_agent_scoped_silence_when_checked_for_another_agent_then_it_is_not_silenced(store) {
         // GIVEN a silence rule scoped to a specific agent
         silence(store, "agent-alpha", "*", "agent-specific");
+        approved_agent(store, "agent-alpha");
+        approved_agent(store, "agent-beta");
         // WHEN is_silenced is checked for a different agent
         // THEN it is false
         assert!(!store.is_silenced("agent-beta", "cpu", 2_000_000 + 1000).unwrap());
@@ -619,6 +603,7 @@ store_scenarios! {
     given_an_indicator_scoped_silence_when_checked_on_any_agent_then_that_indicator_is_silenced(store) {
         // GIVEN a silence rule scoped to a specific indicator
         silence(store, "*", "memory", "memory spike expected");
+        approved_agent(store, "agent-x");
         // WHEN is_silenced is checked for that indicator on any agent
         // THEN it is true
         assert!(store.is_silenced("agent-x", "memory", 2_000_000 + 1000).unwrap());
@@ -627,6 +612,7 @@ store_scenarios! {
     given_an_indicator_scoped_silence_when_checked_for_another_indicator_then_it_is_not_silenced(store) {
         // GIVEN a silence rule scoped to a specific indicator
         silence(store, "*", "memory", "memory spike expected");
+        approved_agent(store, "agent-x");
         // WHEN is_silenced is checked for a different indicator
         // THEN it is false
         assert!(!store.is_silenced("agent-x", "cpu", 2_000_000 + 1000).unwrap());
@@ -646,18 +632,14 @@ fn enrollment_states(store: &dyn Store) {
     store.reject_agent("rejected-1").unwrap();
 }
 
-fn agent_with_two_groups(store: &dyn Store) -> (i64, i64) {
-    let agent = AgentRecord {
-        agent_id: "grp-agent".into(),
-        hostname: "grp-host".into(),
-        approved: true,
-        ..AgentRecord::default()
-    };
-    store.upsert_agent(&agent).unwrap();
-    (
-        store.create_group("Production").unwrap(),
-        store.create_group("Databases").unwrap(),
-    )
+fn group_id(store: &dyn Store, level: Level) -> i64 {
+    store
+        .list_groups(GLOBAL_TENANT_ID)
+        .unwrap()
+        .into_iter()
+        .find(|group| group.level == level)
+        .expect("every tenant has a group of each level")
+        .group_id
 }
 
 fn two_cpu_transitions(store: &dyn Store) {

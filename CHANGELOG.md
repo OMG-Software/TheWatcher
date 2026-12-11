@@ -3,10 +3,24 @@
 All notable changes to TheWatcher are recorded here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## [Unreleased]
+## [0.13.0] - 2026-12-10
 
 ### Added
 
+- Tenants. Every user, agent, silence, maintenance window, runbook and view
+  belongs to one tenant, and an alert to its agent's tenant. A user sees and
+  changes only their own tenant's records; a request that names another
+  tenant's record is answered `403`, an unknown id `404`. The global tenant
+  (id 1, "Global") holds the built-in admin `thewatcher` and is the only one
+  whose operators and admins read and change the server settings
+  ([ADR-0018](docs/adr/0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md)).
+  In this release every enrolled agent joins the global tenant, and global
+  users see only the global tenant; choosing another tenant from the global
+  tenant, the Control Panel and per-tenant enrollment tokens come later.
+- `POST /api/groups/:id/members {user_id}` and
+  `DELETE /api/groups/:id/members/:user_id` put a user in one of their
+  tenant's groups and take them out of one (admin). Both are audited
+  (`group_member_add`, `group_member_remove`).
 - Log monitors can read the systemd journal on Linux and Windows Event Log
   channels, as well as files. A monitor has a `source` (`file`, `journal` or
   `eventlog`); a journal monitor names a unit and reads what `journalctl -u`
@@ -27,6 +41,56 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **A database from an earlier release is refused.** The server starts only
+  from an empty database or one 0.13.0 made, and stops with a message that
+  says so otherwise, leaving the database untouched. Point `DB_PATH` at a new
+  file, or `POSTGRES_DSN` at an empty schema, sign in as `thewatcher` with the
+  new generated password, and enroll the agents again
+  ([ADR-0023](docs/adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md)).
+- Permissions come from three built-in groups in each tenant, `viewer`,
+  `operator` and `admin`, in place of roles. A user's level is the highest of
+  their groups, read with the session on every request, so a change of groups
+  applies to the next request. Inside their tenant the levels have the rights
+  the global roles had over the whole server
+  ([ADR-0019](docs/adr/0019-permissions-come-from-three-built-in-groups-in-each-tenant.md)).
+  A user taken out of their last group is put in `viewer`; taking `viewer`
+  from a user who has no other group, taking the tenant's last enabled admin
+  out of `admin`, disabling or deleting them, and taking `thewatcher` out of
+  `admin` are refused with `409`.
+- Users sign in with an email address
+  ([ADR-0020](docs/adr/0020-users-sign-in-with-an-email-address.md)).
+  `POST /api/login` takes `login` in place of `username`, and it and
+  `GET /api/session` answer `{login, level, tenant_id, global}`. A login is
+  found without regard to capitals, is unique on the whole server, and the
+  sign-in throttle counts by its lower-cased form. `POST /api/users` takes
+  `{login, password, group}`: an email address of at most 254 bytes, and the
+  user's first group (`viewer` when left out). `thewatcher` keeps its name.
+  Users listed by the API carry `login`, `level` and `group_ids`.
+- Saved views are private to their owner or, when public, shared with the
+  whole tenant. A view names only its tenant's agents (another tenant's agent
+  is `400`). Its owner edits and deletes it at any level, so a viewer keeps a
+  view made while they were an operator, and any operator or admin of the
+  tenant does so when it is public. Only an operator or admin may make a
+  private view public. View JSON has `owner_login` in place of
+  `owner_username` and no `group_id`.
+- A `*` silence or maintenance window and a generic runbook cover the agents
+  of their own tenant only. Operators may now create and delete `*` silences
+  and windows; generic runbooks need an admin, as do log monitors.
+- `POST /api/agents/:id/approve` takes no body. A public key is still bound
+  to one approved agent across all tenants
+  ([ADR-0022](docs/adr/0022-tenants-share-the-servers-one-curve-key.md)).
+- An unknown agent id is `404` for every user; a group user used to get
+  `403`.
+- `PUT /api/settings` answers `400` with the allowed range for a
+  `status_history_retention_days`, `alerts_retention_days` or
+  `log_matches_retention_days` outside 1 to 3650, as for its other numeric
+  settings. It was a generic `500`, carried over from the C++ server.
+- Audit log fields hold 256 bytes, up from 128, so a login of the longest
+  allowed length is never cut. A longer value is cut to 253 bytes and ends in
+  `...`, so a field is never longer than 256 bytes.
+- The dashboard signs in with an email address, creates users with a starting
+  group, shows each user's level and groups and each view's owner, and no
+  longer has group filters or pickers for agents and views.
 - `LogMonitorConfig` on the wire has two more elements, `source` and `target`.
   Older agents and the C++ agent (FreeBSD) read the first five and skip
   journal and Event Log monitors, which the server sends with an empty path;
@@ -36,6 +100,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   characters (`400`).
 - The agent's warning for a log source whose allowlist is unset now names the
   source: `Log monitoring of files disabled: LOG_ALLOWED_DIRS is not configured`.
+
+### Removed
+
+- The six roles (`global_admin`, `global_operator`, `global_viewer`,
+  `group_admin`, `group_operator`, `group_viewer`) and the older names
+  `admin`, `operator` and `viewer` as roles.
+- Agent groups: `POST /api/agents/:id/groups`, `group_ids` in agent JSON, in
+  approval and in the collector configuration save, and the overview's group
+  filter.
+- `POST /api/groups` (groups are built in) and `PUT /api/users/:id` (a user's
+  level comes from their groups). Both answer `404`.
+- The schema migrations of earlier releases, including the one that hashed
+  stored session tokens.
 
 ### Fixed
 

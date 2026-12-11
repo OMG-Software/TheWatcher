@@ -37,8 +37,8 @@ pub fn throttle_source(client: &str) -> String {
 }
 
 /// RAII hold on one login attempt's slot in the three throttle counters.
-/// Its keys are the username, the source ([`throttle_source`] of the client)
-/// and the pair of the two.
+/// Its keys are the login's key ([`crate::access::login_key`]), the source
+/// ([`throttle_source`] of the client) and the pair of the two.
 /// `arm` is called once the slot was counted (under the login lock). Dropping
 /// gives the slot back unless `keep` recorded a genuine credential failure, so
 /// a success or an error never consumes a slot and never touches other
@@ -55,7 +55,8 @@ pub struct LoginReservation<'a> {
 }
 
 impl<'a> LoginReservation<'a> {
-    /// A reservation for `username` signing in from the client address `client`.
+    /// A reservation for the login whose key is `username`, signing in from
+    /// the client address `client`.
     pub fn new(api: &'a Api, username: &str, client: &str) -> Self {
         let source = throttle_source(client);
         Self {

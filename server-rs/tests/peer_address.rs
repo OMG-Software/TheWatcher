@@ -14,7 +14,7 @@ use std::time::Duration;
 use serde_json::Value;
 use support::agent_peer::AgentPeer;
 use support::server_fixture::{ServerFixture, find_agent, find_pending_agent};
-use support::store_backend::{db_path, sqlite_store, store_scenarios};
+use support::store_backend::store_scenarios;
 use support::timing::eventually;
 use thewatcher::proto::FrameType;
 use thewatcher_server::store::{AgentRecord, Store};
@@ -83,32 +83,6 @@ store_scenarios! {
         assert_eq!(approved.len(), 1);
         assert_eq!(approved[0].ip_address, "203.0.113.9");
     }
-}
-
-#[test]
-fn given_a_database_whose_agents_table_has_no_ip_address_column_when_the_store_opens_it_then_existing_agents_survive_with_an_empty_address_and_the_column_accepts_new_values()
- {
-    // GIVEN a database file whose agents table has no ip_address column
-    let dir = tempfile::tempdir().unwrap();
-    let path = db_path(dir.path(), "old.db");
-    {
-        let store = sqlite_store(&path);
-        store.upsert_agent(&make_agent("old-agent", true)).unwrap();
-    }
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch("ALTER TABLE agents DROP COLUMN ip_address;")
-        .unwrap();
-
-    // WHEN the store opens it
-    let store = sqlite_store(&path);
-
-    // THEN existing agents survive with an empty address and the column accepts new values
-    let mut existing = store.get_agent("old-agent").unwrap().expect("the old agent survives");
-    assert!(existing.ip_address.is_empty());
-    existing.ip_address = "192.0.2.44".to_string();
-    store.upsert_agent(&existing).unwrap();
-    assert_eq!(store.get_agent("old-agent").unwrap().unwrap().ip_address, "192.0.2.44");
 }
 
 #[test]

@@ -7,7 +7,7 @@ const changeRequired: FakeReply = {
   status: 403,
   body: { error: 'the default password must be changed: sign in again with new_password', password_change_required: true },
 };
-const signedIn = ok({ username: 'thewatcher', role: 'global_admin' });
+const signedIn = ok({ login: 'thewatcher', level: 'admin', tenant_id: 1, global: true });
 
 /** Answers the first sign-in with "change required", and later ones with `later`. */
 function defaultPasswordServer(later: FakeReply = signedIn) {
@@ -18,7 +18,7 @@ function defaultPasswordServer(later: FakeReply = signedIn) {
 }
 
 function signInWithDefault() {
-  fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'thewatcher' } });
+  fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'thewatcher' } });
   fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'look_at_me' } });
   fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 }
@@ -33,6 +33,18 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe('GIVEN the sign-in form', () => {
+  it('WHEN it is shown THEN the login field is a plain text box labelled Email, so the built-in account can still sign in by its name', () => {
+    new FakeApi().install();
+    render(<LoginPage onLogin={vi.fn()} />);
+
+    const field = screen.getByLabelText('Email');
+
+    expect(field).toHaveAttribute('autocomplete', 'username');
+    expect(field).not.toHaveAttribute('type', 'email');
+  });
+});
+
 describe('GIVEN a new server whose admin still has the password generated at installation', () => {
   it('WHEN it signs in THEN the form asks for a new password without calling it the default one', async () => {
     new FakeApi()
@@ -44,7 +56,7 @@ describe('GIVEN a new server whose admin still has the password generated at ins
     const onLogin = vi.fn();
     render(<LoginPage onLogin={onLogin} />);
 
-    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'thewatcher' } });
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'thewatcher' } });
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'k7mx-q2pa-9fhr-bt3e-wn6c-ydz4' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 
@@ -63,7 +75,7 @@ describe('GIVEN a new server whose admin still has the password generated at ins
       .install();
     render(<LoginPage onLogin={vi.fn()} />);
 
-    fireEvent.change(screen.getByLabelText('Username'), { target: { value: 'thewatcher' } });
+    fireEvent.change(screen.getByLabelText('Email'), { target: { value: 'thewatcher' } });
     fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'k7mx-q2pa-9fhr-bt3e-wn6c-ydz4' } });
     fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 
@@ -96,10 +108,10 @@ describe('GIVEN an account that still has the default password', () => {
 
     chooseNewPassword('a-better-password', 'a-better-password');
 
-    await waitFor(() => expect(onLogin).toHaveBeenCalledWith({ username: 'thewatcher', role: 'global_admin' }));
+    await waitFor(() => expect(onLogin).toHaveBeenCalledWith({ login: 'thewatcher', level: 'admin', tenant_id: 1, global: true }));
     expect(api.calls.filter((call) => call.path === '/api/login').map((call) => call.body)).toEqual([
-      { username: 'thewatcher', password: 'look_at_me' },
-      { username: 'thewatcher', password: 'look_at_me', new_password: 'a-better-password' },
+      { login: 'thewatcher', password: 'look_at_me' },
+      { login: 'thewatcher', password: 'look_at_me', new_password: 'a-better-password' },
     ]);
   });
 

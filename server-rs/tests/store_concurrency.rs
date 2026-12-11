@@ -18,6 +18,7 @@ use rusqlite::Connection;
 use support::store_backend::{TestStore, db_path, sqlite_store, store_scenarios};
 use tempfile::TempDir;
 use thewatcher::collector_config::CollectorConfig;
+use thewatcher_server::access::{GLOBAL_TENANT_ID, Level};
 use thewatcher_server::store::sqlite::SqliteStore;
 use thewatcher_server::store::{
     AgentConfigUpdate, AgentRecord, AlertRecord, LockEvent, Store, Synchronized, make_store,
@@ -162,40 +163,51 @@ store_scenarios! {
     }
 }
 
-// ── #72: atomic group and configuration saves ────────────────────────────────
+// ── #72: atomic membership and configuration saves ───────────────────────────
+
+fn group_id(store: &dyn Store, level: Level) -> i64 {
+    store
+        .list_groups(GLOBAL_TENANT_ID)
+        .unwrap()
+        .into_iter()
+        .find(|group| group.level == level)
+        .expect("every tenant has a group of each level")
+        .group_id
+}
 
 store_scenarios! {
-    given_an_agent_in_a_group_when_assigned_a_missing_group_then_it_fails_and_the_agent_stays_in_the_group(store) {
-        // GIVEN an agent in group A
-        store.upsert_agent(&make_agent("a1")).unwrap();
-        let group_a = store.create_group("A").unwrap();
-        store.set_agent_groups("a1", &[group_a]).unwrap();
-        // WHEN an assignment names a group that does not exist
-        // THEN the agent assignment fails and the agent is still in A
-        assert!(store.set_agent_groups("a1", &[group_a, 999]).is_err());
-        assert_eq!(store.get_agent_groups("a1").unwrap(), vec![group_a]);
+    given_a_user_in_a_group_when_added_to_a_missing_group_then_nothing_is_found_and_the_user_stays_in_the_group(store) {
+        // GIVEN an operator in the operator group
+        let operators = group_id(store, Level::Operator);
+        let user = store
+            .create_user(GLOBAL_TENANT_ID, "alice@example.test", "hash", Level::Operator)
+            .unwrap()
+            .unwrap();
+        // WHEN the user is added to a group that does not exist
+        // THEN nothing is found and the user is still in the operator group alone
+        assert_eq!(store.add_group_member(GLOBAL_TENANT_ID, 999, user).unwrap(), 0);
+        assert_eq!(store.get_user_groups(user).unwrap(), vec![operators]);
     }
 
-    given_a_user_in_a_group_when_assigned_a_missing_group_then_it_fails_and_the_user_stays_in_the_group(store) {
-        // GIVEN a user in group A
-        let group_a = store.create_group("A").unwrap();
-        let user = store.create_user("alice", "hash", "operator").unwrap();
-        store.set_user_groups(user, &[group_a]).unwrap();
-        // WHEN an assignment names a group that does not exist
-        // THEN the user assignment fails and the user is still in A
-        assert!(store.set_user_groups(user, &[999]).is_err());
-        assert_eq!(store.get_user_groups(user).unwrap(), vec![group_a]);
+    given_a_user_in_a_group_when_a_membership_change_is_refused_then_the_user_keeps_its_groups(store) {
+        // GIVEN a viewer in the viewer group alone
+        let viewers = group_id(store, Level::Viewer);
+        let user = store
+            .create_user(GLOBAL_TENANT_ID, "alice@example.test", "hash", Level::Viewer)
+            .unwrap()
+            .unwrap();
+        // WHEN the viewer group is taken away, which a user in no group would need
+        let refused = store.remove_group_member(GLOBAL_TENANT_ID, viewers, user).unwrap();
+        // THEN the change is refused and the user is still in the viewer group
+        assert_eq!(refused, thewatcher_server::store::ONLY_GROUP);
+        assert_eq!(store.get_user_groups(user).unwrap(), vec![viewers]);
     }
 }
 
-/// An agent in group A with known settings, groups A and B, and an update that
-/// would change every setting.
-fn configuration_fixture(store: &dyn Store) -> (i64, i64, AgentConfigUpdate) {
+/// An agent with known settings and an update that would change every setting.
+fn configuration_fixture(store: &dyn Store) -> AgentConfigUpdate {
     store.upsert_agent(&make_agent("a1")).unwrap();
-    let group_a = store.create_group("A").unwrap();
-    let group_b = store.create_group("B").unwrap();
-    store.set_agent_groups("a1", &[group_a]).unwrap();
-    let update = AgentConfigUpdate {
+    AgentConfigUpdate {
         collection_interval: 60,
         heartbeat_interval: 12,
         process_limit: 7,
@@ -204,17 +216,14 @@ fn configuration_fixture(store: &dyn Store) -> (i64, i64, AgentConfigUpdate) {
             ..CollectorConfig::default()
         },
         runbook_markdown: Some("# new".to_string()),
-        group_ids: None,
-    };
-    (group_a, group_b, update)
+    }
 }
 
 store_scenarios! {
     given_a_valid_configuration_when_saved_then_all_parts_are_stored(store) {
-        // GIVEN an agent in group A with known settings
-        let (_group_a, group_b, mut update) = configuration_fixture(store);
+        // GIVEN an agent with known settings
+        let update = configuration_fixture(store);
         // WHEN every part is valid
-        update.group_ids = Some(vec![group_b]);
         assert!(store.save_agent_configuration("a1", &update).unwrap());
         // THEN all parts are stored
         let rec = store.get_agent("a1").unwrap().unwrap();
@@ -223,33 +232,16 @@ store_scenarios! {
         assert_eq!(rec.process_limit, 7);
         assert_eq!(rec.collector_config.cpu_readings, 5);
         assert_eq!(rec.runbook_markdown, "# new");
-        assert_eq!(store.get_agent_groups("a1").unwrap(), vec![group_b]);
     }
 
-    given_a_configuration_with_an_unknown_group_when_saved_then_it_fails_and_no_part_is_stored(store) {
-        // GIVEN an agent in group A with known settings
-        let (group_a, _group_b, mut update) = configuration_fixture(store);
-        // WHEN the group ids contain an unknown group
-        update.group_ids = Some(vec![999]);
-        // THEN the save fails and no part is stored
-        assert!(store.save_agent_configuration("a1", &update).is_err());
-        let rec = store.get_agent("a1").unwrap().unwrap();
-        assert_eq!(rec.collection_interval, 30);
-        assert_eq!(rec.heartbeat_interval, 5);
-        assert_eq!(rec.process_limit, 25);
-        assert!(rec.runbook_markdown.is_empty());
-        assert_eq!(store.get_agent_groups("a1").unwrap(), vec![group_a]);
-    }
-
-    given_a_configuration_without_groups_and_runbook_when_saved_then_the_runbook_and_memberships_are_kept(store) {
-        // GIVEN an agent in group A with known settings and a runbook
-        let (group_a, _group_b, mut update) = configuration_fixture(store);
+    given_a_configuration_without_a_runbook_when_saved_then_the_runbook_is_kept(store) {
+        // GIVEN an agent with known settings and a runbook
+        let mut update = configuration_fixture(store);
         store.set_agent_runbook("a1", "# old").unwrap();
-        // WHEN group ids and runbook are omitted
+        // WHEN the runbook is omitted
         update.runbook_markdown = None;
         assert!(store.save_agent_configuration("a1", &update).unwrap());
-        // THEN the runbook and memberships are kept
-        assert_eq!(store.get_agent_groups("a1").unwrap(), vec![group_a]);
+        // THEN the runbook is kept
         let rec = store.get_agent("a1").unwrap().unwrap();
         assert_eq!(rec.process_limit, 7);
         assert_eq!(rec.runbook_markdown, "# old");
@@ -257,11 +249,34 @@ store_scenarios! {
 
     given_no_such_agent_when_a_configuration_is_saved_then_it_reports_false(store) {
         // GIVEN a configuration update
-        let (_group_a, _group_b, update) = configuration_fixture(store);
+        let update = configuration_fixture(store);
         // WHEN the agent does not exist
         // THEN the save reports false
         assert!(!store.save_agent_configuration("missing", &update).unwrap());
     }
+}
+
+#[test]
+fn given_a_database_that_rejects_the_agent_update_when_a_configuration_is_saved_then_it_fails_and_no_part_is_stored() {
+    // GIVEN a file-backed store with an agent, and a trigger that rejects the update
+    let dir = TempDir::new().unwrap();
+    let path = db_path(dir.path(), "store.db");
+    let store = sqlite_store(&path);
+    let update = configuration_fixture(store.as_ref());
+    side_connection(&path)
+        .execute_batch(
+            "CREATE TRIGGER reject_config BEFORE UPDATE ON agents WHEN NEW.process_limit = 7 \
+             BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+        )
+        .unwrap();
+    // WHEN the configuration is saved
+    // THEN the save fails and no part is stored
+    assert!(store.save_agent_configuration("a1", &update).is_err());
+    let rec = store.get_agent("a1").unwrap().unwrap();
+    assert_eq!(rec.collection_interval, 30);
+    assert_eq!(rec.heartbeat_interval, 5);
+    assert_eq!(rec.process_limit, 25);
+    assert!(rec.runbook_markdown.is_empty());
 }
 
 // ── #79: bulk and dead-agent alert operations ────────────────────────────────
@@ -377,10 +392,11 @@ fn given_a_silences_table_that_errors_when_read_then_is_silenced_fails_instead_o
     let dir = TempDir::new().unwrap();
     let path = db_path(dir.path(), "store.db");
     let store = sqlite_store(&path);
+    store.upsert_agent(&make_agent("a1")).unwrap();
     side_connection(&path)
         .execute_batch(
             "DROP TABLE silences; \
-             CREATE VIEW silences AS SELECT 1 AS silence_id, '*' AS agent_id, '*' AS indicator, '' AS reason, \
+             CREATE VIEW silences AS SELECT 1 AS silence_id, 1 AS tenant_id, '*' AS agent_id, '*' AS indicator, '' AS reason, \
              abs(-9223372036854775808) AS until_ms, '' AS created_by, 0 AS created_at;",
         )
         .unwrap();
@@ -434,11 +450,13 @@ fn given_another_connection_holding_the_write_lock_when_it_is_released_shortly_t
 
 store_scenarios! {
     given_a_shared_store_when_eight_threads_mix_transactional_and_plain_calls_then_no_call_fails_and_the_state_is_consistent(store) {
-        // GIVEN a shared store with an agent, two groups and a user
+        // GIVEN a shared store with an agent and two users
         store.upsert_agent(&make_agent("a1")).unwrap();
-        let group_a = store.create_group("A").unwrap();
-        let group_b = store.create_group("B").unwrap();
-        let user = store.create_user("alice", "hash", "operator").unwrap();
+        let admins = group_id(store, Level::Admin);
+        let operators = group_id(store, Level::Operator);
+        let viewers = group_id(store, Level::Viewer);
+        let alice = store.create_user(GLOBAL_TENANT_ID, "alice@example.test", "hash", Level::Viewer).unwrap().unwrap();
+        let bob = store.create_user(GLOBAL_TENANT_ID, "bob@example.test", "hash", Level::Viewer).unwrap().unwrap();
         let errors = AtomicUsize::new(0);
         // WHEN threads mix transactional and plain calls
         thread::scope(|scope| {
@@ -447,9 +465,8 @@ store_scenarios! {
                 scope.spawn(move || {
                     for i in 0..100_i64 {
                         let outcome = match (t + i) % 4 {
-                            0 if i % 2 == 1 => store.set_agent_groups("a1", &[group_a]),
-                            0 => store.set_agent_groups("a1", &[group_a, group_b]),
-                            1 => store.set_user_groups(user, &[group_b]),
+                            0 => store.add_group_member(GLOBAL_TENANT_ID, admins, alice).map(|code| assert_eq!(code, 1)),
+                            1 => store.add_group_member(GLOBAL_TENANT_ID, operators, bob).map(|code| assert_eq!(code, 1)),
                             2 => store.touch_agent("a1", i, true, ""),
                             _ => store.get_agent("a1").and_then(|_| store.list_alerts(false)).map(|_| ()),
                         };
@@ -462,9 +479,16 @@ store_scenarios! {
         });
         // THEN no call fails and the final state is consistent
         assert_eq!(errors.load(Ordering::SeqCst), 0);
-        let groups = store.get_agent_groups("a1").unwrap();
-        assert!(groups == vec![group_a] || groups == vec![group_a, group_b]);
-        assert_eq!(store.get_user_groups(user).unwrap(), vec![group_b]);
+        let mut alice_groups = store.get_user_groups(alice).unwrap();
+        alice_groups.sort_unstable();
+        let mut expected = vec![viewers, admins];
+        expected.sort_unstable();
+        assert_eq!(alice_groups, expected);
+        let mut bob_groups = store.get_user_groups(bob).unwrap();
+        bob_groups.sort_unstable();
+        let mut expected = vec![viewers, operators];
+        expected.sort_unstable();
+        assert_eq!(bob_groups, expected);
     }
 }
 

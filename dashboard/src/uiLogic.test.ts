@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { NAV_ITEMS, accountTypeLabel, colorLabel, isInsecureOrigin, parseInlineMarkdown, parseMarkdownBlocks, parseViewHash, safeMarkdownHref } from './uiLogic';
+import { NAV_ITEMS, levelLabel, colorLabel, isInsecureOrigin, parseInlineMarkdown, parseMarkdownBlocks, parseViewHash, safeMarkdownHref } from './uiLogic';
 
 describe('GIVEN dashboard navigation rules', () => {
   it('WHEN the nav item list is read THEN it matches the requested top-level order without pending enrollments', () => {
@@ -18,14 +18,11 @@ describe('GIVEN dashboard navigation rules', () => {
   });
 });
 
-describe('GIVEN account role values', () => {
-  it('WHEN account type labels are displayed THEN they are separate from group names', () => {
-    expect(accountTypeLabel('global_admin')).toBe('Global admin');
-    expect(accountTypeLabel('global_operator')).toBe('Global operator');
-    expect(accountTypeLabel('global_viewer')).toBe('Global viewer');
-    expect(accountTypeLabel('group_admin')).toBe('Group admin');
-    expect(accountTypeLabel('group_operator')).toBe('Group operator');
-    expect(accountTypeLabel('group_viewer')).toBe('Group viewer');
+describe('GIVEN user levels', () => {
+  it('WHEN level labels are displayed THEN each level has a plain name', () => {
+    expect(levelLabel('admin')).toBe('Admin');
+    expect(levelLabel('operator')).toBe('Operator');
+    expect(levelLabel('viewer')).toBe('Viewer');
   });
 });
 

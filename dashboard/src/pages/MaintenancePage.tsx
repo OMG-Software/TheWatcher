@@ -13,7 +13,6 @@ import type { DashboardAgent, MaintenanceWindowRecord } from '../models';
 export function MaintenancePage({
   agents,
   isBusy,
-  global,
   loadFailed = false,
   operator,
   runAction,
@@ -21,15 +20,12 @@ export function MaintenancePage({
 }: {
   agents: DashboardAgent[];
   isBusy: (key: string) => boolean;
-  global: boolean;
   loadFailed?: boolean;
   operator: boolean;
   runAction: RunAction;
   windows: MaintenanceWindowRecord[];
 }) {
-  const [agentChoice, setAgentId] = React.useState('*');
-  // A group user cannot target "all agents", so fall back to their first agent.
-  const agentId = !global && agentChoice === '*' && agents.length > 0 ? agents[0].id : agentChoice;
+  const [agentId, setAgentId] = React.useState('*');
   const [reason, setReason] = React.useState('');
   const [startDate, setStartDate] = React.useState('');
   const [startTime, setStartTime] = React.useState('00:00');
@@ -76,7 +72,7 @@ export function MaintenancePage({
             <Field label="Agent">
               {(id) => (
                 <select id={id} value={agentId} onChange={(event) => setAgentId(event.target.value)}>
-                  {global ? <option value="*">All agents</option> : null}
+                  <option value="*">All agents</option>
                   {agents.map((a) => <option key={a.id} value={a.id}>{a.name || a.id}</option>)}
                 </select>
               )}

@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use thewatcher::collector_config::CollectorConfig;
 
+use crate::access::{GLOBAL_TENANT_ID, Level};
 use crate::dsn_redaction::redact_dsn;
 use crate::sodium;
 
@@ -37,13 +38,35 @@ pub const METRICS_WINDOW_LIMIT: i32 = 2880;
 /// Rows deleted per statement by `prune_metrics_before`.
 pub const PRUNE_BATCH_ROWS: i32 = 5000;
 
-/// Returned by `disable_user`, `delete_user` and `update_user_access` when the
-/// change would leave the system without an enabled global admin. Distinct
-/// from 0 (unknown or built-in user).
-pub const LAST_GLOBAL_ADMIN: i32 = -1;
+/// Returned by the account and membership changes when the change would leave
+/// the tenant's admin group with no enabled member (ADR-0019). Distinct from 0
+/// (unknown or built-in user).
+pub const LAST_ADMIN: i32 = -1;
 
-/// Returned when a scoped change targets a user the actor may not touch.
+/// Returned when a change targets a user or group of another tenant than the
+/// caller's.
 pub const OUT_OF_SCOPE: i32 = -2;
+
+/// Returned by `remove_group_member` when viewer is the user's only group: a
+/// user is never in no group, so it cannot be taken away (ADR-0019).
+pub const ONLY_GROUP: i32 = -3;
+
+/// Returned by `remove_group_member` for the built-in admin leaving the global
+/// tenant's admin group, which it never does (ADR-0019).
+pub const BUILT_IN_ADMIN: i32 = -4;
+
+/// Why the store refuses a database that an earlier release made (ADR-0023):
+/// 0.13.0 starts from an empty database and never migrates one that has no
+/// tenants.
+pub const EARLIER_DATABASE: &str = "This database was made by a TheWatcher release before 0.13.0, which had no tenants. 0.13.0 does not migrate it: point the server at an empty database (a new SQLite path, or an empty PostgreSQL database or schema). See docs/adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md.";
+
+/// Milliseconds since the Unix epoch, for rows the store creates on its own
+/// (the global tenant at bootstrap).
+pub(crate) fn store_now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+}
 
 /// A storage failure.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -69,6 +92,9 @@ pub type StoreResult<T> = Result<T, StoreError>;
 #[derive(Debug, Clone, PartialEq)]
 pub struct AgentRecord {
     pub agent_id: String,
+    /// The tenant the agent belongs to. Set when the agent enrolls and never
+    /// changed afterwards.
+    pub tenant_id: i64,
     pub hostname: String,
     pub platform: String,
     pub curve_public_key_z85: String,
@@ -107,6 +133,7 @@ impl Default for AgentRecord {
     fn default() -> Self {
         Self {
             agent_id: String::new(),
+            tenant_id: GLOBAL_TENANT_ID,
             hostname: String::new(),
             platform: String::new(),
             curve_public_key_z85: String::new(),
@@ -152,8 +179,27 @@ pub struct MetricsRow {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GroupRecord {
     pub group_id: i64,
+    pub tenant_id: i64,
+    /// The level the group gives; its name is the level's name.
+    pub level: Level,
+}
+
+impl GroupRecord {
+    pub fn name(&self) -> &'static str {
+        self.level.name()
+    }
+}
+
+/// A tenant (ADR-0018): everything a user can see belongs to exactly one.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TenantRecord {
+    pub tenant_id: i64,
     pub name: String,
-    pub built_in: bool,
+    /// The global tenant, whose users reach every tenant.
+    pub is_global: bool,
+    /// A suspended tenant's users cannot sign in.
+    pub suspended: bool,
+    pub created_at: i64,
 }
 
 /// The published password that releases before ADR-0016 gave the built-in
@@ -194,9 +240,13 @@ pub(crate) fn hash_initial_admin_password(initial_admin_password: InitialAdminPa
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct UserRecord {
     pub user_id: i64,
-    pub username: String,
+    pub tenant_id: i64,
+    /// What the user signs in with: an email address, or `thewatcher` for the
+    /// built-in admin (ADR-0020). Stored as typed; unique by its lower case.
+    pub login: String,
     pub password_hash: String,
-    pub role: String,
+    /// The highest of the user's groups, read with the user.
+    pub level: Level,
     pub built_in: bool,
     pub disabled: bool,
 }
@@ -207,8 +257,15 @@ pub struct SessionRecord {
     /// session read back carries the token it was looked up with.
     pub token: String,
     pub user_id: i64,
-    pub username: String,
-    pub role: String,
+    /// Read with the session; not stored in it.
+    pub login: String,
+    /// The user's tenant, read with the session.
+    pub tenant_id: i64,
+    /// Whether that tenant is the global one, read with the session.
+    pub global: bool,
+    /// The highest of the user's groups, read with the session, so a change
+    /// of groups applies to the next request.
+    pub level: Level,
     pub created_at: i64,
     pub expires_at: i64,
 }
@@ -284,7 +341,7 @@ pub struct AlertCursor {
     pub alert_id: i64,
 }
 
-/// Filter for `query_alerts`. Filtering, group visibility and paging are done
+/// Filter for `query_alerts`. Filtering, the tenant and paging are done
 /// in the database, so a request costs one query however many alerts exist.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AlertQuery {
@@ -292,8 +349,8 @@ pub struct AlertQuery {
     pub include_deleted: bool,
     /// Only alerts that nobody has acknowledged.
     pub unacknowledged_only: bool,
-    /// > 0: only alerts of agents in this user's groups.
-    pub visible_to_user_id: i64,
+    /// > 0: only alerts of this tenant's agents.
+    pub tenant_id: i64,
     /// Non-empty: only these ids (unknown ids simply do not match).
     pub alert_ids: Vec<i64>,
     /// <= 0: no limit.
@@ -309,7 +366,8 @@ pub struct AlertQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MaintenanceWindowRecord {
     pub window_id: i64,
-    /// '*' for all agents.
+    pub tenant_id: i64,
+    /// '*' for all agents of the tenant.
     pub agent_id: String,
     pub start_ms: i64,
     pub end_ms: i64,
@@ -321,7 +379,8 @@ pub struct MaintenanceWindowRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SilenceRecord {
     pub silence_id: i64,
-    /// '*' for all agents.
+    pub tenant_id: i64,
+    /// '*' for all agents of the tenant.
     pub agent_id: String,
     /// '*' for all indicators.
     pub indicator: String,
@@ -353,6 +412,8 @@ pub struct LogMatchRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RunbookRecord {
     pub runbook_id: i64,
+    pub tenant_id: i64,
+    /// Empty for a runbook that applies to every agent of the tenant.
     pub agent_id: String,
     /// Exact name like "cpu", or "*" to match any indicator.
     pub indicator: String,
@@ -368,144 +429,16 @@ pub struct RunbookRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ViewRecord {
     pub view_id: i64,
+    pub tenant_id: i64,
     pub name: String,
     pub owner_user_id: i64,
     /// Populated on read.
-    pub owner_username: String,
+    pub owner_login: String,
+    /// Visible to the whole tenant; otherwise to its owner only.
     pub is_public: bool,
-    pub group_id: i64,
     /// Stored as JSON in config_json.
     pub agent_ids: Vec<String>,
     pub created_at: i64,
-}
-
-/// Who is acting, as far as the store must enforce it. A global admin passes
-/// the default (unrestricted). A group admin passes `restricted = true` with
-/// their own group ids, and the store re-reads the target's role and groups
-/// inside the write transaction, so the check cannot go stale between a read
-/// and the write:
-///  - account actions (role change, disable, enable, delete) need a
-///    group-scoped target whose groups are all in `group_ids`;
-///  - a membership change needs a group-scoped target sharing a group with
-///    `group_ids`, may only assign groups from `group_ids`, and keeps the
-///    target's memberships outside `group_ids`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct UserScope {
-    pub restricted: bool,
-    pub group_ids: Vec<i64>,
-}
-
-/// What a scoped change needs from the target (see [`UserScope`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScopeKind {
-    /// Role change, disable, enable, delete.
-    Account,
-    /// Group membership edit.
-    Membership,
-}
-
-/// The legacy role names (admin, operator, viewer) are the global roles.
-pub fn normalized_role_name(role: &str) -> String {
-    match role {
-        "admin" => "global_admin".to_string(),
-        "operator" => "global_operator".to_string(),
-        "viewer" => "global_viewer".to_string(),
-        other => other.to_string(),
-    }
-}
-
-pub fn is_global_role_name(role: &str) -> bool {
-    matches!(
-        normalized_role_name(role).as_str(),
-        "global_admin" | "global_operator" | "global_viewer"
-    )
-}
-
-/// May a restricted scope act on a target with this role and these groups? An
-/// unrestricted scope always may. Both stores call this with the target's
-/// state read inside the write transaction.
-pub fn within_scope(scope: &UserScope, target_role: &str, target_groups: &[i64], kind: ScopeKind) -> bool {
-    if !scope.restricted {
-        return true;
-    }
-    if is_global_role_name(target_role) {
-        return false;
-    }
-    let in_scope = |id: &i64| scope.group_ids.contains(id);
-    match kind {
-        ScopeKind::Membership => target_groups.iter().any(in_scope),
-        ScopeKind::Account => !target_groups.is_empty() && target_groups.iter().all(in_scope),
-    }
-}
-
-/// The target's new memberships for a scoped edit: the groups it holds outside
-/// the scope stay, and `requested` replaces the ones inside it. `requested`
-/// must already be a subset of the scope.
-pub fn merge_scoped_memberships(scope: &UserScope, current: &[i64], requested: &[i64]) -> Vec<i64> {
-    let mut merged = requested.to_vec();
-    merged.extend(current.iter().copied().filter(|id| !scope.group_ids.contains(id)));
-    merged.sort_unstable();
-    merged.dedup();
-    merged
-}
-
-/// True when every id is in the scope.
-pub fn all_in_scope(scope: &UserScope, ids: &[i64]) -> bool {
-    ids.iter().all(|id| scope.group_ids.contains(id))
-}
-
-/// What `update_user_access` should do once the target's current state is known.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AccessPlan {
-    /// 1 = go ahead, [`OUT_OF_SCOPE`] = refuse.
-    pub verdict: i32,
-    /// Set only when the role really changes.
-    pub role: Option<String>,
-    /// The final memberships to store.
-    pub groups: Option<Vec<i64>>,
-}
-
-/// Both stores call this inside the write transaction with the target's role
-/// and groups read there, so the scope rules live in one place.
-pub fn plan_access_update(
-    scope: &UserScope,
-    role: Option<&str>,
-    group_ids: Option<&[i64]>,
-    target_role: &str,
-    target_groups: &[i64],
-) -> AccessPlan {
-    let mut plan = AccessPlan {
-        verdict: 1,
-        // Re-sending the current role is not a role change.
-        role: role
-            .filter(|role| normalized_role_name(role) != normalized_role_name(target_role))
-            .map(str::to_string),
-        groups: group_ids.map(<[i64]>::to_vec),
-    };
-    if !scope.restricted {
-        return plan;
-    }
-
-    // A role change reaches every group of the user and may only pick a group
-    // role; a membership change only needs the target to share a group.
-    let allowed = match &plan.role {
-        Some(new_role) => {
-            !is_global_role_name(new_role) && within_scope(scope, target_role, target_groups, ScopeKind::Account)
-        }
-        None => within_scope(scope, target_role, target_groups, ScopeKind::Membership),
-    };
-    if !allowed || group_ids.is_some_and(|ids| !all_in_scope(scope, ids)) {
-        plan.verdict = OUT_OF_SCOPE;
-    } else if let Some(ids) = group_ids {
-        plan.groups = Some(merge_scoped_memberships(scope, target_groups, ids));
-    }
-    plan
-}
-
-/// Keeping an admin role cannot remove the last admin, so only a demotion
-/// needs the last-admin guard.
-pub fn keeps_admin_role(role: &str) -> bool {
-    role == "global_admin" || role == "admin"
 }
 
 /// Everything the configure-modal save changes on one agent. Applied by
@@ -518,8 +451,6 @@ pub struct AgentConfigUpdate {
     pub collector_config: CollectorConfig,
     /// `None` keeps the stored runbook.
     pub runbook_markdown: Option<String>,
-    /// `None` keeps the group memberships.
-    pub group_ids: Option<Vec<i64>>,
 }
 
 impl Default for AgentConfigUpdate {
@@ -530,7 +461,6 @@ impl Default for AgentConfigUpdate {
             process_limit: 25,
             collector_config: CollectorConfig::default(),
             runbook_markdown: None,
-            group_ids: None,
         }
     }
 }
@@ -594,11 +524,9 @@ store_interface! {
     /// Rejects a pending agent. Returns false, changing nothing, when the agent
     /// is unknown or not pending (already approved or rejected).
     fn reject_agent(&self, agent_id: &str) -> StoreResult<bool>;
-    /// Approves a pending agent and sets its groups in one transaction. Returns
-    /// false, changing nothing, when the agent is unknown or no longer pending
-    /// (already approved or rejected). Fails, changing nothing, when a group
-    /// does not exist.
-    fn approve_pending_agent(&self, agent_id: &str, group_ids: &[i64]) -> StoreResult<bool>;
+    /// Approves a pending agent. Returns false, changing nothing, when the
+    /// agent is unknown or no longer pending (already approved or rejected).
+    fn approve_pending_agent(&self, agent_id: &str) -> StoreResult<bool>;
     /// Removes the agent and, in one transaction, everything keyed to its id
     /// without a foreign key: its silences, maintenance windows and
     /// agent-scoped runbooks, and its id in views. A re-enrolled agent with the
@@ -623,54 +551,53 @@ store_interface! {
     fn set_agent_heartbeat_interval(&self, agent_id: &str, seconds: i32) -> StoreResult<()>;
     fn set_agent_process_limit(&self, agent_id: &str, limit: i32) -> StoreResult<()>;
     /// Applies the whole configure-modal save atomically (intervals, process
-    /// limit, collector config, optional runbook, optional group memberships).
-    /// Returns false, having changed nothing, when the agent does not exist.
-    /// Fails, having changed nothing, when any part fails (for example an
-    /// unknown group id).
+    /// limit, collector config, optional runbook). Returns false, having
+    /// changed nothing, when the agent does not exist. Fails, having changed
+    /// nothing, when any part fails.
     fn save_agent_configuration(&self, agent_id: &str, update: &AgentConfigUpdate) -> StoreResult<bool>;
 
-    fn list_groups(&self) -> StoreResult<Vec<GroupRecord>>;
-    fn create_group(&self, name: &str) -> StoreResult<i64>;
-    /// Inserts the group and returns its id, or returns `None` when a group with
-    /// this name already exists. One atomic statement, so two concurrent
-    /// creators of the same name cannot both be told they inserted it.
-    /// `create_group` stays idempotent for bootstrap.
-    fn create_group_if_absent(&self, name: &str) -> StoreResult<Option<i64>>;
-    fn get_agent_groups(&self, agent_id: &str) -> StoreResult<Vec<i64>>;
-    fn set_agent_groups(&self, agent_id: &str, group_ids: &[i64]) -> StoreResult<()>;
-    fn get_user_by_username(&self, username: &str) -> StoreResult<Option<UserRecord>>;
-    fn list_users(&self) -> StoreResult<Vec<UserRecord>>;
-    fn create_user(&self, username: &str, password_hash: &str, role: &str) -> StoreResult<i64>;
-    fn set_user_groups(&self, user_id: i64, group_ids: &[i64]) -> StoreResult<()>;
-    /// Creates a user with its group membership in one transaction, so a
-    /// failure leaves no user behind without its groups.
-    fn create_user_with_groups(
-        &self,
-        username: &str,
-        password_hash: &str,
-        role: &str,
-        group_ids: &[i64],
-    ) -> StoreResult<i64>;
+    /// Creates a tenant with its three groups in one transaction, and returns
+    /// its id, or `None` when a tenant with this name already exists.
+    fn create_tenant(&self, name: &str, created_at: i64) -> StoreResult<Option<i64>>;
+    fn get_tenant(&self, tenant_id: i64) -> StoreResult<Option<TenantRecord>>;
+    fn list_tenants(&self) -> StoreResult<Vec<TenantRecord>>;
+
+    /// The tenant's three groups, viewer first.
+    fn list_groups(&self, tenant_id: i64) -> StoreResult<Vec<GroupRecord>>;
+    fn get_group(&self, group_id: i64) -> StoreResult<Option<GroupRecord>>;
+    /// The user whose login has the same lower case as `login` (ADR-0020).
+    fn get_user_by_login(&self, login: &str) -> StoreResult<Option<UserRecord>>;
+    fn get_user(&self, user_id: i64) -> StoreResult<Option<UserRecord>>;
+    fn list_users(&self, tenant_id: i64) -> StoreResult<Vec<UserRecord>>;
+    /// Creates a user of `tenant_id` in the group of `level`, in one
+    /// transaction. Returns `None`, creating nothing, when the login (by its
+    /// lower case) is taken anywhere on the server.
+    fn create_user(&self, tenant_id: i64, login: &str, password_hash: &str, level: Level) -> StoreResult<Option<i64>>;
+    /// The ids of the user's groups.
     fn get_user_groups(&self, user_id: i64) -> StoreResult<Vec<i64>>;
-    /// `disable_user`/`enable_user`/`delete_user`/`update_user_access` return
-    /// the number of affected rows: 0 means the id was unknown or the built_in
-    /// guard refused the change (the API maps that to 404), [`OUT_OF_SCOPE`]
-    /// means a restricted scope may not touch the target (403), and
-    /// [`LAST_GLOBAL_ADMIN`] means the change would leave no enabled global
-    /// admin. The last-admin check runs inside the same statement or
-    /// transaction as the write, so two concurrent requests cannot both pass it.
-    fn disable_user(&self, user_id: i64, scope: &UserScope) -> StoreResult<i32>;
-    fn enable_user(&self, user_id: i64, scope: &UserScope) -> StoreResult<i32>;
-    fn delete_user(&self, user_id: i64, scope: &UserScope) -> StoreResult<i32>;
-    /// Sets a user's role and/or group membership in one transaction; `None`
-    /// leaves that part unchanged. The built-in user is refused (0).
-    fn update_user_access(
-        &self,
-        user_id: i64,
-        role: Option<&str>,
-        group_ids: Option<&[i64]>,
-        scope: &UserScope,
-    ) -> StoreResult<i32>;
+    /// Puts the user in the group. Both must belong to `tenant_id`, the
+    /// caller's tenant ([`OUT_OF_SCOPE`] otherwise); 0 when either is unknown,
+    /// 1 when the user is in the group afterwards (whether or not it was
+    /// before).
+    fn add_group_member(&self, tenant_id: i64, group_id: i64, user_id: i64) -> StoreResult<i32>;
+    /// Takes the user out of the group, in one transaction with its checks.
+    /// Removing the user's last group puts them in viewer. Refused:
+    /// [`OUT_OF_SCOPE`] for a group or user outside `tenant_id`, [`ONLY_GROUP`]
+    /// when viewer is the user's only group, [`LAST_ADMIN`] when the admin
+    /// group would keep no enabled member, [`BUILT_IN_ADMIN`] for the built-in
+    /// admin leaving the global admin group. 0 when either is unknown, 1
+    /// otherwise (also when the user was not in the group).
+    fn remove_group_member(&self, tenant_id: i64, group_id: i64, user_id: i64) -> StoreResult<i32>;
+    /// `disable_user`/`enable_user`/`delete_user` return the number of
+    /// affected rows: 0 means the id was unknown or the built_in guard refused
+    /// the change (the API maps that to 404), [`OUT_OF_SCOPE`] means the user
+    /// belongs to another tenant than `tenant_id` (403), and [`LAST_ADMIN`]
+    /// means the change would leave the tenant's admin group with no enabled
+    /// member. The checks run inside the same transaction as the write, so two
+    /// concurrent requests cannot both pass them.
+    fn disable_user(&self, user_id: i64, tenant_id: i64) -> StoreResult<i32>;
+    fn enable_user(&self, user_id: i64, tenant_id: i64) -> StoreResult<i32>;
+    fn delete_user(&self, user_id: i64, tenant_id: i64) -> StoreResult<i32>;
     fn update_user_password(&self, user_id: i64, password_hash: &str) -> StoreResult<()>;
     fn create_session(&self, session: &SessionRecord) -> StoreResult<()>;
     /// Returns the session for `token`, or `None` when the token is unknown,
@@ -729,14 +656,14 @@ store_interface! {
     /// Enables the user and, only when that is a real disabled-to-enabled
     /// change, revokes every leftover session of the user, in one transaction.
     /// Returns the number of sessions revoked (0 for an already enabled user),
-    /// or `None` when the user does not exist. With a restricted `scope`, a
-    /// target outside it is reported as `Some(OUT_OF_SCOPE)`.
-    fn enable_user_and_revoke_sessions(&self, user_id: i64, scope: &UserScope) -> StoreResult<Option<i32>>;
+    /// or `None` when the user does not exist. A user of another tenant than
+    /// `tenant_id` is reported as `Some(OUT_OF_SCOPE)`.
+    fn enable_user_and_revoke_sessions(&self, user_id: i64, tenant_id: i64) -> StoreResult<Option<i32>>;
     /// Disables the user and revokes all of their sessions as one atomic
     /// operation. Returns the number of users affected (0: unknown id or
     /// built-in; nothing is revoked then), or a negative refusal as
     /// `disable_user` does.
-    fn disable_user_and_revoke_sessions(&self, user_id: i64, scope: &UserScope) -> StoreResult<i32>;
+    fn disable_user_and_revoke_sessions(&self, user_id: i64, tenant_id: i64) -> StoreResult<i32>;
 
     fn insert_metrics(&self, row: &MetricsRow) -> StoreResult<()>;
     /// The newest `limit` rows of the agent, newest first. A limit <= 0
@@ -789,7 +716,8 @@ store_interface! {
     fn escalate_old_alerts(&self, cutoff_ms: i64, now_ms: i64) -> StoreResult<()>;
     fn count_metrics_in_window(&self, agent_id: &str, since_ms: i64, until_ms: i64) -> StoreResult<i64>;
     fn create_maintenance_window(&self, rec: &MaintenanceWindowRecord) -> StoreResult<i64>;
-    fn list_maintenance_windows(&self) -> StoreResult<Vec<MaintenanceWindowRecord>>;
+    fn list_maintenance_windows(&self, tenant_id: i64) -> StoreResult<Vec<MaintenanceWindowRecord>>;
+    fn get_maintenance_window(&self, window_id: i64) -> StoreResult<Option<MaintenanceWindowRecord>>;
     fn delete_maintenance_window(&self, window_id: i64) -> StoreResult<()>;
     fn active_maintenance_windows(&self, now_ms: i64) -> StoreResult<Vec<MaintenanceWindowRecord>>;
     /// The stored value, or `fallback` when the key is absent.
@@ -798,8 +726,11 @@ store_interface! {
     /// Stores every `(key, value)` pair in one transaction: all of them or none.
     fn set_settings(&self, settings: &[(&str, &str)]) -> StoreResult<()>;
     fn create_silence(&self, rec: &SilenceRecord) -> StoreResult<i64>;
-    fn list_silences(&self) -> StoreResult<Vec<SilenceRecord>>;
+    fn list_silences(&self, tenant_id: i64) -> StoreResult<Vec<SilenceRecord>>;
+    fn get_silence(&self, silence_id: i64) -> StoreResult<Option<SilenceRecord>>;
     fn delete_silence(&self, silence_id: i64) -> StoreResult<()>;
+    /// Whether a live silence covers the indicator: one for the agent, or a
+    /// '*' one of the agent's tenant.
     fn is_silenced(&self, agent_id: &str, indicator: &str, now_ms: i64) -> StoreResult<bool>;
     fn prune_metrics_before(&self, cutoff_ms: i64) -> StoreResult<()>;
     /// Retention (#76). Each prune deletes rows older than `cutoff_ms`.
@@ -816,17 +747,18 @@ store_interface! {
     fn list_log_matches(&self, agent_id: &str, limit: i32) -> StoreResult<Vec<LogMatchRecord>>;
     fn create_view(&self, rec: &ViewRecord) -> StoreResult<i64>;
     fn get_view(&self, view_id: i64) -> StoreResult<Option<ViewRecord>>;
-    /// All views when `user_id <= 0`; otherwise own, public and group views.
-    fn list_views(&self, user_id: i64) -> StoreResult<Vec<ViewRecord>>;
+    /// The tenant's views that `user_id` may see: its own and the public ones.
+    fn list_views(&self, tenant_id: i64, user_id: i64) -> StoreResult<Vec<ViewRecord>>;
     fn update_view(&self, rec: &ViewRecord) -> StoreResult<()>;
     fn delete_view(&self, view_id: i64) -> StoreResult<()>;
 
     /// Runbook links, attached to alerts by indicator and status on creation.
     fn create_runbook(&self, rec: &RunbookRecord) -> StoreResult<i64>;
-    fn list_runbooks(&self) -> StoreResult<Vec<RunbookRecord>>;
+    fn list_runbooks(&self, tenant_id: i64) -> StoreResult<Vec<RunbookRecord>>;
+    fn get_runbook_by_id(&self, runbook_id: i64) -> StoreResult<Option<RunbookRecord>>;
     fn delete_runbook(&self, runbook_id: i64) -> StoreResult<()>;
     /// The best runbook for an alert on `agent_id`: only that agent's runbooks
-    /// or generic ones (empty agent_id) match (SEC-11). Precedence (#53): the
+    /// or generic ones (empty agent_id) of its tenant match (SEC-11). Precedence (#53): the
     /// agent's own runbook beats a generic one; within each, the exact
     /// indicator ("disk:/") beats its kind ("disk"), which beats '*'; then the
     /// newest wins.

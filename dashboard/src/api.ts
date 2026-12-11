@@ -12,6 +12,7 @@ import type {
   IndicatorKind,
   SilenceRecord,
   StatusHistoryRow,
+  UserLevel,
   UserRecord,
   ViewRecord,
 } from './models';
@@ -127,8 +128,8 @@ export function fetchSession(): Promise<SessionInfo> {
  * Signs in. `newPassword`, when given, replaces the password as part of the sign-in: the server
  * requires it when `password` is the default one (an ApiError with `passwordChangeRequired`).
  */
-export function login(username: string, password: string, newPassword?: string): Promise<SessionInfo> {
-  const body = newPassword === undefined ? { username, password } : { username, password, new_password: newPassword };
+export function login(login: string, password: string, newPassword?: string): Promise<SessionInfo> {
+  const body = newPassword === undefined ? { login, password } : { login, password, new_password: newPassword };
   return jsonPost<SessionInfo>('/api/login', body, true);
 }
 
@@ -156,12 +157,19 @@ export async function fetchUsers(signal?: AbortSignal): Promise<UserRecord[]> {
   return fetchJson<UserRecord[]>('/api/users', false, signal);
 }
 
-export async function createGroup(name: string): Promise<void> {
-  await jsonPost<{ group_id: number }>('/api/groups', { name });
+/** `group` is the starting group (its name); the server defaults to viewer. */
+export async function createUser(login: string, password: string, group: UserLevel): Promise<void> {
+  await jsonPost<{ user_id: number }>('/api/users', { login, password, group });
 }
 
-export async function createUser(username: string, password: string, role: UserRecord['role'], groupIds: number[]): Promise<void> {
-  await jsonPost<{ user_id: number }>('/api/users', { username, password, role, group_ids: groupIds });
+/** Adds a user to one of the tenant's groups. */
+export async function addGroupMember(groupId: number, userId: number): Promise<void> {
+  await jsonPost<{ ok: boolean }>(`/api/groups/${groupId}/members`, { user_id: userId });
+}
+
+/** Removes a user from a group; the user's last group is replaced by viewer. */
+export async function removeGroupMember(groupId: number, userId: number): Promise<void> {
+  await mutateJson<{ ok: boolean }>(`/api/groups/${groupId}/members/${userId}`, { method: 'DELETE' });
 }
 
 // The server returns at most this many alerts per request, so a longer list is
@@ -249,8 +257,8 @@ export async function loadDashboardData(signal?: AbortSignal): Promise<Dashboard
   return { agents, pending, metrics, groups, alerts, allAlerts, users, maintenanceWindows, silences, views, errors };
 }
 
-export async function approveAgent(agentId: string, groupIds: number[] = []): Promise<void> {
-  await jsonPost<{ ok: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/approve`, { group_ids: groupIds });
+export async function approveAgent(agentId: string): Promise<void> {
+  await mutateJson<{ ok: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/approve`, { method: 'POST' });
 }
 
 export async function rejectAgent(agentId: string): Promise<void> {
@@ -375,15 +383,6 @@ export async function deleteUser(userId: number): Promise<void> {
   await mutateJson<{ ok: boolean }>(`/api/users/${userId}`, { method: 'DELETE' });
 }
 
-/** Changes a user's role and/or group membership; omitted fields stay as they are. */
-export async function updateUserAccess(userId: number, changes: { role?: UserRecord['role']; group_ids?: number[] }): Promise<void> {
-  await mutateJson<{ ok: boolean }>(`/api/users/${userId}`, {
-    body: JSON.stringify(changes),
-    headers: { 'Content-Type': 'application/json' },
-    method: 'PUT',
-  });
-}
-
 /** `currentPassword` is required by the server when changing your own password and is omitted for an admin reset of another user. */
 export async function changeUserPassword(userId: number, password: string, currentPassword?: string): Promise<void> {
   await mutateJson<{ ok: boolean }>(`/api/users/${userId}/password`, {
@@ -433,14 +432,14 @@ export async function fetchViews(signal?: AbortSignal): Promise<ViewRecord[]> {
   return fetchJson<ViewRecord[]>('/api/views', false, signal);
 }
 
-export async function createView(name: string, agentIds: string[], isPublic: boolean, groupId: number): Promise<ViewRecord> {
-  return jsonPost<ViewRecord>('/api/views', { name, agent_ids: agentIds, is_public: isPublic, group_id: groupId });
+export async function createView(name: string, agentIds: string[], isPublic: boolean): Promise<ViewRecord> {
+  return jsonPost<ViewRecord>('/api/views', { name, agent_ids: agentIds, is_public: isPublic });
 }
 
-export async function updateView(viewId: number, name: string, agentIds: string[], isPublic: boolean, groupId: number): Promise<ViewRecord> {
+export async function updateView(viewId: number, name: string, agentIds: string[], isPublic: boolean): Promise<ViewRecord> {
   return mutateJson<ViewRecord>(`/api/views/${viewId}`, {
     method: 'PUT',
-    body: JSON.stringify({ name, agent_ids: agentIds, is_public: isPublic, group_id: groupId }),
+    body: JSON.stringify({ name, agent_ids: agentIds, is_public: isPublic }),
     headers: { 'Content-Type': 'application/json' },
   });
 }
@@ -457,7 +456,7 @@ export async function fetchIndicatorKinds(): Promise<IndicatorKind[]> {
   return fetchJson<IndicatorKind[]>('/api/indicators');
 }
 
-/** `agentId` empty makes a global runbook (global admin only); otherwise it belongs to that agent. */
+/** `agentId` empty makes a tenant-wide runbook (admin only); otherwise it belongs to that agent. */
 export async function createRunbook(indicator: string, status: string, url: string, notes: string, agentId = ''): Promise<RunbookRecord> {
   return jsonPost<RunbookRecord>('/api/runbooks', { agent_id: agentId, indicator, status, url, notes });
 }

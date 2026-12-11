@@ -1,7 +1,7 @@
-//! Session tokens at rest (#145): the sessions table holds SHA-256 hashes, and
-//! the one-time upgrade clears sessions stored as raw tokens (port of the
-//! "Session tokens at rest (#145)" section of `server_tests/store_test.cpp`).
-//! SQLite only, except the revoke and purge scenarios at the end (port of
+//! Session tokens at rest (#145): the sessions table holds SHA-256 hashes (port
+//! of the "Session tokens at rest (#145)" section of
+//! `server_tests/store_test.cpp`; the one-time upgrade of raw-token sessions is
+//! gone with the migrations, ADR-0023). SQLite only, except the revoke and purge scenarios at the end (port of
 //! `server_tests/auth_sessions_test.cpp`), which run on every backend; the
 //! other scenarios read the database file directly, and their PostgreSQL
 //! equivalents live in the PostgreSQL store tests.
@@ -10,6 +10,7 @@ mod support;
 
 use rusqlite::Connection;
 use support::store_backend::{db_path, sqlite_store, store_scenarios};
+use thewatcher_server::access::{GLOBAL_TENANT_ID, Level};
 use thewatcher_server::session_token::hash_session_token;
 use thewatcher_server::store::{SessionRecord, Store};
 
@@ -22,10 +23,6 @@ fn stored_session_tokens(path: &str) -> Vec<String> {
         .unwrap()
         .map(Result::unwrap)
         .collect()
-}
-
-fn run_raw_sql(path: &str, sql: &str) {
-    Connection::open(path).unwrap().execute_batch(sql).unwrap();
 }
 
 fn make_admin_session(token: &str, expires_at: i64) -> SessionRecord {
@@ -180,7 +177,7 @@ fn given_current_credentials_when_a_session_is_created_after_the_check_then_the_
     let dir = tempfile::tempdir().unwrap();
     let path = db_path(dir.path(), "session-hash-login.db");
     let store = sqlite_store(&path);
-    let admin = store.get_user_by_username("thewatcher").unwrap().unwrap();
+    let admin = store.get_user_by_login("thewatcher").unwrap().unwrap();
     // WHEN create_session_if_credentials_current succeeds
     assert!(
         store
@@ -191,50 +188,6 @@ fn given_current_credentials_when_a_session_is_created_after_the_check_then_the_
     assert_eq!(stored_session_tokens(&path), vec![hashed("login-token")]);
     let found = store.get_session("login-token", 5000).unwrap().unwrap();
     assert_eq!(found.token, "login-token");
-}
-
-/// A database from before token hashing holding a raw-token session: the
-/// schema, no migration marker, and a raw token in the sessions table.
-fn legacy_database(name: &str) -> (tempfile::TempDir, String) {
-    let dir = tempfile::tempdir().unwrap();
-    let path = db_path(dir.path(), name);
-    drop(sqlite_store(&path));
-    // Dropping every setting removes the marker whatever it is called.
-    run_raw_sql(
-        &path,
-        "DELETE FROM server_settings;\
-         INSERT INTO sessions(token,user_id,created_at,expires_at) \
-         VALUES('legacy-raw-token',1,1000,99999999999);",
-    );
-    assert_eq!(stored_session_tokens(&path), vec!["legacy-raw-token".to_string()]);
-    (dir, path)
-}
-
-#[test]
-fn given_a_pre_hashing_database_when_the_upgraded_server_opens_it_then_the_old_session_is_gone() {
-    // GIVEN a database from before token hashing holding a raw-token session
-    let (_dir, path) = legacy_database("session-migrate.db");
-    // WHEN the upgraded server opens it
-    let upgraded = sqlite_store(&path);
-    // THEN the old session is gone and its raw token no longer authenticates
-    assert!(stored_session_tokens(&path).is_empty());
-    assert!(upgraded.get_session("legacy-raw-token", 5000).unwrap().is_none());
-}
-
-#[test]
-fn given_an_upgraded_database_when_a_session_is_created_and_the_server_restarts_then_the_migration_does_not_run_again()
-{
-    // GIVEN an upgraded database
-    let (_dir, path) = legacy_database("session-migrate-restart.db");
-    let upgraded = sqlite_store(&path);
-    // WHEN a new session is created and the server is restarted
-    upgraded
-        .create_session(&make_admin_session("fresh-token", 99999999999))
-        .unwrap();
-    let restarted = sqlite_store(&path);
-    // THEN the new session survives
-    assert!(restarted.get_session("fresh-token", 5000).unwrap().is_some());
-    assert_eq!(stored_session_tokens(&path), vec![hashed("fresh-token")]);
 }
 
 #[test]
@@ -272,8 +225,14 @@ fn session_of(token: &str, user_id: i64, expires_at: i64) -> SessionRecord {
 /// Two users and five sessions: alice-1, alice-2 and bob-1 live, alice-old and
 /// bob-old expired. Returns (alice, bob).
 fn two_users_with_sessions(store: &dyn Store) -> (i64, i64) {
-    let alice = store.create_user("alice", "hash", "global_viewer").unwrap();
-    let bob = store.create_user("bob", "hash", "global_viewer").unwrap();
+    let alice = store
+        .create_user(GLOBAL_TENANT_ID, "alice@example.test", "hash", Level::Viewer)
+        .unwrap()
+        .unwrap();
+    let bob = store
+        .create_user(GLOBAL_TENANT_ID, "bob@example.test", "hash", Level::Viewer)
+        .unwrap()
+        .unwrap();
     for session in [
         session_of("alice-1", alice, NOW + HOUR_MS),
         session_of("alice-2", alice, NOW + HOUR_MS),
@@ -336,7 +295,7 @@ store_scenarios! {
         assert!(store.get_session("alice-2", NOW).unwrap().is_none());
         assert!(store.get_session("alice-new", NOW).unwrap().is_some());
         // AND the new hash is stored, and bob is untouched
-        assert_eq!(store.get_user_by_username("alice").unwrap().unwrap().password_hash, "new-hash");
+        assert_eq!(store.get_user_by_login("alice@example.test").unwrap().unwrap().password_hash, "new-hash");
         assert!(store.get_session("bob-1", NOW).unwrap().is_some());
     }
 
@@ -351,13 +310,13 @@ store_scenarios! {
         assert_eq!(revoked, None);
         assert!(store.get_session("alice-new", NOW).unwrap().is_none());
         assert!(store.get_session("alice-1", NOW).unwrap().is_some());
-        assert_eq!(store.get_user_by_username("alice").unwrap().unwrap().password_hash, "hash");
+        assert_eq!(store.get_user_by_login("alice@example.test").unwrap().unwrap().password_hash, "hash");
     }
 
     given_a_disabled_user_when_the_password_is_replaced_at_sign_in_then_nothing_changes(store) {
         // GIVEN a disabled user
         let (alice, _bob) = two_users_with_sessions(store);
-        assert_eq!(store.disable_user(alice, &thewatcher_server::store::UserScope::default()).unwrap(), 1);
+        assert_eq!(store.disable_user(alice, GLOBAL_TENANT_ID).unwrap(), 1);
         // WHEN the password is replaced at sign-in
         let revoked = store
             .update_user_password_if_current_and_create_session(&session_of("alice-new", alice, NOW + HOUR_MS), "hash", "new-hash")
@@ -365,7 +324,7 @@ store_scenarios! {
         // THEN nothing changes
         assert_eq!(revoked, None);
         assert!(store.get_session("alice-new", NOW).unwrap().is_none());
-        assert_eq!(store.get_user_by_username("alice").unwrap().unwrap().password_hash, "hash");
+        assert_eq!(store.get_user_by_login("alice@example.test").unwrap().unwrap().password_hash, "hash");
     }
 
     given_an_unknown_user_when_the_password_is_replaced_at_sign_in_then_nothing_is_created(store) {

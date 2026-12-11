@@ -6,6 +6,7 @@
 mod support;
 
 use support::store_backend::store_scenarios;
+use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::store::{
     AgentRecord, AlertQuery, AlertRecord, MaintenanceWindowRecord, RunbookRecord, SilenceRecord, StatusHistoryRow,
     Store, ViewRecord,
@@ -59,6 +60,7 @@ fn two_agents_with_scoped_rows(store: &dyn Store) -> i64 {
     for id in ["gone", "stays"] {
         store
             .create_silence(&SilenceRecord {
+                tenant_id: GLOBAL_TENANT_ID,
                 agent_id: id.into(),
                 indicator: "*".into(),
                 until_ms: 9_000_000_000_000,
@@ -68,6 +70,7 @@ fn two_agents_with_scoped_rows(store: &dyn Store) -> i64 {
             .unwrap();
         store
             .create_maintenance_window(&MaintenanceWindowRecord {
+                tenant_id: GLOBAL_TENANT_ID,
                 agent_id: id.into(),
                 start_ms: 1,
                 end_ms: 9_000_000_000_000,
@@ -77,6 +80,7 @@ fn two_agents_with_scoped_rows(store: &dyn Store) -> i64 {
             .unwrap();
         store
             .create_runbook(&RunbookRecord {
+                tenant_id: GLOBAL_TENANT_ID,
                 agent_id: id.into(),
                 indicator: "cpu".into(),
                 status: "red".into(),
@@ -89,6 +93,7 @@ fn two_agents_with_scoped_rows(store: &dyn Store) -> i64 {
     // Rows that are not tied to one agent must survive.
     store
         .create_silence(&SilenceRecord {
+            tenant_id: GLOBAL_TENANT_ID,
             agent_id: "*".into(),
             indicator: "*".into(),
             until_ms: 9_000_000_000_000,
@@ -98,6 +103,7 @@ fn two_agents_with_scoped_rows(store: &dyn Store) -> i64 {
         .unwrap();
     store
         .create_runbook(&RunbookRecord {
+            tenant_id: GLOBAL_TENANT_ID,
             indicator: "*".into(),
             status: "red".into(),
             url: "https://wiki.example.com/generic".into(),
@@ -107,6 +113,7 @@ fn two_agents_with_scoped_rows(store: &dyn Store) -> i64 {
         .unwrap();
     store
         .create_view(&ViewRecord {
+            tenant_id: GLOBAL_TENANT_ID,
             name: "both".into(),
             owner_user_id: 1,
             created_at: 1,
@@ -116,9 +123,10 @@ fn two_agents_with_scoped_rows(store: &dyn Store) -> i64 {
         .unwrap()
 }
 
-/// Alerts on agents in two groups and a user who belongs to one group.
+/// Alerts on agents in two tenants.
 struct AlertFixture {
-    user_id: i64,
+    /// The tenant of the agent "mine".
+    tenant_id: i64,
     a1: i64,
     a2: i64,
     a3: i64,
@@ -126,19 +134,18 @@ struct AlertFixture {
     a4: i64,
 }
 
-fn alerts_in_two_groups(store: &dyn Store) -> AlertFixture {
+fn alerts_in_two_tenants(store: &dyn Store) -> AlertFixture {
+    let tenant_a = store.create_tenant("A", 1).unwrap().unwrap();
+    let tenant_b = store.create_tenant("B", 1).unwrap().unwrap();
     let mut mine = make_agent("mine");
+    mine.tenant_id = tenant_a;
     mine.runbook_markdown = "# mine runbook".into();
     store.upsert_agent(&mine).unwrap();
-    store.upsert_agent(&make_agent("theirs")).unwrap();
-    let group_a = store.create_group("A").unwrap();
-    let group_b = store.create_group("B").unwrap();
-    store.set_agent_groups("mine", &[group_a]).unwrap();
-    store.set_agent_groups("theirs", &[group_b]).unwrap();
-    let user_id = store.create_user("alice", "hash", "group_viewer").unwrap();
-    store.set_user_groups(user_id, &[group_a]).unwrap();
+    let mut theirs = make_agent("theirs");
+    theirs.tenant_id = tenant_b;
+    store.upsert_agent(&theirs).unwrap();
     AlertFixture {
-        user_id,
+        tenant_id: tenant_a,
         a1: add_alert(store, "mine", 100, 0, 0),
         a2: add_alert(store, "mine", 200, 250, 0), // acknowledged
         a3: add_alert(store, "mine", 300, 0, 350), // archived
@@ -209,9 +216,9 @@ store_scenarios! {
         // WHEN one agent is deleted
         store.delete_agent("gone").unwrap();
         // THEN its agent-scoped silence, window and runbook are gone
-        assert!(store.list_silences().unwrap().iter().all(|s| s.agent_id != "gone"));
-        assert!(store.list_maintenance_windows().unwrap().iter().all(|w| w.agent_id != "gone"));
-        assert!(store.list_runbooks().unwrap().iter().all(|r| r.agent_id != "gone"));
+        assert!(store.list_silences(GLOBAL_TENANT_ID).unwrap().iter().all(|s| s.agent_id != "gone"));
+        assert!(store.list_maintenance_windows(GLOBAL_TENANT_ID).unwrap().iter().all(|w| w.agent_id != "gone"));
+        assert!(store.list_runbooks(GLOBAL_TENANT_ID).unwrap().iter().all(|r| r.agent_id != "gone"));
     }
 
     given_a_deleted_agent_when_it_is_re_enrolled_with_the_same_id_then_it_inherits_nothing(store) {
@@ -233,9 +240,9 @@ store_scenarios! {
         store.delete_agent("gone").unwrap();
         // THEN the other agent's rows and the generic rows are untouched
         assert!(store.is_silenced("stays", "cpu", 2).unwrap());
-        assert_eq!(store.list_silences().unwrap().len(), 2);
-        assert_eq!(store.list_maintenance_windows().unwrap().len(), 1);
-        assert_eq!(store.list_runbooks().unwrap().len(), 2);
+        assert_eq!(store.list_silences(GLOBAL_TENANT_ID).unwrap().len(), 2);
+        assert_eq!(store.list_maintenance_windows(GLOBAL_TENANT_ID).unwrap().len(), 1);
+        assert_eq!(store.list_runbooks(GLOBAL_TENANT_ID).unwrap().len(), 2);
     }
 
     given_a_shared_view_when_one_agent_is_deleted_then_its_id_is_removed_from_the_view_but_the_others_stay(store) {
@@ -248,14 +255,14 @@ store_scenarios! {
         assert_eq!(updated.agent_ids, vec!["stays".to_string()]);
     }
 
-    given_alerts_in_two_groups_when_a_users_visible_alerts_are_queried_then_only_their_groups_come_back_newest_first_with_the_runbook(store) {
-        // GIVEN alerts on agents in two groups and a user who belongs to one group
-        let f = alerts_in_two_groups(store);
-        // WHEN the user's visible, non-archived alerts are queried
+    given_alerts_in_two_tenants_when_a_tenants_alerts_are_queried_then_only_its_agents_alerts_come_back_newest_first_with_the_runbook(store) {
+        // GIVEN alerts on agents in two tenants
+        let f = alerts_in_two_tenants(store);
+        // WHEN the tenant's non-archived alerts are queried
         let rows = store
-            .query_alerts(&AlertQuery { visible_to_user_id: f.user_id, ..AlertQuery::default() })
+            .query_alerts(&AlertQuery { tenant_id: f.tenant_id, ..AlertQuery::default() })
             .unwrap();
-        // THEN only alerts of the user's groups come back, newest first, with the agent runbook
+        // THEN only alerts of the tenant's agents come back, newest first, with the agent runbook
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0].alert_id, f.a4);
         assert_eq!(rows[1].alert_id, f.a2);
@@ -263,30 +270,41 @@ store_scenarios! {
         assert_eq!(rows[0].runbook_markdown, "# mine runbook");
     }
 
-    given_alerts_in_two_groups_when_archived_alerts_are_included_then_the_archived_alert_is_returned_too(store) {
-        // GIVEN alerts on agents in two groups and a user who belongs to one group
-        let f = alerts_in_two_groups(store);
+    given_alerts_in_two_tenants_when_archived_alerts_are_included_then_the_archived_alert_is_returned_too(store) {
+        // GIVEN alerts on agents in two tenants
+        let f = alerts_in_two_tenants(store);
         // WHEN archived alerts are included
-        let query = AlertQuery { visible_to_user_id: f.user_id, include_deleted: true, ..AlertQuery::default() };
+        let query = AlertQuery { tenant_id: f.tenant_id, include_deleted: true, ..AlertQuery::default() };
         // THEN the archived alert is returned too
         assert_eq!(store.query_alerts(&query).unwrap().len(), 4);
     }
 
-    given_alerts_in_two_groups_when_only_unacknowledged_alerts_are_requested_then_acknowledged_and_archived_are_left_out(store) {
-        // GIVEN alerts on agents in two groups
-        alerts_in_two_groups(store);
+    given_alerts_in_two_tenants_when_only_unacknowledged_alerts_are_requested_then_acknowledged_and_archived_are_left_out(store) {
+        // GIVEN alerts on agents in two tenants
+        let f = alerts_in_two_tenants(store);
         // WHEN only unacknowledged alerts are requested for everyone
         let rows = store
             .query_alerts(&AlertQuery { unacknowledged_only: true, ..AlertQuery::default() })
             .unwrap();
-        // THEN acknowledged and archived alerts are left out
-        assert_eq!(rows.len(), 3);
-        assert!(rows.iter().all(|row| row.acknowledged_at == 0));
+        // THEN acknowledged and archived alerts are left out, and both tenants' open alerts come back, newest first
+        let ids: Vec<i64> = rows.iter().map(|row| row.alert_id).collect();
+        assert_eq!(ids, vec![f.a4, f.b1, f.a1]);
     }
 
-    given_alerts_in_two_groups_when_a_page_is_requested_then_limit_and_offset_apply_after_ordering(store) {
-        // GIVEN alerts on agents in two groups
-        let f = alerts_in_two_groups(store);
+    given_alerts_in_two_tenants_when_a_tenants_unacknowledged_alerts_are_requested_then_the_other_tenants_are_left_out(store) {
+        // GIVEN alerts on agents in two tenants, the other tenant's unacknowledged
+        let f = alerts_in_two_tenants(store);
+        // WHEN the tenant's unacknowledged alerts are requested, as GET /api/alerts/unacknowledged does
+        let query = AlertQuery { tenant_id: f.tenant_id, unacknowledged_only: true, ..AlertQuery::default() };
+        let rows = store.query_alerts(&query).unwrap();
+        // THEN only its own open alerts come back, newest first: not the acknowledged, archived or other tenant's
+        let ids: Vec<i64> = rows.iter().map(|row| row.alert_id).collect();
+        assert_eq!(ids, vec![f.a4, f.a1]);
+    }
+
+    given_alerts_in_two_tenants_when_a_page_is_requested_then_limit_and_offset_apply_after_ordering(store) {
+        // GIVEN alerts on agents in two tenants
+        let f = alerts_in_two_tenants(store);
         // WHEN a page is requested
         let rows = store
             .query_alerts(&AlertQuery { limit: 2, offset: 1, ..AlertQuery::default() })
@@ -297,25 +315,25 @@ store_scenarios! {
         assert_eq!(rows[1].alert_id, f.a2);
     }
 
-    given_alerts_in_two_groups_when_specific_ids_are_requested_then_unknown_and_out_of_group_ids_are_not_returned(store) {
-        // GIVEN alerts on agents in two groups and a user who belongs to one group
-        let f = alerts_in_two_groups(store);
+    given_alerts_in_two_tenants_when_specific_ids_are_requested_then_unknown_and_other_tenants_ids_are_not_returned(store) {
+        // GIVEN alerts on agents in two tenants
+        let f = alerts_in_two_tenants(store);
         // WHEN specific ids are requested
         let rows = store
             .query_alerts(&AlertQuery {
-                visible_to_user_id: f.user_id,
+                tenant_id: f.tenant_id,
                 alert_ids: vec![f.a1, f.b1, 99999],
                 ..AlertQuery::default()
             })
             .unwrap();
-        // THEN unknown ids and ids outside the user's groups are not returned
+        // THEN unknown ids and ids of another tenant's agents are not returned
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].alert_id, f.a1);
     }
 
     given_an_archived_alert_when_get_alert_is_called_then_it_returns_the_alert_or_nothing(store) {
         // GIVEN alerts including an archived one
-        let f = alerts_in_two_groups(store);
+        let f = alerts_in_two_tenants(store);
         // WHEN get_alert is called
         // THEN it returns one alert, including archived ones, or nothing
         assert!(store.get_alert(f.a3).unwrap().is_some());

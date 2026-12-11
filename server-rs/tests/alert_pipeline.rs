@@ -12,6 +12,7 @@ use support::captured_log::CapturedLog;
 use support::engine::{add_runbook, memory_store};
 use support::faulty_sqlite::FaultySqlite;
 use support::timing::eventually;
+use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::alert_pipeline::{AlertOutcome, AlertPipeline, AlertRequest};
 use thewatcher_server::notification_worker::{Notification, NotificationWorker, Options};
 use thewatcher_server::offline_alerts::OfflineAlerts;
@@ -112,6 +113,7 @@ fn given_a_silence_on_heartbeat_when_the_offline_scan_runs_then_the_offline_aler
             until_ms: 10_000_000,
             created_by: "admin".to_string(),
             created_at: 1,
+            tenant_id: GLOBAL_TENANT_ID,
             ..SilenceRecord::default()
         })
         .expect("create a silence");

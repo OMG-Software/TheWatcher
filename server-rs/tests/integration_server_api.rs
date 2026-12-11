@@ -34,9 +34,9 @@ fn started_server() -> ServerFixture {
     fx
 }
 
-fn client_as(fx: &ServerFixture, username: &str, password: &str) -> HttpClient {
+fn client_as(fx: &ServerFixture, login: &str, password: &str) -> HttpClient {
     let mut client = fx.anonymous_client();
-    assert!(login_as(&mut client, username, password), "{username} could not log in");
+    assert!(login_as(&mut client, login, password), "{login} could not log in");
     client
 }
 
@@ -62,11 +62,14 @@ fn create_user(fx: &ServerFixture, body: &Value) -> Value {
     post_json_ok(&fx.client, "/api/users", body).expect("the user is created")
 }
 
-fn create_group(fx: &ServerFixture, name: &str) -> i64 {
-    int(
-        &post_json_ok(&fx.client, "/api/groups", &json!({ "name": name })).expect("the group is created"),
-        "group_id",
-    )
+/// The id of the signed-in tenant's group called `name` (viewer, operator or admin).
+fn group_id_named(client: &HttpClient, name: &str) -> i64 {
+    let groups = list_of(client, "/api/groups");
+    let group = groups
+        .iter()
+        .find(|group| group["name"] == name)
+        .unwrap_or_else(|| panic!("no group {name}"));
+    int(group, "group_id")
 }
 
 // ── Settings API ─────────────────────────────────────────────────────────────
@@ -312,7 +315,7 @@ fn given_a_running_server_when_a_window_with_end_before_start_is_submitted_then_
 fn create_alice(fx: &ServerFixture) -> i64 {
     let result = create_user(
         fx,
-        &json!({ "username": "alice", "password": "s3cure!password", "role": "group_viewer" }),
+        &json!({ "login": "alice@x.test", "password": "s3cure!password", "group": "viewer" }),
     );
     let user_id = int(&result, "user_id");
     assert!(user_id > 0);
@@ -320,28 +323,42 @@ fn create_alice(fx: &ServerFixture) -> i64 {
 }
 
 #[test]
-fn given_a_created_group_viewer_when_the_users_are_listed_then_alice_appears() {
+fn given_a_created_viewer_when_the_users_are_listed_then_alice_appears() {
     let fx = admin_server();
 
     create_alice(&fx);
 
     let users = list_of(&fx.client, "/api/users");
-    assert!(users.iter().any(|user| user["username"] == "alice"));
+    assert!(users.iter().any(|user| user["login"] == "alice@x.test"));
 }
 
 #[test]
-fn given_a_created_group_viewer_when_alice_logs_in_with_her_initial_password_then_she_reads_only_visible_user_records()
-{
+fn given_a_created_viewer_when_alice_logs_in_with_her_initial_password_then_she_reads_the_users_of_her_tenant_without_hashes()
+ {
     let fx = admin_server();
     create_alice(&fx);
 
-    // WHEN alice can login with her initial password
-    let alice = client_as(&fx, "alice", "s3cure!password");
+    // WHEN alice logs in with her initial password
+    let alice = client_as(&fx, "alice@x.test", "s3cure!password");
 
-    // THEN a group viewer can read only visible user records
+    // THEN a viewer reads the users of her tenant, with levels and without password hashes
     let users = list_of(&alice, "/api/users");
-    assert_eq!(users.len(), 1);
-    assert_eq!(users[0]["username"], "alice");
+    let mut logins: Vec<&str> = users.iter().map(|user| user["login"].as_str().unwrap()).collect();
+    logins.sort_unstable();
+    assert_eq!(logins, vec!["alice@x.test", "thewatcher"]);
+    let admin = users.iter().find(|user| user["login"] == "thewatcher").unwrap();
+    assert_eq!(admin["level"], "admin");
+    assert_eq!(admin["built_in"], true);
+    assert!(users.iter().all(|user| user.get("password_hash").is_none()));
+    // AND a viewer cannot create users
+    assert!(
+        post_json_ok(
+            &alice,
+            "/api/users",
+            &json!({ "login": "carol@x.test", "password": "carol-password-1!" })
+        )
+        .is_none()
+    );
 }
 
 #[test]
@@ -356,8 +373,8 @@ fn given_a_created_user_when_the_admin_changes_her_password_then_the_old_passwor
     ));
 
     let mut alice = fx.anonymous_client();
-    assert!(!login_as(&mut alice, "alice", "s3cure!password"));
-    assert!(login_as(&mut alice, "alice", "n3w-password-1!"));
+    assert!(!login_as(&mut alice, "alice@x.test", "s3cure!password"));
+    assert!(login_as(&mut alice, "alice@x.test", "n3w-password-1!"));
 }
 
 #[test]
@@ -371,14 +388,14 @@ fn given_a_created_user_when_the_admin_disables_her_then_login_fails_and_re_enab
         .expect("the API answers");
     assert_eq!(disabled.status, 200);
     let mut alice = fx.anonymous_client();
-    assert!(!login_as(&mut alice, "alice", "s3cure!password"));
+    assert!(!login_as(&mut alice, "alice@x.test", "s3cure!password"));
 
     let enabled = fx
         .client
         .put_json(&format!("/api/users/{user_id}/enable"), &[], "")
         .expect("the API answers");
     assert_eq!(enabled.status, 200);
-    assert!(login_as(&mut alice, "alice", "s3cure!password"));
+    assert!(login_as(&mut alice, "alice@x.test", "s3cure!password"));
 }
 
 #[test]
@@ -389,75 +406,82 @@ fn given_a_created_user_when_the_admin_deletes_her_then_she_no_longer_appears_in
     assert!(delete_ok(&fx.client, &format!("/api/users/{user_id}")));
 
     let users = list_of(&fx.client, "/api/users");
-    assert!(!users.iter().any(|user| user["username"] == "alice"));
+    assert!(!users.iter().any(|user| user["login"] == "alice@x.test"));
 }
 
 #[test]
-fn given_a_running_server_when_the_admin_submits_a_user_with_an_invalid_role_then_the_server_rejects_it_with_400() {
+fn given_a_running_server_when_the_admin_submits_a_user_with_an_unknown_group_then_the_server_rejects_it_with_400() {
     let fx = admin_server();
 
     let result = post_json_ok(
         &fx.client,
         "/api/users",
-        &json!({ "username": "baduser", "password": "pw123-long-enough", "role": "superadmin" }),
+        &json!({ "login": "baduser@x.test", "password": "pw123-long-enough", "group": "superadmin" }),
     );
 
     assert!(result.is_none());
 }
 
 #[test]
-fn given_a_running_server_when_the_admin_submits_a_user_with_an_empty_username_then_the_server_rejects_it_with_400() {
+fn given_a_running_server_when_the_admin_submits_a_user_with_an_empty_login_or_one_that_is_no_email_address_then_the_server_rejects_it_with_400()
+ {
     let fx = admin_server();
 
-    let result = post_json_ok(
-        &fx.client,
-        "/api/users",
-        &json!({ "username": "", "password": "pw123-long-enough" }),
-    );
-
-    assert!(result.is_none());
+    for login in ["", "alice", "alice@", "@x.test"] {
+        let reply = fx.client.post_json(
+            "/api/users",
+            &[],
+            &json!({ "login": login, "password": "pw123-long-enough" }).to_string(),
+        );
+        assert_eq!(status_of(reply), 400, "{login:?}");
+    }
 }
 
 // ── Group management API ─────────────────────────────────────────────────────
 
 #[test]
-fn given_a_fresh_server_when_the_admin_lists_groups_then_the_response_is_an_array() {
+fn given_a_fresh_server_when_the_admin_lists_groups_then_the_tenants_three_groups_are_returned_viewer_first() {
     let fx = admin_server();
 
-    let list = get_json(&fx.client, "/api/groups").expect("the list");
-
-    // built-in groups may already exist
-    assert!(list.is_array());
-}
-
-#[test]
-fn given_a_running_server_when_the_admin_creates_a_group_then_it_is_listed_with_its_name_and_a_positive_id() {
-    let fx = admin_server();
-
-    // WHEN the admin creates a group named 'ops-team'
-    let group_id = create_group(&fx, "ops-team");
-
-    // THEN the server returned a positive group_id, and GET /api/groups lists the new group
-    assert!(group_id > 0);
     let list = list_of(&fx.client, "/api/groups");
-    assert!(
-        list.iter()
-            .any(|group| group["group_id"] == group_id && group["name"] == "ops-team")
-    );
+
+    let names: Vec<&str> = list.iter().map(|group| group["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["viewer", "operator", "admin"]);
+    assert!(list.iter().all(|group| int(group, "group_id") > 0));
 }
 
 #[test]
-fn given_a_running_server_when_the_admin_submits_an_empty_group_name_then_the_server_rejects_it() {
+fn given_a_running_server_when_the_admin_posts_a_group_then_the_route_is_gone_and_the_groups_are_unchanged() {
     let fx = admin_server();
 
-    assert!(post_json_ok(&fx.client, "/api/groups", &json!({ "name": "" })).is_none());
+    let reply = fx
+        .client
+        .post_json("/api/groups", &[], &json!({ "name": "ops-team" }).to_string());
+
+    assert_eq!(status_of(reply), 404);
+    assert_eq!(list_of(&fx.client, "/api/groups").len(), 3);
 }
 
 #[test]
-fn given_a_running_server_when_the_admin_submits_a_group_name_over_64_characters_then_the_server_rejects_it() {
+fn given_a_created_viewer_when_the_admin_adds_her_to_operator_then_the_user_list_shows_her_as_operator_and_removal_restores_viewer()
+ {
     let fx = admin_server();
+    let alice_id = create_alice(&fx);
+    let operator = group_id_named(&fx.client, "operator");
+    let members = format!("/api/groups/{operator}/members");
 
-    assert!(post_json_ok(&fx.client, "/api/groups", &json!({ "name": "x".repeat(65) })).is_none());
+    // WHEN the admin adds alice to the operator group
+    assert!(post_json_ok(&fx.client, &members, &json!({ "user_id": alice_id })).is_some());
+
+    // THEN the user list shows her as an operator
+    let level_of_alice = |fx: &ServerFixture| {
+        let users = list_of(&fx.client, "/api/users");
+        users.iter().find(|user| user["login"] == "alice@x.test").unwrap()["level"].clone()
+    };
+    assert_eq!(level_of_alice(&fx), "operator");
+    // AND removing her from the group makes her a viewer again
+    assert!(delete_ok(&fx.client, &format!("{members}/{alice_id}")));
+    assert_eq!(level_of_alice(&fx), "viewer");
 }
 
 // ── Views API ────────────────────────────────────────────────────────────────
@@ -465,73 +489,73 @@ fn given_a_running_server_when_the_admin_submits_a_group_name_over_64_characters
 struct ScopedViews {
     _fx: ServerFixture,
     ops: HttpClient,
-    ops_group_id: i64,
-    ops_view_id: i64,
-    db_view_id: i64,
+    shared_view_id: i64,
+    own_view_id: i64,
+    admin_private_view_id: i64,
 }
 
-/// Two groups, an operator in one, and a public view in each.
+/// An operator, a public view and a private view of the admin's, and a private
+/// view of the operator's own.
 fn scoped_views() -> ScopedViews {
     let fx = admin_server();
-    let ops_group_id = create_group(&fx, "ops-visible");
-    let db_group_id = create_group(&fx, "db-hidden");
     create_user(
         &fx,
         &json!({
-            "username": "ops_operator",
+            "login": "ops_operator@x.test",
             "password": "operator-password!",
-            "role": "group_operator",
-            "group_ids": [ops_group_id],
+            "group": "operator",
         }),
     );
-    let view = |name: &str, group_id: i64| {
-        let created = post_json_created(
-            &fx.client,
-            "/api/views",
-            &json!({ "name": name, "is_public": true, "group_id": group_id, "agent_ids": [] }),
-        )
-        .expect("the view is created");
+    let view = |client: &HttpClient, name: &str, is_public: bool| {
+        let created = post_json_created(client, "/api/views", &json!({ "name": name, "is_public": is_public }))
+            .expect("the view is created");
         int(&created, "view_id")
     };
-    let ops_view_id = view("Ops view", ops_group_id);
-    let db_view_id = view("DB view", db_group_id);
-    let ops = client_as(&fx, "ops_operator", "operator-password!");
+    let shared_view_id = view(&fx.client, "Shared view", true);
+    let admin_private_view_id = view(&fx.client, "Admin private view", false);
+    let ops = client_as(&fx, "ops_operator@x.test", "operator-password!");
+    let own_view_id = view(&ops, "Operator's own view", false);
     ScopedViews {
         _fx: fx,
         ops,
-        ops_group_id,
-        ops_view_id,
-        db_view_id,
+        shared_view_id,
+        own_view_id,
+        admin_private_view_id,
     }
 }
 
 #[test]
-fn given_a_group_operator_when_it_lists_groups_then_only_its_assigned_group_is_returned() {
+fn given_an_operator_when_it_lists_groups_then_the_tenants_three_groups_are_returned() {
     let scoped = scoped_views();
 
     let groups = list_of(&scoped.ops, "/api/groups");
 
-    assert_eq!(groups.len(), 1);
-    assert_eq!(int(&groups[0], "group_id"), scoped.ops_group_id);
-    assert_eq!(groups[0]["name"], "ops-visible");
+    let names: Vec<&str> = groups.iter().map(|group| group["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["viewer", "operator", "admin"]);
 }
 
 #[test]
-fn given_a_group_operator_when_it_lists_views_then_only_views_assigned_to_its_group_are_returned() {
+fn given_an_operator_when_it_lists_views_then_public_views_and_its_own_are_returned_but_not_anothers_private_one() {
     let scoped = scoped_views();
 
     let views = list_of(&scoped.ops, "/api/views");
 
-    assert_eq!(views.len(), 1);
-    assert_eq!(int(&views[0], "view_id"), scoped.ops_view_id);
-    assert_eq!(views[0]["name"], "Ops view");
+    let mut ids: Vec<i64> = views.iter().map(|view| int(view, "view_id")).collect();
+    ids.sort_unstable();
+    let mut expected = vec![scoped.shared_view_id, scoped.own_view_id];
+    expected.sort_unstable();
+    assert_eq!(ids, expected);
+    assert!(views.iter().all(|view| view.get("group_id").is_none()));
+    assert!(views.iter().all(|view| view["owner_login"].is_string()));
 }
 
 #[test]
-fn given_a_group_operator_when_it_opens_a_public_view_from_another_group_then_the_server_rejects_access() {
+fn given_an_operator_when_it_opens_a_private_view_of_the_admin_then_the_server_rejects_access() {
     let scoped = scoped_views();
 
-    let reply = scoped.ops.get(&format!("/api/views/{}", scoped.db_view_id), &[]);
+    let reply = scoped
+        .ops
+        .get(&format!("/api/views/{}", scoped.admin_private_view_id), &[]);
 
     assert_eq!(status_of(reply), 403);
 }
@@ -616,7 +640,7 @@ fn private_view_and_alice() -> (ServerFixture, HttpClient, i64) {
     let fx = admin_server();
     create_user(
         &fx,
-        &json!({ "username": "alice_view", "password": "alice-password-1!", "role": "group_viewer" }),
+        &json!({ "login": "alice_view@x.test", "password": "alice-password-1!", "group": "viewer" }),
     );
     let created = post_json_created(
         &fx.client,
@@ -625,7 +649,7 @@ fn private_view_and_alice() -> (ServerFixture, HttpClient, i64) {
     )
     .expect("the view is created");
     let view_id = int(&created, "view_id");
-    let alice = client_as(&fx, "alice_view", "alice-password-1!");
+    let alice = client_as(&fx, "alice_view@x.test", "alice-password-1!");
     (fx, alice, view_id)
 }
 
@@ -650,22 +674,21 @@ fn given_a_private_view_owned_by_the_admin_when_a_different_viewer_deletes_it_th
     assert_eq!(status_of(alice.delete(&format!("/api/views/{view_id}"), &[])), 403);
 }
 
-/// A public view in a shared group and a viewer, bob, in that group.
+/// A public view of the admin's and a viewer, bob, in the same tenant.
 fn public_view_and_bob() -> (ServerFixture, HttpClient, i64) {
     let fx = admin_server();
-    let group_id = create_group(&fx, "shared-view-group");
     create_user(
         &fx,
-        &json!({ "username": "bob_view", "password": "bob-password-1!", "role": "group_viewer", "group_ids": [group_id] }),
+        &json!({ "login": "bob_view@x.test", "password": "bob-password-1!", "group": "viewer" }),
     );
     let created = post_json_created(
         &fx.client,
         "/api/views",
-        &json!({ "name": "Public Fleet", "is_public": true, "group_id": group_id }),
+        &json!({ "name": "Public Fleet", "is_public": true }),
     )
     .expect("the view is created");
     let view_id = int(&created, "view_id");
-    let bob = client_as(&fx, "bob_view", "bob-password-1!");
+    let bob = client_as(&fx, "bob_view@x.test", "bob-password-1!");
     (fx, bob, view_id)
 }
 
@@ -766,13 +789,16 @@ fn given_a_running_server_when_an_unauthenticated_client_calls_get_session_then_
 }
 
 #[test]
-fn given_an_admin_that_logged_in_when_get_session_is_requested_then_it_returns_username_and_role() {
+fn given_an_admin_that_logged_in_when_get_session_is_requested_then_it_returns_login_level_and_tenant() {
     let fx = admin_server();
 
     let session = get_json(&fx.client, "/api/session").expect("the session");
 
-    assert_eq!(session["username"], "thewatcher");
-    assert_eq!(session["role"], "global_admin");
+    assert_eq!(session["login"], "thewatcher");
+    assert_eq!(session["level"], "admin");
+    assert_eq!(session["global"], true);
+    assert!(session["tenant_id"].as_i64().is_some_and(|id| id > 0));
+    assert!(session.get("username").is_none() && session.get("role").is_none());
 }
 
 #[test]
@@ -784,9 +810,14 @@ fn given_an_admin_that_logged_in_when_the_admin_logs_out_then_get_session_return
     assert_eq!(status_of(fx.client.get("/api/session", &[])), 401);
 }
 
-fn post_group(fx: &ServerFixture, headers: &[(&str, &str)], name: &str) -> HttpReply {
+/// An unsafe request that changes state: creates the user `login`.
+fn post_user(fx: &ServerFixture, headers: &[(&str, &str)], login: &str) -> HttpReply {
     fx.client
-        .post_json("/api/groups", headers, &json!({ "name": name }).to_string())
+        .post_json(
+            "/api/users",
+            headers,
+            &json!({ "login": login, "password": "origin-test-password-1" }).to_string(),
+        )
         .expect("the API answers")
 }
 
@@ -796,12 +827,12 @@ fn given_a_logged_in_admin_when_a_browser_sends_an_unsafe_request_from_another_o
     let fx = admin_server();
 
     // WHEN a browser sends an unsafe authenticated request from another origin
-    let reply = post_group(&fx, &[("Origin", "http://evil.example")], "Cross Origin");
+    let reply = post_user(&fx, &[("Origin", "http://evil.example")], "cross-origin@x.test");
 
     // THEN the server rejects the request before it changes state
     assert_eq!(reply.status, 403);
-    let groups = list_of(&fx.client, "/api/groups");
-    assert!(groups.iter().all(|group| group["name"] != "Cross Origin"));
+    let users = list_of(&fx.client, "/api/users");
+    assert!(users.iter().all(|user| user["login"] != "cross-origin@x.test"));
 }
 
 #[test]
@@ -809,7 +840,7 @@ fn given_a_logged_in_admin_when_the_same_request_comes_from_the_api_host_origin_
     let fx = admin_server();
     let origin = format!("http://127.0.0.1:{}", fx.runner.config.api_port);
 
-    let reply = post_group(&fx, &[("Origin", &origin)], "Same Origin");
+    let reply = post_user(&fx, &[("Origin", &origin)], "same-origin@x.test");
 
     assert_eq!(reply.status, 200);
 }
@@ -819,14 +850,14 @@ fn given_a_logged_in_admin_when_a_proxied_https_request_uses_an_origin_with_an_i
  {
     let fx = admin_server();
 
-    let reply = post_group(
+    let reply = post_user(
         &fx,
         &[
             ("Host", "watcher.example.com:443"),
             ("Origin", "https://watcher.example.com"),
             ("X-Forwarded-Proto", "https"),
         ],
-        "Default Port Origin",
+        "default-port@x.test",
     );
 
     assert_eq!(reply.status, 200);
@@ -837,14 +868,14 @@ fn given_a_logged_in_admin_when_a_proxied_https_request_receives_an_http_origin_
  {
     let fx = admin_server();
 
-    let reply = post_group(
+    let reply = post_user(
         &fx,
         &[
             ("Host", "watcher.example.com"),
             ("Origin", "http://watcher.example.com"),
             ("X-Forwarded-Proto", "https"),
         ],
-        "Wrong Scheme Origin",
+        "wrong-scheme@x.test",
     );
 
     assert_eq!(reply.status, 403);
@@ -855,7 +886,7 @@ fn given_a_logged_in_admin_when_the_request_comes_from_the_dashboard_on_the_same
  {
     let fx = admin_server();
 
-    let reply = post_group(&fx, &[("Origin", "http://localhost:5173")], "Dashboard Origin");
+    let reply = post_user(&fx, &[("Origin", "http://localhost:5173")], "dashboard@x.test");
 
     assert_eq!(reply.status, 200);
     assert_eq!(reply.header("Access-Control-Allow-Origin"), "http://localhost:5173");
@@ -869,20 +900,20 @@ fn given_a_running_server_when_login_uses_the_wrong_password_then_the_server_ret
     let reply = fx.anonymous_client().post_json(
         "/api/login",
         &[],
-        &json!({ "username": "thewatcher", "password": "wrongpassword" }).to_string(),
+        &json!({ "login": "thewatcher", "password": "wrongpassword" }).to_string(),
     );
 
     assert_eq!(status_of(reply), 401);
 }
 
 #[test]
-fn given_a_running_server_when_login_uses_a_non_existent_username_then_the_server_returns_401() {
+fn given_a_running_server_when_login_uses_a_non_existent_login_then_the_server_returns_401() {
     let fx = started_server();
 
     let reply = fx.anonymous_client().post_json(
         "/api/login",
         &[],
-        &json!({ "username": "nobody", "password": "pw" }).to_string(),
+        &json!({ "login": "nobody@x.test", "password": "pw" }).to_string(),
     );
 
     assert_eq!(status_of(reply), 401);
@@ -951,11 +982,7 @@ fn approved_config_agent() -> (ServerFixture, String) {
     enroll_pending(&fx, &agent_id);
     let approved = fx
         .client
-        .post_json(
-            &format!("/api/agents/{agent_id}/approve"),
-            &DASHBOARD_ORIGIN,
-            r#"{"group_ids":[]}"#,
-        )
+        .post_json(&format!("/api/agents/{agent_id}/approve"), &DASHBOARD_ORIGIN, "")
         .expect("the API answers");
     assert_eq!(approved.status, 200);
     assert_eq!(approved.header("Access-Control-Allow-Origin"), "http://localhost:5173");
@@ -1143,9 +1170,9 @@ fn runbook_viewer() -> (ServerFixture, HttpClient) {
     let fx = admin_server();
     create_user(
         &fx,
-        &json!({ "username": "viewer_rb", "password": "viewer-password!", "role": "group_viewer" }),
+        &json!({ "login": "viewer_rb@x.test", "password": "viewer-password!", "group": "viewer" }),
     );
-    let viewer = client_as(&fx, "viewer_rb", "viewer-password!");
+    let viewer = client_as(&fx, "viewer_rb@x.test", "viewer-password!");
     (fx, viewer)
 }
 
@@ -1172,16 +1199,14 @@ fn given_a_viewer_user_when_it_lists_runbooks_then_it_can_still_read_them() {
 }
 
 #[test]
-fn given_a_group_admin_when_it_creates_or_deletes_global_runbooks_then_the_server_rejects_both_with_403() {
+fn given_an_operator_when_it_creates_or_deletes_generic_runbooks_then_the_server_rejects_both_with_403() {
     let fx = admin_server();
-    let group_id = create_group(&fx, "runbook-group");
     create_user(
         &fx,
         &json!({
-            "username": "group_admin_rb",
-            "password": "admin-password-1!",
-            "role": "group_admin",
-            "group_ids": [group_id],
+            "login": "operator_rb@x.test",
+            "password": "operator-password-1!",
+            "group": "operator",
         }),
     );
     let created = post_json_created(
@@ -1190,15 +1215,15 @@ fn given_a_group_admin_when_it_creates_or_deletes_global_runbooks_then_the_serve
         &json!({ "indicator": "cpu", "status": "red", "url": CPU_RUNBOOK_URL }),
     )
     .expect("the runbook is created");
-    let group_admin = client_as(&fx, "group_admin_rb", "admin-password-1!");
+    let operator = client_as(&fx, "operator_rb@x.test", "operator-password-1!");
 
-    // WHEN a group admin tries to mutate global runbooks
-    let create_reply = group_admin.post_json(
+    // WHEN an operator tries to mutate generic runbooks
+    let create_reply = operator.post_json(
         "/api/runbooks",
         &[],
         &json!({ "indicator": "memory", "status": "red", "url": "https://example.com" }).to_string(),
     );
-    let delete_reply = group_admin.delete(&format!("/api/runbooks/{}", int(&created, "runbook_id")), &[]);
+    let delete_reply = operator.delete(&format!("/api/runbooks/{}", int(&created, "runbook_id")), &[]);
 
     // THEN the server rejects create and delete with 403
     assert_eq!(status_of(create_reply), 403);

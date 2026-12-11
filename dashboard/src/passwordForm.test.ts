@@ -10,26 +10,26 @@ import {
 } from './passwordForm';
 
 describe('GIVEN who may change which password', () => {
-  it('WHEN a global admin looks at any row THEN the Password button is offered', () => {
-    expect(canChangePassword('global_admin', 1, 1)).toBe(true);
-    expect(canChangePassword('global_admin', 1, 2)).toBe(true);
+  it('WHEN an admin looks at any row THEN the Password button is offered', () => {
+    expect(canChangePassword('admin', 1, 1)).toBe(true);
+    expect(canChangePassword('admin', 1, 2)).toBe(true);
   });
 
-  it('WHEN any other role looks at another user THEN it is hidden because the API refuses with 403', () => {
-    for (const role of ['global_operator', 'global_viewer', 'group_admin', 'group_operator', 'group_viewer'] as const) {
-      expect(canChangePassword(role, 1, 2)).toBe(false);
+  it('WHEN any other level looks at another user THEN it is hidden because the API refuses with 403', () => {
+    for (const level of ['operator', 'viewer'] as const) {
+      expect(canChangePassword(level, 1, 2)).toBe(false);
     }
   });
 
-  it('WHEN any role looks at their own row THEN the button is offered', () => {
-    for (const role of ['global_admin', 'global_operator', 'global_viewer', 'group_admin', 'group_operator', 'group_viewer'] as const) {
-      expect(canChangePassword(role, 7, 7)).toBe(true);
+  it('WHEN any level looks at their own row THEN the button is offered', () => {
+    for (const level of ['admin', 'operator', 'viewer'] as const) {
+      expect(canChangePassword(level, 7, 7)).toBe(true);
     }
   });
 
-  it('WHEN the own account is not known yet THEN only a global admin sees the button', () => {
-    expect(canChangePassword('group_admin', undefined, 3)).toBe(false);
-    expect(canChangePassword('global_admin', undefined, 3)).toBe(true);
+  it('WHEN the own account is not known yet THEN only an admin sees the button', () => {
+    expect(canChangePassword('operator', undefined, 3)).toBe(false);
+    expect(canChangePassword('admin', undefined, 3)).toBe(true);
   });
 
   it('WHEN the form targets the own account THEN the current password is required, otherwise not', () => {

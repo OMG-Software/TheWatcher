@@ -1,6 +1,6 @@
-//! Sessions racing password resets, purge spacing and NUL-byte usernames
+//! Sessions racing password resets, purge spacing and NUL-byte logins
 //! (port of `server_tests/auth_sessions_test.cpp`, the scenarios from "Session
-//! creation racing a password reset ..." to "A username containing a NUL byte
+//! creation racing a password reset ..." to "A login containing a NUL byte
 //! ...").
 //!
 //! Already covered elsewhere: "make_store wraps every backend in
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use rusqlite::Connection;
 use serde_json::json;
-use support::api::{ADMIN_PASSWORD, ApiFixture, now_ms};
+use support::api::{ADMIN_PASSWORD, ApiFixture, GLOBAL_TENANT_ID, Level, now_ms};
 use support::timing::eventually;
 use thewatcher_server::api::{ApiServer, DEFAULT_LOGIN_IP_WINDOW_MS, DEFAULT_LOGIN_LOCKOUT_MS};
 use thewatcher_server::sodium::hash_password;
@@ -95,7 +95,10 @@ fn given_logins_creating_sessions_while_the_password_is_reset_when_the_threads_f
     let path = dir.path().join("race.db").to_string_lossy().into_owned();
     let store = make_store("sqlite", &path, &crate::support::initial_admin_password).unwrap();
     let old_hash = hash_for("old-password");
-    let user_id = store.create_user("jack", &old_hash, "global_viewer").unwrap();
+    let user_id = store
+        .create_user(GLOBAL_TENANT_ID, "jack@x.test", &old_hash, Level::Viewer)
+        .unwrap()
+        .unwrap();
     let new_hash = hash_for("new-password");
     let expires = now_ms() + HOUR_MS;
 
@@ -217,9 +220,18 @@ fn given_a_failing_password_reset_holding_the_store_when_another_user_signs_in_t
     let fx = ApiFixture::with_store(Arc::new(synchronized), |_| {});
     let store = fx.store.as_ref();
     let victim_hash = hash_for("victim-password");
-    let victim = store.create_user("victim", &victim_hash, "global_viewer").unwrap();
+    let victim = store
+        .create_user(GLOBAL_TENANT_ID, "victim@x.test", &victim_hash, Level::Viewer)
+        .unwrap()
+        .unwrap();
     store
-        .create_user("other", &hash_for("other-password"), "global_viewer")
+        .create_user(
+            GLOBAL_TENANT_ID,
+            "other@x.test",
+            &hash_for("other-password"),
+            Level::Viewer,
+        )
+        .unwrap()
         .unwrap();
     store
         .create_session(&make_session("victim-session", victim, now_ms() + HOUR_MS))
@@ -253,7 +265,7 @@ fn given_a_failing_password_reset_holding_the_store_when_another_user_signs_in_t
         let reset_held = poll(|| seen.reset_holds_lock.load(Ordering::SeqCst), Duration::from_secs(5));
         // Sent only once the reset holds the lock, so the login cannot get there first.
         scope.spawn(|| {
-            let body = json!({"username": "other", "password": "other-password"}).to_string();
+            let body = json!({"login": "other@x.test", "password": "other-password"}).to_string();
             if let Some(reply) = fx.client.post_json("/api/login", &[], &body) {
                 login_status.store(i32::from(reply.status), Ordering::SeqCst);
                 *login_cookie.lock().unwrap_or_else(PoisonError::into_inner) = reply.session_cookie();
@@ -292,7 +304,7 @@ fn given_a_failing_password_reset_holding_the_store_when_another_user_signs_in_t
     assert!(!cookie.is_empty());
     assert_eq!(fx.session_status(&cookie), 200);
     assert_eq!(
-        store.get_user_by_username("victim").unwrap().unwrap().password_hash,
+        store.get_user_by_login("victim@x.test").unwrap().unwrap().password_hash,
         victim_hash
     );
     assert!(store.get_session("victim-session", now_ms()).unwrap().is_some());
@@ -347,7 +359,7 @@ impl PurgeWorld {
         let purge_clock_ms = Arc::new(AtomicI64::new(0));
         let clock = Arc::clone(&purge_clock_ms);
         api.set_session_purge_clock(Some(Arc::new(move || clock.load(Ordering::SeqCst))));
-        let admin_id = store.get_user_by_username("thewatcher").unwrap().unwrap().user_id;
+        let admin_id = store.get_user_by_login("thewatcher").unwrap().unwrap().user_id;
         // Reads the row count on a connection of its own, so whether a purge
         // ran is seen without asking the store under test.
         let observer = SideConnection::open(&path);
@@ -466,7 +478,7 @@ fn given_a_request_whose_purge_waits_for_another_writer_when_the_session_expires
         }),
     );
     let fx = ApiFixture::with_store(Arc::new(synchronized), |_| {});
-    let admin_id = fx.store.get_user_by_username("thewatcher").unwrap().unwrap().user_id;
+    let admin_id = fx.store.get_user_by_login("thewatcher").unwrap().unwrap().user_id;
     // Long enough for the request to read its purge cutoff before the session
     // expires on a loaded runner (600 ms was not enough on windows-latest), and
     // short enough that the held purge stays well inside SQLite's 5 s busy timeout.
@@ -517,7 +529,10 @@ fn given_a_self_service_change_waiting_for_another_writer_when_the_session_expir
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("cas.db").to_string_lossy().into_owned();
     let store = Synchronized::new(SqliteStore::open(&path, &crate::support::initial_admin_password).unwrap());
-    let user_id = store.create_user("ivy", "old-hash", "global_viewer").unwrap();
+    let user_id = store
+        .create_user(GLOBAL_TENANT_ID, "ivy@x.test", "old-hash", Level::Viewer)
+        .unwrap()
+        .unwrap();
     const EXPIRES_AT: i64 = 10_000;
     store
         .create_session(&make_session("ivy-1", user_id, EXPIRES_AT))
@@ -566,7 +581,7 @@ fn given_a_self_service_change_waiting_for_another_writer_when_the_session_expir
         Some(PasswordChangeStatus::SessionEnded)
     );
     assert_eq!(
-        store.get_user_by_username("ivy").unwrap().unwrap().password_hash,
+        store.get_user_by_login("ivy@x.test").unwrap().unwrap().password_hash,
         "old-hash"
     );
     assert!(store.get_session("ivy-2", 5_000).unwrap().is_some());
@@ -579,7 +594,10 @@ fn given_a_user_with_no_sessions_when_the_password_is_replaced_then_the_change_i
 {
     // GIVEN a store with a user who has no sessions
     let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
-    let user_id = store.create_user("kate", &hash_for("pw"), "global_viewer").unwrap();
+    let user_id = store
+        .create_user(GLOBAL_TENANT_ID, "kate@x.test", &hash_for("pw"), Level::Viewer)
+        .unwrap()
+        .unwrap();
     // WHEN the password of an existing user is replaced
     let result = store
         .update_user_password_and_revoke_sessions(user_id, &hash_for("new-pw"), "")
@@ -592,7 +610,10 @@ fn given_a_user_with_no_sessions_when_the_password_is_replaced_then_the_change_i
 fn given_a_store_when_the_password_of_a_missing_user_is_replaced_then_the_store_reports_that_no_user_was_updated() {
     // GIVEN a store with a user who has no sessions
     let store = make_store("sqlite", ":memory:", &crate::support::initial_admin_password).unwrap();
-    store.create_user("kate", &hash_for("pw"), "global_viewer").unwrap();
+    store
+        .create_user(GLOBAL_TENANT_ID, "kate@x.test", &hash_for("pw"), Level::Viewer)
+        .unwrap()
+        .unwrap();
     // WHEN the password of a user that does not exist is replaced
     let result = store
         .update_user_password_and_revoke_sessions(987_654, &hash_for("new-pw"), "")
@@ -601,7 +622,7 @@ fn given_a_store_when_the_password_of_a_missing_user_is_replaced_then_the_store_
     assert_eq!(result, None);
 }
 
-// ── NUL bytes in user names ──────────────────────────────────────────────────
+// ── NUL bytes in logins ──────────────────────────────────────────────────
 
 #[test]
 fn given_logins_naming_the_admin_with_a_nul_byte_when_sent_with_the_right_password_then_every_one_is_a_bad_request_and_the_real_login_still_works()
@@ -614,7 +635,7 @@ fn given_logins_naming_the_admin_with_a_nul_byte_when_sent_with_the_right_passwo
     // WHEN logins name the admin with a NUL byte and a different suffix each time, with the right password
     let mut replies = Vec::new();
     for i in 0..12 {
-        let body = json!({"username": format!("thewatcher\0{i}"), "password": ADMIN_PASSWORD}).to_string();
+        let body = json!({"login": format!("thewatcher\0{i}"), "password": ADMIN_PASSWORD}).to_string();
         let reply = fx
             .client
             .post_json("/api/login", &[], &body)
@@ -638,7 +659,7 @@ fn given_an_admin_when_a_user_is_created_with_a_nul_byte_in_the_name_then_it_is_
     assert!(!admin.is_empty());
 
     // WHEN a user is created with a NUL byte in the name
-    let body = json!({"username": "evil\0x", "password": "pw-123456", "role": "global_viewer"}).to_string();
+    let body = json!({ "login": "evil\0x@x.test", "password": "pw-123456", "group": "viewer" }).to_string();
     let reply = fx
         .client
         .post_json("/api/users", &[("Cookie", admin.as_str())], &body)
@@ -646,5 +667,5 @@ fn given_an_admin_when_a_user_is_created_with_a_nul_byte_in_the_name_then_it_is_
 
     // THEN it is rejected and no account exists
     assert_eq!(reply.status, 400);
-    assert!(fx.store.get_user_by_username("evil").unwrap().is_none());
+    assert_eq!(fx.store.list_users(GLOBAL_TENANT_ID).unwrap().len(), 1);
 }

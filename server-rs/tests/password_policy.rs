@@ -8,29 +8,33 @@ mod support;
 
 use serde_json::{Value, json};
 use support::INITIAL_ADMIN_PASSWORD;
-use support::api::{ApiFixture, login_as};
+use support::api::{ApiFixture, Level, login_as};
 use thewatcher_server::sodium;
 
 const FOURTEEN: &str = "fourteen-chars";
 const FIFTEEN: &str = "fifteen-chars!!";
 
-/// A global admin "admin" with a session, and a user "erin" whose current
+/// An admin "admin" with a session, and a user "erin" whose current
 /// password is `erin_password`, also with a session.
 fn admin_and_erin(erin_password: &str) -> ApiFixture {
     let fx = ApiFixture::new();
-    fx.add_user("admin", "global_admin", &[]);
+    fx.add_user("admin", Level::Admin);
     let hash = sodium::hash_password(erin_password).expect("hash");
-    fx.add_user_with_hash("erin", "group_viewer", &[], &hash);
+    fx.add_user_with_hash("erin@x.test", Level::Viewer, &hash);
     fx
 }
 
 fn erin_id(fx: &ApiFixture) -> i64 {
-    fx.store.get_user_by_username("erin").unwrap().expect("erin").user_id
+    fx.store
+        .get_user_by_login("erin@x.test")
+        .unwrap()
+        .expect("erin")
+        .user_id
 }
 
 fn erin_hash(fx: &ApiFixture) -> String {
     fx.store
-        .get_user_by_username("erin")
+        .get_user_by_login("erin@x.test")
         .unwrap()
         .expect("erin")
         .password_hash
@@ -61,21 +65,21 @@ fn given_an_admin_when_a_user_is_created_with_14_characters_then_it_is_400_and_w
         "POST",
         "/api/users",
         "admin",
-        Some(&json!({ "username": "short", "password": FOURTEEN })),
+        Some(&json!({ "login": "short@x.test", "password": FOURTEEN })),
     );
     let long = fx.request(
         "POST",
         "/api/users",
         "admin",
-        Some(&json!({ "username": "long", "password": FIFTEEN })),
+        Some(&json!({ "login": "long@x.test", "password": FIFTEEN })),
     );
 
     // THEN only the second is made
     assert_eq!(short.status, 400);
     assert_eq!(short.body["error"], "password must be at least 15 characters");
-    assert!(fx.store.get_user_by_username("short").unwrap().is_none());
+    assert!(fx.store.get_user_by_login("short@x.test").unwrap().is_none());
     assert_eq!(long.status, 200, "{}", long.body);
-    assert!(fx.store.get_user_by_username("long").unwrap().is_some());
+    assert!(fx.store.get_user_by_login("long@x.test").unwrap().is_some());
 }
 
 #[test]
@@ -90,13 +94,13 @@ fn given_an_admin_when_a_password_of_14_two_byte_characters_is_chosen_then_chara
         "POST",
         "/api/users",
         "admin",
-        Some(&json!({ "username": "short", "password": fourteen })),
+        Some(&json!({ "login": "short@x.test", "password": fourteen })),
     );
     let long = fx.request(
         "POST",
         "/api/users",
         "admin",
-        Some(&json!({ "username": "long", "password": fifteen })),
+        Some(&json!({ "login": "long@x.test", "password": fifteen })),
     );
 
     // THEN 14 characters are too few, however many bytes they take
@@ -114,7 +118,7 @@ fn given_an_admin_when_a_user_is_created_with_the_published_default_then_it_is_r
         "POST",
         "/api/users",
         "admin",
-        Some(&json!({ "username": "dflt", "password": "look_at_me" })),
+        Some(&json!({ "login": "dflt@x.test", "password": "look_at_me" })),
     );
 
     // THEN it is refused, saying why
@@ -132,7 +136,7 @@ fn given_a_user_when_they_change_their_password_to_14_characters_then_it_is_400_
     let res = fx.request(
         "PUT",
         &format!("/api/users/{}/password", erin_id(&fx)),
-        "erin",
+        "erin@x.test",
         Some(&json!({ "current_password": "erin-current-password", "password": FOURTEEN })),
     );
 
@@ -152,7 +156,7 @@ fn given_a_user_when_they_change_their_password_to_the_same_one_then_it_is_400()
     let res = fx.request(
         "PUT",
         &format!("/api/users/{}/password", erin_id(&fx)),
-        "erin",
+        "erin@x.test",
         Some(&json!({ "current_password": "erin-current-password", "password": "erin-current-password" })),
     );
 
@@ -208,7 +212,7 @@ fn given_the_first_sign_in_when_the_new_password_has_14_characters_then_it_is_40
     // WHEN it signs in choosing a new password of 14 characters
     let (status, body) = sign_in(
         &fx,
-        &json!({ "username": "thewatcher", "password": INITIAL_ADMIN_PASSWORD, "new_password": FOURTEEN }),
+        &json!({ "login": "thewatcher", "password": INITIAL_ADMIN_PASSWORD, "new_password": FOURTEEN }),
     );
 
     // THEN it is refused, and the first password still asks for a change
@@ -216,7 +220,7 @@ fn given_the_first_sign_in_when_the_new_password_has_14_characters_then_it_is_40
     assert_eq!(body["error"], "new_password must be at least 15 characters");
     let (status, body) = sign_in(
         &fx,
-        &json!({ "username": "thewatcher", "password": INITIAL_ADMIN_PASSWORD }),
+        &json!({ "login": "thewatcher", "password": INITIAL_ADMIN_PASSWORD }),
     );
     assert_eq!(status, 403, "{body}");
     assert_eq!(body["password_change_required"], true);
@@ -232,7 +236,7 @@ fn given_a_user_signing_in_when_the_new_password_is_the_current_one_then_it_is_4
     let (status, body) = sign_in(
         &fx,
         &json!({
-            "username": "erin",
+            "login": "erin@x.test",
             "password": "erin-current-password",
             "new_password": "erin-current-password",
         }),
@@ -249,11 +253,11 @@ fn given_a_user_whose_password_predates_the_rules_when_they_sign_in_then_it_stil
     // GIVEN a user whose stored password has 5 characters
     let fx = ApiFixture::new();
     let hash = sodium::hash_password("short").expect("hash");
-    fx.add_user_with_hash("old", "group_viewer", &[], &hash);
+    fx.add_user_with_hash("old@x.test", Level::Viewer, &hash);
 
     // WHEN they sign in with it
     let mut client = fx.client.clone();
-    let signed_in = login_as(&mut client, "old", "short");
+    let signed_in = login_as(&mut client, "old@x.test", "short");
 
     // THEN they are signed in: the rules apply to a new password only
     assert!(signed_in);

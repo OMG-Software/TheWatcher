@@ -5,9 +5,10 @@
 mod support;
 
 use support::store_backend::store_scenarios;
+use thewatcher_server::access::{GLOBAL_TENANT_ID, Level};
 use thewatcher_server::store::{
     AgentRecord, AlertRecord, LogMatchRecord, MetricsRow, RunbookRecord, SessionRecord, SilenceRecord,
-    StatusHistoryRow, Store, UserScope, ViewRecord,
+    StatusHistoryRow, Store, ViewRecord,
 };
 
 fn approved_agent(store: &dyn Store, id: &str) {
@@ -48,10 +49,10 @@ fn log_match(agent_id: &str, created_at: i64, line: &str) -> LogMatchRecord {
     }
 }
 
-fn view(owner: i64, owner_name: &str, name: &str, is_public: bool, created_at: i64) -> ViewRecord {
+fn view(owner: i64, name: &str, is_public: bool, created_at: i64) -> ViewRecord {
     ViewRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         owner_user_id: owner,
-        owner_username: owner_name.to_string(),
         name: name.to_string(),
         is_public,
         created_at,
@@ -195,8 +196,8 @@ store_scenarios! {
 
     given_a_private_view_when_it_is_read_then_get_view_returns_the_record(store) {
         // GIVEN a user and a private view with two agents
-        let uid = store.create_user("view-owner", "hash", "operator").unwrap();
-        let v = ViewRecord { agent_ids: vec!["agent-1".into(), "agent-2".into()], ..view(uid, "view-owner", "My Servers", false, 1000) };
+        let uid = store.create_user(GLOBAL_TENANT_ID, "view-owner@example.test", "hash", Level::Operator).unwrap().unwrap();
+        let v = ViewRecord { agent_ids: vec!["agent-1".into(), "agent-2".into()], ..view(uid, "My Servers", false, 1000) };
         // WHEN the view is created
         let view_id = store.create_view(&v).unwrap();
         // THEN get_view returns the record
@@ -204,17 +205,17 @@ store_scenarios! {
         assert_eq!(got.view_id, view_id);
         assert_eq!(got.name, "My Servers");
         assert_eq!(got.owner_user_id, uid);
-        assert_eq!(got.owner_username, "view-owner");
+        assert_eq!(got.owner_login, "view-owner@example.test");
         assert!(!got.is_public);
         assert_eq!(got.agent_ids.len(), 2);
     }
 
     given_a_private_view_when_the_owner_lists_views_then_it_is_included(store) {
         // GIVEN a user and a private view
-        let uid = store.create_user("view-owner", "hash", "operator").unwrap();
-        let view_id = store.create_view(&view(uid, "view-owner", "My Servers", false, 1000)).unwrap();
+        let uid = store.create_user(GLOBAL_TENANT_ID, "view-owner@example.test", "hash", Level::Operator).unwrap().unwrap();
+        let view_id = store.create_view(&view(uid, "My Servers", false, 1000)).unwrap();
         // WHEN list_views is called for the owner
-        let views = store.list_views(uid).unwrap();
+        let views = store.list_views(GLOBAL_TENANT_ID, uid).unwrap();
         // THEN it includes the view
         assert_eq!(views.len(), 1);
         assert_eq!(views[0].view_id, view_id);
@@ -222,8 +223,8 @@ store_scenarios! {
 
     given_a_private_view_when_it_is_updated_then_get_view_reflects_the_changes(store) {
         // GIVEN a user and a private view
-        let uid = store.create_user("view-owner", "hash", "operator").unwrap();
-        let v = ViewRecord { agent_ids: vec!["agent-1".into(), "agent-2".into()], ..view(uid, "view-owner", "My Servers", false, 1000) };
+        let uid = store.create_user(GLOBAL_TENANT_ID, "view-owner@example.test", "hash", Level::Operator).unwrap().unwrap();
+        let v = ViewRecord { agent_ids: vec!["agent-1".into(), "agent-2".into()], ..view(uid, "My Servers", false, 1000) };
         let view_id = store.create_view(&v).unwrap();
         // WHEN it is updated with new name and agents
         let mut rec = store.get_view(view_id).unwrap().unwrap();
@@ -240,8 +241,8 @@ store_scenarios! {
 
     given_a_private_view_when_it_is_deleted_then_get_view_returns_none(store) {
         // GIVEN a user and a private view
-        let uid = store.create_user("view-owner", "hash", "operator").unwrap();
-        let view_id = store.create_view(&view(uid, "view-owner", "My Servers", false, 1000)).unwrap();
+        let uid = store.create_user(GLOBAL_TENANT_ID, "view-owner@example.test", "hash", Level::Operator).unwrap().unwrap();
+        let view_id = store.create_view(&view(uid, "My Servers", false, 1000)).unwrap();
         // WHEN the view is deleted
         store.delete_view(view_id).unwrap();
         // THEN get_view returns none
@@ -250,19 +251,19 @@ store_scenarios! {
 
     given_a_private_view_when_it_is_deleted_then_list_views_for_the_owner_is_empty(store) {
         // GIVEN a user and a private view
-        let uid = store.create_user("view-owner", "hash", "operator").unwrap();
-        let view_id = store.create_view(&view(uid, "view-owner", "My Servers", false, 1000)).unwrap();
+        let uid = store.create_user(GLOBAL_TENANT_ID, "view-owner@example.test", "hash", Level::Operator).unwrap().unwrap();
+        let view_id = store.create_view(&view(uid, "My Servers", false, 1000)).unwrap();
         // WHEN the view is deleted
         store.delete_view(view_id).unwrap();
         // THEN list_views for the owner is empty
-        assert!(store.list_views(uid).unwrap().is_empty());
+        assert!(store.list_views(GLOBAL_TENANT_ID, uid).unwrap().is_empty());
     }
 
     given_private_and_public_views_when_user_a_lists_views_then_own_private_and_public_ones_are_returned(store) {
         // GIVEN two users each with a private view, and one public view of user-b
         let (uid_a, _uid_b) = three_views(store);
         // WHEN list_views is called for user-a
-        let views = store.list_views(uid_a).unwrap();
+        let views = store.list_views(GLOBAL_TENANT_ID, uid_a).unwrap();
         // THEN user-a sees their own private view and user-b's public view
         assert_eq!(views.len(), 2);
         assert!(ids(&views).contains(&"Private A"));
@@ -273,7 +274,7 @@ store_scenarios! {
         // GIVEN two users each with a private view, and one public view of user-b
         let (uid_a, _uid_b) = three_views(store);
         // WHEN list_views is called for user-a
-        let views = store.list_views(uid_a).unwrap();
+        let views = store.list_views(GLOBAL_TENANT_ID, uid_a).unwrap();
         // THEN user-a does not see user-b's private view
         assert!(!ids(&views).contains(&"Private B"));
     }
@@ -282,7 +283,7 @@ store_scenarios! {
         // GIVEN two users each with a private view, and one public view of user-b
         let (_uid_a, uid_b) = three_views(store);
         // WHEN list_views is called for user-b
-        let views = store.list_views(uid_b).unwrap();
+        let views = store.list_views(GLOBAL_TENANT_ID, uid_b).unwrap();
         // THEN user-b sees both their own views but not user-a's private view
         assert_eq!(views.len(), 2);
         assert!(!ids(&views).contains(&"Private A"));
@@ -363,7 +364,7 @@ store_scenarios! {
         // WHEN get_session is called before expiry (now_ms=4999)
         let result = store.get_session("tok-expiry", 4999).unwrap();
         // THEN the session record is returned
-        assert_eq!(result.unwrap().username, admin);
+        assert_eq!(result.unwrap().login, admin);
     }
 
     given_a_session_expiring_at_5000_when_read_exactly_at_expiry_then_none_is_returned(store) {
@@ -386,17 +387,16 @@ store_scenarios! {
 
     given_a_disabled_user_with_an_active_session_when_the_session_is_read_then_none_is_returned(store) {
         // GIVEN a disabled user who has an active session
-        let uid = store.create_user("locked-user", "hash", "operator").unwrap();
+        let uid = store.create_user(GLOBAL_TENANT_ID, "locked-user@example.test", "hash", Level::Operator).unwrap().unwrap();
         let session = SessionRecord {
             token: "tok-disabled".to_string(),
             user_id: uid,
-            username: "locked-user".to_string(),
-            role: "operator".to_string(),
             created_at: 1000,
             expires_at: 9_999_999,
+            ..SessionRecord::default()
         };
         store.create_session(&session).unwrap();
-        store.disable_user(uid, &UserScope::default()).unwrap();
+        store.disable_user(uid, GLOBAL_TENANT_ID).unwrap();
         // WHEN get_session is called with the valid token
         let result = store.get_session("tok-disabled", 5000).unwrap();
         // THEN none is returned because the user is disabled
@@ -464,9 +464,9 @@ store_scenarios! {
 
     given_a_view_with_no_agent_ids_when_it_is_read_then_the_agent_list_is_empty(store) {
         // GIVEN a user
-        let uid = store.create_user("empty-view-owner", "hash", "operator").unwrap();
+        let uid = store.create_user(GLOBAL_TENANT_ID, "empty-view-owner@example.test", "hash", Level::Operator).unwrap().unwrap();
         // WHEN a view is created with no agent ids
-        let view_id = store.create_view(&view(uid, "empty-view-owner", "Empty View", false, 1000)).unwrap();
+        let view_id = store.create_view(&view(uid, "Empty View", false, 1000)).unwrap();
         // THEN get_view returns the record with an empty agent list
         let got = store.get_view(view_id).unwrap().unwrap();
         assert!(got.agent_ids.is_empty());
@@ -478,6 +478,7 @@ store_scenarios! {
     given_a_silence_expiring_at_10000_when_checked_at_9999_then_it_is_silenced(store) {
         // GIVEN a silence rule expiring at t=10000
         expiring_silence(store);
+        approved_agent(store, "any-agent");
         // THEN is_silenced returns true just before expiry
         assert!(store.is_silenced("any-agent", "cpu", 9999).unwrap());
     }
@@ -485,6 +486,7 @@ store_scenarios! {
     given_a_silence_expiring_at_10000_when_checked_at_10000_then_it_is_not_silenced(store) {
         // GIVEN a silence rule expiring at t=10000
         expiring_silence(store);
+        approved_agent(store, "any-agent");
         // THEN is_silenced returns false exactly at until_ms (until_ms > now_ms)
         assert!(!store.is_silenced("any-agent", "cpu", 10_000).unwrap());
     }
@@ -492,6 +494,7 @@ store_scenarios! {
     given_a_silence_expiring_at_10000_when_checked_at_10001_then_it_is_not_silenced(store) {
         // GIVEN a silence rule expiring at t=10000
         expiring_silence(store);
+        approved_agent(store, "any-agent");
         // THEN is_silenced returns false after expiry
         assert!(!store.is_silenced("any-agent", "cpu", 10_001).unwrap());
     }
@@ -522,11 +525,11 @@ store_scenarios! {
 
     given_only_another_users_private_view_when_listing_for_a_user_without_views_then_the_list_is_empty(store) {
         // GIVEN two users, only user-b with a private view
-        let uid_a = store.create_user("user-no-views-a", "ha", "operator").unwrap();
-        let uid_b = store.create_user("user-no-views-b", "hb", "operator").unwrap();
-        store.create_view(&view(uid_b, "user-no-views-b", "B Private", false, 1000)).unwrap();
+        let uid_a = store.create_user(GLOBAL_TENANT_ID, "user-no-views-a@example.test", "ha", Level::Operator).unwrap().unwrap();
+        let uid_b = store.create_user(GLOBAL_TENANT_ID, "user-no-views-b@example.test", "hb", Level::Operator).unwrap().unwrap();
+        store.create_view(&view(uid_b, "B Private", false, 1000)).unwrap();
         // WHEN list_views is called for user-a
-        let views = store.list_views(uid_a).unwrap();
+        let views = store.list_views(GLOBAL_TENANT_ID, uid_a).unwrap();
         // THEN an empty list is returned (no public views exist)
         assert!(views.is_empty());
     }
@@ -537,7 +540,7 @@ store_scenarios! {
         // GIVEN an empty store
         // WHEN no runbooks have been created
         // THEN list_runbooks returns an empty list
-        assert!(store.list_runbooks().unwrap().is_empty());
+        assert!(store.list_runbooks(GLOBAL_TENANT_ID).unwrap().is_empty());
     }
 
     given_a_created_runbook_when_runbooks_are_listed_then_it_is_returned(store) {
@@ -545,7 +548,7 @@ store_scenarios! {
         // WHEN a runbook is created for indicator=cpu status=red
         let id = store.create_runbook(&cpu_runbook()).unwrap();
         // THEN list_runbooks returns it
-        let list = store.list_runbooks().unwrap();
+        let list = store.list_runbooks(GLOBAL_TENANT_ID).unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].runbook_id, id);
         assert_eq!(list[0].indicator, "cpu");
@@ -561,11 +564,12 @@ store_scenarios! {
         // WHEN it is deleted
         store.delete_runbook(id).unwrap();
         // THEN list_runbooks is empty again
-        assert!(store.list_runbooks().unwrap().is_empty());
+        assert!(store.list_runbooks(GLOBAL_TENANT_ID).unwrap().is_empty());
     }
 
     given_a_wildcard_and_an_exact_runbook_when_cpu_red_is_looked_up_then_the_exact_match_is_returned(store) {
         // GIVEN a wildcard runbook and an exact runbook for the same status
+        approved_agent(store, "agent-1");
         wildcard_and_exact(store);
         // THEN get_runbook for cpu/red returns the exact match
         let result = store.get_runbook("agent-1", "cpu", "red").unwrap().unwrap();
@@ -574,6 +578,7 @@ store_scenarios! {
 
     given_a_wildcard_and_an_exact_runbook_when_memory_red_is_looked_up_then_the_wildcard_is_returned(store) {
         // GIVEN a wildcard runbook and an exact runbook for the same status
+        approved_agent(store, "agent-1");
         wildcard_and_exact(store);
         // THEN get_runbook for memory/red (no exact) returns the wildcard
         let result = store.get_runbook("agent-1", "memory", "red").unwrap().unwrap();
@@ -582,6 +587,7 @@ store_scenarios! {
 
     given_a_wildcard_and_an_exact_runbook_when_cpu_yellow_is_looked_up_then_none_is_returned(store) {
         // GIVEN a wildcard runbook and an exact runbook for the same status
+        approved_agent(store, "agent-1");
         wildcard_and_exact(store);
         // THEN get_runbook for cpu/yellow (no match at all) returns none
         assert!(store.get_runbook("agent-1", "cpu", "yellow").unwrap().is_none());
@@ -600,6 +606,7 @@ store_scenarios! {
         };
         store.upsert_agent(&agent).unwrap();
         let rb = RunbookRecord {
+            tenant_id: GLOBAL_TENANT_ID,
             indicator: "cpu".to_string(),
             status: "red".to_string(),
             url: "https://wiki.example.com/cpu-runbook".to_string(),
@@ -623,6 +630,8 @@ store_scenarios! {
 
     given_an_agent_scoped_and_a_generic_runbook_when_agent_a_is_looked_up_then_its_own_runbook_is_returned(store) {
         // GIVEN a runbook scoped to agent-a and a generic runbook
+        approved_agent(store, "agent-a");
+        approved_agent(store, "agent-b");
         scoped_and_generic(store);
         // THEN an alert on agent-a gets its own runbook
         let result = store.get_runbook("agent-a", "cpu", "red").unwrap().unwrap();
@@ -631,6 +640,8 @@ store_scenarios! {
 
     given_an_agent_scoped_and_a_generic_runbook_when_agent_b_is_looked_up_then_the_generic_runbook_is_returned(store) {
         // GIVEN a runbook scoped to agent-a and a generic runbook
+        approved_agent(store, "agent-a");
+        approved_agent(store, "agent-b");
         scoped_and_generic(store);
         // THEN an alert on agent-b gets the generic runbook, not agent-a's
         let result = store.get_runbook("agent-b", "cpu", "red").unwrap().unwrap();
@@ -639,7 +650,10 @@ store_scenarios! {
 
     given_only_an_agent_a_runbook_when_agent_b_is_looked_up_then_no_runbook_is_returned(store) {
         // GIVEN a store with only a runbook scoped to agent-a
+        approved_agent(store, "agent-a");
+        approved_agent(store, "agent-b");
         let scoped = RunbookRecord {
+            tenant_id: GLOBAL_TENANT_ID,
             agent_id: "agent-a".to_string(),
             indicator: "*".to_string(),
             status: "red".to_string(),
@@ -656,17 +670,17 @@ store_scenarios! {
 
 /// Two users: user-a with "Private A", user-b with "Private B" and "Public B".
 fn three_views(store: &dyn Store) -> (i64, i64) {
-    let uid_a = store.create_user("user-a", "ha", "operator").unwrap();
-    let uid_b = store.create_user("user-b", "hb", "operator").unwrap();
-    store
-        .create_view(&view(uid_a, "user-a", "Private A", false, 1000))
+    let uid_a = store
+        .create_user(GLOBAL_TENANT_ID, "user-a@example.test", "ha", Level::Operator)
+        .unwrap()
         .unwrap();
-    store
-        .create_view(&view(uid_b, "user-b", "Private B", false, 2000))
+    let uid_b = store
+        .create_user(GLOBAL_TENANT_ID, "user-b@example.test", "hb", Level::Operator)
+        .unwrap()
         .unwrap();
-    store
-        .create_view(&view(uid_b, "user-b", "Public B", true, 3000))
-        .unwrap();
+    store.create_view(&view(uid_a, "Private A", false, 1000)).unwrap();
+    store.create_view(&view(uid_b, "Private B", false, 2000)).unwrap();
+    store.create_view(&view(uid_b, "Public B", true, 3000)).unwrap();
     (uid_a, uid_b)
 }
 
@@ -679,17 +693,21 @@ fn window_fixture(store: &dyn Store) {
 
 /// The built-in admin with session "tok-expiry" expiring at t=5000; returns its name.
 fn expiring_session(store: &dyn Store) -> String {
-    let admin = store.list_users().unwrap().into_iter().find(|u| u.built_in).unwrap();
+    let admin = store
+        .list_users(GLOBAL_TENANT_ID)
+        .unwrap()
+        .into_iter()
+        .find(|u| u.built_in)
+        .unwrap();
     let session = SessionRecord {
         token: "tok-expiry".to_string(),
         user_id: admin.user_id,
-        username: admin.username.clone(),
-        role: admin.role.clone(),
         created_at: 1000,
         expires_at: 5000,
+        ..SessionRecord::default()
     };
     store.create_session(&session).unwrap();
-    admin.username
+    admin.login
 }
 
 fn cascade_fixture(store: &dyn Store) {
@@ -719,6 +737,7 @@ fn cascade_fixture(store: &dyn Store) {
 
 fn expiring_silence(store: &dyn Store) {
     let rec = SilenceRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         agent_id: "*".to_string(),
         indicator: "*".to_string(),
         reason: "test".to_string(),
@@ -732,6 +751,7 @@ fn expiring_silence(store: &dyn Store) {
 
 fn cpu_runbook() -> RunbookRecord {
     RunbookRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         indicator: "cpu".to_string(),
         status: "red".to_string(),
         url: "https://wiki.example.com/cpu-runbook".to_string(),
@@ -744,6 +764,7 @@ fn cpu_runbook() -> RunbookRecord {
 
 fn wildcard_and_exact(store: &dyn Store) {
     let wildcard = RunbookRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         indicator: "*".to_string(),
         status: "red".to_string(),
         url: "https://wiki.example.com/generic-red".to_string(),
@@ -752,6 +773,7 @@ fn wildcard_and_exact(store: &dyn Store) {
     };
     store.create_runbook(&wildcard).unwrap();
     let exact = RunbookRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         indicator: "cpu".to_string(),
         status: "red".to_string(),
         url: "https://wiki.example.com/cpu-red".to_string(),
@@ -763,6 +785,7 @@ fn wildcard_and_exact(store: &dyn Store) {
 
 fn scoped_and_generic(store: &dyn Store) {
     let scoped = RunbookRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         agent_id: "agent-a".to_string(),
         indicator: "cpu".to_string(),
         status: "red".to_string(),
@@ -772,6 +795,7 @@ fn scoped_and_generic(store: &dyn Store) {
     };
     store.create_runbook(&scoped).unwrap();
     let generic = RunbookRecord {
+        tenant_id: GLOBAL_TENANT_ID,
         indicator: "cpu".to_string(),
         status: "red".to_string(),
         url: "https://wiki.example.com/generic-cpu-red".to_string(),

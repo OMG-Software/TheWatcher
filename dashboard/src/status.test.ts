@@ -10,7 +10,6 @@ import {
   formatBytes,
   formatDuration,
   isUptimeAlarm,
-  groupOverviewAgents,
   hostStatus,
   hostStatusLabel,
   primaryIpAddress,
@@ -19,7 +18,7 @@ import {
   toDisplayAlerts,
   worstColor,
 } from './status';
-import type { AgentRecord, AlertRecord, CollectorConfig, DashboardAgent, GroupRecord, MetricsSnapshot } from './models';
+import type { AgentRecord, AlertRecord, CollectorConfig, DashboardAgent, MetricsSnapshot } from './models';
 
 function agent(overrides: Partial<AgentRecord> = {}): AgentRecord {
   return {
@@ -47,9 +46,9 @@ function agent(overrides: Partial<AgentRecord> = {}): AgentRecord {
 describe('GIVEN agents with component health', () => {
   it('WHEN summary counts are calculated THEN each agent contributes to its host state', () => {
     const agents: DashboardAgent[] = [
-      { id: 'a', name: 'a', platform: 'linux', approved: true, rejected: false, connected: true, maintenance: false, maintenanceReason: '', maintenanceUntil: 0, collectionInterval: 30, heartbeatInterval: 5, processLimit: 25, thresholds: DEFAULT_THRESHOLDS, collectorConfig: DEFAULT_COLLECTOR_CONFIG, lastSeen: 0, uptimeSeconds: 60, uptime: '1m', group: 'g', groupIds: [], status: 'green', alertColor: 'green', components: [{ key: 'cpu', label: 'CPU', color: 'green', value: '1%', detail: '' }], ipAddress: '', description: '', runbookMarkdown: '' },
-      { id: 'b', name: 'b', platform: 'linux', approved: true, rejected: false, connected: true, maintenance: false, maintenanceReason: '', maintenanceUntil: 0, collectionInterval: 30, heartbeatInterval: 5, processLimit: 25, thresholds: DEFAULT_THRESHOLDS, collectorConfig: DEFAULT_COLLECTOR_CONFIG, lastSeen: 0, uptimeSeconds: 60, uptime: '1m', group: 'g', groupIds: [], status: 'yellow', alertColor: 'green', components: [{ key: 'cpu', label: 'CPU', color: 'yellow', value: '65%', detail: '' }], ipAddress: '', description: '', runbookMarkdown: '' },
-      { id: 'c', name: 'c', platform: 'linux', approved: true, rejected: false, connected: true, maintenance: false, maintenanceReason: '', maintenanceUntil: 0, collectionInterval: 30, heartbeatInterval: 5, processLimit: 25, thresholds: DEFAULT_THRESHOLDS, collectorConfig: DEFAULT_COLLECTOR_CONFIG, lastSeen: 0, uptimeSeconds: 60, uptime: '1m', group: 'g', groupIds: [], status: 'red', alertColor: 'red', components: [{ key: 'cpu', label: 'CPU', color: 'red', value: '95%', detail: '' }], ipAddress: '', description: '', runbookMarkdown: '' },
+      { id: 'a', name: 'a', platform: 'linux', approved: true, rejected: false, connected: true, maintenance: false, maintenanceReason: '', maintenanceUntil: 0, collectionInterval: 30, heartbeatInterval: 5, processLimit: 25, thresholds: DEFAULT_THRESHOLDS, collectorConfig: DEFAULT_COLLECTOR_CONFIG, lastSeen: 0, uptimeSeconds: 60, uptime: '1m', group: 'g', status: 'green', alertColor: 'green', components: [{ key: 'cpu', label: 'CPU', color: 'green', value: '1%', detail: '' }], ipAddress: '', description: '', runbookMarkdown: '' },
+      { id: 'b', name: 'b', platform: 'linux', approved: true, rejected: false, connected: true, maintenance: false, maintenanceReason: '', maintenanceUntil: 0, collectionInterval: 30, heartbeatInterval: 5, processLimit: 25, thresholds: DEFAULT_THRESHOLDS, collectorConfig: DEFAULT_COLLECTOR_CONFIG, lastSeen: 0, uptimeSeconds: 60, uptime: '1m', group: 'g', status: 'yellow', alertColor: 'green', components: [{ key: 'cpu', label: 'CPU', color: 'yellow', value: '65%', detail: '' }], ipAddress: '', description: '', runbookMarkdown: '' },
+      { id: 'c', name: 'c', platform: 'linux', approved: true, rejected: false, connected: true, maintenance: false, maintenanceReason: '', maintenanceUntil: 0, collectionInterval: 30, heartbeatInterval: 5, processLimit: 25, thresholds: DEFAULT_THRESHOLDS, collectorConfig: DEFAULT_COLLECTOR_CONFIG, lastSeen: 0, uptimeSeconds: 60, uptime: '1m', group: 'g', status: 'red', alertColor: 'red', components: [{ key: 'cpu', label: 'CPU', color: 'red', value: '95%', detail: '' }], ipAddress: '', description: '', runbookMarkdown: '' },
     ];
 
     expect(agentStatus(agents[2])).toBe('red');
@@ -122,45 +121,6 @@ describe('GIVEN backend agents and metrics', () => {
     expect(rows[0].components.find((component) => component.key === 'cpu')).toMatchObject({ color: 'green', value: '55%' });
     expect(rows[0].components.find((component) => component.key === 'network')).toMatchObject({ color: 'yellow' });
     expect(rows[0].components.find((component) => component.key === 'processes')).toMatchObject({ color: 'red' });
-  });
-});
-
-describe('GIVEN overview agents assigned to groups', () => {
-  const groups: GroupRecord[] = [
-    { group_id: 1, name: 'Production', built_in: false },
-    { group_id: 2, name: 'Databases', built_in: false },
-  ];
-
-  it('WHEN overview groups are built THEN agents appear under every assigned group with ungrouped agents separated', () => {
-    const rows = toDashboardAgents([
-      agent({ agent_id: 'agent-prod', hostname: 'prod-1', group_ids: [1] }),
-      agent({ agent_id: 'agent-db', hostname: 'db-1', group_ids: [1, 2] }),
-      agent({ agent_id: 'agent-free', hostname: 'free-1', group_ids: [] }),
-    ], []);
-
-    const grouped = groupOverviewAgents(rows, groups, 'all');
-
-    expect(grouped.map((group) => group.name)).toEqual(['Databases', 'Production', 'Ungrouped']);
-    expect(grouped.find((group) => group.name === 'Databases')?.agents.map((row) => row.id)).toEqual(['agent-db']);
-    expect(grouped.find((group) => group.name === 'Production')?.agents.map((row) => row.id)).toEqual([
-      'agent-db',
-      'agent-prod',
-    ]);
-    expect(grouped.find((group) => group.name === 'Ungrouped')?.agents.map((row) => row.id)).toEqual(['agent-free']);
-  });
-
-  it('WHEN a group filter is selected THEN only agents in that group are returned', () => {
-    const rows = toDashboardAgents([
-      agent({ agent_id: 'agent-prod', hostname: 'prod-1', group_ids: [1] }),
-      agent({ agent_id: 'agent-db', hostname: 'db-1', group_ids: [2] }),
-      agent({ agent_id: 'agent-free', hostname: 'free-1', group_ids: [] }),
-    ], []);
-
-    const grouped = groupOverviewAgents(rows, groups, '2');
-
-    expect(grouped).toHaveLength(1);
-    expect(grouped[0].name).toBe('Databases');
-    expect(grouped[0].agents.map((row) => row.id)).toEqual(['agent-db']);
   });
 });
 
