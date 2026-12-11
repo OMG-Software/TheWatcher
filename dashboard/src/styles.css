@@ -113,15 +113,17 @@ select:disabled {
   cursor: not-allowed;
 }
 
+/* One row when it fits; on a narrower screen the user's side wraps under the tabs instead of scrolling sideways. */
 .topbar {
   position: sticky;
   top: 0;
   z-index: 100;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 24px;
-  height: 48px;
-  padding: 0 24px;
+  gap: 6px 24px;
+  min-height: 48px;
+  padding: 6px 24px;
   border-bottom: 1px solid var(--border);
   background: var(--bg2);
 }
@@ -160,6 +162,7 @@ select:disabled {
   display: flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
 }
 
 .topbar-meta strong {
@@ -298,6 +301,38 @@ select:disabled {
 .banner.error {
   border-color: oklch(0.60 0.22 25 / 0.35);
   color: var(--red);
+}
+
+/* A global user working in another tenant: everything they change applies there. */
+.banner.tenant-banner {
+  border-color: oklch(0.62 0.16 240 / 0.45);
+  background: oklch(0.62 0.16 240 / 0.08);
+  color: var(--text);
+}
+
+/* The tenant picker sits left of the sync time in the top bar. */
+.tenant-picker {
+  max-width: 220px;
+  padding: 3px 8px;
+  font-size: 11px !important;
+}
+
+/* A new tenant's first admin password: shown once, so easy to read out and to select whole. */
+.generated-password {
+  display: inline-block;
+  padding: 8px 12px;
+  border: 1px solid var(--border2);
+  border-radius: 4px;
+  background: var(--bg3);
+  color: var(--text);
+  font-size: 15px;
+  letter-spacing: 0.06em;
+  user-select: all;
+}
+
+/* A disabled button shows no tooltip of its own: its wrapper carries the reason. */
+.action-with-reason {
+  display: inline-flex;
 }
 
 .alert-strip {

@@ -11,7 +11,15 @@ const OK_BODY = { ok: true };
 export const ok = (body: unknown = OK_BODY): FakeReply => ({ status: 200, body });
 export const fail = (status: number, error: string): FakeReply => ({ status, body: { error } });
 
-type Handler = FakeReply | (() => FakeReply | Promise<FakeReply>);
+/** One request the fake server saw. `tenant` is the `X-TheWatcher-Tenant` header, or null without one. */
+export interface FakeCall {
+  method: string;
+  path: string;
+  body: unknown;
+  tenant: string | null;
+}
+
+type Handler = FakeReply | ((call: FakeCall) => FakeReply | Promise<FakeReply>);
 
 /**
  * A fake REST server for UI tests. Routes are keyed "METHOD /path"; anything
@@ -26,7 +34,7 @@ function withoutPaging(url: string): string {
 }
 
 export class FakeApi {
-  readonly calls: { method: string; path: string; body: unknown }[] = [];
+  readonly calls: FakeCall[] = [];
   private readonly routes = new Map<string, Handler>();
 
   constructor(level: UserLevel = 'admin', global = true) {
@@ -44,9 +52,11 @@ export class FakeApi {
     const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
       const method = init?.method ?? 'GET';
       const path = withoutPaging(String(url));
-      this.calls.push({ method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const call: FakeCall = { method, path, body: init?.body ? JSON.parse(String(init.body)) : undefined, tenant: headers['X-TheWatcher-Tenant'] ?? null };
+      this.calls.push(call);
       const handler = this.routes.get(`${method} ${path}`);
-      const reply = typeof handler === 'function' ? await handler() : (handler ?? ok([]));
+      const reply = typeof handler === 'function' ? await handler(call) : (handler ?? ok([]));
       return new Response(JSON.stringify(reply.body), { status: reply.status });
     });
     vi.stubGlobal('fetch', fetchMock);

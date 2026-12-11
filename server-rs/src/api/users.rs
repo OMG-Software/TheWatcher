@@ -85,7 +85,7 @@ fn create_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         session.tenant_id,
         level.name()
     );
-    api.audit("user_create", "success", &session.login, &api.client_ip(req), &login);
+    api.audit_as(&session, "user_create", "success", &api.client_ip(req), &login);
     res.set_json(&json!({ "user_id": user_id }));
     Ok(())
 }
@@ -121,10 +121,10 @@ fn user_account_action(
         return Err(ApiError::not_found("user not found or built-in"));
     }
     log::info!("{past_tense} user user_id={user_id}");
-    api.audit(
+    api.audit_as(
+        &session,
         audit_event,
         "success",
-        &session.login,
         &api.client_ip(req),
         &format!("user_id={user_id}"),
     );
@@ -164,15 +164,29 @@ fn delete_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 /// PUT /api/users/:id/password: change a user's password (an admin changes
 /// any of their tenant's, a user their own).
 fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_level(req, Level::Viewer)?;
+    // Your own password is yours whatever tenant the request names (ADR-0018):
+    // the tenant header is not read for it. Anyone else's goes through the
+    // header, and must belong to the tenant acted in.
+    let own = api.require_signed_in(req)?;
     let user_id = req.path_id()?;
+    let session = if user_id == own.user_id {
+        own
+    } else {
+        api.require_level(req, Level::Viewer)?
+    };
     // Permission first, so a non-admin learns nothing about which ids exist:
     // they may only change their own password.
     let admin = session.level == Level::Admin;
     if !admin && user_id != session.user_id {
         return Err(ApiError::forbidden("forbidden"));
     }
-    let target_user = api.user_in_tenant(&session, user_id)?;
+    let target_user = if user_id == session.user_id {
+        api.store()
+            .get_user(user_id)?
+            .ok_or_else(|| ApiError::not_found("user not found"))?
+    } else {
+        api.user_in_tenant(&session, user_id)?
+    };
     let body = parse_json_body(req)?;
     let password: String = json::get_at(&body, "password")?;
     validation::require_valid(validation::check_new_password("password", &password))?;
@@ -203,13 +217,7 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
         let mut reservation = LoginReservation::new(api, &login_key(&session.login), &remote);
         let now = api.login_now();
         if let Some(denial) = api.reserve_login_attempt(&mut reservation, now) {
-            api.audit(
-                "password_change",
-                "locked_out",
-                &session.login,
-                &remote,
-                &target_user.login,
-            );
+            api.audit_as(&session, "password_change", "locked_out", &remote, &target_user.login);
             res.mark_audited();
             res.status = 429;
             res.set_header("Retry-After", denial.retry_after);
@@ -218,13 +226,7 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
         }
         if !sodium::verify_password(&target_user.password_hash, current_password) {
             reservation.keep(); // a genuine credential failure stays counted
-            api.audit(
-                "password_change",
-                "failure",
-                &session.login,
-                &remote,
-                &target_user.login,
-            );
+            api.audit_as(&session, "password_change", "failure", &remote, &target_user.login);
             // Already audited as a failed password change; the post-routing
             // step must not add a permission_denied line for the same 403.
             res.mark_audited();
@@ -275,13 +277,7 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
         )?;
         match outcome.status {
             PasswordChangeStatus::PasswordChanged => {
-                api.audit(
-                    "password_change",
-                    "conflict",
-                    &session.login,
-                    &remote,
-                    &target_user.login,
-                );
+                api.audit_as(&session, "password_change", "conflict", &remote, &target_user.login);
                 return Err(ApiError::conflict(
                     "password was changed by someone else; sign in again with the new one",
                 ));
@@ -291,10 +287,10 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
             // for a live session, so it is refused as unauthenticated (even if
             // an enable followed) and nothing changes.
             PasswordChangeStatus::SessionEnded => {
-                api.audit(
+                api.audit_as(
+                    &session,
                     "password_change",
                     "session_ended",
-                    &session.login,
                     &remote,
                     &target_user.login,
                 );
@@ -316,15 +312,9 @@ fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResul
     };
     log::info!("Changed password for user_id={user_id} by={}", session.login);
     let source = api.client_ip(req);
-    api.audit(
-        "password_change",
-        "success",
-        &session.login,
-        &source,
-        &target_user.login,
-    );
+    api.audit_as(&session, "password_change", "success", &source, &target_user.login);
     if revoked > 0 {
-        api.audit("session_revoke", "success", &session.login, &source, &target_user.login);
+        api.audit_as(&session, "session_revoke", "success", &source, &target_user.login);
     }
     res.set_json(&json!({ "ok": true }));
     Ok(())

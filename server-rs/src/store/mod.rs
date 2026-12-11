@@ -55,10 +55,59 @@ pub const ONLY_GROUP: i32 = -3;
 /// tenant's admin group, which it never does (ADR-0019).
 pub const BUILT_IN_ADMIN: i32 = -4;
 
+/// Returned by `rename_tenant` when another tenant has the name.
+pub const NAME_TAKEN: i32 = -5;
+
+/// Returned by `set_tenant_suspended` and `delete_tenant` for the global
+/// tenant, which is never suspended or deleted (ADR-0018).
+pub const BUILT_IN_TENANT: i32 = -6;
+
+/// Returned by `delete_tenant` for a tenant that is not suspended or still has
+/// agents: they are deleted first, on their own (ADR-0018).
+pub const TENANT_IN_USE: i32 = -7;
+
+/// What `create_tenant_with_admin` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewTenant {
+    Created {
+        tenant_id: i64,
+        admin_user_id: i64,
+    },
+    /// Another tenant has the name; nothing was created.
+    NameTaken,
+    /// The admin's login is taken, by its lower case, anywhere on the server;
+    /// nothing was created.
+    LoginTaken,
+}
+
 /// Why the store refuses a database that an earlier release made (ADR-0023):
 /// 0.13.0 starts from an empty database and never migrates one that has no
 /// tenants.
 pub const EARLIER_DATABASE: &str = "This database was made by a TheWatcher release before 0.13.0, which had no tenants. 0.13.0 does not migrate it: point the server at an empty database (a new SQLite path, or an empty PostgreSQL database or schema). See docs/adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md.";
+
+/// The schema version this build makes and reads, kept in `server_settings`
+/// under [`SCHEMA_VERSION_SETTING`]. The first multi-tenant builds wrote no
+/// version: their databases count as version 1 and are refused.
+pub const SCHEMA_VERSION: i64 = 2;
+
+/// The `server_settings` key that holds the schema version.
+pub const SCHEMA_VERSION_SETTING: &str = "schema_version";
+
+/// The refusal for a multi-tenant database an earlier build made.
+pub const OLDER_SCHEMA: &str = "This database was made by an earlier build of TheWatcher 0.13.0, before its schema was final. It is not migrated: point the server at an empty database (a new SQLite path, or an empty PostgreSQL database or schema). See docs/adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md.";
+
+/// The refusal for a database a newer release made.
+pub const NEWER_SCHEMA: &str = "This database was made by a newer TheWatcher release, and this release cannot read it. Run the release that made it, or point this one at an empty database.";
+
+/// Whether a database whose `server_settings` holds `stored` (None when the
+/// key or the table is missing) may be opened: Err carries the refusal.
+pub(crate) fn check_schema_version(stored: Option<&str>) -> StoreResult<()> {
+    match stored.and_then(|value| value.trim().parse::<i64>().ok()) {
+        Some(SCHEMA_VERSION) => Ok(()),
+        Some(newer) if newer > SCHEMA_VERSION => Err(StoreError::failed(NEWER_SCHEMA)),
+        _ => Err(StoreError::failed(OLDER_SCHEMA)),
+    }
+}
 
 /// Milliseconds since the Unix epoch, for rows the store creates on its own
 /// (the global tenant at bootstrap).
@@ -200,6 +249,9 @@ pub struct TenantRecord {
     /// A suspended tenant's users cannot sign in.
     pub suspended: bool,
     pub created_at: i64,
+    /// How many agents and users it has, read with the tenant.
+    pub agent_count: i64,
+    pub user_count: i64,
 }
 
 /// The published password that releases before ADR-0016 gave the built-in
@@ -249,6 +301,9 @@ pub struct UserRecord {
     pub level: Level,
     pub built_in: bool,
     pub disabled: bool,
+    /// The next sign-in must set a new password: someone else chose this
+    /// one (a new tenant's first admin, ADR-0018). Any password change clears it.
+    pub password_change_required: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -259,9 +314,14 @@ pub struct SessionRecord {
     pub user_id: i64,
     /// Read with the session; not stored in it.
     pub login: String,
-    /// The user's tenant, read with the session.
+    /// The tenant the request acts in. A session read from the store holds the
+    /// user's own; the API moves it to the tenant a global user names in the
+    /// tenant header (ADR-0018), so every tenant check reads this field.
     pub tenant_id: i64,
-    /// Whether that tenant is the global one, read with the session.
+    /// The user's own tenant, read with the session; the tenant header never
+    /// changes it.
+    pub user_tenant_id: i64,
+    /// Whether the user's own tenant is the global one, read with the session.
     pub global: bool,
     /// The highest of the user's groups, read with the session, so a change
     /// of groups applies to the next request.
@@ -560,7 +620,32 @@ store_interface! {
     /// its id, or `None` when a tenant with this name already exists.
     fn create_tenant(&self, name: &str, created_at: i64) -> StoreResult<Option<i64>>;
     fn get_tenant(&self, tenant_id: i64) -> StoreResult<Option<TenantRecord>>;
+    /// Whether tenant `tenant_id` is suspended, or `None` when there is no
+    /// such tenant: one read by primary key, for the checks the data plane and
+    /// command admission make on every frame and command. Unlike `get_tenant`
+    /// it counts none of the tenant's agents and users.
+    fn tenant_suspended(&self, tenant_id: i64) -> StoreResult<Option<bool>>;
     fn list_tenants(&self) -> StoreResult<Vec<TenantRecord>>;
+    /// Creates a tenant with its three groups and its first admin, who must
+    /// change the password at the first sign-in, in one transaction
+    /// (ADR-0018). Creates nothing when the name or the login is taken.
+    fn create_tenant_with_admin(
+        &self,
+        name: &str,
+        admin_login: &str,
+        password_hash: &str,
+        created_at: i64,
+    ) -> StoreResult<NewTenant>;
+    /// 1 renamed (or already so named), 0 unknown tenant, [`NAME_TAKEN`].
+    fn rename_tenant(&self, tenant_id: i64, name: &str) -> StoreResult<i32>;
+    /// Suspends or resumes a tenant: 1 done, 0 unknown, [`BUILT_IN_TENANT`]
+    /// for the global tenant. Suspending also ends its users' sessions, in the
+    /// same transaction; resuming does not bring them back.
+    fn set_tenant_suspended(&self, tenant_id: i64, suspended: bool) -> StoreResult<i32>;
+    /// Deletes a suspended tenant with no agents, and with it its groups,
+    /// users, sessions, views, silences, maintenance windows and runbooks: 1
+    /// done, 0 unknown, [`BUILT_IN_TENANT`], [`TENANT_IN_USE`].
+    fn delete_tenant(&self, tenant_id: i64) -> StoreResult<i32>;
 
     /// The tenant's three groups, viewer first.
     fn list_groups(&self, tenant_id: i64) -> StoreResult<Vec<GroupRecord>>;
@@ -569,6 +654,8 @@ store_interface! {
     fn get_user_by_login(&self, login: &str) -> StoreResult<Option<UserRecord>>;
     fn get_user(&self, user_id: i64) -> StoreResult<Option<UserRecord>>;
     fn list_users(&self, tenant_id: i64) -> StoreResult<Vec<UserRecord>>;
+    /// Every user on the server, by tenant and then by login (Control Panel).
+    fn list_all_users(&self) -> StoreResult<Vec<UserRecord>>;
     /// Creates a user of `tenant_id` in the group of `level`, in one
     /// transaction. Returns `None`, creating nothing, when the login (by its
     /// lower case) is taken anywhere on the server.

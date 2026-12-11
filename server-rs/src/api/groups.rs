@@ -95,10 +95,10 @@ fn membership_change(
         "{audit_event} group_id={group_id} user_id={user_id} by={}",
         session.login
     );
-    api.audit(
+    api.audit_as(
+        &session,
         audit_event,
         "success",
-        &session.login,
         &api.client_ip(req),
         &format!("group_id={group_id} user_id={user_id}"),
     );

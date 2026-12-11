@@ -78,11 +78,15 @@ fn given_a_preflight_from_a_loopback_dashboard_when_sent_then_the_cors_headers_a
         .send("OPTIONS", "/api/groups", &[("Origin", "http://127.0.0.1:5173")], None)
         .unwrap();
 
-    // THEN the origin is allowed with credentials and the API's methods
+    // THEN the origin is allowed with credentials, the API's methods, and the
+    // tenant header a global user's dashboard sends (ADR-0018)
     assert_eq!(reply.status, 204);
     assert_eq!(reply.header("Access-Control-Allow-Origin"), "http://127.0.0.1:5173");
     assert_eq!(reply.header("Access-Control-Allow-Credentials"), "true");
-    assert_eq!(reply.header("Access-Control-Allow-Headers"), "Content-Type");
+    assert_eq!(
+        reply.header("Access-Control-Allow-Headers"),
+        "Content-Type, X-TheWatcher-Tenant"
+    );
     assert_eq!(
         reply.header("Access-Control-Allow-Methods"),
         "GET,POST,PUT,DELETE,OPTIONS"

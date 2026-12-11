@@ -26,10 +26,11 @@ use crate::json::{self, ToJson};
 use crate::session_token::{hash_kept_session_token, hash_session_token};
 use crate::sodium;
 use crate::store::{
-    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, Backend, GroupRecord, IndicatorStatusRow,
-    InitialAdminPassword, LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, ONLY_GROUP, OUT_OF_SCOPE,
-    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, SessionRecord,
-    SilenceRecord, StatusHistoryRow, StoreError, StoreResult, TenantRecord, UserRecord, ViewRecord, WallClock,
+    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, BUILT_IN_TENANT, Backend, GroupRecord,
+    IndicatorStatusRow, InitialAdminPassword, LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow,
+    NAME_TAKEN, NewTenant, ONLY_GROUP, OUT_OF_SCOPE, PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus,
+    PendingStatusRecord, RunbookRecord, SessionRecord, SilenceRecord, StatusHistoryRow, StoreError, StoreResult,
+    TENANT_IN_USE, TenantRecord, UserRecord, ViewRecord, WallClock,
 };
 use crate::view_config::remove_agent_from_view_config;
 use raii::{Connection, PgResult, StatementHook, Transaction};
@@ -204,7 +205,11 @@ fn level_at(r: &PgResult, row: usize, column: usize) -> StoreResult<Level> {
 }
 
 /// `tenant_id,name,is_global,suspended,created_at`.
-const TENANT_COLUMNS: &str = "tenant_id,name,is_global,suspended,created_at";
+/// The columns of `row_to_tenant`, read `FROM tenants`, with the tenant's
+/// agent and user counts.
+const TENANT_COLUMNS: &str = "tenant_id,name,is_global,suspended,created_at,\
+    (SELECT COUNT(*) FROM agents a WHERE a.tenant_id=tenants.tenant_id),\
+    (SELECT COUNT(*) FROM users u WHERE u.tenant_id=tenants.tenant_id)";
 
 fn row_to_tenant(r: &PgResult, row: usize) -> StoreResult<TenantRecord> {
     Ok(TenantRecord {
@@ -213,6 +218,8 @@ fn row_to_tenant(r: &PgResult, row: usize) -> StoreResult<TenantRecord> {
         is_global: r.boolean(row, 2),
         suspended: r.boolean(row, 3),
         created_at: r.int64(row, 4)?,
+        agent_count: r.int64(row, 5)?,
+        user_count: r.int64(row, 6)?,
     })
 }
 
@@ -231,7 +238,7 @@ fn row_to_group(r: &PgResult, row: usize) -> StoreResult<GroupRecord> {
 /// the store never leaves them with), read by `row_to_user` from `users u`.
 const USER_SELECT: &str = "SELECT u.user_id,u.tenant_id,u.login,u.password_hash,\
     COALESCE((SELECT MAX(g.level) FROM user_groups ug JOIN groups g ON g.group_id=ug.group_id \
-    WHERE ug.user_id=u.user_id),1),u.built_in,u.disabled FROM users u";
+    WHERE ug.user_id=u.user_id),1),u.built_in,u.disabled,u.password_change_required FROM users u";
 
 fn row_to_user(r: &PgResult, row: usize) -> StoreResult<UserRecord> {
     Ok(UserRecord {
@@ -242,6 +249,7 @@ fn row_to_user(r: &PgResult, row: usize) -> StoreResult<UserRecord> {
         level: level_at(r, row, 4)?,
         built_in: r.boolean(row, 5),
         disabled: r.boolean(row, 6),
+        password_change_required: r.boolean(row, 7),
     })
 }
 
@@ -490,9 +498,18 @@ fn check_membership(
     user_id: i64,
     removing: bool,
 ) -> StoreResult<Result<(Level, bool), i32>> {
+    // A tenant deletion locks the tenant's groups (admin, operator, viewer)
+    // and then its users, so a membership change locks what it needs of
+    // them in that order, to wait for a deletion instead of deadlocking with
+    // it. Adding locks the group row before the user row (FOR KEY SHARE,
+    // which the insert's foreign-key check takes anyway). Removing takes no
+    // key lock on the group it removes from: it locks the admin group below
+    // when it needs to, and two removals that both held a key lock would
+    // deadlock upgrading it.
+    let group_lock = if removing { "" } else { " FOR KEY SHARE" };
     let res = conn.exec_params(
         "check_membership group",
-        &format!("SELECT {GROUP_COLUMNS} FROM groups WHERE group_id=$1;"),
+        &format!("SELECT {GROUP_COLUMNS} FROM groups WHERE group_id=$1{group_lock};"),
         params![group_id],
     )?;
     if res.rows() == 0 {
@@ -502,8 +519,18 @@ fn check_membership(
     if group.tenant_id != tenant_id {
         return Ok(Err(OUT_OF_SCOPE));
     }
-    if removing && group.level == Level::Admin {
-        lock_admin_group(conn, tenant_id)?;
+    if removing {
+        if group.level == Level::Admin {
+            lock_admin_group(conn, tenant_id)?;
+        }
+        // Removing a user's last group puts them in the viewer group, and that
+        // insert's foreign-key check takes a key lock on the viewer group row:
+        // take it now, after the admin group and before the user.
+        conn.exec_params(
+            "check_membership viewer group",
+            "SELECT 1 FROM groups WHERE tenant_id=$1::bigint AND level=$2::integer FOR KEY SHARE;",
+            params![tenant_id, Level::Viewer.rank()],
+        )?;
     }
     let sql = if removing {
         "SELECT tenant_id,built_in FROM users WHERE user_id=$1 FOR NO KEY UPDATE;"
@@ -1031,12 +1058,148 @@ impl Backend for PostgresStore {
         row_to_tenant(&res, 0).map(Some)
     }
 
+    fn tenant_suspended(&mut self, tenant_id: i64) -> StoreResult<Option<bool>> {
+        let res = self.conn.exec_params(
+            "tenant_suspended",
+            "SELECT suspended FROM tenants WHERE tenant_id=$1;",
+            params![tenant_id],
+        )?;
+        Ok((res.rows() > 0).then(|| res.boolean(0, 0)))
+    }
+
     fn list_tenants(&mut self) -> StoreResult<Vec<TenantRecord>> {
         let res = self.conn.exec(
             "list_tenants",
             &format!("SELECT {TENANT_COLUMNS} FROM tenants ORDER BY tenant_id;"),
         )?;
         collect(&res, row_to_tenant)
+    }
+
+    fn create_tenant_with_admin(
+        &mut self,
+        name: &str,
+        admin_login: &str,
+        password_hash: &str,
+        created_at: i64,
+    ) -> StoreResult<NewTenant> {
+        // Rolls back unless commit() ran: the tenant, its groups and its admin
+        // come together or not at all.
+        let mut tx = Transaction::begin(&mut self.conn)?;
+        let Some(tenant_id) = create_tenant_rows(&mut tx, None, name, false, created_at)? else {
+            return Ok(NewTenant::NameTaken);
+        };
+        let Some(admin_user_id) = create_user_row(&mut tx, tenant_id, admin_login, password_hash, Level::Admin)? else {
+            return Ok(NewTenant::LoginTaken);
+        };
+        tx.exec_params(
+            "create_tenant_with_admin",
+            "UPDATE users SET password_change_required=TRUE WHERE user_id=$1;",
+            params![admin_user_id],
+        )?;
+        tx.commit()?;
+        Ok(NewTenant::Created {
+            tenant_id,
+            admin_user_id,
+        })
+    }
+
+    fn rename_tenant(&mut self, tenant_id: i64, name: &str) -> StoreResult<i32> {
+        // One statement: the unique name decides a race with another rename or
+        // a creation, and the loser's statement changes nothing.
+        match self.conn.exec_params(
+            "rename_tenant",
+            "UPDATE tenants SET name=$1 WHERE tenant_id=$2;",
+            params![name, tenant_id],
+        ) {
+            Ok(res) => Ok(i32::from(res.affected() > 0)),
+            Err(StoreError::UniqueViolation(_)) => Ok(NAME_TAKEN),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn set_tenant_suspended(&mut self, tenant_id: i64, suspended: bool) -> StoreResult<i32> {
+        let mut tx = Transaction::begin(&mut self.conn)?;
+        // The row lock conflicts with a sign-in's FOR SHARE of the tenant: a
+        // sign-in that started first commits before this goes on, and its
+        // session is deleted below; one that starts later sees the suspension.
+        let row = tx.exec_params(
+            "set_tenant_suspended",
+            "SELECT is_global FROM tenants WHERE tenant_id=$1 FOR UPDATE;",
+            params![tenant_id],
+        )?;
+        if row.rows() == 0 {
+            return Ok(0);
+        }
+        if row.boolean(0, 0) {
+            return Ok(BUILT_IN_TENANT);
+        }
+        tx.exec_params(
+            "set_tenant_suspended",
+            "UPDATE tenants SET suspended=$1::boolean WHERE tenant_id=$2;",
+            params![suspended, tenant_id],
+        )?;
+        if suspended {
+            // Its users are signed out; a resume does not bring them back.
+            tx.exec_params(
+                "set_tenant_suspended sessions",
+                "DELETE FROM sessions WHERE user_id IN (SELECT user_id FROM users WHERE tenant_id=$1);",
+                params![tenant_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(1)
+    }
+
+    fn delete_tenant(&mut self, tenant_id: i64) -> StoreResult<i32> {
+        let mut tx = Transaction::begin(&mut self.conn)?;
+        // FOR UPDATE conflicts with the FOR KEY SHARE an agent's insert takes
+        // on its tenant (foreign key), so an agent joining now either commits
+        // first and is counted below, or waits and then fails on the deleted
+        // tenant.
+        let row = tx.exec_params(
+            "delete_tenant",
+            "SELECT is_global,suspended FROM tenants WHERE tenant_id=$1 FOR UPDATE;",
+            params![tenant_id],
+        )?;
+        if row.rows() == 0 {
+            return Ok(0);
+        }
+        if row.boolean(0, 0) {
+            return Ok(BUILT_IN_TENANT);
+        }
+        let suspended = row.boolean(0, 1);
+        let agents = tx
+            .exec_params(
+                "delete_tenant agents",
+                "SELECT COUNT(*) FROM agents WHERE tenant_id=$1;",
+                params![tenant_id],
+            )?
+            .int64(0, 0)?;
+        if !suspended || agents > 0 {
+            return Ok(TENANT_IN_USE);
+        }
+        // The membership and account changes lock the admin group row, then
+        // the user, then sessions: take them in that order before the cascade,
+        // so a change still in flight finishes first instead of deadlocking.
+        tx.exec_params(
+            "delete_tenant groups",
+            "SELECT 1 FROM groups WHERE tenant_id=$1 ORDER BY level DESC FOR UPDATE;",
+            params![tenant_id],
+        )?;
+        tx.exec_params(
+            "delete_tenant users",
+            "SELECT 1 FROM users WHERE tenant_id=$1 ORDER BY user_id FOR UPDATE;",
+            params![tenant_id],
+        )?;
+        // Groups, users (and so memberships and sessions), views, silences,
+        // maintenance windows and runbooks cascade.
+        tx.exec_params(
+            "delete_tenant",
+            "DELETE FROM tenants WHERE tenant_id=$1;",
+            params![tenant_id],
+        )?;
+        tx.commit()?;
+        Ok(1)
     }
 
     fn list_groups(&mut self, tenant_id: i64) -> StoreResult<Vec<GroupRecord>> {
@@ -1090,6 +1253,15 @@ impl Backend for PostgresStore {
             "list_users",
             &format!("{USER_SELECT} WHERE u.tenant_id=$1 ORDER BY u.login_key COLLATE \"C\";"),
             params![tenant_id],
+        )?;
+        collect(&res, row_to_user)
+    }
+
+    fn list_all_users(&mut self) -> StoreResult<Vec<UserRecord>> {
+        // "C" collation keeps the order the same as SQLite's.
+        let res = self.conn.exec(
+            "list_all_users",
+            &format!("{USER_SELECT} ORDER BY u.tenant_id, u.login_key COLLATE \"C\";"),
         )?;
         collect(&res, row_to_user)
     }
@@ -1226,7 +1398,7 @@ impl Backend for PostgresStore {
     fn update_user_password(&mut self, user_id: i64, password_hash: &str) -> StoreResult<()> {
         self.conn.exec_params(
             "update_user_password",
-            "UPDATE users SET password_hash=$1 WHERE user_id=$2;",
+            "UPDATE users SET password_hash=$1,password_change_required=FALSE WHERE user_id=$2;",
             params![password_hash, user_id],
         )?;
         Ok(())
@@ -1272,6 +1444,7 @@ impl Backend for PostgresStore {
             user_id: res.int64(0, 1)?,
             login: res.text(0, 2),
             tenant_id: res.int64(0, 3)?,
+            user_tenant_id: res.int64(0, 3)?,
             global: res.boolean(0, 4),
             level: level_at(&res, 0, 5)?,
             created_at: res.int64(0, 6)?,
@@ -1328,12 +1501,14 @@ impl Backend for PostgresStore {
         // that arrives during a change waits for it and then re-checks the updated
         // row (and inserts nothing), while a login that wins commits before the
         // change's UPDATE can proceed. The change then deletes the sessions in a
-        // later statement, with a fresh snapshot that sees this row.
+        // later statement, with a fresh snapshot that sees this row. The tenant
+        // row is locked the same way against a suspension, which updates it and
+        // then deletes the tenant's sessions.
         let res = self.conn.exec_params(
             "create_session_if_credentials_current",
             "WITH u AS (SELECT usr.user_id FROM users usr JOIN tenants t ON t.tenant_id=usr.tenant_id \
              WHERE usr.user_id=$2::bigint AND usr.password_hash=$5 AND usr.disabled=FALSE AND t.suspended=FALSE \
-             FOR SHARE OF usr) \
+             FOR SHARE OF usr, t) \
              INSERT INTO sessions(token,user_id,created_at,expires_at) \
              SELECT $1::text,user_id,$3::bigint,$4::bigint FROM u \
              ON CONFLICT DO NOTHING;",
@@ -1360,7 +1535,7 @@ impl Backend for PostgresStore {
         let mut tx = Transaction::begin(&mut self.conn)?;
         let upd = tx.exec_params(
             "update_user_password_and_revoke_sessions update",
-            "UPDATE users SET password_hash=$1 WHERE user_id=$2::bigint;",
+            "UPDATE users SET password_hash=$1,password_change_required=FALSE WHERE user_id=$2::bigint;",
             params![password_hash, user_id],
         )?;
         if upd.affected() == 0 {
@@ -1404,7 +1579,7 @@ impl Backend for PostgresStore {
         // applies, so an expired session cannot finish a change either.
         let upd = tx.exec_params(
             "update_user_password_if_current update",
-            "UPDATE users SET password_hash=$1 \
+            "UPDATE users SET password_hash=$1,password_change_required=FALSE \
              WHERE user_id=$2::bigint AND password_hash=$3 AND disabled=FALSE \
              AND EXISTS (SELECT 1 FROM sessions \
              WHERE sessions.token=$4 AND sessions.user_id=users.user_id \
@@ -1475,13 +1650,28 @@ impl Backend for PostgresStore {
     ) -> StoreResult<Option<i32>> {
         let token_hash = hashed_token(&session.token)?;
         let mut tx = Transaction::begin(&mut self.conn)?;
-        // Every condition is in the one statement. If a reset or a disable
+        // The tenant row first, FOR SHARE, as a plain sign-in takes it: a
+        // suspension (which updates the row, then ends the tenant's sessions)
+        // that started first is waited for and then seen, and one that starts
+        // later waits for this to commit and then ends the session started
+        // here. A suspended tenant's user signs in no more with a new password
+        // than without one.
+        let tenant = tx.exec_params(
+            "update_user_password_if_current_and_create_session tenant",
+            "SELECT t.suspended FROM tenants t JOIN users u ON u.tenant_id=t.tenant_id \
+             WHERE u.user_id=$1::bigint FOR SHARE OF t;",
+            params![session.user_id],
+        )?;
+        if tenant.rows() == 0 || tenant.boolean(0, 0) {
+            return Ok(None); // the guard rolls back
+        }
+        // Every other condition is in the one statement. If a reset or a disable
         // holds the row lock, this waits for it and re-evaluates the WHERE
         // against the committed row (READ COMMITTED), so a changed hash or a
         // disabled user updates nothing.
         let upd = tx.exec_params(
             "update_user_password_if_current_and_create_session update",
-            "UPDATE users SET password_hash=$1              WHERE user_id=$2::bigint AND password_hash=$3 AND disabled=FALSE;",
+            "UPDATE users SET password_hash=$1,password_change_required=FALSE              WHERE user_id=$2::bigint AND password_hash=$3 AND disabled=FALSE;",
             params![new_hash, session.user_id, expected_hash],
         )?;
         if upd.affected() == 0 {

@@ -36,6 +36,19 @@ pub fn sanitize_audit_text(text: &str) -> String {
 /// The AUDIT line (without the log prefix): `event`, `outcome`, `user`,
 /// `source` and, when not empty, `target`.
 pub fn audit_line(event: &str, outcome: &str, user: &str, source: &str, target: &str) -> String {
+    audit_line_in_tenant(event, outcome, user, source, target, None)
+}
+
+/// As [`audit_line`], ending in `tenant=<id>` when `tenant` names the tenant
+/// a global user acted in (ADR-0018).
+pub fn audit_line_in_tenant(
+    event: &str,
+    outcome: &str,
+    user: &str,
+    source: &str,
+    target: &str,
+    tenant: Option<i64>,
+) -> String {
     let mut line = format!(
         "AUDIT event={event} outcome={outcome} user=\"{}\" source={}",
         sanitize_audit_text(user),
@@ -44,16 +57,24 @@ pub fn audit_line(event: &str, outcome: &str, user: &str, source: &str, target: 
     if !target.is_empty() {
         line.push_str(&format!(" target=\"{}\"", sanitize_audit_text(target)));
     }
+    if let Some(tenant) = tenant {
+        line.push_str(&format!(" tenant={tenant}"));
+    }
     line
 }
 
 /// Writes one key=value AUDIT line at NOTICE. user/source/target are
 /// sanitised, so a hostile username cannot forge or split log lines.
 pub fn audit(event: &str, outcome: &str, user: &str, source: &str, target: &str) {
+    audit_in_tenant(event, outcome, user, source, target, None);
+}
+
+/// As [`audit`], naming the tenant a global user acted in.
+pub fn audit_in_tenant(event: &str, outcome: &str, user: &str, source: &str, target: &str, tenant: Option<i64>) {
     thewatcher::logging::install().write(
         LogLevel::Notice,
         "audit",
-        &audit_line(event, outcome, user, source, target),
+        &audit_line_in_tenant(event, outcome, user, source, target, tenant),
     );
 }
 

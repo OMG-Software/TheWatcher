@@ -183,10 +183,15 @@ for `AUDIT event=` finds them.
 
 Events: `login` (`success`, `failure`, `locked_out`), `logout`,
 `permission_denied` (every HTTP 403), `user_create`, `user_disable`,
-`user_enable`, `user_delete`, `user_update` (a role or group edit), `password_change` (`success`, `failure` for a wrong
-current password, `locked_out` when throttled) and `session_revoke`. Fields
+`user_enable`, `user_delete`, `group_member_add`, `group_member_remove`,
+`password_change` (`success`, `failure` for a wrong current password,
+`locked_out` when throttled), `session_revoke`, `tenant_create`,
+`tenant_rename`, `tenant_suspend`, `tenant_resume` and `tenant_delete`. Fields
 are the acting `user`, the client `source` address (as resolved for login
-throttling, see `TRUSTED_PROXIES`) and, where relevant, the `target`.
+throttling, see `TRUSTED_PROXIES`) and, where relevant, the `target`. When a
+user of the global tenant acts in another tenant (the `X-TheWatcher-Tenant`
+header), the line ends in `tenant=<id>`, the tenant acted in; a 403 for a
+tenant named in the header records that tenant the same way.
 Usernames and other client-supplied values have control characters, quotes
 and backslashes replaced with `?` and are truncated, so they cannot forge
 lines. Passwords and session tokens are never logged.

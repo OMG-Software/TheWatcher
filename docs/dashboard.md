@@ -25,6 +25,10 @@ Current capabilities:
 - sign-in with an email address, and access by tenant and level (`viewer`,
   `operator`, `admin`): a user sees only their own tenant's agents and
   records ([Authorization](authorization.md));
+- a tenant picker for users of the global tenant, who work in any tenant at
+  their own level, and Control Panel for global admins: tenants, and every
+  agent and user on the server
+  ([ADR-0018](adr/0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md));
 - per-agent collector configuration for poll interval, process limit, CPU,
   memory, disk, network, process watches, consecutive-reading counts,
   heartbeat interval, log watches, and markdown runbooks;
@@ -37,11 +41,13 @@ Current capabilities:
 
 ```text
 dashboard/src/main.tsx          entry point: mounts <App/>
-dashboard/src/App.tsx           app shell: session gate, top bar, summary cards, page routing
+dashboard/src/App.tsx           app shell: session gate, the tenant worked in, summary cards, page routing
 dashboard/src/pages/            one file per page (Monitoring, Views, Agents, Alerts,
-                                Silences, Maintenance, Users, Runbooks, Settings, Login)
-dashboard/src/components/       shared components and modals (Modal, ActionButton, StatusDot,
-                                AgentConfigModal, AcknowledgeModal, RunbookModal, ...)
+                                Silences, Maintenance, Users, Runbooks, Settings, Login,
+                                Control Panel)
+dashboard/src/components/       shared components and modals (TopBar and TenantPicker, Modal,
+                                ActionButton, StatusDot, AgentConfigModal, AcknowledgeModal,
+                                RunbookModal, ...)
 dashboard/src/hooks/            usePolling, useDashboardData, useRunAction, useSession, useActiveView
 dashboard/src/testing/          fake REST server and native-dialog model for UI tests
 dashboard/src/permissions.ts    level helpers: canOperate, canManageUsers, canViewSettings, ...
@@ -53,14 +59,19 @@ dashboard/src/styles.css        all styling
 ```
 
 The session's level, and whether its tenant is the global one, decide which
-controls are shown (the server enforces every permission):
+controls are shown (the server enforces every permission). The pages get the
+session as `sessionInTenant(session, tenantId)` gives it for the tenant shown:
+a global user keeps their level in another tenant, but `global` is false
+there, so Settings is not offered.
 
 | Helper | True for |
 | --- | --- |
+| `canSwitchTenant(session)` | users of the global tenant: they get the tenant picker |
+| `canUseControlPanel(session)` | admins of the global tenant |
 | `canOperate(level)` | operators and admins |
 | `canManageUsers(level)`, `canDeleteAgents(level)`, `canChangeLogMonitors(level)`, `canWriteGenericRunbooks(level)` | admins |
-| `canViewSettings(session)` | operators and admins of the global tenant |
-| `canEditWebhooks(session)` | admins of the global tenant |
+| `canViewSettings(session)` | operators and admins of the global tenant, working in it |
+| `canEditWebhooks(session)` | admins of the global tenant, working in it |
 | `canManageAccount(level, user)` | admins, for any user of the tenant but the built-in one |
 | `canChangePassword(level, sessionUserId, userId)` (`passwordForm.ts`) | admins, or the user themselves (the server's rule) |
 
@@ -540,6 +551,57 @@ A global operator sees both URLs masked to scheme and host
 (`https://hooks.slack.com/…`), read-only with a short note, and Save Settings
 leaves the webhook fields out of the request.
 
+### Tenants and Control Panel
+
+A user of the global tenant has a **tenant picker** left of the sync time in
+the top bar. It lists every tenant (a suspended one marked so), with
+**Control Panel** first for global admins. Users of any other tenant have no
+picker and work in their own tenant only. The list is read again every 15
+seconds and with **Refresh dashboard**, so a tenant created elsewhere shows
+up; a failed read keeps the last list, and if the list has never loaded a
+banner says so, with **Retry**.
+
+Choosing a tenant makes every request of this tab name it in the
+`X-TheWatcher-Tenant` header (`setActingTenant` in `api.ts`), and the
+dashboard is mounted afresh for it: its data, polling, open dialogs and the
+custom view filter (`#view-N`) of the tenant left behind are dropped, and an
+answer that arrives late from that tenant is never shown. A banner says which
+tenant is being worked in and that changes apply there. The user's own level
+applies; Settings appears only in the global tenant. The choice lives in the
+tab's memory only: another tab keeps its own, a reload returns to the user's
+own tenant, and any change of session (sign-in, sign-out, expiry) drops it.
+Requests for the session, the tenants and Control Panel never name a tenant.
+An action that sends several requests (**Acknowledge & Archive**, the bulk
+alert actions and their batches) captures the tenant when it starts
+(`captureActingTenant`) and sends every request there, even if the user
+switches tenant before it is done. It also captures the session: once the
+user signs out, or the session ends and someone signs in, the steps not yet
+sent are not sent (`SessionChangedError`), so none goes out as the new
+user.
+
+**Control Panel** (global admins) administers the whole server:
+
+- **New Tenant** takes a name and the first admin's email address. The
+  server generates that admin's password; a dialog shows it once, with a
+  **Copy** button, and the admin must change it at their first sign-in. The
+  dialog belongs to the page around Control Panel and the tenants, so it shows
+  as soon as the tenant is created even if the user has opened another tenant
+  meanwhile. Each new tenant's password gets its own dialog: one created
+  while another's is still on screen waits until that one is closed. A taken name or address is
+  refused with the server's reason.
+- **Tenants** lists each tenant with its state, agent and user counts and
+  creation time. **Open** works in it; **Rename** asks for the new name;
+  **Suspend** asks first (its users are signed out and its agents
+  disconnected), **Resume** does not. **Delete** is enabled only for a
+  suspended tenant with no agents, and asks first. The global tenant is never
+  suspended or deleted.
+- **Agents** and **Users** list every agent and user on the server with their
+  tenant. They are changed where they live: **Open** works in the record's
+  tenant, on its Agents or Users page. There are no cross-tenant actions.
+
+The page reloads every 15 seconds, and after each change, which also refreshes
+the picker.
+
 ## API Contract
 
 [api.md](api.md) is the full reference (levels, bodies, error codes, limits).
@@ -549,7 +611,10 @@ The dashboard consumes:
 | --- | --- |
 | `POST /api/login` | Create a session from a login (email address) and password. |
 | `POST /api/logout` | Delete the current session. |
-| `GET /api/session` | Return the current session: login, level, tenant and whether it is the global tenant. |
+| `GET /api/session` | Return the current session: login, level, the user's own tenant and whether it is the global tenant. |
+| `GET /api/tenants` | The tenants for the picker and Control Panel, with agent and user counts (every tenant for a global user). |
+| `POST /api/tenants`, `PUT /api/tenants/:id`, `POST /api/tenants/:id/suspend`, `POST /api/tenants/:id/resume`, `DELETE /api/tenants/:id` | Control Panel's tenant changes; creating answers the first admin's generated password once. |
+| `GET /api/control/agents`, `GET /api/control/users` | Every agent and user on the server with its tenant, for Control Panel. |
 | `GET /api/agents` | Approved agent identity, connection, maintenance, settings, timestamps, the `ip_address` the server saw, and `indicator_status` (the status engine's latest status per indicator, the newest row per indicator however long ago it changed, read for all agents in
 one query). |
 | `GET /api/pending-enrollments` | The tenant's pending enrollment records (with `ip_address`); shown to operators and admins. |

@@ -172,9 +172,58 @@ export interface UserRecord {
 export interface SessionInfo {
   login: string;
   level: UserLevel;
+  /** The user's own tenant. */
   tenant_id: number;
-  /** True when the session belongs to the global tenant (settings and reports are global). */
+  /**
+   * True while the dashboard works in the global tenant: the server's answer says whether the user's own
+   * tenant is the global one, and `sessionInTenant` clears it while a global user works in another tenant.
+   */
   global: boolean;
+}
+
+/** A tenant, as `GET /api/tenants` lists it. */
+export interface TenantRecord {
+  tenant_id: number;
+  name: string;
+  global: boolean;
+  suspended: boolean;
+  created_at: number;
+  agent_count: number;
+  user_count: number;
+}
+
+/** What creating a tenant answers: its first admin's generated password is shown this once. */
+export interface NewTenant {
+  tenant_id: number;
+  admin_user_id: number;
+  admin_password: string;
+}
+
+/** An agent in Control Panel's server-wide list. */
+export interface ControlAgentRecord {
+  agent_id: string;
+  hostname: string;
+  platform: string;
+  ip_address: string;
+  approved: boolean;
+  rejected: boolean;
+  connected: boolean;
+  maintenance: boolean;
+  last_seen: number;
+  tenant_id: number;
+  tenant_name: string;
+}
+
+/** A user in Control Panel's server-wide list. */
+export interface ControlUserRecord {
+  user_id: number;
+  login: string;
+  level: UserLevel;
+  built_in: boolean;
+  disabled: boolean;
+  password_change_required: boolean;
+  tenant_id: number;
+  tenant_name: string;
 }
 
 export interface AlertRecord {

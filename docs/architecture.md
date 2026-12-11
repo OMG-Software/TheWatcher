@@ -380,10 +380,13 @@ time; see [Rust server](rust-server.md#postgresql)) both persist:
 - metric snapshots;
 - silences, saved views, runbooks, maintenance windows, and matched log lines.
 
-Both backends create their tables on first start (`CREATE TABLE IF NOT
-EXISTS`) and do not migrate: a database made by a release before 0.13.0 (it
-has `agents` or `users` but no `tenants`) is refused before anything is
-written, with an error that asks for an empty database
+Both backends create their tables on first start, in one transaction with
+the schema version they record (`schema_version` in `server_settings`), and do
+not migrate. A database made by a release before 0.13.0 (it has `agents` or
+`users` but no `tenants`) is refused before anything is written, with an error
+that asks for an empty database. So is a database with tenants whose recorded
+version is not this build's `SCHEMA_VERSION`: one an earlier 0.13.0 build made
+records none, and one a newer release made records a higher number
 ([ADR-0023](adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md)).
 PostgreSQL uses `current_schema()`, so the store lives in whichever schema the
 connection's `search_path` selects (set it with `options=-csearch_path=myschema`
@@ -405,6 +408,20 @@ A session carries its user's tenant, level and whether that tenant is the
 global one; the store reads all three with the session on every request, the
 level being the highest of the user's groups
 ([ADR-0019](adr/0019-permissions-come-from-three-built-in-groups-in-each-tenant.md)).
+`Api::current_session` then applies the `X-TheWatcher-Tenant` header: for a
+user of the global tenant who names another tenant it moves
+`session.tenant_id` there, keeping the user's own in `user_tenant_id`; anyone
+else naming a tenant not their own is refused with 403. Every check below
+reads `session.tenant_id`, so a global user acting in a tenant gets exactly
+what that tenant's users of the same level get. What belongs to the whole
+server (settings, reports, changes to tenants, Control Panel's lists) goes
+through `Api::require_global_level`, which also asks that the request acts in
+the global tenant. Reading the tenants is the exception: `GET /api/tenants`
+uses `require_level(Viewer)` and answers by `session.global`, so a global user
+lists every tenant whichever tenant it names and anyone else their own. What
+is the user's own (their session and their own password) goes through
+`Api::require_signed_in`, which does not read the header. `Api::audit_as` adds `tenant=<id>` to the audit line of an
+action taken in another tenant.
 
 - The API passes `session.tenant_id` to every store list (users, groups,
   silences, maintenance windows, runbooks, views, alerts through
@@ -419,6 +436,25 @@ level being the highest of the user's groups
 - The status engine and the store's `is_silenced` and runbook lookup match a
   `*` window, `*` silence or generic runbook only to agents of the same
   tenant.
+- A suspended tenant's agents are cut off. Under the change lock (which
+  approval also holds, and which refuses an agent of a suspended tenant),
+  `POST /api/tenants/:id/suspend` reads the tenant's approved agents, sets the
+  flag, then holds their keys in ZAP (`ZapHandler::hold_key_bound_to`); the
+  read comes first so that nothing can fail once the flag is stored. A held
+  key refuses new handshakes and has no current generation, but keeps its
+  binding and generation: the resume binds the same agent again (`add_key`),
+  which makes the sessions the agents kept open current again, so they deliver
+  without reconnecting. Deleting an agent still removes its key, so a later
+  approval gets a new generation (#183). The data plane also reads each
+  frame's tenant (`Store::tenant_suspended`, one read by primary key that
+  counts nothing, unlike `get_tenant`) and drops a suspended tenant's frames
+  and forgets the route, so a suspension holds without CURVE too. Commands
+  follow the same rule: command admission (`Api::admit_command`) answers 409
+  for an agent of a suspended tenant even while the server still holds its
+  connection, maintenance sends it no PAUSE, and `dispatch_commands` drops a
+  command queued before the suspension and forgets the route.
+  `server::bind_approved_agent_keys` skips the keys at startup, so after a
+  restart they are not held but absent until the resume binds them.
 - An agent's tenant is written when its record is created and never by
   `upsert_agent` afterwards. In this release enrollment always uses the global
   tenant; per-tenant enrollment tokens come later
@@ -504,8 +540,17 @@ Files: `store/mod.rs` (`Synchronized`), `store/postgres/raii.rs`.
   lock; under REPEATABLE READ or SERIALIZABLE (for example `options=-c
   default_transaction_isolation=serializable` in the DSN) those waits would
   end in serialization errors.
-  Locks are taken in one order: the tenant's admin `groups` row, then a
-  `users` row, then a `sessions` row. Every change that can take an enabled
+  Locks are taken in one order: the `tenants` row, then the tenant's admin
+  `groups` row, then a `users` row, then a `sessions` row. A suspension locks
+  the tenant row `FOR UPDATE`, sets the flag and then deletes the tenant's
+  sessions; a sign-in locks its user and tenant rows `FOR SHARE` in the
+  statement that inserts the session, so it either commits first (and its
+  session is deleted) or waits and then finds the tenant suspended. A tenant
+  delete locks the tenant row `FOR UPDATE` (which an agent insert's
+  `FOR KEY SHARE` through the foreign key conflicts with, so an agent joining
+  meanwhile is either counted or fails), then the tenant's groups and users
+  `FOR UPDATE`, before the cascade. It needs the suspension committed, so no
+  sign-in still holds the tenant's rows by then. Every change that can take an enabled
   member out of a tenant's admin group (disabling or deleting a user, taking a
   user out of `admin`) first locks that group's row `FOR NO KEY UPDATE` and
   only then runs the last-admin check, in a new statement that sees what the
@@ -514,6 +559,12 @@ Files: `store/mod.rs` (`Synchronized`), `store/postgres/raii.rs`.
   into `user_groups` takes, so adding members and creating users never wait
   for it. Taking a user out of a group also locks the user's row, so two
   removals of a user's last two groups cannot both leave them groupless.
+  A membership change takes the group rows before the user row, the order a
+  tenant delete locks them in: adding a member locks its group `FOR KEY
+  SHARE` first; taking one out locks the admin group (when it is the admin
+  group), then the viewer group `FOR KEY SHARE`, which the viewer membership
+  that replaces a user's last group needs for its foreign key, then the
+  user.
   Transactions that lock both a `users` row and a `sessions` row take the
   `users` row first: a disable, an admin reset and a self-service password
   change (whose UPDATE locks the user and which then locks the caller's
