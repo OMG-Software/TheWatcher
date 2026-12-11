@@ -111,8 +111,9 @@ fn approve_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
     if pending.approved || pending.rejected {
         return Err(ApiError::conflict("agent is not pending"));
     }
-    // A suspended tenant's keys stay out of ZAP until it is resumed; the
-    // suspension holds the change lock too, so it cannot pass this check.
+    // A suspended tenant's agents are cut off until it is resumed, so none
+    // of them is approved and bound in ZAP meanwhile; the suspension holds
+    // the change lock too, so it cannot pass this check.
     if api
         .store()
         .get_tenant(pending.tenant_id)?
