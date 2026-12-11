@@ -139,8 +139,11 @@ the rule.
   any operator or admin of the tenant when it is public. Making a private view
   public shows it to the whole tenant, so it needs an operator or admin, as
   creating one does: a viewer who tries is refused with `403`. A view may name
-  only its tenant's agents: an unknown agent is a 404 and another tenant's a
-  400.
+  only its tenant's agents. The agents a create names, and those an update
+  adds, are checked: an unknown one is a 404 and another tenant's a 400. Ids
+  the view already holds are not checked again, so a view can still be renamed
+  or saved with an id it holds even when that agent no longer exists. Deleting
+  an agent removes its id from every view in the same transaction.
 - **Maintenance windows and silences.** Operators manage them for their
   tenant's agents. `*` means every agent of the tenant, never another
   tenant's, and operators may create and delete it.
