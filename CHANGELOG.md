@@ -14,9 +14,38 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   (id 1, "Global") holds the built-in admin `thewatcher` and is the only one
   whose operators and admins read and change the server settings
   ([ADR-0018](docs/adr/0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md)).
-  In this release every enrolled agent joins the global tenant, and global
-  users see only the global tenant; choosing another tenant from the global
-  tenant, the Control Panel and per-tenant enrollment tokens come later.
+  In this release every enrolled agent joins the global tenant; per-tenant
+  enrollment tokens come later.
+- A user of the global tenant works in another tenant by naming it in the
+  `X-TheWatcher-Tenant` request header: lists and changes then cover that
+  tenant, at the user's own level, and the audit line ends in `tenant=<id>`.
+  Anyone else naming a tenant other than their own gets `403`, before anything
+  says whether it exists; a value that is not a tenant id is `400`. Your own
+  password and `GET /api/session` stay yours whichever tenant is named, and
+  the server settings answer only in the global tenant.
+- Tenants through the API: `GET /api/tenants` (every tenant with its agent and
+  user counts for a global user, their own for anyone else), and for global
+  admins `POST /api/tenants {name, admin_login}`, which creates the tenant, its
+  three groups and its first admin and answers the admin's generated password
+  once, `PUT /api/tenants/:id {name}`, `POST /api/tenants/:id/suspend`,
+  `POST /api/tenants/:id/resume` and `DELETE /api/tenants/:id`. A tenant's first
+  admin must change that password at the first sign-in. Suspending a tenant
+  signs its users out, stops them signing in, takes its agents' keys out of
+  ZAP (dropping their connections, also after a restart) and refuses approvals
+  of its agents; resuming binds the keys again. Only a suspended tenant with
+  no agents is deleted, and the global tenant is never suspended or deleted.
+  Audited as `tenant_create`, `tenant_rename`, `tenant_suspend`,
+  `tenant_resume` and `tenant_delete`.
+- `GET /api/control/agents` and `GET /api/control/users` list every agent and
+  user on the server with its tenant's id and name, for Control Panel (global
+  admins).
+- The dashboard's tenant picker: a user of the global tenant chooses the
+  tenant to work in from the top bar, left of the sync time. The dashboard is
+  rebuilt for that tenant, so nothing from the one left behind stays on
+  screen, and a banner says where changes apply. Global admins also get
+  Control Panel there: create a tenant (its first admin's generated password
+  is shown once), rename, suspend, resume and delete tenants, and list every
+  agent and user on the server, each opened in its own tenant.
 - `POST /api/groups/:id/members {user_id}` and
   `DELETE /api/groups/:id/members/:user_id` put a user in one of their
   tenant's groups and take them out of one (admin). Both are audited
@@ -43,7 +72,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 - **A database from an earlier release is refused.** The server starts only
   from an empty database or one 0.13.0 made, and stops with a message that
-  says so otherwise, leaving the database untouched. Point `DB_PATH` at a new
+  says so otherwise, leaving the database untouched. The database now records
+  its schema version, so a database made by an earlier 0.13.0 development
+  build or by a newer release is refused the same way. Point `DB_PATH` at a new
   file, or `POSTGRES_DSN` at an empty schema, sign in as `thewatcher` with the
   new generated password, and enroll the agents again
   ([ADR-0023](docs/adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md)).
@@ -122,6 +153,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   point after the limit or the log file changed. Changing either now resets
   it, so the limit the config file sets at startup applies from the next
   write.
+- The dashboard's top bar no longer makes the page scroll sideways on a
+  window narrower than the bar's contents (about 1150 pixels): the user's side
+  of the bar wraps onto a second row under the page tabs.
 
 ## [0.12.0] - 2026-12-08
 

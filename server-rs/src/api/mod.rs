@@ -68,6 +68,7 @@ mod runbooks;
 mod server;
 mod settings;
 mod silences;
+mod tenants;
 mod throttle;
 mod users;
 mod views;
@@ -356,17 +357,22 @@ impl Api {
         // covers all routes without touching each handler.
         if response.status == 403 && !response.is_audited() {
             // The audit line still records the denial with an unknown user when
-            // the session cannot be read.
-            let user = match self.current_session(request) {
-                Ok(Some(session)) => session.login,
-                _ => "-".to_string(),
+            // the session cannot be read. The user is read without the tenant
+            // header, which may be what was refused, and the tenant it named is
+            // recorded when it is not the user's own (ADR-0018).
+            let (user, own_tenant) = match self.signed_in_user(request) {
+                Ok(Some(session)) => (session.login, Some(session.user_tenant_id)),
+                _ => ("-".to_string(), None),
             };
-            self.audit(
+            let named = auth::named_tenant(request).ok().flatten();
+            let tenant = named.filter(|tenant_id| Some(*tenant_id) != own_tenant);
+            audit::audit_in_tenant(
                 "permission_denied",
                 "denied",
                 &user,
                 &self.client_ip(request),
                 &format!("{} {}", request.method, request.path),
+                tenant,
             );
         }
     }
@@ -410,6 +416,7 @@ fn build_routes() -> Routes {
     silences::register(&mut routes);
     views::register(&mut routes);
     runbooks::register(&mut routes);
+    tenants::register(&mut routes);
     routes
 }
 

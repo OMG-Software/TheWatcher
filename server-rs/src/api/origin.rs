@@ -2,6 +2,7 @@
 //! cross-origin requests (`allows_browser_origin`, `apply_browser_origin_headers`
 //! and `rejects_unsafe_browser_origin` of `server/api.cpp`).
 
+use crate::access::TENANT_HEADER;
 use std::net::Ipv4Addr;
 
 use super::request::Request;
@@ -188,7 +189,11 @@ pub(crate) fn apply_browser_origin_headers(request: &Request, response: &mut Res
     }
     response.set_header("Access-Control-Allow-Origin", origin);
     response.set_header("Access-Control-Allow-Credentials", "true");
-    response.set_header("Access-Control-Allow-Headers", "Content-Type");
+    // The tenant header names the tenant a global user is viewing (ADR-0018).
+    response.set_header(
+        "Access-Control-Allow-Headers",
+        &format!("Content-Type, {TENANT_HEADER}"),
+    );
     response.set_header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
     response.set_header("Vary", "Origin");
 }

@@ -2,9 +2,10 @@
 //! `bootstrap_defaults` of `server/store_postgres.cpp`).
 //!
 //! 0.13.0 starts from an empty database (ADR-0023): the schema below is
-//! created whole, and a database an earlier release made, which has no
-//! `tenants` table, is refused before anything is written to it. Releases after
-//! 0.13.0 add what they need to this schema, keeping the data.
+//! created whole, with the schema version it records. A database an earlier
+//! release made, which has no `tenants` table, and one whose recorded version
+//! is not this build's, are refused before anything is written to them.
+//! Releases after 0.13.0 add what they need to this schema, keeping the data.
 //!
 //! All of it runs inside the one migration transaction `PostgresStore::connect`
 //! opens, which holds the migration advisory lock.
@@ -13,8 +14,8 @@ use crate::access::{BUILT_IN_ADMIN_LOGIN, GLOBAL_TENANT_ID, GLOBAL_TENANT_NAME, 
 use crate::store::postgres::raii::Connection;
 use crate::store::postgres::{create_tenant_rows, create_user_row};
 use crate::store::{
-    EARLIER_DATABASE, INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, StoreError, StoreResult,
-    hash_initial_admin_password, store_now_ms,
+    EARLIER_DATABASE, INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, SCHEMA_VERSION,
+    SCHEMA_VERSION_SETTING, StoreError, StoreResult, check_schema_version, hash_initial_admin_password, store_now_ms,
 };
 
 /// A tenant (ADR-0018). Deleting one removes what belongs to it, except its
@@ -47,7 +48,10 @@ const CREATE_USERS: &str = r"
         login_key     TEXT NOT NULL UNIQUE,
         password_hash TEXT NOT NULL,
         built_in      BOOLEAN NOT NULL DEFAULT FALSE,
-        disabled      BOOLEAN NOT NULL DEFAULT FALSE
+        disabled      BOOLEAN NOT NULL DEFAULT FALSE,
+        -- Set for an account whose password someone else chose (a new
+        -- tenant's first admin); cleared by any password change.
+        password_change_required BOOLEAN NOT NULL DEFAULT FALSE
     );";
 
 const CREATE_USER_GROUPS: &str = r"
@@ -245,11 +249,27 @@ pub(super) fn init_schema(conn: &mut Connection) -> StoreResult<()> {
     let tables = conn.exec(
         "earlier database check",
         "SELECT table_name FROM information_schema.tables \
-         WHERE table_schema=current_schema() AND table_name IN ('tenants','agents','users');",
+         WHERE table_schema=current_schema() AND table_name IN ('tenants','agents','users','server_settings');",
     )?;
     let names: Vec<String> = (0..tables.rows()).map(|row| tables.text(row, 0)).collect();
     let has = |name: &str| names.iter().any(|existing| existing == name);
-    if !has("tenants") && (has("agents") || has("users")) {
+    if has("tenants") {
+        // A multi-tenant schema: it must be this build's. The first builds
+        // recorded no version, and a newer release's schema may not be what
+        // this one expects (ADR-0023).
+        let stored = if has("server_settings") {
+            let row = conn.exec_params(
+                "schema version",
+                "SELECT value FROM server_settings WHERE key=$1;",
+                params![SCHEMA_VERSION_SETTING],
+            )?;
+            (row.rows() > 0).then(|| row.text(0, 0))
+        } else {
+            None
+        };
+        return check_schema_version(stored.as_deref());
+    }
+    if has("agents") || has("users") {
         return Err(StoreError::failed(EARLIER_DATABASE));
     }
     for sql in [
@@ -275,6 +295,12 @@ pub(super) fn init_schema(conn: &mut Connection) -> StoreResult<()> {
     for sql in CREATE_INDEXES {
         conn.exec("exec", sql)?;
     }
+    let version = SCHEMA_VERSION.to_string();
+    conn.exec_params(
+        "schema version record",
+        "INSERT INTO server_settings(key,value) VALUES($1,$2);",
+        params![SCHEMA_VERSION_SETTING, version.as_str()],
+    )?;
     Ok(())
 }
 

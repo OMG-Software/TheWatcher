@@ -1,0 +1,126 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  approveAgent,
+  createTenant,
+  deleteTenant,
+  fetchAgents,
+  fetchControlAgents,
+  fetchControlUsers,
+  fetchSession,
+  fetchTenants,
+  markSessionChanged,
+  renameTenant,
+  resumeTenant,
+  setActingTenant,
+  suspendTenant,
+  updateSettings,
+} from './api';
+
+function stubFetch(body: unknown = { ok: true }) {
+  const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => body });
+  vi.stubGlobal('fetch', fetchMock);
+  return fetchMock;
+}
+
+afterEach(() => {
+  setActingTenant(null);
+  vi.unstubAllGlobals();
+});
+
+describe('GIVEN the tenant a tab works in', () => {
+  it('WHEN no tenant is chosen THEN requests carry no tenant header', async () => {
+    const fetchMock = stubFetch([]);
+
+    await fetchAgents();
+    await approveAgent('agent-1');
+
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/agents', { credentials: 'include' });
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/agents/agent-1/approve', { credentials: 'include', method: 'POST' });
+  });
+
+  it('WHEN another tenant is chosen THEN every request names it, beside its own headers', async () => {
+    const fetchMock = stubFetch([]);
+    setActingTenant(7);
+
+    await fetchAgents();
+    await approveAgent('agent-1');
+    await updateSettings({ offline_after_seconds: 60 });
+
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/agents', { credentials: 'include', headers: { 'X-TheWatcher-Tenant': '7' } });
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/agents/agent-1/approve', {
+      credentials: 'include',
+      headers: { 'X-TheWatcher-Tenant': '7' },
+      method: 'POST',
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/settings', {
+      body: JSON.stringify({ offline_after_seconds: 60 }),
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json', 'X-TheWatcher-Tenant': '7' },
+      method: 'PUT',
+    });
+  });
+
+  it('WHEN the session changes THEN the choice is dropped and requests act in the new user\'s own tenant', async () => {
+    const fetchMock = stubFetch([]);
+    setActingTenant(7);
+
+    markSessionChanged();
+    await fetchAgents();
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/agents', { credentials: 'include' });
+  });
+
+  it('WHEN the session, the tenants or Control Panel are read or changed THEN the user\'s own tenant is used whatever was chosen', async () => {
+    const fetchMock = stubFetch({ tenant_id: 4, admin_user_id: 9, admin_password: 'abcd-efgh' });
+    setActingTenant(7);
+
+    await fetchSession();
+    await fetchTenants();
+    await fetchControlAgents();
+    await fetchControlUsers();
+    await createTenant('Beta', 'boss@beta.test');
+    await renameTenant(4, 'Beta Ltd');
+    await suspendTenant(4);
+    await resumeTenant(4);
+    await deleteTenant(4);
+
+    for (const [, init] of fetchMock.mock.calls) {
+      expect((init as RequestInit).headers ?? {}).not.toHaveProperty('X-TheWatcher-Tenant');
+    }
+  });
+});
+
+describe('GIVEN the tenant routes', () => {
+  it('WHEN a tenant is created THEN its name and first admin are sent and the generated password comes back', async () => {
+    const fetchMock = stubFetch({ tenant_id: 4, admin_user_id: 9, admin_password: 'abcd-efgh' });
+
+    const created = await createTenant('Beta', 'boss@beta.test');
+
+    expect(created).toEqual({ tenant_id: 4, admin_user_id: 9, admin_password: 'abcd-efgh' });
+    expect(fetchMock).toHaveBeenCalledWith('/api/tenants', {
+      body: JSON.stringify({ name: 'Beta', admin_login: 'boss@beta.test' }),
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      method: 'POST',
+    });
+  });
+
+  it('WHEN a tenant is renamed, suspended, resumed and deleted THEN each goes to its route', async () => {
+    const fetchMock = stubFetch();
+
+    await renameTenant(4, 'Beta Ltd');
+    await suspendTenant(4);
+    await resumeTenant(4);
+    await deleteTenant(4);
+
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/tenants/4', {
+      body: JSON.stringify({ name: 'Beta Ltd' }),
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      method: 'PUT',
+    });
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/tenants/4/suspend', { credentials: 'include', method: 'POST' });
+    expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/tenants/4/resume', { credentials: 'include', method: 'POST' });
+    expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/tenants/4', { credentials: 'include', method: 'DELETE' });
+  });
+});

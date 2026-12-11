@@ -1,17 +1,19 @@
 //! The SQLite schema and the startup bootstrap.
 //!
 //! 0.13.0 starts from an empty database (ADR-0023): the schema below is
-//! created whole, and a database an earlier release made, which has no
-//! `tenants` table, is refused before anything is written to it. Releases after
-//! 0.13.0 add what they need to this schema, keeping the data.
+//! created whole, in one transaction with the schema version it records. A
+//! database an earlier release made, which has no `tenants` table, and one
+//! whose recorded version is not this build's, are refused before anything is
+//! written to them. Releases after 0.13.0 add what they need to this schema,
+//! keeping the data.
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Ctx, SqliteStore, create_tenant_rows, create_user_row, tx_begin, tx_commit};
 use crate::access::{BUILT_IN_ADMIN_LOGIN, GLOBAL_TENANT_ID, GLOBAL_TENANT_NAME, Level};
 use crate::store::{
-    EARLIER_DATABASE, INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, StoreError, StoreResult,
-    hash_initial_admin_password, store_now_ms,
+    EARLIER_DATABASE, INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, SCHEMA_VERSION,
+    SCHEMA_VERSION_SETTING, StoreError, StoreResult, check_schema_version, hash_initial_admin_password, store_now_ms,
 };
 
 /// A tenant (ADR-0018). Deleting one removes what belongs to it, except its
@@ -46,6 +48,9 @@ const CREATE_USERS: &str = "
         password_hash TEXT NOT NULL,
         built_in      INTEGER NOT NULL DEFAULT 0,
         disabled      INTEGER NOT NULL DEFAULT 0,
+        -- Set for an account whose password someone else chose (a new
+        -- tenant's first admin); cleared by any password change.
+        password_change_required INTEGER NOT NULL DEFAULT 0,
         FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
     );";
 
@@ -269,19 +274,62 @@ fn table_exists(conn: &Connection, table: &str) -> StoreResult<bool> {
         .ctx("table_exists")
 }
 
+/// The schema version a database records, or None when it records none.
+fn stored_schema_version(conn: &Connection) -> StoreResult<Option<String>> {
+    if !table_exists(conn, "server_settings")? {
+        return Ok(None);
+    }
+    conn.prepare_cached("SELECT value FROM server_settings WHERE key=?;")
+        .ctx("prepare schema version")?
+        .query_row(params![SCHEMA_VERSION_SETTING], |row| row.get::<_, String>(0))
+        .optional()
+        .ctx("schema version")
+}
+
+/// What a database file already holds, as `existing_schema` judges it.
+#[derive(Debug, PartialEq, Eq)]
+enum ExistingSchema {
+    /// No tables yet: a new file.
+    Empty,
+    /// This build's multi-tenant schema.
+    Current,
+}
+
+/// Judges the database a file already holds, reading only (ADR-0023). A
+/// multi-tenant database must record this build's schema version: the first
+/// builds recorded none, and a newer release's schema may not be what this
+/// one expects. An earlier release's database has agents and users but no
+/// tenants, and is refused whole: its old tables would stay beside the new
+/// ones, holding users, password hashes and agent keys.
+fn existing_schema(conn: &Connection) -> StoreResult<ExistingSchema> {
+    if table_exists(conn, "tenants")? {
+        check_schema_version(stored_schema_version(conn)?.as_deref())?;
+        return Ok(ExistingSchema::Current);
+    }
+    if table_exists(conn, "agents")? || table_exists(conn, "users")? {
+        return Err(StoreError::failed(EARLIER_DATABASE));
+    }
+    Ok(ExistingSchema::Empty)
+}
+
 impl SqliteStore {
     pub(super) fn init_schema(&mut self) -> StoreResult<()> {
-        let conn = &self.conn;
-        // ADR-0023: an earlier release's database has agents and users but no
-        // tenants. Nothing is added to it: its old tables would stay beside the
-        // new ones, holding users, password hashes and agent keys. It is
-        // checked before the pragmas, since journal_mode=WAL is written to the
-        // file's header: a refused database is left as it was.
-        if !table_exists(conn, "tenants")? && (table_exists(conn, "agents")? || table_exists(conn, "users")?) {
-            return Err(StoreError::failed(EARLIER_DATABASE));
+        // A database this build refuses is left as it was, so the file is
+        // judged before the pragmas: journal_mode=WAL is written to its header.
+        let before = existing_schema(&self.conn)?;
+        exec(&self.conn, "PRAGMA journal_mode=WAL;")?;
+        exec(&self.conn, "PRAGMA foreign_keys=ON;")?;
+        if before == ExistingSchema::Current {
+            return Ok(());
         }
-        exec(conn, "PRAGMA journal_mode=WAL;")?;
-        exec(conn, "PRAGMA foreign_keys=ON;")?;
+        // The tables and the version are one transaction (SQLite's DDL is
+        // transactional): a crash part way leaves an empty file, never tables
+        // without the version that says which build made them. The file is
+        // judged again inside it, in case another server set it up meanwhile.
+        let tx = tx_begin(&mut self.conn, "sqlite schema")?;
+        if existing_schema(&tx)? == ExistingSchema::Current {
+            return Ok(());
+        }
         for sql in [
             CREATE_TENANTS,
             CREATE_GROUPS,
@@ -300,12 +348,16 @@ impl SqliteStore {
             CREATE_VIEWS,
             CREATE_RUNBOOKS,
         ] {
-            exec(conn, sql)?;
+            exec(&tx, sql)?;
         }
         for sql in CREATE_INDEXES {
-            exec(conn, sql)?;
+            exec(&tx, sql)?;
         }
-        Ok(())
+        tx.prepare_cached("INSERT INTO server_settings(key,value) VALUES(?,?);")
+            .ctx("prepare schema version record")?
+            .execute(params![SCHEMA_VERSION_SETTING, SCHEMA_VERSION.to_string()])
+            .ctx("step schema version record")?;
+        tx_commit(tx, "sqlite schema")
     }
 
     /// Creates the global tenant, its three groups and the built-in

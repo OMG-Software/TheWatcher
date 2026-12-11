@@ -50,6 +50,29 @@ use crate::zap::ZapHandler;
 use startup_signal::StartupSignal;
 
 /// Wall-clock milliseconds since the Unix epoch.
+/// Binds the key of every approved agent in ZAP so agents reconnect after a
+/// server restart without being approved again, and returns how many were
+/// bound. SEC-04: each key is bound to its agent_id so ZAP can report the
+/// authenticated identity of every CURVE peer. A suspended tenant's agents
+/// stay out until it is resumed (ADR-0018).
+pub fn bind_approved_agent_keys(store: &dyn Store, zap: &ZapHandler) -> StoreResult<usize> {
+    let suspended: HashSet<i64> = store
+        .list_tenants()?
+        .into_iter()
+        .filter(|tenant| tenant.suspended)
+        .map(|tenant| tenant.tenant_id)
+        .collect();
+    let mut bound = 0;
+    for agent in store.list_agents()? {
+        if agent.approved && !agent.curve_public_key_z85.is_empty() && !suspended.contains(&agent.tenant_id) {
+            zap.add_key(&agent.curve_public_key_z85, &agent.agent_id);
+            log::debug!("Loaded approved agent key into ZAP id={}", agent.agent_id);
+            bound += 1;
+        }
+    }
+    Ok(bound)
+}
+
 pub fn now_ms() -> i64 {
     crate::api::now_ms()
 }
@@ -228,16 +251,8 @@ impl Server {
         // #43: built once the pipeline exists; the engine routes its alerts through it.
         let status_engine = StatusEngine::with_pipeline(Arc::clone(&store), Arc::clone(&alerts));
 
-        // Pre-load all already-approved agents into the ZAP key set so they can
-        // reconnect after a server restart without needing re-approval. SEC-04:
-        // each key is bound to its agent_id so ZAP can report the authenticated
-        // identity for every CURVE peer.
-        for agent in store.list_agents()? {
-            if agent.approved {
-                zap.add_key(&agent.curve_public_key_z85, &agent.agent_id);
-                log::debug!("Loaded approved agent key into ZAP id={}", agent.agent_id);
-            }
-        }
+        let bound = bind_approved_agent_keys(&*store, &zap)?;
+        log::debug!("Loaded {bound} approved agent keys into ZAP");
 
         Ok(Self {
             config,

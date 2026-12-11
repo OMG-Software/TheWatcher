@@ -26,7 +26,8 @@ use thewatcher_server::store::postgres::PostgresStore;
 use thewatcher_server::store::postgres::raii::Connection;
 use thewatcher_server::store::{
     AgentConfigUpdate, AgentRecord, AlertCursor, AlertQuery, AlertRecord, Backend, EARLIER_DATABASE, LAST_ADMIN,
-    LogMatchRecord, MetricsRow, PasswordChangeStatus, SessionRecord, Store, StoreError, Synchronized, WallClock,
+    LogMatchRecord, MetricsRow, NEWER_SCHEMA, OLDER_SCHEMA, PasswordChangeStatus, SCHEMA_VERSION,
+    SCHEMA_VERSION_SETTING, SessionRecord, Store, StoreError, Synchronized, TENANT_IN_USE, WallClock,
 };
 
 /// A PostgreSQL test needs a schema of its own; without a server it skips.
@@ -381,6 +382,81 @@ fn given_a_schema_an_earlier_release_made_when_a_store_is_opened_then_it_is_refu
         );
     }
     assert_eq!(query_scalar(&format!("SELECT count(*) FROM {n}.users")), "1");
+}
+
+#[test]
+fn given_a_schema_an_earlier_build_of_this_release_made_when_a_store_is_opened_then_it_is_refused_and_nothing_is_created()
+ {
+    let schema = schema_or_skip!();
+    // GIVEN a schema with tenants and settings but no schema version, as the
+    // first multi-tenant builds made it
+    let n = schema.name();
+    run_sql(&format!(
+        "CREATE TABLE {n}.tenants (tenant_id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, \
+         is_global BOOLEAN NOT NULL, suspended BOOLEAN NOT NULL, created_at BIGINT NOT NULL)"
+    ))
+    .unwrap();
+    run_sql(&format!(
+        "CREATE TABLE {n}.server_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    ))
+    .unwrap();
+    run_sql(&format!(
+        "INSERT INTO {n}.tenants(name,is_global,suspended,created_at) VALUES('Global',TRUE,FALSE,0)"
+    ))
+    .unwrap();
+
+    // WHEN a store is opened on it
+    let error = match PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password) {
+        Ok(_) => panic!("a schema without a version must be refused"),
+        Err(error) => error.to_string(),
+    };
+
+    // THEN it is refused with the message that says what to do
+    assert_eq!(error, OLDER_SCHEMA);
+    // AND nothing was created beside its tables, and no version was written
+    for table in ["groups", "users", "sessions", "agents"] {
+        assert_eq!(
+            query_scalar(&format!(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema='{n}' AND table_name='{table}'"
+            )),
+            "0",
+            "table {table}"
+        );
+    }
+    assert_eq!(
+        query_scalar(&format!(
+            "SELECT count(*) FROM {n}.server_settings WHERE key='{SCHEMA_VERSION_SETTING}'"
+        )),
+        "0"
+    );
+}
+
+#[test]
+fn given_a_schema_a_newer_release_made_when_a_store_is_opened_then_it_is_refused() {
+    let schema = schema_or_skip!();
+    // GIVEN a schema whose version is newer than this build's
+    drop(PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password).expect("create the schema"));
+    let n = schema.name();
+    let newer = SCHEMA_VERSION + 1;
+    run_sql(&format!(
+        "UPDATE {n}.server_settings SET value='{newer}' WHERE key='{SCHEMA_VERSION_SETTING}'"
+    ))
+    .unwrap();
+
+    // WHEN a store is opened on it
+    let error = match PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password) {
+        Ok(_) => panic!("a newer release's schema must be refused"),
+        Err(error) => error.to_string(),
+    };
+
+    // THEN it is refused, and the newer version is left as it was
+    assert_eq!(error, NEWER_SCHEMA);
+    assert_eq!(
+        query_scalar(&format!(
+            "SELECT value FROM {n}.server_settings WHERE key='{SCHEMA_VERSION_SETTING}'"
+        )),
+        newer.to_string()
+    );
 }
 
 #[test]
@@ -1592,6 +1668,43 @@ fn given_a_held_admin_group_lock_when_an_admin_is_disabled_then_the_disable_wait
     assert!(blocked);
     assert_eq!(changed, 1);
     assert!(store.get_user(one).unwrap().expect("user").disabled);
+}
+
+#[test]
+fn given_an_agent_being_added_to_a_suspended_tenant_when_the_tenant_is_deleted_then_the_delete_waits_and_is_refused() {
+    let schema = schema_or_skip!();
+    // GIVEN a suspended tenant with no agents
+    let (store, waiter_pid) = open_shared(&schema);
+    let tenant = store
+        .create_tenant(&format!("doomed-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    assert_eq!(store.set_tenant_suspended(tenant, true).unwrap(), 1);
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut delete: BackgroundCall<Result<i32, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(&schema);
+    let mut observer = side_connection(&schema);
+    let holder_pid = holder.backend_pid();
+
+    // WHEN another transaction is adding an agent to it while the tenant is deleted
+    run(&mut holder, "BEGIN");
+    run(
+        &mut holder,
+        &format!("INSERT INTO agents(agent_id, tenant_id) VALUES('late-agent-{tenant}', {tenant})"),
+    );
+    {
+        let store = Arc::clone(&store);
+        delete.start(move || store.delete_tenant(tenant));
+    }
+    let blocked = wait_until_blocked_by(&mut observer, waiter_pid, holder_pid) && delete.running();
+    run(&mut holder, "COMMIT");
+    let result = delete.get().unwrap();
+
+    // THEN the delete waited for the agent, then refused, and the tenant and its agent remain
+    assert!(blocked);
+    assert_eq!(result, TENANT_IN_USE);
+    assert!(store.get_tenant(tenant).unwrap().is_some());
+    assert!(store.get_agent(&format!("late-agent-{tenant}")).unwrap().is_some());
 }
 
 // ── Self-service password change and enable (#145) ───────────────────────────

@@ -275,6 +275,26 @@ const ROWS: &[Row] = &[
     row("DELETE", "/api/views/{view_del_private}", "", OTHER),
     row("DELETE", "/api/views/{view_other_public}", "", OTHER),
     row("DELETE", "/api/views/999999", "", UNKNOWN_READ),
+    // ── Tenants and Control Panel ─────────────────────────────────────────
+    // Everyone reads the tenants they may view; only the global tenant's admins,
+    // acting in it, change tenants or read every agent and user on the server.
+    row("GET", "/api/tenants", "", ANYONE),
+    global_row("POST", "/api/tenants", r#"{"name":"New tenant","admin_login":"first-admin@example.com"}"#, CREATE_ADMIN),
+    global_row("PUT", "/api/tenants/{tenant_other}", r#"{"name":"Renamed tenant"}"#, ADMIN),
+    global_row("PUT", "/api/tenants/999999", r#"{"name":"Ghost tenant"}"#, UNKNOWN_ADMIN),
+    global_row("POST", "/api/tenants/{tenant_other}/suspend", "", ADMIN),
+    global_row("POST", "/api/tenants/{tenant_other}/resume", "", ADMIN),
+    global_row("POST", "/api/tenants/999999/suspend", "", UNKNOWN_ADMIN),
+    global_row("POST", "/api/tenants/999999/resume", "", UNKNOWN_ADMIN),
+    // The global tenant is never suspended or deleted.
+    global_row("POST", "/api/tenants/{tenant_global}/suspend", "", [401, 403, 403, 409]),
+    global_row("DELETE", "/api/tenants/{tenant_global}", "", [401, 403, 403, 409]),
+    // Only a suspended tenant with no agents is deleted.
+    global_row("DELETE", "/api/tenants/{tenant_other}", "", [401, 403, 403, 409]),
+    global_row("DELETE", "/api/tenants/{tenant_spare}", "", ADMIN),
+    global_row("DELETE", "/api/tenants/999999", "", UNKNOWN_ADMIN),
+    global_row("GET", "/api/control/agents", "", ADMIN),
+    global_row("GET", "/api/control/users", "", ADMIN),
     // ── Logout ────────────────────────────────────────────────────────────
     // Last: it ends the session the rows above use.
     row("POST", "/api/logout", "", [200, 200, 200, 200]),
@@ -441,6 +461,18 @@ fn build_world(fx: &ApiFixture, own: i64, other: i64, self_id: i64) -> World {
             .expect("a login not yet taken");
         w.set(key, id);
     }
+    w.set("tenant_global", GLOBAL_TENANT_ID);
+    w.set("tenant_other", other);
+    // A suspended tenant with a user and no agents: one that can be deleted.
+    let spare = fx.add_tenant("Spare tenant");
+    fx.add_user_in(spare, "spare-admin", Level::Admin);
+    assert_eq!(
+        fx.store
+            .set_tenant_suspended(spare, true)
+            .expect("suspend the spare tenant"),
+        1
+    );
+    w.set("tenant_spare", spare);
     w.set("member_add", fx.add_user_in(own, "member-add", Level::Viewer));
     w.set("member_remove", fx.add_user_in(own, "member-remove", Level::Operator));
     w.set("user_other", fx.add_user_in(other, "user-other", Level::Operator));
@@ -462,12 +494,25 @@ fn thresholds_body() -> Value {
     json!({ "thresholds": { "cpu": levels, "memory": levels, "disk": levels, "network": levels } })
 }
 
-/// Calls every row as a user of `level` (`None`: no session) of the global
-/// tenant or of a tenant of its own, and returns every mismatch as "METHOD
-/// path (body) as label: expected X, got Y".
-fn mismatches_for(label: &str, level: Option<Level>, column: usize, in_global_tenant: bool) -> Vec<String> {
+/// Where the session user lives, and which tenant its requests act in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Home {
+    /// A user of a tenant of its own, acting in it.
+    Tenant,
+    /// A user of the global tenant, acting in it; the world's records are the
+    /// global tenant's.
+    Global,
+    /// A user of the global tenant acting in another tenant through the tenant
+    /// header (ADR-0018): it must get what that tenant's own users get.
+    GlobalViewingTenant,
+}
+
+/// Calls every row as a user of `level` (`None`: no session) living as `home`
+/// says, and returns every mismatch as "METHOD path (body) as label: expected
+/// X, got Y".
+fn mismatches_for(label: &str, level: Option<Level>, column: usize, home: Home) -> Vec<String> {
     let fx = ApiFixture::new();
-    let own = if in_global_tenant {
+    let own = if home == Home::Global {
         GLOBAL_TENANT_ID
     } else {
         fx.add_tenant("Own tenant")
@@ -477,8 +522,10 @@ fn mismatches_for(label: &str, level: Option<Level>, column: usize, in_global_te
     let mut self_id = 0;
     if let Some(level) = level {
         let hash = sodium::hash_password(SUBJECT_PASSWORD).expect("hash the subject's password");
-        self_id = fx.add_user_with_hash_in(own, subject, level, &hash);
+        let lives_in = if home == Home::Tenant { own } else { GLOBAL_TENANT_ID };
+        self_id = fx.add_user_with_hash_in(lives_in, subject, level, &hash);
     }
+    let in_global_tenant = home == Home::Global;
     let world = build_world(&fx, own, other, self_id);
 
     let mut mismatches = Vec::new();
@@ -495,7 +542,11 @@ fn mismatches_for(label: &str, level: Option<Level>, column: usize, in_global_te
             Some(serde_json::from_str(&body_text).expect("a row's body is valid JSON"))
         };
 
-        let reply = fx.request(row.method, &path, subject, body.as_ref());
+        let reply = if home == Home::GlobalViewingTenant {
+            fx.request_in(own, row.method, &path, subject, body.as_ref())
+        } else {
+            fx.request(row.method, &path, subject, body.as_ref())
+        };
 
         let expected = if row.global_only && !in_global_tenant && column > 0 {
             403
@@ -516,7 +567,7 @@ fn mismatches_for(label: &str, level: Option<Level>, column: usize, in_global_te
 fn given_no_session_when_every_route_is_called_then_each_answers_the_documented_status() {
     // GIVEN a server with two tenants, agents in each, and no session
     // WHEN each route is called with a valid request
-    let mismatches = mismatches_for("no session", None, 0, false);
+    let mismatches = mismatches_for("no session", None, 0, Home::Tenant);
 
     // THEN the status matches the policy table
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
@@ -526,7 +577,7 @@ fn given_no_session_when_every_route_is_called_then_each_answers_the_documented_
 fn given_a_tenant_viewer_session_when_every_route_is_called_then_each_answers_the_documented_status() {
     // GIVEN a server with another tenant and a viewer of a tenant of its own
     // WHEN each route is called with a valid request
-    let mismatches = mismatches_for("tenant viewer", Some(Level::Viewer), 1, false);
+    let mismatches = mismatches_for("tenant viewer", Some(Level::Viewer), 1, Home::Tenant);
 
     // THEN the status matches the policy table
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
@@ -536,7 +587,7 @@ fn given_a_tenant_viewer_session_when_every_route_is_called_then_each_answers_th
 fn given_a_tenant_operator_session_when_every_route_is_called_then_each_answers_the_documented_status() {
     // GIVEN a server with another tenant and an operator of a tenant of its own
     // WHEN each route is called with a valid request
-    let mismatches = mismatches_for("tenant operator", Some(Level::Operator), 2, false);
+    let mismatches = mismatches_for("tenant operator", Some(Level::Operator), 2, Home::Tenant);
 
     // THEN the status matches the policy table
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
@@ -546,7 +597,7 @@ fn given_a_tenant_operator_session_when_every_route_is_called_then_each_answers_
 fn given_a_tenant_admin_session_when_every_route_is_called_then_each_answers_the_documented_status() {
     // GIVEN a server with another tenant and an admin of a tenant of its own
     // WHEN each route is called with a valid request
-    let mismatches = mismatches_for("tenant admin", Some(Level::Admin), 3, false);
+    let mismatches = mismatches_for("tenant admin", Some(Level::Admin), 3, Home::Tenant);
 
     // THEN the status matches the policy table
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
@@ -556,7 +607,7 @@ fn given_a_tenant_admin_session_when_every_route_is_called_then_each_answers_the
 fn given_a_global_viewer_session_when_every_route_is_called_then_each_answers_the_documented_status() {
     // GIVEN a server with another tenant and a viewer of the global tenant, which holds the same records
     // WHEN each route is called with a valid request
-    let mismatches = mismatches_for("global viewer", Some(Level::Viewer), 1, true);
+    let mismatches = mismatches_for("global viewer", Some(Level::Viewer), 1, Home::Global);
 
     // THEN the status matches the policy table
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
@@ -566,7 +617,7 @@ fn given_a_global_viewer_session_when_every_route_is_called_then_each_answers_th
 fn given_a_global_operator_session_when_every_route_is_called_then_each_answers_the_documented_status() {
     // GIVEN a server with another tenant and an operator of the global tenant
     // WHEN each route is called with a valid request
-    let mismatches = mismatches_for("global operator", Some(Level::Operator), 2, true);
+    let mismatches = mismatches_for("global operator", Some(Level::Operator), 2, Home::Global);
 
     // THEN the status matches the policy table, settings and reports included
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
@@ -576,8 +627,89 @@ fn given_a_global_operator_session_when_every_route_is_called_then_each_answers_
 fn given_a_global_admin_session_when_every_route_is_called_then_each_answers_the_documented_status() {
     // GIVEN a server with another tenant and an admin of the global tenant
     // WHEN each route is called with a valid request
-    let mismatches = mismatches_for("global admin", Some(Level::Admin), 3, true);
+    let mismatches = mismatches_for("global admin", Some(Level::Admin), 3, Home::Global);
 
     // THEN the status matches the policy table, settings and reports included
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn given_a_global_viewer_acting_in_a_tenant_when_every_route_is_called_then_each_answers_as_for_that_tenants_viewer() {
+    // GIVEN a global viewer who names another tenant in the tenant header
+    // WHEN each route is called with a valid request
+    let mismatches = mismatches_for(
+        "global viewer in a tenant",
+        Some(Level::Viewer),
+        1,
+        Home::GlobalViewingTenant,
+    );
+
+    // THEN each answers as it does for that tenant's own viewer
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn given_a_global_operator_acting_in_a_tenant_when_every_route_is_called_then_each_answers_as_for_that_tenants_operator()
+ {
+    // GIVEN a global operator who names another tenant in the tenant header
+    // WHEN each route is called with a valid request
+    let mismatches = mismatches_for(
+        "global operator in a tenant",
+        Some(Level::Operator),
+        2,
+        Home::GlobalViewingTenant,
+    );
+
+    // THEN each answers as it does for that tenant's own operator
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn given_a_global_admin_acting_in_a_tenant_when_every_route_is_called_then_each_answers_as_for_that_tenants_admin() {
+    // GIVEN a global admin who names another tenant in the tenant header
+    // WHEN each route is called with a valid request
+    let mismatches = mismatches_for(
+        "global admin in a tenant",
+        Some(Level::Admin),
+        3,
+        Home::GlobalViewingTenant,
+    );
+
+    // THEN each answers as it does for that tenant's own admin
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[test]
+fn given_a_tenant_admin_naming_another_tenant_when_every_route_is_called_then_each_signed_in_route_refuses_it() {
+    // GIVEN an admin of a tenant who names another tenant in the tenant header
+    let fx = ApiFixture::new();
+    let own = fx.add_tenant("Own tenant");
+    let other = fx.add_tenant("Other tenant");
+    let hash = sodium::hash_password(SUBJECT_PASSWORD).expect("hash the subject's password");
+    let self_id = fx.add_user_with_hash_in(own, "subject", Level::Admin, &hash);
+    let world = build_world(&fx, own, other, self_id);
+
+    // WHEN each route is called with a valid request
+    let mut mismatches = Vec::new();
+    for row in ROWS {
+        // Routes that answer without a session do not read the header.
+        if row.expect[0] != 401 {
+            continue;
+        }
+        let path = world.expand(row.path);
+        let body_text = match row.body {
+            "COLLECTOR" => collector_body(30, json!({})).to_string(),
+            "THRESHOLDS" => thresholds_body().to_string(),
+            other => world.expand(other),
+        };
+        let body: Option<Value> =
+            (!body_text.is_empty()).then(|| serde_json::from_str(&body_text).expect("valid JSON"));
+        let reply = fx.request_in(other, row.method, &path, "subject", body.as_ref());
+
+        // THEN every route that needs a session refuses it with 403
+        if reply.status != 403 {
+            mismatches.push(format!("{} {path}: expected 403, got {}", row.method, reply.status));
+        }
+    }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }

@@ -68,6 +68,12 @@ working document for audit, design review, and regression testing.
   optional pre-shared enrollment token, strict field validation, and an
   immutable first-seen public key for pending records. First approval still
   relies on administrator judgment.
+- Suspending a tenant cuts it off at once: its users' sessions are deleted in
+  the same transaction as the flag and sign-in checks the flag in the
+  statement that creates a session; its approved agents' keys are taken out of
+  ZAP under the change lock, so the data plane drops their connections at the
+  next frame, approvals of its agents are refused, and a restarted server
+  leaves its keys out until it is resumed.
 - The authenticated identity is agent_id, CURVE key and key-approval
   generation (ZAP user id `<agent_id>:<generation>:<z85 key>`). libzmq fixes
   it once, at the handshake, so the server also compares the session key with
@@ -103,8 +109,16 @@ working document for audit, design review, and regression testing.
   The tenant check for users and group membership runs inside the store's
   write transaction, so a record cannot change hands between the check and
   the write.
-- Only the global tenant's operators and admins change the server settings
-  and send reports; other tenants' users get 403.
+- Only the global tenant's operators and admins, acting in it, change the
+  server settings and send reports, and only its admins create, rename,
+  suspend, resume and delete tenants; everyone else gets 403.
+- The tenant a request acts in comes from the `X-TheWatcher-Tenant` header,
+  checked on every request against the user read with the session: only a
+  user of the global tenant may name a tenant other than their own, and acts
+  there at their own level. Anyone else gets 403 before the tenant is looked
+  up, so the header neither widens access nor reveals which tenant ids exist.
+  The session never stores the choice, so a forged or stale header changes
+  nothing a session could not already do.
 - An agent's tenant is set when its record is created and never changed by a
   heartbeat or a re-enrollment, so an agent cannot move itself into another
   tenant.
@@ -142,9 +156,12 @@ working document for audit, design review, and regression testing.
   command queueing, and webhook rejection.
 - Authentication and authorization events (login success, failure and
   lockout, logout, every 403, user create/disable/enable/delete, group
-  membership changes, password changes and session revocation) are written as
-  `AUDIT` lines at NOTICE with
-  the acting user, client address and target. Client-supplied values are
+  membership changes, password changes, session revocation and tenant
+  changes) are written as `AUDIT` lines at NOTICE with
+  the acting user, client address and target. An action taken in another
+  tenant through the tenant header also names that tenant (`tenant=<id>`), so
+  a global user's work in a tenant is attributed to them, not to the tenant's
+  users. Client-supplied values are
   sanitised so they cannot forge log lines. See `docs/logging.md`.
 - Log files are appended to and rotated by size (`LOG_MAX_SIZE_MB`,
   `LOG_MAX_FILES`), so a restart or crash does not erase earlier evidence and

@@ -23,12 +23,13 @@ use self::rows::{
     row_to_log_match, row_to_maintenance_window, row_to_metrics, row_to_pending_status, row_to_runbook, row_to_session,
     row_to_silence, row_to_status, row_to_tenant, row_to_user, row_to_view, view_config_json,
 };
-use self::rows::{int, text};
+use self::rows::{flag, int, text};
 use super::{
-    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, Backend, GroupRecord, IndicatorStatusRow,
-    InitialAdminPassword, LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, ONLY_GROUP, OUT_OF_SCOPE,
-    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, SessionRecord,
-    SilenceRecord, StatusHistoryRow, StoreError, StoreResult, TenantRecord, UserRecord, ViewRecord, WallClock,
+    AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, BUILT_IN_TENANT, Backend, GroupRecord,
+    IndicatorStatusRow, InitialAdminPassword, LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow,
+    NAME_TAKEN, NewTenant, ONLY_GROUP, OUT_OF_SCOPE, PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus,
+    PendingStatusRecord, RunbookRecord, SessionRecord, SilenceRecord, StatusHistoryRow, StoreError, StoreResult,
+    TENANT_IN_USE, TenantRecord, UserRecord, ViewRecord, WallClock,
 };
 use crate::access::{Level, login_key};
 use crate::indicators;
@@ -125,6 +126,17 @@ fn in_tx<T>(
 /// Runs a write and returns the number of rows it changed (`sqlite3_changes`).
 fn run(conn: &Connection, sql: &str, params: impl Params, what: &str) -> StoreResult<usize> {
     conn.prepare_cached(sql).ctx(what)?.execute(params).ctx(what)
+}
+
+/// The tenant's `(is_global, suspended)`, or None when there is no such tenant.
+fn tenant_flags(conn: &Connection, tenant_id: i64) -> StoreResult<Option<(bool, bool)>> {
+    first(
+        conn,
+        "SELECT is_global,suspended FROM tenants WHERE tenant_id=?;",
+        params![tenant_id],
+        "tenant flags",
+        |row| Ok((flag(row, 0)?, flag(row, 1)?)),
+    )
 }
 
 /// Every row of a read. A database error is an error, never "no rows".
@@ -831,6 +843,122 @@ impl Backend for SqliteStore {
         all(&self.conn, &sql, [], "list_tenants", row_to_tenant)
     }
 
+    fn create_tenant_with_admin(
+        &mut self,
+        name: &str,
+        admin_login: &str,
+        password_hash: &str,
+        created_at: i64,
+    ) -> StoreResult<NewTenant> {
+        // Rolls back unless committed: the tenant, its groups and its admin
+        // come together or not at all.
+        let tx = tx_begin(&mut self.conn, "sqlite exec")?;
+        let Some(tenant_id) = create_tenant_rows(&tx, None, name, false, created_at)? else {
+            return Ok(NewTenant::NameTaken);
+        };
+        let Some(admin_user_id) = create_user_row(&tx, tenant_id, admin_login, password_hash, Level::Admin)? else {
+            return Ok(NewTenant::LoginTaken);
+        };
+        run(
+            &tx,
+            "UPDATE users SET password_change_required=1 WHERE user_id=?;",
+            params![admin_user_id],
+            "step create_tenant_with_admin",
+        )?;
+        tx_commit(tx, "sqlite exec")?;
+        Ok(NewTenant::Created {
+            tenant_id,
+            admin_user_id,
+        })
+    }
+
+    fn rename_tenant(&mut self, tenant_id: i64, name: &str) -> StoreResult<i32> {
+        in_tx(&mut self.conn, true, |c| {
+            if tenant_flags(c, tenant_id)?.is_none() {
+                return Ok((0, false));
+            }
+            let taken = first(
+                c,
+                "SELECT 1 FROM tenants WHERE name=? AND tenant_id<>?;",
+                params![name, tenant_id],
+                "rename_tenant name",
+                |row| int(row, 0),
+            )?
+            .is_some();
+            if taken {
+                return Ok((NAME_TAKEN, false));
+            }
+            run(
+                c,
+                "UPDATE tenants SET name=? WHERE tenant_id=?;",
+                params![name, tenant_id],
+                "step rename_tenant",
+            )?;
+            Ok((1, true))
+        })
+    }
+
+    fn set_tenant_suspended(&mut self, tenant_id: i64, suspended: bool) -> StoreResult<i32> {
+        in_tx(&mut self.conn, true, |c| {
+            let Some((is_global, _)) = tenant_flags(c, tenant_id)? else {
+                return Ok((0, false));
+            };
+            if is_global {
+                return Ok((BUILT_IN_TENANT, false));
+            }
+            run(
+                c,
+                "UPDATE tenants SET suspended=? WHERE tenant_id=?;",
+                params![suspended, tenant_id],
+                "step set_tenant_suspended",
+            )?;
+            if suspended {
+                // Its users cannot sign in, and those signed in are signed out:
+                // a resume does not bring the sessions back.
+                run(
+                    c,
+                    "DELETE FROM sessions WHERE user_id IN (SELECT user_id FROM users WHERE tenant_id=?);",
+                    params![tenant_id],
+                    "step set_tenant_suspended sessions",
+                )?;
+            }
+            Ok((1, true))
+        })
+    }
+
+    fn delete_tenant(&mut self, tenant_id: i64) -> StoreResult<i32> {
+        // BEGIN IMMEDIATE: no agent can join the tenant between the count and
+        // the delete.
+        in_tx(&mut self.conn, true, |c| {
+            let Some((is_global, suspended)) = tenant_flags(c, tenant_id)? else {
+                return Ok((0, false));
+            };
+            if is_global {
+                return Ok((BUILT_IN_TENANT, false));
+            }
+            let agents = first(
+                c,
+                "SELECT COUNT(*) FROM agents WHERE tenant_id=?;",
+                params![tenant_id],
+                "delete_tenant agents",
+                |row| int(row, 0),
+            )?
+            .unwrap_or(0);
+            if !suspended || agents > 0 {
+                return Ok((TENANT_IN_USE, false));
+            }
+            // Groups, users (and so memberships and sessions), views,
+            // silences, maintenance windows and runbooks cascade.
+            run(
+                c,
+                "DELETE FROM tenants WHERE tenant_id=?;",
+                params![tenant_id],
+                "step delete_tenant",
+            )?;
+            Ok((1, true))
+        })
+    }
+
     fn list_groups(&mut self, tenant_id: i64) -> StoreResult<Vec<GroupRecord>> {
         all(
             &self.conn,
@@ -870,6 +998,11 @@ impl Backend for SqliteStore {
     fn list_users(&mut self, tenant_id: i64) -> StoreResult<Vec<UserRecord>> {
         let sql = format!("{USER_SELECT} WHERE u.tenant_id=? ORDER BY u.login_key;");
         all(&self.conn, &sql, params![tenant_id], "list_users", row_to_user)
+    }
+
+    fn list_all_users(&mut self) -> StoreResult<Vec<UserRecord>> {
+        let sql = format!("{USER_SELECT} ORDER BY u.tenant_id, u.login_key;");
+        all(&self.conn, &sql, [], "list_all_users", row_to_user)
     }
 
     fn create_user(
@@ -1000,7 +1133,7 @@ impl Backend for SqliteStore {
     fn update_user_password(&mut self, user_id: i64, password_hash: &str) -> StoreResult<()> {
         run(
             &self.conn,
-            "UPDATE users SET password_hash=? WHERE user_id=?;",
+            "UPDATE users SET password_hash=?,password_change_required=0 WHERE user_id=?;",
             params![password_hash, user_id],
             "step update_user_password",
         )
@@ -1098,7 +1231,7 @@ impl Backend for SqliteStore {
         let tx = tx_begin(&mut self.conn, "sqlite exec")?;
         let changed = run(
             &tx,
-            "UPDATE users SET password_hash=? WHERE user_id=?;",
+            "UPDATE users SET password_hash=?,password_change_required=0 WHERE user_id=?;",
             params![password_hash, user_id],
             "step update_user_password",
         )?;
@@ -1139,7 +1272,7 @@ impl Backend for SqliteStore {
         // expires_at > now, the same test get_session applies.
         let changed = run(
             &tx,
-            "UPDATE users SET password_hash=? \
+            "UPDATE users SET password_hash=?,password_change_required=0 \
              WHERE user_id=? AND password_hash=? AND disabled=0 \
              AND EXISTS (SELECT 1 FROM sessions \
              WHERE sessions.token=? AND sessions.user_id=users.user_id \
@@ -1194,7 +1327,7 @@ impl Backend for SqliteStore {
         let tx = tx_begin(&mut self.conn, "sqlite exec")?;
         let changed = run(
             &tx,
-            "UPDATE users SET password_hash=? WHERE user_id=? AND password_hash=? AND disabled=0;",
+            "UPDATE users SET password_hash=?,password_change_required=0 WHERE user_id=? AND password_hash=? AND disabled=0;",
             params![new_hash, session.user_id, expected_hash],
             "step update_user_password_if_current",
         )?;

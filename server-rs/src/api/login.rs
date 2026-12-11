@@ -131,10 +131,12 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // - ADR-0016: the first password of a new database's built-in admin, while
     //   the account still has the hash it was created with. Any new password
     //   gets a new salt, so this holds whichever route changed it.
+    // - ADR-0018: a password someone else chose, such as a new tenant's first
+    //   admin's, until the account's own user sets one.
     let published = password == DEFAULT_ADMIN_PASSWORD;
     let initial = api.store().get_setting(INITIAL_ADMIN_PASSWORD_HASH_SETTING, "")?;
     let first_password = !initial.is_empty() && initial == user.password_hash;
-    if new_password.is_none() && (published || first_password) {
+    if new_password.is_none() && (published || first_password || user.password_change_required) {
         api.audit("login", "password_change_required", &user.login, &remote, "");
         // Already audited; the post-routing step must not add a
         // permission_denied line for the same 403.
@@ -153,6 +155,7 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         user_id: user.user_id,
         login: user.login.clone(),
         tenant_id: user.tenant_id,
+        user_tenant_id: user.tenant_id,
         global: user.tenant_id == GLOBAL_TENANT_ID,
         level: user.level,
         created_at: now,
@@ -204,13 +207,13 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     Ok(())
 }
 
-/// Who is signed in: the login, the level, the tenant and whether it is the
-/// global one.
+/// Who is signed in: the login, the level, the user's own tenant (whichever
+/// tenant the request named) and whether it is the global one.
 fn session_to_json(session: &SessionRecord) -> Value {
     json!({
         "login": session.login,
         "level": session.level.name(),
-        "tenant_id": session.tenant_id,
+        "tenant_id": session.user_tenant_id,
         "global": session.global,
     })
 }

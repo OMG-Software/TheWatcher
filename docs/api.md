@@ -30,7 +30,8 @@ it, whichever account has that one (the same ADR). A login with either is
 answered `403` with `"password_change_required": true` and sets no cookie.
 Sending the same login again with `new_password` replaces the password, ends
 the account's other sessions and signs in. Any login may carry `new_password`
-to change the password as it signs in.
+to change the password as it signs in. The same applies to a new tenant's first
+admin, whose password `POST /api/tenants` generated, until it is changed.
 
 A new password, wherever it is chosen (`new_password`, `POST /api/users` and
 `PUT /api/users/:id/password`), must have at least 15 characters (counted as
@@ -51,10 +52,36 @@ groups `viewer`, `operator` and `admin`.
 | viewer | any signed-in user |
 | operator | a member of the tenant's `operator` or `admin` group |
 | admin | a member of the tenant's `admin` group |
-| global operator | an operator or admin of the global tenant |
+| global operator | an operator or admin of the global tenant, acting in it |
+| global admin | an admin of the global tenant, acting in it |
 
 For routes marked "agent access", the agent must be one of the caller's
 tenant: `404` for an unknown agent, then `403` for another tenant's.
+
+A user of the global tenant works in another tenant by naming it in the
+`X-TheWatcher-Tenant` header, which holds the tenant's id
+([ADR-0018](adr/0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md)).
+The request then acts in that tenant at the user's own level: "the tenant"
+and "the caller's tenant" on this page mean the tenant named. A request
+without the header acts in the user's own tenant, and so does one that names
+it. The session does not keep the choice: every request names its tenant.
+
+- A value that is not a tenant id (digits only, above zero) is `400`.
+- A user outside the global tenant who names another tenant gets `403`
+  whether or not it exists.
+- A global user who names a tenant that does not exist gets `404`. A suspended
+  tenant may be named, so its agents can be deleted before the tenant is.
+- Your own account stays yours: `GET /api/session` reports your own tenant,
+  and `PUT /api/users/:id/password` for your own id works whichever tenant is
+  named.
+- Routes for "global operator" or "global admin" answer only in the global
+  tenant: a global user naming another tenant gets what that tenant's users
+  get, `403`.
+- Changes made in another tenant are audited with ` tenant=<id>` at the end of
+  the line (see [logging](logging.md)).
+
+A loopback dashboard on another port may send the header: the preflight
+answer allows `Content-Type, X-TheWatcher-Tenant`.
 
 ### Requests and responses
 
@@ -102,7 +129,7 @@ Every failure uses one shape: `{"error": "<message>"}` with one of:
 | 401 | No valid session, or wrong credentials. |
 | 403 | Signed in but not allowed (level too low, a record of another tenant, cross-origin request). |
 | 404 | The id in the path, or the agent or user id named in the body, does not exist. |
-| 409 | The request conflicts with existing data (a login already taken in any tenant, public key already bound to another agent) or a membership rule (the tenant's last admin, a user's only group, the built-in admin). A login that two requests create at the same moment is also 409: the database constraint decides, not a prior lookup. |
+| 409 | The request conflicts with existing data (a login already taken in any tenant, a tenant name already taken, public key already bound to another agent) or a rule (the tenant's last admin, a user's only group, the built-in admin, the global tenant, a tenant deleted while active or with agents, an agent of a suspended tenant approved). A login that two requests create at the same moment is also 409: the database constraint decides, not a prior lookup. |
 | 415 | `Content-Type` is not JSON: its media type (the part before any `;`, ignoring surrounding spaces and case) is not exactly `application/json`, or the request has more than one `Content-Type` header. `application/json; charset=utf-8` is accepted; `application/jsonp`, `application/json-patch+json` and `text/plain` are not. |
 | 429 | Login throttled. |
 | 500 | Server fault, such as a database error. The message is always `internal error`; the cause is in the server log. Input the client got wrong is never a 500, and a database failure is never reported as a 400. |
@@ -170,7 +197,7 @@ dashboard pages with the cursor.
 | --- | --- | --- | --- |
 | `POST /api/login` | none | `{login, password, new_password?}` | `200 {login, level, tenant_id, global}` and the session cookie; the login is found without regard to capitals, and the throttle counts by its lower-cased form; with `new_password`, the password is replaced and the account's other sessions end, in the same transaction. `400` bad body, over-long credentials, or a `new_password` that is not a [new password](#authentication) (fewer than 15 characters, over 256 bytes, the default password, or the password it replaces); `401` invalid credentials; `403 {error, password_change_required: true}` the password is the generated first one or the default one and `new_password` is missing; `429` throttled. |
 | `POST /api/logout` | none | none | `200 {ok}`; clears the cookie. |
-| `GET /api/session` | session | none | `200 {login, level, tenant_id, global}`: `level` is `viewer`, `operator` or `admin`, read again on every request; `global` is true for the global tenant. |
+| `GET /api/session` | session | none | `200 {login, level, tenant_id, global}`: `level` is `viewer`, `operator` or `admin`, read again on every request; `tenant_id` is the user's own tenant, whichever tenant the request names; `global` is true for the global tenant. |
 
 ## Groups and users
 
@@ -199,7 +226,7 @@ tenant's. In this release every enrolled agent joins the global tenant.
 | --- | --- | --- | --- |
 | `GET /api/pending-enrollments` | viewer | none | Array of the tenant's agent records awaiting approval. |
 | `GET /api/agents` | viewer | none | Array of the tenant's approved agents. Each agent carries `config_revision` (a hash of what the Configure modal saves) and `indicator_status` (`{indicator: status}`, the status engine's verdict per indicator). |
-| `POST /api/agents/:id/approve` | operator, agent access | none (a body is ignored) | `{ok}`. `409` the agent is not pending, or its public key is already bound to another approved agent of any tenant. |
+| `POST /api/agents/:id/approve` | operator, agent access | none (a body is ignored) | `{ok}`. `409` the agent is not pending, its tenant is suspended, or its public key is already bound to another approved agent of any tenant. |
 | `POST /api/agents/:id/reject` | operator, agent access | none | `{ok}`. `404` unknown agent, `409` the agent is not pending (a pending agent has no key in ZAP yet, so none is removed). |
 | `DELETE /api/agents/:id` | admin, agent access | none | `{ok}`. Removes the agent, its metrics and alerts, and in one transaction its silences, maintenance windows, agent runbooks and its id in views, so a re-enrolled agent starts clean. A view whose stored config cannot be decoded and mentions the agent makes the delete fail with `500` (nothing is deleted) rather than keeping the id. |
 | `POST /api/agents/:id/command` | operator, agent access | `{command_type, args?}` (`args` is an array of at most 4096 integers from 0 to 255, checked before it becomes bytes; omitted and empty are valid) | `{ok, command_id}`. `400` malformed body, `command_type` that is not an integer from 0 to 255 (it is never wrapped), or unknown `command_type`, `409` the agent is offline. The body is validated first, so an invalid body is `400` for an offline agent too; `409` is only for a valid request. |
@@ -280,3 +307,21 @@ when public, visible to everyone in the tenant.
 | `GET /api/settings` | global operator | none | `{webhook_url, offline_after_seconds, escalation_timeout_seconds, metrics_retention_days, status_history_retention_days, alerts_retention_days, log_matches_retention_days, reports_enabled, reports_schedule, reports_hour, reports_day_of_week, reports_webhook_url}`. A stored value that is not a number is reported as its default. An operator sees the webhook URLs masked and `webhooks_masked: true`. |
 | `PUT /api/settings` | global operator | any of the fields above | `{ok}`. Each field has its own type: a whole number for the numeric settings, a boolean for `reports_enabled`, a string for `reports_schedule` and the webhook URLs. A field of the wrong type, or a value outside what it allows, is `400`, and then nothing is stored. Allowed: `offline_after_seconds` 10 to 86400, `escalation_timeout_seconds` 60 to 604800, `metrics_retention_days` 1 to 365, `status_history_retention_days`, `alerts_retention_days` and `log_matches_retention_days` 1 to 3650, `reports_schedule` `daily` or `weekly`, `reports_hour` 0 to 23, `reports_day_of_week` 0 to 6, a webhook URL at most 2048 bytes. Only an admin may change a webhook URL (`403` otherwise); the masked form or an omitted field means unchanged. |
 | `POST /api/reports/send` | global operator | none | `{sent, report}`; builds and sends the fleet digest now. |
+
+## Tenants and Control Panel
+
+A tenant is shown as `{tenant_id, name, global, suspended, created_at,
+agent_count, user_count}`. A change to an agent or user of another tenant is
+made by naming that tenant in `X-TheWatcher-Tenant` and using the usual route:
+there are no cross-tenant action routes.
+
+| Route | Level | Request | Response and errors |
+| --- | --- | --- | --- |
+| `GET /api/tenants` | viewer | none | Array of tenants by id: every tenant for a user of the global tenant, whichever tenant it names; only their own for anyone else. |
+| `POST /api/tenants` | global admin | `{name, admin_login}` | `201 {tenant_id, admin_user_id, admin_password}`: the tenant, its three groups and its first admin, in one transaction. `admin_password` is generated, shown only in this answer and never logged; it must be changed at the first sign-in. `400` a `name` that is empty, over 64 bytes, begins or ends with spaces or holds a control character, or an `admin_login` that is not an email address; `409` the name or the login is taken. Audited as `tenant_create`. |
+| `PUT /api/tenants/:id` | global admin | `{name}` | `{ok}`; renames the tenant, the global one included. `400` as above, `404` unknown tenant, `409` the name is taken. Audited as `tenant_rename`. |
+| `POST /api/tenants/:id/suspend` | global admin | none | `{ok}`; the tenant's users are signed out and cannot sign in, its approved agents' keys are taken out of ZAP (their connections drop, and a restarted server leaves them out), and its pending agents cannot be approved. `404` unknown tenant, `409` the global tenant. Audited as `tenant_suspend`. |
+| `POST /api/tenants/:id/resume` | global admin | none | `{ok}`; the users may sign in again (their old sessions stay ended) and the approved agents' keys are bound again. `404` unknown tenant, `409` the global tenant. Audited as `tenant_resume`. |
+| `DELETE /api/tenants/:id` | global admin | none | `{ok}`; deletes a suspended tenant with no agents, and with it its groups, users, sessions, views, silences, maintenance windows and runbooks. Delete its agents first, in the tenant. `404` unknown tenant, `409` the global tenant, a tenant that is not suspended, or one that still has agents. Audited as `tenant_delete`. |
+| `GET /api/control/agents` | global admin | none | Every agent on the server: array of `{agent_id, hostname, platform, ip_address, approved, rejected, connected, maintenance, last_seen, tenant_id, tenant_name}`. |
+| `GET /api/control/users` | global admin | none | Every user on the server by tenant, then login: array of `{user_id, login, level, built_in, disabled, password_change_required, tenant_id, tenant_name}`. |

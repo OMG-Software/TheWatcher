@@ -1,0 +1,265 @@
+//! The tenant a request acts in (ADR-0018): a user of the global tenant names
+//! another tenant in the tenant header and acts there at their own level;
+//! anyone else who names another tenant is refused.
+
+mod support;
+
+use serde_json::{Value, json};
+use support::api::{ApiFixture, ApiReply, GLOBAL_TENANT_ID, Level, now_ms};
+use support::captured_log::CapturedLog;
+use thewatcher_server::sodium;
+
+const HOUR_MS: i64 = 3_600_000;
+const PASSWORD: &str = "the-current-password";
+
+/// The global tenant with an agent, a viewer and an admin; tenant "Other" with
+/// an agent and an admin.
+struct World {
+    fx: ApiFixture,
+    other: i64,
+}
+
+fn world() -> World {
+    let fx = ApiFixture::new();
+    let other = fx.add_tenant("Other");
+    fx.add_agent_in(GLOBAL_TENANT_ID, "global-agent", true);
+    fx.add_agent_in(other, "other-agent", true);
+    fx.add_user("g-viewer", Level::Viewer);
+    fx.add_user("g-admin", Level::Admin);
+    fx.add_user_in(other, "o-admin", Level::Admin);
+    World { fx, other }
+}
+
+fn agent_ids(reply: &ApiReply) -> Vec<String> {
+    reply
+        .body
+        .as_array()
+        .expect("a list of agents")
+        .iter()
+        .map(|agent| agent["agent_id"].as_str().expect("an agent id").to_string())
+        .collect()
+}
+
+fn silence_on(agent_id: &str) -> Value {
+    json!({ "agent_id": agent_id, "reason": "maintenance", "until_ms": now_ms() + HOUR_MS })
+}
+
+#[test]
+fn given_a_global_admin_without_the_header_when_agents_are_listed_then_only_the_global_tenants_are_there() {
+    // GIVEN agents in the global tenant and in another
+    let w = world();
+    // WHEN a global admin lists agents without naming a tenant
+    let reply = w.fx.request("GET", "/api/agents", "g-admin", None);
+    // THEN the list is the global tenant's
+    assert_eq!(reply.status, 200);
+    assert_eq!(agent_ids(&reply), vec!["global-agent"]);
+}
+
+#[test]
+fn given_a_global_admin_naming_another_tenant_when_it_reads_and_changes_then_it_acts_in_that_tenant() {
+    // GIVEN agents in the global tenant and in another
+    let w = world();
+    // WHEN a global admin names the other tenant, lists its agents and silences one
+    let listed = w.fx.request_in(w.other, "GET", "/api/agents", "g-admin", None);
+    let read =
+        w.fx.request_in(w.other, "GET", "/api/agents/other-agent/history", "g-admin", None);
+    let silenced = w.fx.request_in(
+        w.other,
+        "POST",
+        "/api/silences",
+        "g-admin",
+        Some(&silence_on("other-agent")),
+    );
+    // THEN it sees that tenant's agents only, and the silence belongs to that tenant
+    assert_eq!(listed.status, 200);
+    assert_eq!(agent_ids(&listed), vec!["other-agent"]);
+    assert_eq!(read.status, 200);
+    assert_eq!(silenced.status, 200, "{:?}", silenced.body);
+    let silences = w.fx.store.list_silences(w.other).unwrap();
+    assert_eq!(silences.len(), 1);
+    assert!(w.fx.store.list_silences(GLOBAL_TENANT_ID).unwrap().is_empty());
+    // AND the global tenant's agent is out of reach while it acts there
+    let global_agent =
+        w.fx.request_in(w.other, "GET", "/api/agents/global-agent/history", "g-admin", None);
+    assert_eq!(global_agent.status, 403);
+}
+
+#[test]
+fn given_a_global_viewer_naming_another_tenant_when_it_changes_something_then_its_level_still_applies() {
+    // GIVEN a global viewer
+    let w = world();
+    // WHEN it names the other tenant, reads, and tries to silence an agent there
+    let listed = w.fx.request_in(w.other, "GET", "/api/agents", "g-viewer", None);
+    let silenced = w.fx.request_in(
+        w.other,
+        "POST",
+        "/api/silences",
+        "g-viewer",
+        Some(&silence_on("other-agent")),
+    );
+    // THEN it may read but not change: it acts at its own level, not as an admin there
+    assert_eq!(listed.status, 200);
+    assert_eq!(silenced.status, 403);
+    assert!(w.fx.store.list_silences(w.other).unwrap().is_empty());
+}
+
+#[test]
+fn given_a_user_of_another_tenant_naming_a_tenant_when_it_calls_a_route_then_only_its_own_is_allowed() {
+    // GIVEN an admin of the other tenant
+    let w = world();
+    // WHEN it names the global tenant, its own tenant, and a tenant that does not exist
+    let global = w.fx.request_in(GLOBAL_TENANT_ID, "GET", "/api/agents", "o-admin", None);
+    let own = w.fx.request_in(w.other, "GET", "/api/agents", "o-admin", None);
+    let unknown = w.fx.request_in(999_999, "GET", "/api/agents", "o-admin", None);
+    // THEN another tenant is refused, known or not, and its own is as without the header
+    assert_eq!(global.status, 403);
+    assert_eq!(unknown.status, 403);
+    assert_eq!(own.status, 200);
+    assert_eq!(agent_ids(&own), vec!["other-agent"]);
+}
+
+#[test]
+fn given_a_global_admin_naming_an_unknown_tenant_when_it_calls_a_route_then_it_is_404() {
+    // GIVEN a global admin
+    let w = world();
+    // WHEN it names a tenant that does not exist
+    let reply = w.fx.request_in(999_999, "GET", "/api/agents", "g-admin", None);
+    // THEN the answer is 404
+    assert_eq!(reply.status, 404);
+}
+
+#[test]
+fn given_a_malformed_tenant_header_when_a_route_is_called_then_it_is_400() {
+    // GIVEN a global admin
+    let w = world();
+    for value in ["abc", "0", "-1", "1.5", " 2x", "99999999999999999999", "+3"] {
+        // WHEN the header holds something other than a tenant id
+        let reply = w.fx.request_with_tenant(value, "GET", "/api/agents", "g-admin", None);
+        // THEN the request is refused as malformed
+        assert_eq!(reply.status, 400, "header {value:?}");
+    }
+}
+
+#[test]
+fn given_a_suspended_tenant_when_a_global_admin_names_it_then_it_can_still_be_viewed() {
+    // GIVEN a suspended tenant
+    let w = world();
+    assert_eq!(w.fx.store.set_tenant_suspended(w.other, true).unwrap(), 1);
+    // WHEN a global admin names it
+    let reply = w.fx.request_in(w.other, "GET", "/api/agents", "g-admin", None);
+    // THEN its agents can still be seen, so they can be deleted before the tenant
+    assert_eq!(reply.status, 200);
+    assert_eq!(agent_ids(&reply), vec!["other-agent"]);
+}
+
+#[test]
+fn given_a_global_admin_viewing_another_tenant_when_it_changes_its_own_password_then_the_header_does_not_get_in_the_way()
+ {
+    // GIVEN a global admin with a known password, viewing the other tenant
+    let w = world();
+    let hash = sodium::hash_password(PASSWORD).expect("hash the password");
+    let self_id = w.fx.add_user_with_hash("g-self", Level::Admin, &hash);
+    // WHEN it changes its own password with the header still naming the other tenant
+    let body = json!({ "password": "another-long-password", "current_password": PASSWORD });
+    let reply = w.fx.request_in(
+        w.other,
+        "PUT",
+        &format!("/api/users/{self_id}/password"),
+        "g-self",
+        Some(&body),
+    );
+    // THEN the change goes ahead
+    assert_eq!(reply.status, 200, "{:?}", reply.body);
+}
+
+#[test]
+fn given_a_global_admin_viewing_another_tenant_when_it_reads_its_session_then_the_session_names_its_own_tenant() {
+    // GIVEN a global admin viewing the other tenant
+    let w = world();
+    // WHEN it reads its session
+    let reply = w.fx.request_in(w.other, "GET", "/api/session", "g-admin", None);
+    // THEN the session is still the global tenant's user
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body["tenant_id"], GLOBAL_TENANT_ID);
+    assert_eq!(reply.body["global"], true);
+}
+
+#[test]
+fn given_a_global_admin_viewing_another_tenant_when_it_reads_the_server_settings_then_it_is_refused_as_that_tenant_would_be()
+ {
+    // GIVEN a global admin
+    let w = world();
+    // WHEN it reads the settings while viewing the other tenant, and then without the header
+    let viewing = w.fx.request_in(w.other, "GET", "/api/settings", "g-admin", None);
+    let home = w.fx.request("GET", "/api/settings", "g-admin", None);
+    // THEN the settings are out of reach in the other tenant, and in reach at home
+    assert_eq!(viewing.status, 403);
+    assert_eq!(home.status, 200);
+}
+
+#[test]
+fn given_a_global_admin_viewing_another_tenant_when_it_creates_a_user_then_the_user_is_that_tenants_and_the_audit_names_the_tenant()
+ {
+    // GIVEN a captured log and a global admin
+    let log = CapturedLog::new();
+    let w = world();
+    // WHEN it creates a user while viewing the other tenant, and another at home
+    let body = json!({ "login": "new@other.test", "password": "a-long-enough-password", "group": "viewer" });
+    let viewing = w.fx.request_in(w.other, "POST", "/api/users", "g-admin", Some(&body));
+    let body = json!({ "login": "new@global.test", "password": "a-long-enough-password", "group": "viewer" });
+    let home = w.fx.request("POST", "/api/users", "g-admin", Some(&body));
+    // THEN the first user belongs to the other tenant and the second to the global one
+    assert_eq!(viewing.status, 200, "{:?}", viewing.body);
+    assert_eq!(home.status, 200, "{:?}", home.body);
+    let created =
+        w.fx.store
+            .get_user_by_login("new@other.test")
+            .unwrap()
+            .expect("created");
+    assert_eq!(created.tenant_id, w.other);
+    let created =
+        w.fx.store
+            .get_user_by_login("new@global.test")
+            .unwrap()
+            .expect("created");
+    assert_eq!(created.tenant_id, GLOBAL_TENANT_ID);
+    // AND the audit line names the tenant the admin acted in, only when it is not its own
+    log.settle();
+    let text = log.read();
+    let line = |target: &str| {
+        text.lines()
+            .find(|line| line.contains("event=user_create") && line.contains(target))
+            .unwrap_or_else(|| panic!("an audit line for {target}"))
+            .to_string()
+    };
+    assert!(
+        line("new@other.test").contains(&format!("tenant={}", w.other)),
+        "{}",
+        line("new@other.test")
+    );
+    assert!(
+        !line("new@global.test").contains("tenant="),
+        "{}",
+        line("new@global.test")
+    );
+}
+
+#[test]
+fn given_a_user_of_another_tenant_naming_the_global_tenant_when_it_is_refused_then_the_denial_is_audited_with_the_tenant()
+ {
+    // GIVEN a captured log and an admin of the other tenant
+    let log = CapturedLog::new();
+    let w = world();
+    // WHEN it names the global tenant
+    let reply = w.fx.request_in(GLOBAL_TENANT_ID, "GET", "/api/agents", "o-admin", None);
+    // THEN the denial is audited with its login and the tenant it named
+    assert_eq!(reply.status, 403);
+    log.settle();
+    let text = log.read();
+    let denial = text
+        .lines()
+        .find(|line| line.contains("event=permission_denied"))
+        .expect("a denial line");
+    assert!(denial.contains("user=\"o-admin\""), "{denial}");
+    assert!(denial.contains(&format!("tenant={GLOBAL_TENANT_ID}")), "{denial}");
+}

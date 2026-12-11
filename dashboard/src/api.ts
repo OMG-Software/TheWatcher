@@ -2,16 +2,20 @@ import type {
   AgentCollectorConfigUpdate,
   AgentRecord,
   AlertRecord,
+  ControlAgentRecord,
+  ControlUserRecord,
   GroupRecord,
   LogMatchRecord,
   MaintenanceWindowRecord,
   MetricsSnapshot,
+  NewTenant,
   RunbookRecord,
   ServerSettings,
   SessionInfo,
   IndicatorKind,
   SilenceRecord,
   StatusHistoryRow,
+  TenantRecord,
   UserLevel,
   UserRecord,
   ViewRecord,
@@ -51,9 +55,25 @@ const unauthorizedListeners = new Set<() => void>();
 // value it started under, so a late 401 from an earlier session cannot end a newer one.
 let sessionGeneration = 0;
 
-/** Tells the client the session changed; a 401 from a request that started before this is ignored. */
+/** The request header that names the tenant a request acts in (ADR-0018). */
+export const TENANT_HEADER = 'X-TheWatcher-Tenant';
+
+// The tenant this tab works in, named in every request: null for the user's own. It lives in this
+// tab's memory only, so two tabs can work in two tenants and neither changes where the other acts.
+let actingTenantId: number | null = null;
+
+/** Chooses the tenant this tab's requests act in: null for the user's own. Only a global user may name another. */
+export function setActingTenant(tenantId: number | null): void {
+  actingTenantId = tenantId;
+}
+
+/**
+ * Tells the client the session changed; a 401 from a request that started before this is ignored, and the
+ * tenant chosen under the old session is dropped, so the next user starts in their own.
+ */
 export function markSessionChanged(): void {
   sessionGeneration++;
+  actingTenantId = null;
 }
 
 /** Registers a callback for "the session is no longer valid"; returns the unsubscribe function. */
@@ -89,9 +109,16 @@ async function readError(response: Response): Promise<ApiError> {
   return new ApiError(response.status, message, passwordChangeRequired);
 }
 
-async function request<T>(path: string, init: RequestInit, signedOutIsNormal = false, signal?: AbortSignal): Promise<T> {
+/**
+ * Sends a request. `ownTenant` keeps it in the user's own tenant whatever this tab works in: for the session
+ * and for what belongs to the whole server (tenants, Control Panel).
+ */
+async function request<T>(path: string, init: RequestInit, signedOutIsNormal = false, signal?: AbortSignal, ownTenant = false): Promise<T> {
   const generation = sessionGeneration;
-  const response = await fetch(`${API_BASE}${path}`, { ...init, credentials: 'include', ...(signal ? { signal } : {}) });
+  const tenantId = ownTenant || signedOutIsNormal ? null : actingTenantId;
+  const sent =
+    tenantId === null ? init : { ...init, headers: { ...(init.headers as Record<string, string> | undefined), [TENANT_HEADER]: String(tenantId) } };
+  const response = await fetch(`${API_BASE}${path}`, { ...sent, credentials: 'include', ...(signal ? { signal } : {}) });
   if (!response.ok) {
     // Only the session the request started under may be ended by its 401.
     if (response.status === 401 && !signedOutIsNormal && generation === sessionGeneration) unauthorizedListeners.forEach((listener) => listener());
@@ -463,4 +490,54 @@ export async function createRunbook(indicator: string, status: string, url: stri
 
 export async function deleteRunbook(runbookId: number): Promise<void> {
   await mutateJson<{ ok: boolean }>(`/api/runbooks/${runbookId}`, { method: 'DELETE' });
+}
+
+/** Every tenant for a global user, their own for anyone else. Always asked in the user's own tenant. */
+export async function fetchTenants(signal?: AbortSignal): Promise<TenantRecord[]> {
+  return request<TenantRecord[]>('/api/tenants', {}, false, signal, true);
+}
+
+/** Creates a tenant with its first admin; the answer holds that admin's generated password, shown once. */
+export async function createTenant(name: string, adminLogin: string): Promise<NewTenant> {
+  return request<NewTenant>(
+    '/api/tenants',
+    { body: JSON.stringify({ name, admin_login: adminLogin }), headers: { 'Content-Type': 'application/json' }, method: 'POST' },
+    false,
+    undefined,
+    true,
+  );
+}
+
+export async function renameTenant(tenantId: number, name: string): Promise<void> {
+  await request<{ ok: boolean }>(
+    `/api/tenants/${tenantId}`,
+    { body: JSON.stringify({ name }), headers: { 'Content-Type': 'application/json' }, method: 'PUT' },
+    false,
+    undefined,
+    true,
+  );
+}
+
+/** Signs the tenant's users out and disconnects its agents until it is resumed. */
+export async function suspendTenant(tenantId: number): Promise<void> {
+  await request<{ ok: boolean }>(`/api/tenants/${tenantId}/suspend`, { method: 'POST' }, false, undefined, true);
+}
+
+export async function resumeTenant(tenantId: number): Promise<void> {
+  await request<{ ok: boolean }>(`/api/tenants/${tenantId}/resume`, { method: 'POST' }, false, undefined, true);
+}
+
+/** Deletes a suspended tenant that has no agents left. */
+export async function deleteTenant(tenantId: number): Promise<void> {
+  await request<{ ok: boolean }>(`/api/tenants/${tenantId}`, { method: 'DELETE' }, false, undefined, true);
+}
+
+/** Every agent on the server with its tenant, for Control Panel. */
+export async function fetchControlAgents(signal?: AbortSignal): Promise<ControlAgentRecord[]> {
+  return request<ControlAgentRecord[]>('/api/control/agents', {}, false, signal, true);
+}
+
+/** Every user on the server with its tenant, for Control Panel. */
+export async function fetchControlUsers(signal?: AbortSignal): Promise<ControlUserRecord[]> {
+  return request<ControlUserRecord[]>('/api/control/users', {}, false, signal, true);
 }

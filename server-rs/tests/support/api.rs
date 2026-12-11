@@ -15,7 +15,7 @@ use std::time::Duration;
 
 pub use super::INITIAL_ADMIN_PASSWORD;
 use serde_json::{Value, json};
-pub use thewatcher_server::access::{GLOBAL_TENANT_ID, Level};
+pub use thewatcher_server::access::{GLOBAL_TENANT_ID, Level, TENANT_HEADER};
 use thewatcher_server::api::{ApiServer, DEFAULT_LOGIN_IP_WINDOW_MS, DEFAULT_LOGIN_LOCKOUT_MS};
 use thewatcher_server::sodium;
 use thewatcher_server::store::{AgentRecord, SessionRecord, Store, make_store};
@@ -401,12 +401,40 @@ impl ApiFixture {
     /// Sends a request as the user added under `as_user`; an empty key sends no
     /// session. A status of 0 means the server did not answer.
     pub fn request(&self, method: &str, path: &str, as_user: &str, body: Option<&Value>) -> ApiReply {
+        self.request_with_tenant("", method, path, as_user, body)
+    }
+
+    /// As [`ApiFixture::request`], acting in tenant `tenant_id` through the
+    /// tenant header (ADR-0018).
+    pub fn request_in(
+        &self,
+        tenant_id: i64,
+        method: &str,
+        path: &str,
+        as_user: &str,
+        body: Option<&Value>,
+    ) -> ApiReply {
+        self.request_with_tenant(&tenant_id.to_string(), method, path, as_user, body)
+    }
+
+    /// As [`ApiFixture::request`], with `tenant` as the tenant header's raw
+    /// value ("" sends no header).
+    pub fn request_with_tenant(
+        &self,
+        tenant: &str,
+        method: &str,
+        path: &str,
+        as_user: &str,
+        body: Option<&Value>,
+    ) -> ApiReply {
         let cookie = format!("tw_session=token-{as_user}");
-        let headers: Vec<(&str, &str)> = if as_user.is_empty() {
-            Vec::new()
-        } else {
-            vec![("Cookie", cookie.as_str())]
-        };
+        let mut headers: Vec<(&str, &str)> = Vec::new();
+        if !as_user.is_empty() {
+            headers.push(("Cookie", cookie.as_str()));
+        }
+        if !tenant.is_empty() {
+            headers.push((TENANT_HEADER, tenant));
+        }
         let payload = body.map(Value::to_string).unwrap_or_default();
         let reply = match method {
             "GET" => self.client.get(path, &headers),

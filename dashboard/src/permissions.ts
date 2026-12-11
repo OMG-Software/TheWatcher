@@ -1,7 +1,8 @@
 import type { SessionInfo, UserLevel } from './models';
 
 // Level helpers. The server enforces every permission; these only decide which
-// controls the dashboard shows. A session acts inside its own tenant.
+// controls the dashboard shows. The pages get the session as `sessionInTenant`
+// gives it for the tenant they show.
 
 /** Operators and admins may run actions; viewers may not. */
 export function canOperate(level: UserLevel): boolean {
@@ -36,6 +37,24 @@ export function canViewSettings(session: Pick<SessionInfo, 'global' | 'level'>):
 /** Only a global admin reads or changes webhook URLs; a global operator sees them masked. */
 export function canEditWebhooks(session: Pick<SessionInfo, 'global' | 'level'>): boolean {
   return session.global && session.level === 'admin';
+}
+
+/** A user of the global tenant may work in any tenant, so only they get the tenant picker. */
+export function canSwitchTenant(session: Pick<SessionInfo, 'global'>): boolean {
+  return session.global;
+}
+
+/** Control Panel administers the whole server: the global tenant's admins only. */
+export function canUseControlPanel(session: Pick<SessionInfo, 'global' | 'level'>): boolean {
+  return session.global && session.level === 'admin';
+}
+
+/**
+ * The session as the pages see it while working in `tenantId` (null: the user's own tenant). A global user
+ * keeps their level there, but another tenant is never the global one, so settings and reports are not offered.
+ */
+export function sessionInTenant(session: SessionInfo, tenantId: number | null): SessionInfo {
+  return tenantId === null || tenantId === session.tenant_id ? session : { ...session, tenant_id: tenantId, global: false };
 }
 
 /** The part of a user record the account rules look at. */

@@ -4,17 +4,33 @@
 //!
 //! A user's groups decide what they may do in their tenant: the highest group
 //! wins, and a user is never in no group (removing the last one puts them in
-//! viewer). Every session acts in its user's own tenant, and a route reaches
-//! only that tenant's records. The global tenant differs in that its
-//! operators and admins also manage the server's settings.
+//! viewer). A session acts in one tenant, and a route reaches only that
+//! tenant's records: its user's own, or, for a user of the global tenant, the
+//! tenant a request names in `TENANT_HEADER`, at the user's own level. The
+//! server's settings are managed by the global tenant's operators and admins
+//! while they act in the global tenant.
 
-/// The tenant the first start of a new database creates (ADR-0018). Its
-/// operators and admins manage the server's settings. It is never suspended
-/// or deleted.
+/// The tenant the first start of a new database creates (ADR-0018). Its users
+/// may act in any other tenant, at their own level, and its operators and
+/// admins manage the server's settings. It is never suspended or deleted.
 pub const GLOBAL_TENANT_ID: i64 = 1;
 
 /// The global tenant's name in a new database.
 pub const GLOBAL_TENANT_NAME: &str = "Global";
+
+/// The request header that names the tenant a request acts in (ADR-0018). A
+/// request without it acts in the user's own tenant; only a user of the
+/// global tenant may name another one.
+pub const TENANT_HEADER: &str = "X-TheWatcher-Tenant";
+
+/// The tenant id the tenant header holds: decimal digits only, above zero.
+/// None for anything else, a sign or spaces included.
+pub fn parse_tenant_header(value: &str) -> Option<i64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<i64>().ok().filter(|tenant_id| *tenant_id > 0)
+}
 
 /// The built-in admin's login: the one login that is not an email address
 /// (ADR-0020). It is a member of the global tenant's admin group for good.
@@ -80,6 +96,18 @@ pub fn login_key(login: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_tenant_header_values_when_parsed_then_only_plain_positive_ids_are_tenants() {
+        // GIVEN header values, well formed and not
+        // WHEN each is parsed
+        // THEN only decimal digits above zero name a tenant
+        assert_eq!(parse_tenant_header("7"), Some(7));
+        assert_eq!(parse_tenant_header("0042"), Some(42));
+        for bad in ["", "0", "-1", "+1", " 1", "1 ", "1.5", "abc", "99999999999999999999"] {
+            assert_eq!(parse_tenant_header(bad), None, "{bad:?}");
+        }
+    }
 
     #[test]
     fn given_the_levels_when_compared_then_admin_is_above_operator_above_viewer() {

@@ -179,6 +179,23 @@ pub fn check_login(field: &str, login: &str) -> Option<String> {
     None
 }
 
+/// An error message when `name` cannot name a tenant: empty, over
+/// [`limits::NAME_BYTES`], with spaces at either end, or holding a control
+/// character. Two tenants that look alike in a list would be easy to confuse,
+/// so a name is shown as it is stored and must be unique as it is.
+pub fn check_tenant_name(field: &str, name: &str) -> Option<String> {
+    if let Some(error) = check_length(field, name, limits::NAME_BYTES, true) {
+        return Some(error);
+    }
+    if name.trim() != name || name.trim().is_empty() {
+        return Some(format!("{field} must not begin or end with spaces"));
+    }
+    if name.chars().any(char::is_control) {
+        return Some(format!("{field} must not contain control characters"));
+    }
+    None
+}
+
 /// An error message when `value` contains a NUL byte, otherwise `None`.
 pub fn check_no_nul(field: &str, value: &str) -> Option<String> {
     value
@@ -213,6 +230,30 @@ pub fn require_valid(error: Option<String>) -> Result<(), ValidationError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_tenant_names_when_checked_then_only_trimmed_printable_short_names_pass() {
+        // GIVEN tenant names, valid and not
+        // WHEN each is checked
+        // THEN plain names up to 64 bytes pass, and empty, padded, long or control-bearing ones fail
+        assert_eq!(check_tenant_name("name", "Acme Ltd"), None);
+        assert_eq!(check_tenant_name("name", &"x".repeat(64)), None);
+        assert_eq!(check_tenant_name("name", "Zürich Ops"), None);
+        let long = "x".repeat(65);
+        for bad in [
+            "",
+            "   ",
+            " Acme",
+            "Acme ",
+            long.as_str(),
+            "Ac\u{0}me",
+            "Ac\nme",
+            "Ac\tme",
+            "Ac\u{7f}me",
+        ] {
+            assert!(check_tenant_name("name", bad).is_some(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn given_well_formed_ids_when_parsed_then_they_parse() {

@@ -32,7 +32,15 @@ databases from earlier releases.
   release's tables but no tenants table, the server stops. Its message says to
   point it at an empty database: a new SQLite path, or an empty PostgreSQL
   database or schema. The server never creates its tables alongside the old
-  ones.
+  ones, and writes nothing to a database it refuses, not even its journal
+  mode.
+- **The database records its schema version.** The tables and the version are
+  written together, under the key `schema_version` in `server_settings`. A
+  database with a tenants table must hold this build's version, or the server
+  refuses it in the same way. This also refuses a database made by an earlier
+  build of the multi-tenant release, before its schema was final, and one made
+  by a newer release. The owner chose on 2026-12-11 to refuse those earlier
+  builds' databases rather than migrate them.
 - **Agents are set up again.** An agent from an earlier install holds an
   approval and a stored server key for a database that no longer exists, so the
   server refuses its connections. It must be set up again with a tenant's token,

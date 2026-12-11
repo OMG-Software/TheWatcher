@@ -13,14 +13,27 @@ status stated there. A new route needs a row in that test and a line here.
 
 - A tenant owns its users, agents, silences, maintenance windows, runbooks and
   views. Alerts belong to the tenant of their agent.
-- A session acts only inside its user's tenant (`session.tenant_id`): lists
-  hold that tenant's records only, and a route that names another tenant's
-  record answers 403.
+- A request acts inside one tenant (`session.tenant_id`): lists hold that
+  tenant's records only, and a route that names another tenant's record
+  answers 403. It is the user's own tenant unless a user of the global tenant
+  names another in the `X-TheWatcher-Tenant` header; the user's own stays in
+  `session.user_tenant_id`.
 - The **global tenant** (id 1, "Global") holds the built-in admin
-  `thewatcher` and is the only tenant whose users may read and change the
-  server settings. In this release its users see only the global tenant's
-  records like any other tenant's users; choosing another tenant to work in
-  comes in a later release.
+  `thewatcher`. Its users act in any tenant at their own level by naming it.
+  Anyone else naming a tenant other than their own gets 403, before the
+  tenant is looked up, so tenant ids cannot be probed; a malformed value is
+  400 and an unknown tenant named by a global user 404
+  (`Api::current_session` in `api/auth.rs`).
+- What belongs to the whole server answers only to a global user acting in
+  the global tenant (`Api::require_global_level`): the server settings and
+  reports (operators and admins), and tenants and Control Panel's lists
+  (admins). A global user naming another tenant gets that tenant's answer,
+  403.
+- Self-service is the user's own whichever tenant is named:
+  `GET /api/session` reports the user's own tenant, and a user changes their
+  own password with any header.
+- A suspended tenant's users cannot sign in and its sessions are ended; a
+  global user may still name it, to delete its agents before the tenant.
 - Every agent enrolled in this release joins the global tenant. Per-tenant
   enrollment tokens come later
   ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
@@ -166,7 +179,10 @@ the rule.
 ## Level x route table
 
 `-` means 401 (no session) for the first column. Columns: none, admin, operator,
-viewer, each acting in its own tenant. A "scoped" route names a record: one of
+viewer, each acting in its own tenant. A user of the global tenant acting in
+another tenant through the header gets exactly what that tenant's own user of
+the same level gets, and a user of any other tenant who names a tenant not
+their own gets 403 on every route that needs a session; the test checks both. A "scoped" route names a record: one of
 the caller's tenant gets the status in the column, one of another tenant gets
 403, and an unknown id gets 404.
 
@@ -196,6 +212,11 @@ the caller's tenant gets the status in the column, one of another tenant gets
 | `GET /api/views`, `GET /api/views/:id` | 401 | visible views | visible views | visible views |
 | `POST /api/views` | 401 | 201 | 201 | 403 |
 | `PUT` / `DELETE /api/views/:id` | 401 | own, or public | own, or public | own (403 to make it public) |
+| `GET /api/tenants` | 401 | 200 (every tenant in the global tenant, its own elsewhere) | 200 (likewise) | 200 (likewise) |
+| `POST /api/tenants` | 401 | 201 in the global tenant (409 name or login taken), 403 elsewhere | 403 | 403 |
+| `PUT /api/tenants/:id`, `POST /api/tenants/:id/suspend`, `/resume` | 401 | 200 in the global tenant (404 unknown, 409 the global tenant for suspend and resume, 409 name taken for rename), 403 elsewhere | 403 | 403 |
+| `DELETE /api/tenants/:id` | 401 | 200 in the global tenant for a suspended tenant with no agents (404 unknown, 409 otherwise), 403 elsewhere | 403 | 403 |
+| `GET /api/control/agents`, `GET /api/control/users` | 401 | 200 in the global tenant, 403 elsewhere | 403 | 403 |
 
 Removed in 0.13.0, now 404 as unknown routes: `POST /api/groups` (groups are
 built in), `PUT /api/users/:id` (levels come from group membership) and
