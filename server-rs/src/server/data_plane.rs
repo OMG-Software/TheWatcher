@@ -205,6 +205,23 @@ impl Server {
             }
         };
 
+        // ADR-0018: a suspended tenant's agents are cut off, CURVE or not:
+        // their frames are dropped and nothing is sent to them until it is
+        // resumed. With CURVE, ZAP also holds their keys, which refuses new
+        // handshakes; without it, this is the only check.
+        if self
+            .store
+            .get_tenant(record.tenant_id)?
+            .is_none_or(|tenant| tenant.suspended)
+        {
+            log::debug!(
+                "Dropping frame from agent_id={log_id} of suspended tenant_id={} type={type_name}",
+                record.tenant_id
+            );
+            self.forget_route(state, agent_id);
+            return Ok(());
+        }
+
         // Issue #144: libzmq fixes the identity at the handshake, so a session
         // opened with a key that was since deleted or replaced still carries the
         // agent_id. Accept it only while its key is the record's current key. The

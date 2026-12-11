@@ -10,7 +10,6 @@ use support::captured_log::CapturedLog;
 use thewatcher_server::sodium;
 
 const HOUR_MS: i64 = 3_600_000;
-const PASSWORD: &str = "the-current-password";
 
 /// The global tenant with an agent, a viewer and an admin; tenant "Other" with
 /// an agent and an admin.
@@ -28,6 +27,12 @@ fn world() -> World {
     fx.add_user("g-admin", Level::Admin);
     fx.add_user_in(other, "o-admin", Level::Admin);
     World { fx, other }
+}
+
+/// A password the test knows, made at run time: a test account's, never a
+/// real credential.
+fn known_password() -> String {
+    format!("known-{}", sodium::random_hex(12).expect("random bytes"))
 }
 
 fn agent_ids(reply: &ApiReply) -> Vec<String> {
@@ -157,10 +162,11 @@ fn given_a_global_admin_viewing_another_tenant_when_it_changes_its_own_password_
  {
     // GIVEN a global admin with a known password, viewing the other tenant
     let w = world();
-    let hash = sodium::hash_password(PASSWORD).expect("hash the password");
+    let password = known_password();
+    let hash = sodium::hash_password(&password).expect("hash the password");
     let self_id = w.fx.add_user_with_hash("g-self", Level::Admin, &hash);
     // WHEN it changes its own password with the header still naming the other tenant
-    let body = json!({ "password": "another-long-password", "current_password": PASSWORD });
+    let body = json!({ "password": "another-long-password", "current_password": password });
     let reply = w.fx.request_in(
         w.other,
         "PUT",
@@ -262,4 +268,85 @@ fn given_a_user_of_another_tenant_naming_the_global_tenant_when_it_is_refused_th
         .expect("a denial line");
     assert!(denial.contains("user=\"o-admin\""), "{denial}");
     assert!(denial.contains(&format!("tenant={GLOBAL_TENANT_ID}")), "{denial}");
+}
+
+#[test]
+fn given_any_tenant_header_when_a_user_reads_its_session_then_the_session_is_its_own() {
+    // GIVEN the other tenant's admin, and a global admin
+    let w = world();
+    // WHEN the tenant admin names the global tenant or sends a malformed value, and the global admin names an
+    // unknown tenant, each reading its session
+    let named =
+        w.fx.request_in(GLOBAL_TENANT_ID, "GET", "/api/session", "o-admin", None);
+    let malformed =
+        w.fx.request_with_tenant("not-a-tenant", "GET", "/api/session", "o-admin", None);
+    let unknown = w.fx.request_in(999_999, "GET", "/api/session", "g-admin", None);
+    // THEN the header is not read for it: each gets its own session, in its own tenant
+    for (reply, tenant_id) in [(&named, w.other), (&malformed, w.other), (&unknown, GLOBAL_TENANT_ID)] {
+        assert_eq!(reply.status, 200, "{:?}", reply.body);
+        assert_eq!(reply.body["tenant_id"], tenant_id);
+    }
+    // AND without a session there is still none
+    let anonymous = w.fx.request_in(GLOBAL_TENANT_ID, "GET", "/api/session", "", None);
+    assert_eq!(anonymous.status, 401);
+}
+
+#[test]
+fn given_any_tenant_header_when_a_user_changes_its_own_password_then_the_header_does_not_get_in_the_way() {
+    // GIVEN a tenant admin and a global admin, each with a known password
+    let w = world();
+    let tenant_password = known_password();
+    let global_password = known_password();
+    let tenant_self = w.fx.add_user_with_hash_in(
+        w.other,
+        "o-self",
+        Level::Admin,
+        &sodium::hash_password(&tenant_password).expect("hash"),
+    );
+    let global_self = w.fx.add_user_with_hash(
+        "g-self",
+        Level::Admin,
+        &sodium::hash_password(&global_password).expect("hash"),
+    );
+    // WHEN the tenant admin names the global tenant, and the global admin an unknown tenant, each changing its own
+    // password
+    let tenant_reply = w.fx.request_in(
+        GLOBAL_TENANT_ID,
+        "PUT",
+        &format!("/api/users/{tenant_self}/password"),
+        "o-self",
+        Some(&json!({ "password": "a-new-long-password", "current_password": tenant_password })),
+    );
+    let global_reply = w.fx.request_in(
+        999_999,
+        "PUT",
+        &format!("/api/users/{global_self}/password"),
+        "g-self",
+        Some(&json!({ "password": "a-new-long-password", "current_password": global_password })),
+    );
+    // THEN both changes go ahead
+    assert_eq!(tenant_reply.status, 200, "{:?}", tenant_reply.body);
+    assert_eq!(global_reply.status, 200, "{:?}", global_reply.body);
+}
+
+#[test]
+fn given_a_tenant_admin_naming_another_tenant_when_it_resets_another_users_password_then_it_is_refused() {
+    // GIVEN the other tenant's admin, and a global viewer
+    let w = world();
+    let viewer =
+        w.fx.store
+            .get_user_by_login("g-viewer")
+            .unwrap()
+            .expect("the global viewer")
+            .user_id;
+    // WHEN the tenant admin, naming the global tenant, resets the global viewer's password
+    let reply = w.fx.request_in(
+        GLOBAL_TENANT_ID,
+        "PUT",
+        &format!("/api/users/{viewer}/password"),
+        "o-admin",
+        Some(&json!({ "password": "a-new-long-password" })),
+    );
+    // THEN only its own password ignores the header: this is refused like any other named tenant
+    assert_eq!(reply.status, 403, "{:?}", reply.body);
 }

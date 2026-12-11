@@ -679,8 +679,13 @@ fn given_a_global_admin_acting_in_a_tenant_when_every_route_is_called_then_each_
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+/// What is the user's own answers whatever tenant the request names
+/// (ADR-0018): its session and its own password.
+const SELF_SERVICE: [(&str, &str); 2] = [("GET", "/api/session"), ("PUT", "/api/users/{self}/password")];
+
 #[test]
-fn given_a_tenant_admin_naming_another_tenant_when_every_route_is_called_then_each_signed_in_route_refuses_it() {
+fn given_a_tenant_admin_naming_another_tenant_when_every_route_is_called_then_only_its_own_session_and_password_answer()
+{
     // GIVEN an admin of a tenant who names another tenant in the tenant header
     let fx = ApiFixture::new();
     let own = fx.add_tenant("Own tenant");
@@ -706,9 +711,18 @@ fn given_a_tenant_admin_naming_another_tenant_when_every_route_is_called_then_ea
             (!body_text.is_empty()).then(|| serde_json::from_str(&body_text).expect("valid JSON"));
         let reply = fx.request_in(other, row.method, &path, "subject", body.as_ref());
 
-        // THEN every route that needs a session refuses it with 403
-        if reply.status != 403 {
-            mismatches.push(format!("{} {path}: expected 403, got {}", row.method, reply.status));
+        // THEN every route that needs a session refuses it with 403, but the user's own session and password,
+        // which do not read the header
+        let expected = if SELF_SERVICE.contains(&(row.method, row.path)) {
+            200
+        } else {
+            403
+        };
+        if reply.status != expected {
+            mismatches.push(format!(
+                "{} {path}: expected {expected}, got {}",
+                row.method, reply.status
+            ));
         }
     }
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));

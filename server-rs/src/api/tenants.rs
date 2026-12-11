@@ -7,9 +7,11 @@
 //! opening it in its tenant (the tenant header), so there are no cross-tenant
 //! action routes here.
 //!
-//! A suspended tenant's users cannot sign in, and its agents' keys are taken
-//! out of ZAP, which drops their connections (the data plane checks each
-//! frame's key). A resume binds the keys again; the sessions stay ended.
+//! A suspended tenant's users cannot sign in and are signed out, and its
+//! agents are cut off: ZAP holds their keys, refusing new handshakes, and the
+//! data plane drops every frame of the tenant's agents, CURVE or not. A resume
+//! releases the keys, and the agents' open connections deliver again; the
+//! users' sessions stay ended.
 
 use std::collections::HashMap;
 
@@ -119,11 +121,15 @@ fn create_tenant(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
 /// PUT /api/tenants/:id: a global admin renames a tenant, the global one
 /// included.
 fn rename_tenant(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_global_level(req, Level::Admin)?;
+    api.require_global_level(req, Level::Admin)?;
     let tenant_id = req.path_id()?;
     let body = parse_json_body(req)?;
     let name: String = json::get_at(&body, "name")?;
     validation::require_valid(validation::check_tenant_name("name", &name))?;
+    // A global admin's change, so the level is checked again under the change
+    // lock, as for every other change: a demotion that commits while this
+    // waits refuses it.
+    let (_change_guard, session) = api.change_lock_authorized(|| api.require_global_level(req, Level::Admin))?;
     check_tenant_result(api.store().rename_tenant(tenant_id, &name)?)?;
     log::info!("Renamed tenant tenant_id={tenant_id} name={name:?}");
     api.audit_as(
@@ -157,18 +163,23 @@ fn set_suspended(api: &Api, req: &Request, res: &mut Response, suspended: bool) 
     // the tenant is bound once the suspension is done, and none is missed by
     // a resume.
     let (_change_guard, session) = api.change_lock_authorized(|| api.require_global_level(req, Level::Admin))?;
-    check_tenant_result(api.store().set_tenant_suspended(tenant_id, suspended)?)?;
+    // Read before the flag changes: once the store has committed it, nothing
+    // that can fail is left, so the keys always end up as the flag says.
     let agents: Vec<AgentRecord> = api
         .store()
         .list_approved_agents()?
         .into_iter()
         .filter(|agent| agent.tenant_id == tenant_id && !agent.curve_public_key_z85.is_empty())
         .collect();
+    check_tenant_result(api.store().set_tenant_suspended(tenant_id, suspended)?)?;
     for agent in &agents {
+        // Only the agent the key is bound to owns it. Held, not removed: the
+        // agent's open sessions keep their generation, so they deliver again
+        // once the tenant is resumed, without a new handshake. The data plane
+        // drops a suspended tenant's frames in any case, CURVE or not.
         if suspended {
-            // Only the agent the key is bound to owns it.
             api.zap()
-                .remove_key_bound_to(&agent.curve_public_key_z85, &agent.agent_id);
+                .hold_key_bound_to(&agent.curve_public_key_z85, &agent.agent_id);
         } else {
             api.zap().add_key(&agent.curve_public_key_z85, &agent.agent_id);
         }

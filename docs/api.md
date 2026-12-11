@@ -71,9 +71,12 @@ it. The session does not keep the choice: every request names its tenant.
   whether or not it exists.
 - A global user who names a tenant that does not exist gets `404`. A suspended
   tenant may be named, so its agents can be deleted before the tenant is.
-- Your own account stays yours: `GET /api/session` reports your own tenant,
-  and `PUT /api/users/:id/password` for your own id works whichever tenant is
-  named.
+- Your own account stays yours: `GET /api/session` and
+  `PUT /api/users/:id/password` for your own id do not read the header, so
+  they answer as without it whatever it holds, a malformed value or another
+  tenant included.
+- `GET /api/tenants` answers whichever tenant is named: every tenant for a
+  user of the global tenant, their own for anyone else.
 - Routes for "global operator" or "global admin" answer only in the global
   tenant: a global user naming another tenant gets what that tenant's users
   get, `403`.
@@ -320,8 +323,8 @@ there are no cross-tenant action routes.
 | `GET /api/tenants` | viewer | none | Array of tenants by id: every tenant for a user of the global tenant, whichever tenant it names; only their own for anyone else. |
 | `POST /api/tenants` | global admin | `{name, admin_login}` | `201 {tenant_id, admin_user_id, admin_password}`: the tenant, its three groups and its first admin, in one transaction. `admin_password` is generated, shown only in this answer and never logged; it must be changed at the first sign-in. `400` a `name` that is empty, over 64 bytes, begins or ends with spaces or holds a control character, or an `admin_login` that is not an email address; `409` the name or the login is taken. Audited as `tenant_create`. |
 | `PUT /api/tenants/:id` | global admin | `{name}` | `{ok}`; renames the tenant, the global one included. `400` as above, `404` unknown tenant, `409` the name is taken. Audited as `tenant_rename`. |
-| `POST /api/tenants/:id/suspend` | global admin | none | `{ok}`; the tenant's users are signed out and cannot sign in, its approved agents' keys are taken out of ZAP (their connections drop, and a restarted server leaves them out), and its pending agents cannot be approved. `404` unknown tenant, `409` the global tenant. Audited as `tenant_suspend`. |
-| `POST /api/tenants/:id/resume` | global admin | none | `{ok}`; the users may sign in again (their old sessions stay ended) and the approved agents' keys are bound again. `404` unknown tenant, `409` the global tenant. Audited as `tenant_resume`. |
+| `POST /api/tenants/:id/suspend` | global admin | none | `{ok}`; the tenant's users are signed out and cannot sign in, its approved agents are cut off (their keys are held in ZAP, which refuses new connections, also after a restart, and the server drops every frame they send, with CURVE or without), and its pending agents cannot be approved. `404` unknown tenant, `409` the global tenant. Audited as `tenant_suspend`. |
+| `POST /api/tenants/:id/resume` | global admin | none | `{ok}`; the users may sign in again (their old sessions stay ended) and the approved agents' keys are accepted again; a connection an agent kept open through the suspension delivers again without reconnecting. `404` unknown tenant, `409` the global tenant. Audited as `tenant_resume`. |
 | `DELETE /api/tenants/:id` | global admin | none | `{ok}`; deletes a suspended tenant with no agents, and with it its groups, users, sessions, views, silences, maintenance windows and runbooks. Delete its agents first, in the tenant. `404` unknown tenant, `409` the global tenant, a tenant that is not suspended, or one that still has agents. Audited as `tenant_delete`. |
 | `GET /api/control/agents` | global admin | none | Every agent on the server: array of `{agent_id, hostname, platform, ip_address, approved, rejected, connected, maintenance, last_seen, tenant_id, tenant_name}`. |
 | `GET /api/control/users` | global admin | none | Every user on the server by tenant, then login: array of `{user_id, login, level, built_in, disabled, password_change_required, tenant_id, tenant_name}`. |

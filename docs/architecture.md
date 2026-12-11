@@ -414,9 +414,13 @@ user of the global tenant who names another tenant it moves
 else naming a tenant not their own is refused with 403. Every check below
 reads `session.tenant_id`, so a global user acting in a tenant gets exactly
 what that tenant's users of the same level get. What belongs to the whole
-server (settings, reports, tenants, Control Panel's lists) goes through
-`Api::require_global_level`, which also asks that the request acts in the
-global tenant. `Api::audit_as` adds `tenant=<id>` to the audit line of an
+server (settings, reports, changes to tenants, Control Panel's lists) goes
+through `Api::require_global_level`, which also asks that the request acts in
+the global tenant. Reading the tenants is the exception: `GET /api/tenants`
+uses `require_level(Viewer)` and answers by `session.global`, so a global user
+lists every tenant whichever tenant it names and anyone else their own. What
+is the user's own (their session and their own password) goes through
+`Api::require_signed_in`, which does not read the header. `Api::audit_as` adds `tenant=<id>` to the audit line of an
 action taken in another tenant.
 
 - The API passes `session.tenant_id` to every store list (users, groups,
@@ -432,11 +436,19 @@ action taken in another tenant.
 - The status engine and the store's `is_silenced` and runbook lookup match a
   `*` window, `*` silence or generic runbook only to agents of the same
   tenant.
-- A suspended tenant's agents are kept out of ZAP: `POST
-  /api/tenants/:id/suspend` takes their keys out under the change lock (which
-  approval also holds, and which refuses an agent of a suspended tenant), the
-  resume binds them again, and `server::bind_approved_agent_keys` skips them
-  at startup.
+- A suspended tenant's agents are cut off. Under the change lock (which
+  approval also holds, and which refuses an agent of a suspended tenant),
+  `POST /api/tenants/:id/suspend` reads the tenant's approved agents, sets the
+  flag, then holds their keys in ZAP (`ZapHandler::hold_key_bound_to`); the
+  read comes first so that nothing can fail once the flag is stored. A held
+  key refuses new handshakes and has no current generation, but keeps its
+  binding and generation: the resume binds the same agent again (`add_key`),
+  which makes the sessions the agents kept open current again, so they deliver
+  without reconnecting. Deleting an agent still removes its key, so a later
+  approval gets a new generation (#183). The data plane also reads each
+  frame's tenant and drops a suspended tenant's frames and forgets the route,
+  so a suspension holds without CURVE too. `server::bind_approved_agent_keys`
+  skips the keys at startup.
 - An agent's tenant is written when its record is created and never by
   `upsert_agent` afterwards. In this release enrollment always uses the global
   tenant; per-tenant enrollment tokens come later

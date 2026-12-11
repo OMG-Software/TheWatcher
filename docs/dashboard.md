@@ -556,7 +556,10 @@ leaves the webhook fields out of the request.
 A user of the global tenant has a **tenant picker** left of the sync time in
 the top bar. It lists every tenant (a suspended one marked so), with
 **Control Panel** first for global admins. Users of any other tenant have no
-picker and work in their own tenant only.
+picker and work in their own tenant only. The list is read again every 15
+seconds and with **Refresh dashboard**, so a tenant created elsewhere shows
+up; a failed read keeps the last list, and if the list has never loaded a
+banner says so, with **Retry**.
 
 Choosing a tenant makes every request of this tab name it in the
 `X-TheWatcher-Tenant` header (`setActingTenant` in `api.ts`), and the
@@ -568,12 +571,19 @@ applies; Settings appears only in the global tenant. The choice lives in the
 tab's memory only: another tab keeps its own, a reload returns to the user's
 own tenant, and any change of session (sign-in, sign-out, expiry) drops it.
 Requests for the session, the tenants and Control Panel never name a tenant.
+An action that sends several requests (**Acknowledge & Archive**, the bulk
+alert actions and their batches) captures the tenant when it starts
+(`captureActingTenant`) and sends every request there, even if the user
+switches tenant before it is done.
 
 **Control Panel** (global admins) administers the whole server:
 
 - **New Tenant** takes a name and the first admin's email address. The
-  server generates that admin's password; a dialog shows it once, and the
-  admin must change it at their first sign-in. A taken name or address is
+  server generates that admin's password; a dialog shows it once, with a
+  **Copy** button, and the admin must change it at their first sign-in. The
+  dialog belongs to the page around Control Panel and the tenants, so it shows
+  as soon as the tenant is created even if the user has opened another tenant
+  meanwhile. A taken name or address is
   refused with the server's reason.
 - **Tenants** lists each tenant with its state, agent and user counts and
   creation time. **Open** works in it; **Rename** asks for the new name;

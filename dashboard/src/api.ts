@@ -68,6 +68,21 @@ export function setActingTenant(tenantId: number | null): void {
 }
 
 /**
+ * The tenant an action started in. An action that sends several requests in a row (acknowledge, then archive;
+ * a bulk change in batches) captures it once and passes it to each, so all of them reach the tenant the user
+ * chose it in even if the tab switches tenant while it is under way. A request given none acts in the tab's
+ * current tenant, which is right for a single request.
+ */
+export interface ActingTenant {
+  readonly tenantId: number | null;
+}
+
+/** The tenant this tab acts in right now, to hold for a whole action (see `ActingTenant`). */
+export function captureActingTenant(): ActingTenant {
+  return { tenantId: actingTenantId };
+}
+
+/**
  * Tells the client the session changed; a 401 from a request that started before this is ignored, and the
  * tenant chosen under the old session is dropped, so the next user starts in their own.
  */
@@ -113,9 +128,9 @@ async function readError(response: Response): Promise<ApiError> {
  * Sends a request. `ownTenant` keeps it in the user's own tenant whatever this tab works in: for the session
  * and for what belongs to the whole server (tenants, Control Panel).
  */
-async function request<T>(path: string, init: RequestInit, signedOutIsNormal = false, signal?: AbortSignal, ownTenant = false): Promise<T> {
+async function request<T>(path: string, init: RequestInit, signedOutIsNormal = false, signal?: AbortSignal, ownTenant = false, acting?: ActingTenant): Promise<T> {
   const generation = sessionGeneration;
-  const tenantId = ownTenant || signedOutIsNormal ? null : actingTenantId;
+  const tenantId = ownTenant || signedOutIsNormal ? null : acting ? acting.tenantId : actingTenantId;
   const sent =
     tenantId === null ? init : { ...init, headers: { ...(init.headers as Record<string, string> | undefined), [TENANT_HEADER]: String(tenantId) } };
   const response = await fetch(`${API_BASE}${path}`, { ...sent, credentials: 'include', ...(signal ? { signal } : {}) });
@@ -131,11 +146,11 @@ function fetchJson<T>(path: string, signedOutIsNormal = false, signal?: AbortSig
   return request<T>(path, {}, signedOutIsNormal, signal);
 }
 
-function mutateJson<T>(path: string, init: RequestInit, signedOutIsNormal = false): Promise<T> {
-  return request<T>(path, init, signedOutIsNormal);
+function mutateJson<T>(path: string, init: RequestInit, signedOutIsNormal = false, acting?: ActingTenant): Promise<T> {
+  return request<T>(path, init, signedOutIsNormal, undefined, false, acting);
 }
 
-function jsonPost<T>(path: string, body: unknown, signedOutIsNormal = false): Promise<T> {
+function jsonPost<T>(path: string, body: unknown, signedOutIsNormal = false, acting?: ActingTenant): Promise<T> {
   return mutateJson<T>(
     path,
     {
@@ -144,6 +159,7 @@ function jsonPost<T>(path: string, body: unknown, signedOutIsNormal = false): Pr
       method: 'POST',
     },
     signedOutIsNormal,
+    acting,
   );
 }
 
@@ -323,8 +339,12 @@ export async function requestAgentStatus(agentId: string): Promise<void> {
   await mutateJson<{ ok: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/get_status`, { method: 'POST' });
 }
 
-export async function acknowledgeAlert(alertId: number, note = ''): Promise<void> {
-  await jsonPost<{ ok: boolean }>(`/api/alerts/${alertId}/ack`, { note });
+// The alert actions below may be steps of one user action (acknowledge, then archive). Such an action calls
+// `captureActingTenant()` when it starts and passes the result to every step; a lone call needs no argument.
+// The bulk functions hold the tenant for all their batches themselves.
+
+export async function acknowledgeAlert(alertId: number, note = '', acting: ActingTenant = captureActingTenant()): Promise<void> {
+  await jsonPost<{ ok: boolean }>(`/api/alerts/${alertId}/ack`, { note }, false, acting);
 }
 
 // The server rejects a bulk request with more ids than this with 400 (its
@@ -334,22 +354,22 @@ const BULK_ALERT_BATCH_SIZE = 1000;
 // Sends ids in sequential batches of at most BULK_ALERT_BATCH_SIZE. The first
 // failing batch throws and stops the rest; batches already sent stay applied
 // (the page refreshes after an action, so it shows what was done).
-async function postInBatches(path: string, alertIds: number[], extra: Record<string, unknown> = {}): Promise<void> {
+async function postInBatches(path: string, alertIds: number[], acting: ActingTenant, extra: Record<string, unknown> = {}): Promise<void> {
   for (let start = 0; start < alertIds.length; start += BULK_ALERT_BATCH_SIZE) {
-    await jsonPost<{ ok: boolean }>(path, { alert_ids: alertIds.slice(start, start + BULK_ALERT_BATCH_SIZE), ...extra });
+    await jsonPost<{ ok: boolean }>(path, { alert_ids: alertIds.slice(start, start + BULK_ALERT_BATCH_SIZE), ...extra }, false, acting);
   }
 }
 
-export async function bulkAcknowledgeAlerts(alertIds: number[], note = ''): Promise<void> {
-  await postInBatches('/api/alerts/bulk-ack', alertIds, { note });
+export async function bulkAcknowledgeAlerts(alertIds: number[], note = '', acting: ActingTenant = captureActingTenant()): Promise<void> {
+  await postInBatches('/api/alerts/bulk-ack', alertIds, acting, { note });
 }
 
-export async function archiveAlert(alertId: number): Promise<void> {
-  await mutateJson<{ ok: boolean }>(`/api/alerts/${alertId}`, { method: 'DELETE' });
+export async function archiveAlert(alertId: number, acting: ActingTenant = captureActingTenant()): Promise<void> {
+  await mutateJson<{ ok: boolean }>(`/api/alerts/${alertId}`, { method: 'DELETE' }, false, acting);
 }
 
-export async function bulkArchiveAlerts(alertIds: number[]): Promise<void> {
-  await postInBatches('/api/alerts/bulk-archive', alertIds);
+export async function bulkArchiveAlerts(alertIds: number[], acting: ActingTenant = captureActingTenant()): Promise<void> {
+  await postInBatches('/api/alerts/bulk-archive', alertIds, acting);
 }
 
 export async function fetchMetricHistory(agentId: string, limit = 20, signal?: AbortSignal): Promise<MetricsSnapshot[]> {

@@ -173,6 +173,37 @@ store_scenarios! {
         assert!(store.create_session_if_credentials_current(&fresh, HASH).unwrap());
     }
 
+    given_a_suspended_tenant_when_its_user_signs_in_changing_its_password_then_nothing_changes(store) {
+        // GIVEN a user of a suspended tenant
+        let one = new_tenant(store, "One");
+        let ann = new_user(store, one, "ann@one.test", Level::Admin);
+        assert_eq!(store.set_tenant_suspended(one, true).unwrap(), 1);
+        let fresh = SessionRecord {
+            token: "ann-fresh".to_string(),
+            user_id: ann,
+            created_at: 3,
+            expires_at: FAR_FUTURE_MS,
+            ..SessionRecord::default()
+        };
+        // WHEN it signs in with its current password and a new one
+        let started = store
+            .update_user_password_if_current_and_create_session(&fresh, HASH, "new-hash")
+            .unwrap();
+        // THEN no session starts and the password stays as it was
+        assert_eq!(started, None);
+        assert_eq!(store.get_user(ann).unwrap().unwrap().password_hash, HASH);
+        assert!(store.get_session("ann-fresh", 4).unwrap().is_none());
+        // WHEN the tenant is resumed and it signs in the same way
+        assert_eq!(store.set_tenant_suspended(one, false).unwrap(), 1);
+        let resumed = store
+            .update_user_password_if_current_and_create_session(&fresh, HASH, "new-hash")
+            .unwrap();
+        // THEN the password changes and the session starts
+        assert_eq!(resumed, Some(0));
+        assert_eq!(store.get_user(ann).unwrap().unwrap().password_hash, "new-hash");
+        assert!(store.get_session("ann-fresh", 5).unwrap().is_some());
+    }
+
     given_the_global_tenant_when_it_is_suspended_or_deleted_then_it_is_refused(store) {
         // GIVEN the global tenant
         // WHEN it is suspended or deleted

@@ -1322,12 +1322,15 @@ impl Backend for SqliteStore {
         new_hash: &str,
     ) -> StoreResult<Option<i32>> {
         let token_hash = hashed(&session.token)?;
-        // BEGIN IMMEDIATE makes this the only writer, so no reset, disable or
-        // other sign-in can commit between the check and the new session.
+        // BEGIN IMMEDIATE makes this the only writer, so no reset, disable,
+        // suspension or other sign-in can commit between the check and the new
+        // session. A suspended tenant's user signs in no more with a new
+        // password than without one.
         let tx = tx_begin(&mut self.conn, "sqlite exec")?;
         let changed = run(
             &tx,
-            "UPDATE users SET password_hash=?,password_change_required=0 WHERE user_id=? AND password_hash=? AND disabled=0;",
+            "UPDATE users SET password_hash=?,password_change_required=0 WHERE user_id=? AND password_hash=? \
+             AND disabled=0 AND tenant_id IN (SELECT tenant_id FROM tenants WHERE suspended=0);",
             params![new_hash, session.user_id, expected_hash],
             "step update_user_password_if_current",
         )?;

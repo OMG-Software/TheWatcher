@@ -21,8 +21,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   tenant, at the user's own level, and the audit line ends in `tenant=<id>`.
   Anyone else naming a tenant other than their own gets `403`, before anything
   says whether it exists; a value that is not a tenant id is `400`. Your own
-  password and `GET /api/session` stay yours whichever tenant is named, and
-  the server settings answer only in the global tenant.
+  password and `GET /api/session` do not read the header, so they stay yours
+  whatever it holds, and the server settings answer only in the global
+  tenant.
 - Tenants through the API: `GET /api/tenants` (every tenant with its agent and
   user counts for a global user, their own for anyone else), and for global
   admins `POST /api/tenants {name, admin_login}`, which creates the tenant, its
@@ -30,9 +31,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   once, `PUT /api/tenants/:id {name}`, `POST /api/tenants/:id/suspend`,
   `POST /api/tenants/:id/resume` and `DELETE /api/tenants/:id`. A tenant's first
   admin must change that password at the first sign-in. Suspending a tenant
-  signs its users out, stops them signing in, takes its agents' keys out of
-  ZAP (dropping their connections, also after a restart) and refuses approvals
-  of its agents; resuming binds the keys again. Only a suspended tenant with
+  signs its users out and stops them signing in, with or without a new
+  password; cuts its agents off, holding their keys in ZAP (also after a
+  restart) and dropping every frame they send, with CURVE or without; and
+  refuses approvals of its agents. Resuming accepts the keys again, and an
+  agent's connection kept open through the suspension delivers again without
+  reconnecting. Only a suspended tenant with
   no agents is deleted, and the global tenant is never suspended or deleted.
   Audited as `tenant_create`, `tenant_rename`, `tenant_suspend`,
   `tenant_resume` and `tenant_delete`.
@@ -44,8 +48,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   rebuilt for that tenant, so nothing from the one left behind stays on
   screen, and a banner says where changes apply. Global admins also get
   Control Panel there: create a tenant (its first admin's generated password
-  is shown once), rename, suspend, resume and delete tenants, and list every
-  agent and user on the server, each opened in its own tenant.
+  is shown once, with a Copy button, even if you have moved on by the time it
+  is created), rename, suspend, resume and delete tenants, and list every
+  agent and user on the server, each opened in its own tenant. The picker's
+  list is read again every 15 seconds, and an action of several requests,
+  such as Acknowledge & Archive, stays in the tenant it started in.
 - `POST /api/groups/:id/members {user_id}` and
   `DELETE /api/groups/:id/members/:user_id` put a user in one of their
   tenant's groups and take them out of one (admin). Both are audited

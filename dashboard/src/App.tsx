@@ -8,7 +8,8 @@ import { AppFooter } from './components/AppFooter';
 import { LoadFailed } from './components/LoadFailed';
 import { NavTab } from './components/NavTab';
 import { SummaryCard } from './components/SummaryCard';
-import { CONTROL_PANEL, SignOutError, TenantPicker, TopBar, type Chrome } from './components/TopBar';
+import { createdTenant, TenantCreatedDialog, type CreatedTenant } from './components/TenantCreatedDialog';
+import { CONTROL_PANEL, SignOutError, TenantListError, TenantPicker, TopBar, type Chrome } from './components/TopBar';
 import { useActiveView } from './hooks/useActiveView';
 import { useDashboardData } from './hooks/useDashboardData';
 import { usePolling } from './hooks/usePolling';
@@ -60,6 +61,9 @@ export function App() {
 /** Where a signed-in user works: Control Panel, or a tenant (null: their own) starting on one of its pages. */
 type Place = { kind: 'control' } | { kind: 'tenant'; tenantId: number | null; view: DashboardView };
 
+/** How often the picker's tenant list is read again, so a tenant created or renamed elsewhere shows up (as Control Panel's own list does). */
+const TENANT_POLL_MS = 15000;
+
 const HOME: Place = { kind: 'tenant', tenantId: null, view: 'monitoring' };
 
 /** A view filter (#view-N) belongs to the tenant it was opened in, so it goes when the tenant does. */
@@ -87,7 +91,10 @@ function Workspace({
 }) {
   const [place, setPlace] = React.useState<Place>(HOME);
   const switcher = canSwitchTenant(session);
-  const { data: tenants, refresh: refreshTenants } = usePolling(fetchTenants, { enabled: switcher });
+  const { data: tenants, error: tenantsError, refresh: refreshTenants } = usePolling(fetchTenants, { enabled: switcher, intervalMs: TENANT_POLL_MS });
+  // A new tenant's first admin password is shown once. The answer arrives here, in what stays mounted whichever
+  // page the user is on, so leaving Control Panel (or switching tenant) while it is created cannot lose it.
+  const [created, setCreated] = React.useState<CreatedTenant | null>(null);
 
   const go = (next: Place) => {
     // The user's own tenant is named by no header at all.
@@ -106,20 +113,42 @@ function Workspace({
       value={pickerValue}
     />
   ) : null;
-  const chrome: Chrome = { session, signingOut, signOutError, onDismissSignOutError, onSignOut, picker };
+  const chrome: Chrome = {
+    session,
+    signingOut,
+    signOutError,
+    onDismissSignOutError,
+    onSignOut,
+    picker,
+    // Only a list that never loaded is a problem to act on: after that, a failed poll keeps the last good one.
+    tenantsError: tenants === null ? tenantsError : null,
+    onRefreshTenants: () => {
+      if (switcher) void refreshTenants();
+    },
+  };
+  const createdDialog = created ? <TenantCreatedDialog created={created} onClose={() => setCreated(null)} /> : null;
 
   if (place.kind === 'control') {
     return (
-      <ControlPanelPage
-        key={CONTROL_PANEL}
-        chrome={chrome}
-        onOpen={(tenantId, view) => go({ kind: 'tenant', tenantId, view })}
-        onTenantsChanged={() => void refreshTenants()}
-      />
+      <>
+        <ControlPanelPage
+          key={CONTROL_PANEL}
+          chrome={chrome}
+          onCreated={(name, login, answer) => setCreated(createdTenant(name, login, answer))}
+          onOpen={(tenantId, view) => go({ kind: 'tenant', tenantId, view })}
+          onTenantsChanged={() => void refreshTenants()}
+        />
+        {createdDialog}
+      </>
     );
   }
   const workingIn = place.tenantId === null ? null : (tenants?.find((tenant) => tenant.tenant_id === place.tenantId)?.name ?? `tenant ${place.tenantId}`);
-  return <Dashboard key={`tenant-${place.tenantId ?? 'own'}`} chrome={chrome} initialView={place.view} session={sessionInTenant(session, place.tenantId)} workingIn={workingIn} />;
+  return (
+    <>
+      <Dashboard key={`tenant-${place.tenantId ?? 'own'}`} chrome={chrome} initialView={place.view} session={sessionInTenant(session, place.tenantId)} workingIn={workingIn} />
+      {createdDialog}
+    </>
+  );
 }
 
 /**
@@ -165,7 +194,10 @@ function Dashboard({ chrome, initialView, session, workingIn }: { chrome: Chrome
             })}
           </nav>
         }
-        onRefresh={retry}
+        onRefresh={() => {
+          retry();
+          chrome.onRefreshTenants();
+        }}
         refreshLabel="Refresh dashboard"
         syncedAt={loadedAt}
       />
@@ -188,6 +220,7 @@ function Dashboard({ chrome, initialView, session, workingIn }: { chrome: Chrome
       {error && loadedAt ? <LoadFailed what="dashboard data" message={error} stale onRetry={retry} /> : null}
       <ActionErrorBanner onDismiss={() => clearFailure()} />
       <SignOutError chrome={chrome} />
+      <TenantListError chrome={chrome} />
 
       {unloaded && error ? <LoadFailed what="dashboard data" message={error} onRetry={retry} /> : null}
       {unloaded && !error && loading ? <div className="banner">Loading dashboard data...</div> : null}

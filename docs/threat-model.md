@@ -70,10 +70,14 @@ working document for audit, design review, and regression testing.
   relies on administrator judgment.
 - Suspending a tenant cuts it off at once: its users' sessions are deleted in
   the same transaction as the flag and sign-in checks the flag in the
-  statement that creates a session; its approved agents' keys are taken out of
-  ZAP under the change lock, so the data plane drops their connections at the
-  next frame, approvals of its agents are refused, and a restarted server
-  leaves its keys out until it is resumed.
+  statement that creates a session, the first-sign-in password change
+  included; its approved agents' keys are held in ZAP under the change lock,
+  which refuses new handshakes, and the data plane drops every frame of the
+  tenant's agents, with CURVE or without; approvals of its agents are refused,
+  and a restarted server leaves its keys out until it is resumed. A resume
+  makes the agents' open sessions current again, since a held key keeps its
+  approval generation; deleting an agent still removes its key and ends its
+  sessions for good.
 - The authenticated identity is agent_id, CURVE key and key-approval
   generation (ZAP user id `<agent_id>:<generation>:<z85 key>`). libzmq fixes
   it once, at the handshake, so the server also compares the session key with

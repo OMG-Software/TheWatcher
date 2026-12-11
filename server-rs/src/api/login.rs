@@ -241,9 +241,9 @@ fn logout(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 }
 
 fn session(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api
-        .current_session(req)?
-        .ok_or_else(|| ApiError::unauthorized("authentication required"))?;
+    // The user's own, whatever tenant the request names: the tenant header is
+    // not read, so a stale or unknown tenant in it cannot hide who is signed in.
+    let session = api.require_signed_in(req)?;
     res.set_json(&session_to_json(&session));
     Ok(())
 }

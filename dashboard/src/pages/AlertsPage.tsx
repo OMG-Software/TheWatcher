@@ -1,6 +1,6 @@
 import React from 'react';
 import { Archive, BookOpen, Check, CheckSquare, Square } from 'lucide-react';
-import { acknowledgeAlert, archiveAlert, bulkAcknowledgeAlerts, bulkArchiveAlerts, fetchAlerts } from '../api';
+import { acknowledgeAlert, archiveAlert, bulkAcknowledgeAlerts, bulkArchiveAlerts, captureActingTenant, fetchAlerts } from '../api';
 import { AcknowledgeModal } from '../components/AcknowledgeModal';
 import { ActionButton } from '../components/ActionButton';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -87,14 +87,16 @@ export function AlertsPage({
     if (ackTarget === 'bulk') {
       const ids = selectedIds;
       saved = await runAction(ackKey, async () => {
-        await bulkAcknowledgeAlerts(ids, note);
-        if (andArchive) await bulkArchiveAlerts(ids);
+        const acting = captureActingTenant(); // both steps go where the user started, even if they switch tenant meanwhile
+        await bulkAcknowledgeAlerts(ids, note, acting);
+        if (andArchive) await bulkArchiveAlerts(ids, acting);
       }, { inline: true });
     } else if (ackTarget !== null) {
       const id = ackTarget;
       saved = await runAction(ackKey, async () => {
-        await acknowledgeAlert(id, note);
-        if (andArchive) await archiveAlert(id);
+        const acting = captureActingTenant();
+        await acknowledgeAlert(id, note, acting);
+        if (andArchive) await archiveAlert(id, acting);
       }, { inline: true });
     }
     if (saved) {
@@ -229,7 +231,7 @@ export function AlertsPage({
                       {!isAcknowledged ? (
                         <>
                           <ActionButton busy={isBusy(`alert:${alert.alert_id}:ack`)} disabled={!operator} icon={<Check size={14} />} label="Acknowledge" onClick={() => setAckTarget(alert.alert_id)} />
-                          <ActionButton busy={isBusy(`alert:${alert.alert_id}:ack-archive`)} disabled={!operator} icon={<Archive size={14} />} label="Acknowledge & Archive" onClick={() => runAction(`alert:${alert.alert_id}:ack-archive`, async () => { await acknowledgeAlert(alert.alert_id); await archiveAlert(alert.alert_id); })} />
+                          <ActionButton busy={isBusy(`alert:${alert.alert_id}:ack-archive`)} disabled={!operator} icon={<Archive size={14} />} label="Acknowledge & Archive" onClick={() => runAction(`alert:${alert.alert_id}:ack-archive`, async () => { const acting = captureActingTenant(); await acknowledgeAlert(alert.alert_id, '', acting); await archiveAlert(alert.alert_id, acting); })} />
                         </>
                       ) : (
                         <ActionButton busy={isBusy(`alert:${alert.alert_id}:archive`)} danger disabled={!operator} icon={<Archive size={14} />} label="Archive" onClick={() => runAction(`alert:${alert.alert_id}:archive`, () => archiveAlert(alert.alert_id))} />

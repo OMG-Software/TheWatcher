@@ -5,9 +5,12 @@
 
 mod support;
 
+use std::sync::Arc;
+
 use serde_json::{Value, json};
 use support::api::{ApiFixture, ApiReply, GLOBAL_TENANT_ID, Level};
 use support::captured_log::CapturedLog;
+use support::faulty_sqlite::FaultySqlite;
 use thewatcher::crypto::generate_curve_keypair;
 use thewatcher_server::server::bind_approved_agent_keys;
 use thewatcher_server::store::AgentRecord;
@@ -131,7 +134,11 @@ fn given_a_global_admin_when_it_creates_a_tenant_then_the_first_admin_must_chang
         .as_str()
         .expect("admin_password")
         .to_string();
-    assert!(password.len() >= 16, "a generated password: {password}");
+    assert!(
+        password.len() >= 16,
+        "a generated password, {} characters long",
+        password.len()
+    );
     assert_eq!(w.fx.store.get_tenant(tenant_id).unwrap().expect("created").name, "Acme");
     let admin =
         w.fx.store
@@ -319,9 +326,11 @@ fn given_a_tenant_admin_when_it_renames_its_own_tenant_then_it_is_refused() {
 #[test]
 fn given_a_tenant_with_signed_in_users_and_connected_agents_when_it_is_suspended_then_both_are_cut_off_until_it_is_resumed()
  {
-    // GIVEN a tenant whose admin is signed in and whose agent's key is bound in ZAP
+    // GIVEN a tenant whose admin is signed in and whose agent's key is bound in ZAP, with a session open under it
     let w = world();
     let key = keyed_agent(&w.fx, w.other, "keyed-agent", true);
+    let session_generation = w.fx.zap.generation_for_key(&key);
+    assert!(session_generation.is_some());
     assert_eq!(w.fx.request("GET", "/api/session", "o-admin", None).status, 200);
     // WHEN a global admin suspends it
     let suspended =
@@ -332,13 +341,81 @@ fn given_a_tenant_with_signed_in_users_and_connected_agents_when_it_is_suspended
     let listed = w.fx.request("GET", "/api/tenants", "g-viewer", None);
     assert_eq!(tenant_json(&listed, "Other")["suspended"], true);
     assert_eq!(w.fx.zap.user_id_for_key(&key), None);
+    assert_eq!(w.fx.zap.generation_for_key(&key), None);
     // WHEN it is resumed
     let resumed =
         w.fx.request("POST", &format!("/api/tenants/{}/resume", w.other), "g-admin", None);
-    // THEN its agent's key is accepted again
+    // THEN its agent's key is accepted again, and the session opened before the suspension is current again
     assert_eq!(resumed.status, 200);
     assert!(!w.fx.store.get_tenant(w.other).unwrap().unwrap().suspended);
     assert_eq!(w.fx.zap.user_id_for_key(&key), Some("keyed-agent".to_string()));
+    assert_eq!(w.fx.zap.generation_for_key(&key), session_generation);
+}
+
+#[test]
+fn given_agents_that_cannot_be_read_when_a_tenant_is_suspended_then_it_fails_before_anything_changes() {
+    // GIVEN a tenant with an approved agent, on a store whose agents can no longer be read
+    let faulty = FaultySqlite::new();
+    let fx = ApiFixture::with_store(Arc::clone(&faulty.store), |_| {});
+    let other = fx.add_tenant("Other");
+    fx.add_user("g-admin", Level::Admin);
+    let key = keyed_agent(&fx, other, "keyed-agent", true);
+    faulty
+        .raw()
+        .execute_batch("ALTER TABLE agents RENAME TO agents_out_of_reach;")
+        .expect("put the agents out of reach");
+    // WHEN a global admin suspends it
+    let reply = fx.request("POST", &format!("/api/tenants/{other}/suspend"), "g-admin", None);
+    // THEN it fails, and nothing changed: the tenant is active and its agent's key still accepted
+    assert_eq!(reply.status, 500);
+    faulty
+        .raw()
+        .execute_batch("ALTER TABLE agents_out_of_reach RENAME TO agents;")
+        .expect("put the agents back");
+    assert!(!fx.store.get_tenant(other).unwrap().unwrap().suspended);
+    assert_eq!(fx.zap.user_id_for_key(&key), Some("keyed-agent".to_string()));
+}
+
+#[test]
+fn given_a_suspended_tenant_when_its_first_admin_signs_in_with_a_new_password_then_nothing_changes() {
+    // GIVEN tenant Acme, created with a first admin, then suspended
+    let w = world();
+    let created = w.fx.request(
+        "POST",
+        "/api/tenants",
+        "g-admin",
+        Some(&create_body("Acme", "boss@acme.test")),
+    );
+    assert_eq!(created.status, 201, "{:?}", created.body);
+    let tenant_id = created.body["tenant_id"].as_i64().expect("tenant_id");
+    let password = created.body["admin_password"]
+        .as_str()
+        .expect("admin_password")
+        .to_string();
+    let admin =
+        w.fx.store
+            .get_user_by_login("boss@acme.test")
+            .unwrap()
+            .expect("the admin");
+    let suspended =
+        w.fx.request("POST", &format!("/api/tenants/{tenant_id}/suspend"), "g-admin", None);
+    assert_eq!(suspended.status, 200);
+    // WHEN the admin signs in with the generated password and a new one
+    let body =
+        json!({ "login": "boss@acme.test", "password": password, "new_password": "a-password-of-my-own" }).to_string();
+    let reply = w.fx.client.post_json("/api/login", &[], &body).expect("an answer");
+    // THEN it is refused, and its password and the need to change it are as they were
+    assert_eq!(reply.status, 401, "{}", reply.text());
+    let after = w.fx.store.get_user(admin.user_id).unwrap().expect("the admin");
+    assert_eq!(after.password_hash, admin.password_hash);
+    assert!(after.password_change_required);
+    // WHEN the tenant is resumed and the admin signs in the same way
+    let resumed =
+        w.fx.request("POST", &format!("/api/tenants/{tenant_id}/resume"), "g-admin", None);
+    assert_eq!(resumed.status, 200);
+    let again = w.fx.client.post_json("/api/login", &[], &body).expect("an answer");
+    // THEN the new password is set and a session starts
+    assert_eq!(again.status, 200, "{}", again.text());
 }
 
 #[test]

@@ -2,6 +2,7 @@ import React from 'react';
 import { LogOut, RefreshCw } from 'lucide-react';
 import type { SessionInfo, TenantRecord } from '../models';
 import { levelLabel } from '../uiLogic';
+import { LoadFailed } from './LoadFailed';
 
 /** The value of the picker's Control Panel entry. */
 export const CONTROL_PANEL = 'control';
@@ -15,6 +16,10 @@ export interface Chrome {
   onSignOut: () => void;
   /** The tenant picker, or null for a user who works in their own tenant only. */
   picker: React.ReactNode;
+  /** Why the picker's tenant list has never loaded (null once it has, or when there is no picker). */
+  tenantsError: string | null;
+  /** Reads the picker's tenant list again. */
+  onRefreshTenants: () => void;
 }
 
 /**
@@ -76,6 +81,12 @@ export function TopBar({ chrome, nav, onRefresh, refreshLabel, syncedAt }: { chr
       </div>
     </header>
   );
+}
+
+/** The picker's tenant list could not be loaded at all: say so, and offer to try again. A failed refresh of a list already on screen is not shown. */
+export function TenantListError({ chrome }: { chrome: Chrome }) {
+  if (!chrome.tenantsError) return null;
+  return <LoadFailed what="tenants" message={chrome.tenantsError} onRetry={chrome.onRefreshTenants} />;
 }
 
 /** A failed sign-out leaves the session active: say so, and offer to try again. */

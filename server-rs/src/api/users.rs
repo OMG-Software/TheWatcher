@@ -164,16 +164,22 @@ fn delete_user(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 /// PUT /api/users/:id/password: change a user's password (an admin changes
 /// any of their tenant's, a user their own).
 fn change_password(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api.require_level(req, Level::Viewer)?;
+    // Your own password is yours whatever tenant the request names (ADR-0018):
+    // the tenant header is not read for it. Anyone else's goes through the
+    // header, and must belong to the tenant acted in.
+    let own = api.require_signed_in(req)?;
     let user_id = req.path_id()?;
+    let session = if user_id == own.user_id {
+        own
+    } else {
+        api.require_level(req, Level::Viewer)?
+    };
     // Permission first, so a non-admin learns nothing about which ids exist:
     // they may only change their own password.
     let admin = session.level == Level::Admin;
     if !admin && user_id != session.user_id {
         return Err(ApiError::forbidden("forbidden"));
     }
-    // Your own account is yours whichever tenant a global user is viewing
-    // (ADR-0018); anyone else's must belong to the tenant acted in.
     let target_user = if user_id == session.user_id {
         api.store()
             .get_user(user_id)?

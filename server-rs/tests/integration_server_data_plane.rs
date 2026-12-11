@@ -13,13 +13,14 @@ mod support;
 use std::ops::Deref;
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use support::agent_peer::AgentPeer;
-use support::server_fixture::{ServerFixture, ServerFixtureOptions, find_agent, get_json};
+use support::server_fixture::{ServerFixture, ServerFixtureOptions, find_agent, get_json, post_json_created, post_ok};
 use support::timing::eventually;
 use thewatcher::commands::{CommandMessage, CommandType, ConfigUpdate};
 use thewatcher::crypto::{CurveKeyPair, generate_curve_keypair};
 use thewatcher::proto::{self, FrameType, LogMatch};
+use thewatcher_server::store::AgentRecord;
 
 const WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
@@ -62,6 +63,61 @@ impl DataPlaneFixture {
 
     fn wait_for_rows(&self, agent_id: &str, rows: usize) -> bool {
         eventually(|| self.0.metric_rows(agent_id) == rows, WAIT, POLL)
+    }
+
+    /// Tenant "Remote", made through the API, with `agent_id` approved in it.
+    /// A key is bound in ZAP the way the server binds an approved agent's key
+    /// at startup.
+    fn agent_in_new_tenant(&self, agent_id: &str, public_key_z85: &str) -> i64 {
+        let created = post_json_created(
+            &self.0.client,
+            "/api/tenants",
+            &json!({ "name": "Remote", "admin_login": "boss@remote.test" }),
+        )
+        .expect("the tenant is created");
+        let tenant_id = created["tenant_id"].as_i64().expect("tenant_id");
+        let api = self.0.runner.server.api();
+        api.store()
+            .upsert_agent(&AgentRecord {
+                agent_id: agent_id.to_string(),
+                tenant_id,
+                hostname: format!("{agent_id}-host"),
+                curve_public_key_z85: public_key_z85.to_string(),
+                approved: true,
+                ..AgentRecord::default()
+            })
+            .expect("store the agent");
+        if !public_key_z85.is_empty() {
+            api.zap().add_key(public_key_z85, agent_id);
+        }
+        tenant_id
+    }
+
+    /// Suspends or resumes the tenant through the API, as a global admin.
+    fn set_suspended(&self, tenant_id: i64, suspended: bool) {
+        let action = if suspended { "suspend" } else { "resume" };
+        assert!(post_ok(&self.0.client, &format!("/api/tenants/{tenant_id}/{action}")));
+    }
+
+    /// As [`ServerFixture::metric_rows`], read in tenant `tenant_id`.
+    fn metric_rows_in(&self, tenant_id: i64, agent_id: &str) -> usize {
+        let tenant = tenant_id.to_string();
+        self.0
+            .client
+            .get(
+                &format!("/api/metrics/{agent_id}"),
+                &[("X-TheWatcher-Tenant", tenant.as_str())],
+            )
+            .map_or(0, |reply| {
+                reply
+                    .json()
+                    .as_array()
+                    .map_or(0, |rows| rows.iter().filter(|row| row["agent_id"] == agent_id).count())
+            })
+    }
+
+    fn wait_for_rows_in(&self, tenant_id: i64, agent_id: &str, rows: usize) -> bool {
+        eventually(|| self.metric_rows_in(tenant_id, agent_id) == rows, WAIT, POLL)
     }
 
     /// Queues a command through the API (empty body).
@@ -593,4 +649,58 @@ fn given_an_api_change_holding_the_change_lock_when_a_silent_agents_route_times_
         ),
         "the route expires after the change"
     );
+}
+
+// ── Agents of a suspended tenant (ADR-0018) ──────────────────────────────────
+
+#[test]
+fn given_a_connected_agent_of_a_tenant_when_the_tenant_is_suspended_and_resumed_then_the_same_session_delivers_again() {
+    // GIVEN a CURVE server with an approved agent of tenant Remote, connected and delivering
+    let fx = DataPlaneFixture::start();
+    let keys = keys();
+    let tenant = fx.agent_in_new_tenant("dp-remote", &keys.public_key_z85);
+    let session = fx.connect(&keys, "");
+    session.send_cpu("dp-remote", 10.0);
+    assert!(fx.wait_for_rows_in(tenant, "dp-remote", 1));
+
+    // WHEN the tenant is suspended and the session sends metrics
+    fx.set_suspended(tenant, true);
+    session.send_cpu("dp-remote", 20.0);
+    grace_for_a_dropped_frame();
+
+    // THEN they are dropped
+    assert_eq!(fx.metric_rows_in(tenant, "dp-remote"), 1);
+
+    // WHEN the tenant is resumed and the same session sends metrics
+    fx.set_suspended(tenant, false);
+    session.send_cpu("dp-remote", 30.0);
+
+    // THEN they are stored, with no new handshake
+    assert!(fx.wait_for_rows_in(tenant, "dp-remote", 2));
+}
+
+#[test]
+fn given_a_server_without_curve_and_an_agent_of_a_tenant_when_the_tenant_is_suspended_then_its_frames_are_dropped_until_it_is_resumed()
+ {
+    // GIVEN a server without CURVE keys and an approved agent of tenant Remote, delivering through a plain peer
+    let fx = DataPlaneFixture::start_with(&ServerFixtureOptions::with_curve(false));
+    let tenant = fx.agent_in_new_tenant("dp-plain", "");
+    let peer = AgentPeer::connect_plain(&fx.runner.config.bind_address, "");
+    peer.send_cpu("dp-plain", 10.0);
+    assert!(fx.wait_for_rows_in(tenant, "dp-plain", 1));
+
+    // WHEN the tenant is suspended and the agent sends metrics
+    fx.set_suspended(tenant, true);
+    peer.send_cpu("dp-plain", 20.0);
+    grace_for_a_dropped_frame();
+
+    // THEN they are dropped, though no key stands between the agent and the server
+    assert_eq!(fx.metric_rows_in(tenant, "dp-plain"), 1);
+
+    // WHEN the tenant is resumed and the agent sends metrics
+    fx.set_suspended(tenant, false);
+    peer.send_cpu("dp-plain", 30.0);
+
+    // THEN they are stored again
+    assert!(fx.wait_for_rows_in(tenant, "dp-plain", 2));
 }

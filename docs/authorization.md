@@ -26,12 +26,15 @@ status stated there. A new route needs a row in that test and a line here.
   (`Api::current_session` in `api/auth.rs`).
 - What belongs to the whole server answers only to a global user acting in
   the global tenant (`Api::require_global_level`): the server settings and
-  reports (operators and admins), and tenants and Control Panel's lists
-  (admins). A global user naming another tenant gets that tenant's answer,
-  403.
-- Self-service is the user's own whichever tenant is named:
-  `GET /api/session` reports the user's own tenant, and a user changes their
-  own password with any header.
+  reports (operators and admins), and changes to tenants and Control Panel's
+  lists (admins). A global user naming another tenant gets that tenant's
+  answer, 403. Reading the tenants (`GET /api/tenants`) is not one of them:
+  anyone signed in reads it, a user of the global tenant getting every tenant
+  whichever tenant it names, anyone else only their own.
+- Self-service is the user's own whichever tenant is named, and the header is
+  not read for it (`Api::require_signed_in`): `GET /api/session` reports the
+  user's own session, and a user changes their own password, whatever the
+  header holds.
 - A suspended tenant's users cannot sign in and its sessions are ended; a
   global user may still name it, to delete its agents before the tenant.
 - Every agent enrolled in this release joins the global tenant. Per-tenant
@@ -182,7 +185,8 @@ the rule.
 viewer, each acting in its own tenant. A user of the global tenant acting in
 another tenant through the header gets exactly what that tenant's own user of
 the same level gets, and a user of any other tenant who names a tenant not
-their own gets 403 on every route that needs a session; the test checks both. A "scoped" route names a record: one of
+their own gets 403 on every route that needs a session but their own session
+and password; the test checks both. A "scoped" route names a record: one of
 the caller's tenant gets the status in the column, one of another tenant gets
 403, and an unknown id gets 404.
 
@@ -212,7 +216,7 @@ the caller's tenant gets the status in the column, one of another tenant gets
 | `GET /api/views`, `GET /api/views/:id` | 401 | visible views | visible views | visible views |
 | `POST /api/views` | 401 | 201 | 201 | 403 |
 | `PUT` / `DELETE /api/views/:id` | 401 | own, or public | own, or public | own (403 to make it public) |
-| `GET /api/tenants` | 401 | 200 (every tenant in the global tenant, its own elsewhere) | 200 (likewise) | 200 (likewise) |
+| `GET /api/tenants` | 401 | 200 (every tenant for a user of the global tenant, whichever tenant it names; its own for anyone else) | 200 (likewise) | 200 (likewise) |
 | `POST /api/tenants` | 401 | 201 in the global tenant (409 name or login taken), 403 elsewhere | 403 | 403 |
 | `PUT /api/tenants/:id`, `POST /api/tenants/:id/suspend`, `/resume` | 401 | 200 in the global tenant (404 unknown, 409 the global tenant for suspend and resume, 409 name taken for rename), 403 elsewhere | 403 | 403 |
 | `DELETE /api/tenants/:id` | 401 | 200 in the global tenant for a suspended tenant with no agents (404 unknown, 409 otherwise), 403 elsewhere | 403 | 403 |

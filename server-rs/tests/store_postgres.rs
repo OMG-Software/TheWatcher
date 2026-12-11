@@ -2567,3 +2567,116 @@ fn given_either_bytea_output_setting_when_bytes_are_read_then_they_are_decoded_t
         assert!(res.bytea(0, 1).unwrap().is_empty(), "bytea_output={output}");
     }
 }
+
+// ── Tenant suspension and deletion against sign-ins and memberships ─────────
+
+#[test]
+fn given_a_suspension_in_flight_when_a_user_of_the_tenant_signs_in_changing_its_password_then_it_waits_and_changes_nothing()
+ {
+    let schema = schema_or_skip!();
+    // GIVEN a user of a tenant
+    let (store, waiter_pid) = open_shared(&schema);
+    let tenant = store
+        .create_tenant(&format!("pausing-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    let old_hash = format!("old-{}", unique_suffix());
+    let user_id = store
+        .create_user(
+            tenant,
+            &format!("pausing-{}@test.example", unique_suffix()),
+            &old_hash,
+            Level::Admin,
+        )
+        .unwrap()
+        .expect("a free login");
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut change: BackgroundCall<Result<Option<i32>, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(&schema);
+    let mut observer = side_connection(&schema);
+    let holder_pid = holder.backend_pid();
+
+    // WHEN the tenant is being suspended while the user signs in with its password and a new one
+    run(&mut holder, "BEGIN");
+    run(
+        &mut holder,
+        &format!("UPDATE tenants SET suspended=TRUE WHERE tenant_id={tenant}"),
+    );
+    {
+        let store = Arc::clone(&store);
+        let session = make_session(user_id, &format!("pausing-token-{}", unique_suffix()), FAR_FUTURE_MS);
+        let old_hash = old_hash.clone();
+        change.start(move || store.update_user_password_if_current_and_create_session(&session, &old_hash, "new-hash"));
+    }
+    let blocked = wait_until_blocked_by(&mut observer, waiter_pid, holder_pid) && change.running();
+    run(&mut holder, "COMMIT");
+    let result = change.get().unwrap();
+
+    // THEN the sign-in waited for the suspension, then changed nothing and started no session
+    assert!(blocked);
+    assert_eq!(result, None);
+    assert_eq!(store.get_user(user_id).unwrap().unwrap().password_hash, old_hash);
+}
+
+#[test]
+fn given_a_tenant_deletion_holding_a_group_when_a_member_is_added_to_it_then_the_add_waits_before_it_holds_the_user() {
+    let schema = schema_or_skip!();
+    // GIVEN a tenant with a viewer, and the tenant's operator group
+    let (store, waiter_pid) = open_shared(&schema);
+    let tenant = store
+        .create_tenant(&format!("closing-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    let user_id = store
+        .create_user(
+            tenant,
+            &format!("closing-{}@test.example", unique_suffix()),
+            "hash",
+            Level::Viewer,
+        )
+        .unwrap()
+        .expect("a free login");
+    let operators = store
+        .list_groups(tenant)
+        .unwrap()
+        .into_iter()
+        .find(|group| group.level == Level::Operator)
+        .expect("the operator group")
+        .group_id;
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut add: BackgroundCall<Result<i32, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(&schema);
+    let mut observer = side_connection(&schema);
+    let holder_pid = holder.backend_pid();
+
+    // WHEN a tenant deletion holds the group, as its first lock does, while the viewer is added to it, and then
+    // locks the user, as its next lock does
+    run(&mut holder, "BEGIN");
+    run(&mut holder, "SET LOCAL lock_timeout = '5s'");
+    run(
+        &mut holder,
+        &format!("SELECT 1 FROM groups WHERE group_id={operators} FOR UPDATE"),
+    );
+    {
+        let store = Arc::clone(&store);
+        add.start(move || store.add_group_member(tenant, operators, user_id));
+    }
+    let blocked = wait_until_blocked_by(&mut observer, waiter_pid, holder_pid) && add.running();
+    let user_locked = holder
+        .exec(
+            "side",
+            &format!("SELECT 1 FROM users WHERE user_id={user_id} FOR UPDATE"),
+        )
+        .is_ok();
+    run(&mut holder, "ROLLBACK");
+    let added = add.get();
+
+    // THEN the add waited for the group before it held the user, so the deletion locked the user without a
+    // deadlock, and the add went ahead once the group was free
+    assert!(blocked);
+    assert!(
+        user_locked,
+        "the deletion's lock on the user waited for the add: the two deadlock"
+    );
+    assert_eq!(added.unwrap(), 1);
+}

@@ -49,7 +49,6 @@ use crate::store::{Store, StoreResult, make_store};
 use crate::zap::ZapHandler;
 use startup_signal::StartupSignal;
 
-/// Wall-clock milliseconds since the Unix epoch.
 /// Binds the key of every approved agent in ZAP so agents reconnect after a
 /// server restart without being approved again, and returns how many were
 /// bound. SEC-04: each key is bound to its agent_id so ZAP can report the
@@ -73,6 +72,7 @@ pub fn bind_approved_agent_keys(store: &dyn Store, zap: &ZapHandler) -> StoreRes
     Ok(bound)
 }
 
+/// Wall-clock milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
     crate::api::now_ms()
 }

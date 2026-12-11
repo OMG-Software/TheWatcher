@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  acknowledgeAlert,
   approveAgent,
+  archiveAlert,
+  bulkAcknowledgeAlerts,
+  bulkArchiveAlerts,
+  captureActingTenant,
   createTenant,
   deleteTenant,
   fetchAgents,
@@ -122,5 +127,37 @@ describe('GIVEN the tenant routes', () => {
     expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/tenants/4/suspend', { credentials: 'include', method: 'POST' });
     expect(fetchMock).toHaveBeenNthCalledWith(3, '/api/tenants/4/resume', { credentials: 'include', method: 'POST' });
     expect(fetchMock).toHaveBeenNthCalledWith(4, '/api/tenants/4', { credentials: 'include', method: 'DELETE' });
+  });
+});
+
+describe('GIVEN an action that sends several requests', () => {
+  it('WHEN the tab switches tenant between its batches THEN every batch still goes to the tenant it started in', async () => {
+    const fetchMock = stubFetch();
+    fetchMock.mockImplementationOnce(async () => {
+      setActingTenant(9); // the user picks another tenant while the first batch is on its way
+      return { ok: true, json: async () => ({ ok: true }) };
+    });
+    setActingTenant(7);
+    const ids = Array.from({ length: 1500 }, (_, i) => i + 1);
+
+    await bulkAcknowledgeAlerts(ids, 'note');
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetchMock.mock.calls) expect((init as RequestInit).headers).toMatchObject({ 'X-TheWatcher-Tenant': '7' });
+  });
+
+  it('WHEN a tenant is captured at the start of an action THEN each of its requests names that tenant, after the tab has moved on', async () => {
+    const fetchMock = stubFetch();
+    setActingTenant(7);
+    const tenant = captureActingTenant();
+    setActingTenant(null);
+
+    await acknowledgeAlert(5, '', tenant);
+    await archiveAlert(5, tenant);
+    await bulkArchiveAlerts([5], tenant);
+    await archiveAlert(6);
+
+    const named = fetchMock.mock.calls.map(([, init]) => ((init as RequestInit).headers as Record<string, string> | undefined)?.['X-TheWatcher-Tenant'] ?? null);
+    expect(named).toEqual(['7', '7', '7', null]);
   });
 });

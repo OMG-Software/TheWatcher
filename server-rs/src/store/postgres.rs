@@ -498,9 +498,16 @@ fn check_membership(
     user_id: i64,
     removing: bool,
 ) -> StoreResult<Result<(Level, bool), i32>> {
+    // Adding locks the group row before the user row (FOR KEY SHARE, which
+    // the insert's foreign-key check takes anyway), the order a tenant
+    // deletion locks them in, so the two wait for each other instead of
+    // deadlocking. Removing takes no key lock here: it locks the admin group
+    // FOR UPDATE below when it needs to, and two removals that both held a
+    // key lock would deadlock upgrading it.
+    let group_lock = if removing { "" } else { " FOR KEY SHARE" };
     let res = conn.exec_params(
         "check_membership group",
-        &format!("SELECT {GROUP_COLUMNS} FROM groups WHERE group_id=$1;"),
+        &format!("SELECT {GROUP_COLUMNS} FROM groups WHERE group_id=$1{group_lock};"),
         params![group_id],
     )?;
     if res.rows() == 0 {
@@ -1622,7 +1629,22 @@ impl Backend for PostgresStore {
     ) -> StoreResult<Option<i32>> {
         let token_hash = hashed_token(&session.token)?;
         let mut tx = Transaction::begin(&mut self.conn)?;
-        // Every condition is in the one statement. If a reset or a disable
+        // The tenant row first, FOR SHARE, as a plain sign-in takes it: a
+        // suspension (which updates the row, then ends the tenant's sessions)
+        // that started first is waited for and then seen, and one that starts
+        // later waits for this to commit and then ends the session started
+        // here. A suspended tenant's user signs in no more with a new password
+        // than without one.
+        let tenant = tx.exec_params(
+            "update_user_password_if_current_and_create_session tenant",
+            "SELECT t.suspended FROM tenants t JOIN users u ON u.tenant_id=t.tenant_id \
+             WHERE u.user_id=$1::bigint FOR SHARE OF t;",
+            params![session.user_id],
+        )?;
+        if tenant.rows() == 0 || tenant.boolean(0, 0) {
+            return Ok(None); // the guard rolls back
+        }
+        // Every other condition is in the one statement. If a reset or a disable
         // holds the row lock, this waits for it and re-evaluates the WHERE
         // against the committed row (READ COMMITTED), so a changed hash or a
         // disabled user updates nothing.

@@ -9,10 +9,10 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { Field } from '../components/Field';
 import { LoadFailed } from '../components/LoadFailed';
 import { Modal } from '../components/Modal';
-import { SignOutError, TopBar, type Chrome } from '../components/TopBar';
+import { SignOutError, TenantListError, TopBar, type Chrome } from '../components/TopBar';
 import { usePolling } from '../hooks/usePolling';
 import { ActionFailureContext, useRunAction } from '../hooks/useRunAction';
-import type { ControlAgentRecord, ControlUserRecord, TenantRecord } from '../models';
+import type { ControlAgentRecord, ControlUserRecord, NewTenant, TenantRecord } from '../models';
 import { levelLabel, type DashboardView } from '../uiLogic';
 
 const POLL_INTERVAL_MS = 15000;
@@ -73,8 +73,20 @@ function deleteBlocker(tenant: TenantRecord): string | null {
  * Control Panel (ADR-0018): the global admins' page for the whole server. It creates, renames, suspends,
  * resumes and deletes tenants, and lists every agent and user with its tenant. A record is changed by
  * opening it in its tenant (`onOpen`), where the usual pages act on it: there are no cross-tenant actions here.
+ * A created tenant's answer goes to `onCreated`, which belongs to what outlives this page: the user may have left
+ * it by the time the answer arrives, and the generated password cannot be read again.
  */
-export function ControlPanelPage({ chrome, onOpen, onTenantsChanged }: { chrome: Chrome; onOpen: (tenantId: number, view: DashboardView) => void; onTenantsChanged: () => void }) {
+export function ControlPanelPage({
+  chrome,
+  onCreated,
+  onOpen,
+  onTenantsChanged,
+}: {
+  chrome: Chrome;
+  onCreated: (name: string, adminLogin: string, answer: NewTenant) => void;
+  onOpen: (tenantId: number, view: DashboardView) => void;
+  onTenantsChanged: () => void;
+}) {
   const { data, error, loading, loadedAt, refresh } = usePolling(loadControlPanel, { intervalMs: POLL_INTERVAL_MS });
   // A change here also changes the tenants the picker offers.
   const refreshAll = React.useCallback(async () => {
@@ -86,7 +98,6 @@ export function ControlPanelPage({ chrome, onOpen, onTenantsChanged }: { chrome:
 
   const [name, setName] = React.useState('');
   const [adminLogin, setAdminLogin] = React.useState('');
-  const [created, setCreated] = React.useState<{ name: string; login: string; password: string } | null>(null);
   const [renaming, setRenaming] = React.useState<{ tenant: TenantRecord; name: string } | null>(null);
   const [suspending, setSuspending] = React.useState<TenantRecord | null>(null);
   const [deleting, setDeleting] = React.useState<TenantRecord | null>(null);
@@ -102,25 +113,12 @@ export function ControlPanelPage({ chrome, onOpen, onTenantsChanged }: { chrome:
 
   return (
     <ActionFailureContext.Provider value={context}>
-      <TopBar chrome={chrome} onRefresh={() => void refresh()} refreshLabel="Refresh Control Panel" syncedAt={loadedAt} />
+      <TopBar chrome={chrome} onRefresh={() => void refreshAll()} refreshLabel="Refresh Control Panel" syncedAt={loadedAt} />
       {error && loadedAt ? <LoadFailed what="Control Panel" message={error} stale onRetry={() => void refresh()} /> : null}
       <ActionErrorBanner onDismiss={() => clearFailure()} />
       <SignOutError chrome={chrome} />
+      <TenantListError chrome={chrome} />
 
-      {created ? (
-        <Modal closeOnBackdrop={false} onClose={() => setCreated(null)} title="Tenant created">
-          <p>
-            Tenant <strong>{created.name}</strong> was created. Its first admin signs in as <strong>{created.login}</strong> with this password:
-          </p>
-          <p>
-            <code className="generated-password">{created.password}</code>
-          </p>
-          <p className="field-hint">It is shown only now and is not stored anywhere you can read it again. They must change it at their first sign-in.</p>
-          <div className="button-row modal-actions">
-            <button className="text-button" data-autofocus onClick={() => setCreated(null)} type="button">Done</button>
-          </div>
-        </Modal>
-      ) : null}
       {renaming ? (
         <Modal closeOnBackdrop={false} dismissible={!renameBusy} onClose={closeRename} title="Rename tenant">
           <form
@@ -199,7 +197,7 @@ export function ControlPanelPage({ chrome, onOpen, onTenantsChanged }: { chrome:
                   'tenant:create',
                   async () => {
                     const answer = await createTenant(tenantName, login);
-                    setCreated({ name: tenantName, login, password: answer.admin_password });
+                    onCreated(tenantName, login, answer);
                   },
                   { inline: true },
                 ).then((saved) => {

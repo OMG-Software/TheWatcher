@@ -94,6 +94,18 @@ impl Api {
         Ok(self.store.get_session(&token, now_ms())?)
     }
 
+    /// The signed-in user in their own tenant, whatever tenant the request
+    /// names, for what is theirs alone: their session and their own password
+    /// (ADR-0018). Errors: 403 for a cross-origin unsafe request, 401 when not
+    /// signed in.
+    pub fn require_signed_in(&self, request: &Request) -> Result<SessionRecord, ApiError> {
+        if rejects_unsafe_browser_origin(request) {
+            return Err(ApiError::forbidden("cross-origin request rejected"));
+        }
+        self.signed_in_user(request)?
+            .ok_or_else(|| ApiError::unauthorized("authentication required"))
+    }
+
     /// Moves the session to the tenant named in the tenant header (ADR-0018).
     /// No header, or the user's own tenant: unchanged. Errors: 400 for a value
     /// that is not a tenant id; 403 when a user outside the global tenant names
