@@ -410,22 +410,30 @@ fn given_a_global_admin_when_a_setting_is_out_of_range_then_it_is_400_with_the_r
 }
 
 #[test]
-fn given_a_global_admin_when_a_retention_setting_is_out_of_range_then_it_is_a_generic_500_like_the_cpp() {
+fn given_a_global_admin_when_a_retention_setting_is_out_of_range_then_it_is_400_naming_the_range_and_nothing_is_stored()
+{
     // GIVEN a global admin
     let fx = admin_fixture();
 
-    // WHEN a retention setting is out of range (the C++ threw a plain runtime_error)
-    let res = fx.request(
-        "PUT",
-        "/api/settings",
-        "admin",
-        Some(&json!({ "alerts_retention_days": 3651 })),
-    );
+    for field in [
+        "status_history_retention_days",
+        "alerts_retention_days",
+        "log_matches_retention_days",
+    ] {
+        for value in [0, 3651] {
+            // WHEN the setting is just outside 1 to 3650 days
+            let res = fx.request("PUT", "/api/settings", "admin", Some(&json!({ field: value })));
 
-    // THEN the answer is the generic 500 and nothing is stored
-    assert_eq!(res.status, 500);
-    assert_eq!(res.body, json!({ "error": "internal error" }));
-    assert_eq!(setting(&fx, "alerts_retention_days", "unset"), "unset");
+            // THEN it is a 400 that says the range, as for the other numeric settings, and nothing is stored
+            assert_eq!(res.status, 400, "{field}={value}");
+            assert_eq!(
+                res.body["error"],
+                format!("{field} must be between 1 and 3650"),
+                "{field}={value}"
+            );
+            assert_eq!(setting(&fx, field, "unset"), "unset", "{field}={value}");
+        }
+    }
 }
 
 #[test]
@@ -443,7 +451,7 @@ fn given_a_global_admin_when_a_retention_setting_is_an_integer_past_32_bits_then
 
     // THEN it is out of range like any other value past 3650, and nothing is
     // stored: a one-day retention would delete the history
-    assert_eq!(res.status, 500);
+    assert_eq!(res.status, 400);
     assert_eq!(setting(&fx, "alerts_retention_days", "unset"), "unset");
 }
 

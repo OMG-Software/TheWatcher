@@ -79,6 +79,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   ([ADR-0022](docs/adr/0022-tenants-share-the-servers-one-curve-key.md)).
 - An unknown agent id is `404` for every user; a group user used to get
   `403`.
+- `PUT /api/settings` answers `400` with the allowed range for a
+  `status_history_retention_days`, `alerts_retention_days` or
+  `log_matches_retention_days` outside 1 to 3650, as for its other numeric
+  settings. It was a generic `500`, carried over from the C++ server.
 - Audit log fields hold 256 bytes, up from 128, so a login of the longest
   allowed length is never cut. A longer value is cut to 253 bytes and ends in
   `...`, so a field is never longer than 256 bytes.

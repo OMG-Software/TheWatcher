@@ -137,31 +137,20 @@ fn put_settings(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     for (_, value) in &webhook_writes {
         validation::require_valid(validation::check_text("webhook URL", value, limits::URL_BYTES, false))?;
     }
+    // Read strictly: a fraction is a 400 and a value past 32 bits is out of
+    // range, never converted into the range (2^32 + 1 is not 1 day). Out of
+    // range is a 400 naming the range for every one of them.
     for (key, min, max) in [
         ("offline_after_seconds", 10, 86400),
         ("escalation_timeout_seconds", 60, 604_800),
         ("metrics_retention_days", 1, 365),
+        ("status_history_retention_days", 1, 3650),
+        ("alerts_retention_days", 1, 3650),
+        ("log_matches_retention_days", 1, 3650),
     ] {
         if let Some(value) = bounded_setting(&body, key, min, max)? {
             writes.push((key, value));
         }
-    }
-    for key in [
-        "status_history_retention_days",
-        "alerts_retention_days",
-        "log_matches_retention_days",
-    ] {
-        if !json::contains(&body, key) {
-            continue;
-        }
-        // Read strictly: a fraction is a 400 and a value past 32 bits is out
-        // of range, never converted into the range (2^32 + 1 is not 1 day).
-        let value = json_integer(json::at(&body, key)?, key)?;
-        if !(1..=3650).contains(&value) {
-            // The C++ threw a plain runtime_error here, which is a generic 500.
-            return Err(ApiError::internal(format!("{key} must be between 1 and 3650")));
-        }
-        writes.push((key, value.to_string()));
     }
     if json::contains(&body, "reports_enabled") {
         let enabled: bool = json::get_at(&body, "reports_enabled")?;
