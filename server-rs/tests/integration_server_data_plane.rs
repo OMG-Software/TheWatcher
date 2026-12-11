@@ -247,13 +247,7 @@ fn given_an_approved_agent_when_it_sends_a_log_match_frame_then_an_alert_is_rais
 
     // THEN an alert is raised on its indicator
     assert!(eventually(|| fx.log_matches("dp-agent").len() == 1, WAIT, POLL));
-    let alerts = get_json(&fx.client, "/api/alerts").expect("the alerts listing");
-    let found = alerts
-        .as_array()
-        .expect("an array")
-        .iter()
-        .any(|alert| alert["agent_id"] == "dp-agent" && alert["indicator"] == "app-errors");
-    assert!(found, "{alerts}");
+    assert_alert_raised(&fx, "dp-agent", "app-errors");
 }
 
 #[test]
@@ -278,13 +272,28 @@ fn given_an_approved_agent_when_it_sends_a_log_match_with_nul_bytes_then_it_is_s
     assert_eq!(stored["path"], "/var/log/a\u{FFFD}b.log", "{stored}");
 
     // AND the alert is raised on its indicator
-    let alerts = get_json(&fx.client, "/api/alerts").expect("the alerts listing");
-    let found = alerts
-        .as_array()
-        .expect("an array")
-        .iter()
-        .any(|alert| alert["agent_id"] == "dp-agent" && alert["indicator"] == "app-errors");
-    assert!(found, "{alerts}");
+    assert_alert_raised(&fx, "dp-agent", "app-errors");
+}
+
+/// Waits for an alert of `agent_id` on `indicator`. The server stores a log
+/// match and then raises its alert as a second write, so the match can be
+/// visible before the alert is (a fedora-43 aarch64 run of PR 215 read the
+/// alerts in between).
+fn assert_alert_raised(fx: &ServerFixture, agent_id: &str, indicator: &str) {
+    let raised = || {
+        get_json(&fx.client, "/api/alerts").is_some_and(|alerts| {
+            alerts.as_array().is_some_and(|alerts| {
+                alerts
+                    .iter()
+                    .any(|alert| alert["agent_id"] == agent_id && alert["indicator"] == indicator)
+            })
+        })
+    };
+    assert!(
+        eventually(raised, WAIT, POLL),
+        "no alert of {agent_id} on {indicator}: {:?}",
+        get_json(&fx.client, "/api/alerts")
+    );
 }
 
 /// Waits for the command the server sends to the peer.
