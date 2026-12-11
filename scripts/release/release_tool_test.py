@@ -2236,7 +2236,7 @@ class GivenThePublishScript(unittest.TestCase):
             )
             result = subprocess.run(
                 ["sh", "scripts/release/publish-release.sh"],
-                cwd=REPO_ROOT, env=env, capture_output=True, text=True, check=False,
+                cwd=REPO_ROOT, env=env, capture_output=True, text=True, timeout=60, check=False,
             )
             calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
         return result, calls
@@ -2333,4 +2333,6 @@ class GivenThePythonSources(unittest.TestCase):
         self.assertEqual([], offenders)
 
 if __name__ == "__main__":
-    unittest.main()
+    # Each case is named as it starts and its result printed as it ends, so a
+    # stall is named in the log even when meson ends the file (meson.build).
+    unittest.main(verbosity=2)
