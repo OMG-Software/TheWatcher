@@ -523,7 +523,10 @@ still worth doing when webhooks are enabled.
   token is one per tenant and is not tied to a host: a host that has it can ask
   to enroll, and manual approval is what stops it. A record never moves to
   another tenant; a pending or rejected agent that asks with another tenant's
-  token is refused.
+  token is refused. A regenerated token stops enrolling at once: the pending
+  record is written only if the token is still the tenant's in the same
+  transaction, so a request that looked the old token up just before creates
+  nothing.
 - The agent IP address shown on the dashboard is the peer address the server
   saw (ZeroMQ `Peer-Address`). Behind a NAT or proxy it is that device's
   address, and an agent can be reached from several addresses over time (the

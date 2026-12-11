@@ -20,7 +20,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   global tenant's made with the database, and the token in a request decides
   which tenant a new agent joins. A request with no token, an unknown token
   or a suspended tenant's token is refused as `invalid enrollment token`, and
-  no setting turns the check off. An approved agent presenting its approved
+  no setting turns the check off; a token regenerated, or a tenant suspended,
+  while a request is under way creates nothing. An approved agent presenting its approved
   key is answered approved whatever token it sends, so regenerating a token
   does not cut off running agents; while its tenant is suspended it is told
   to wait, and keeps asking. A pending or rejected agent asking with another

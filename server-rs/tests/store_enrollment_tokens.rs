@@ -41,7 +41,44 @@ fn is_hex_token(token: &str) -> bool {
     token.len() == 48 && token.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
 }
 
+fn pending(agent_id: &str, tenant_id: i64) -> AgentRecord {
+    AgentRecord {
+        agent_id: agent_id.to_string(),
+        tenant_id,
+        ..AgentRecord::default()
+    }
+}
+
 store_scenarios! {
+    given_a_tenants_token_when_pending_agents_are_stored_with_it_then_only_its_current_token_of_an_active_tenant_stores_one(store) {
+        // GIVEN tenant Acme and its token
+        let acme = new_tenant(store, "Acme");
+        let token = token_of(store, acme);
+
+        // WHEN a pending agent of Acme is stored with that token
+        // THEN it is stored
+        assert!(store.upsert_pending_agent(&pending("with-current", acme), &token).unwrap());
+        assert!(store.get_agent("with-current").unwrap().is_some());
+
+        // WHEN one is stored with another tenant's token
+        // THEN nothing is stored
+        let global = token_of(store, GLOBAL_TENANT_ID);
+        assert!(!store.upsert_pending_agent(&pending("with-other", acme), &global).unwrap());
+        assert!(store.get_agent("with-other").unwrap().is_none());
+
+        // WHEN Acme's token is replaced after a request looked the old one up, and its agent is stored with it
+        let new = store.replace_enrollment_token(acme, 2).unwrap().expect("Acme exists").token;
+        // THEN nothing is stored
+        assert!(!store.upsert_pending_agent(&pending("with-old", acme), &token).unwrap());
+        assert!(store.get_agent("with-old").unwrap().is_none());
+
+        // WHEN Acme is suspended and an agent is stored with its current token
+        assert_eq!(store.set_tenant_suspended(acme, true).unwrap(), 1);
+        // THEN nothing is stored
+        assert!(!store.upsert_pending_agent(&pending("while-suspended", acme), &new).unwrap());
+        assert!(store.get_agent("while-suspended").unwrap().is_none());
+    }
+
     given_a_new_database_when_the_global_tenants_token_is_read_then_it_is_a_48_character_hex_token_that_finds_the_global_tenant(store) {
         // GIVEN a new database
         // WHEN the global tenant's token is read

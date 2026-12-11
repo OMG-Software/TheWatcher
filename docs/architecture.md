@@ -462,6 +462,11 @@ action taken in another tenant.
   A pending or rejected agent that asks with another tenant's token is refused
   too, so a record never changes tenant
   ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
+  The pending record is written by `Store::upsert_pending_agent`, which checks
+  the token and the suspension again in the same transaction (an immediate
+  SQLite transaction; `FOR SHARE` on the tenant row in PostgreSQL, which the
+  token replacement's and the suspension's `UPDATE` conflict with), so a
+  regenerate or a suspension that lands during the request creates nothing.
 - Logins are unique on the whole server by their lower-cased form
   (`access::login_key`, a unique `users.login_key` column), computed in Rust so
   that both backends agree

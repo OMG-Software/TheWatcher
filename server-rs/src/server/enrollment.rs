@@ -258,7 +258,7 @@ impl Server {
                 // While its tenant is suspended its key is held in ZAP and its
                 // frames are dropped, so it waits, and keeps asking, instead of
                 // being sent to a connection that delivers nothing.
-                if self.store.get_tenant(tenant_id)?.is_some_and(|tenant| tenant.suspended) {
+                if self.store.tenant_suspended(tenant_id)?.unwrap_or(true) {
                     log::info!("Enrollment held: agent_id={agent_id} belongs to suspended tenant_id={tenant_id}");
                     return Self::send_enroll_error(enroll, TENANT_SUSPENDED);
                 }
@@ -311,7 +311,9 @@ impl Server {
                 if !peer_ip.is_empty() {
                     existing.ip_address.clone_from(&peer_ip);
                 }
-                self.store.upsert_agent(&existing)?;
+                if !self.store.upsert_pending_agent(&existing, &request.enrollment_token)? {
+                    return Self::send_token_changed(enroll, agent_id, tenant_id);
+                }
             }
         } else {
             // SEC-05: bound the tenant's pending queue so enrollment floods
@@ -341,7 +343,7 @@ impl Server {
             }
 
             let first_seen = now_ms();
-            self.store.upsert_agent(&AgentRecord {
+            let record = AgentRecord {
                 agent_id: agent_id.to_string(),
                 tenant_id,
                 hostname: request.hostname.clone(),
@@ -353,7 +355,10 @@ impl Server {
                 first_seen,
                 last_seen: first_seen,
                 ..AgentRecord::default()
-            })?;
+            };
+            if !self.store.upsert_pending_agent(&record, &request.enrollment_token)? {
+                return Self::send_token_changed(enroll, agent_id, tenant_id);
+            }
             super::notice(&format!(
                 "New agent: {agent_id} ({}/{}) in tenant_id={tenant_id} - pending approval",
                 sanitize_log_text(&request.hostname),
@@ -387,6 +392,17 @@ impl Server {
             response.message
         );
         Ok(())
+    }
+
+    /// Answers a request whose token was replaced, or whose tenant was
+    /// suspended, after the token was looked up (ADR-0021): as any token that
+    /// finds no tenant is answered. The store wrote nothing.
+    fn send_token_changed(enroll: &zmq::Socket, agent_id: &str, tenant_id: i64) -> anyhow::Result<()> {
+        log::warn!(
+            "Enrollment rejected: the token of tenant_id={tenant_id} was replaced, or the tenant suspended, while \
+             agent_id={agent_id} enrolled"
+        );
+        Self::send_enroll_error(enroll, INVALID_TOKEN)
     }
 
     /// The tenant whose enrollment token `token` is, if that tenant may enroll

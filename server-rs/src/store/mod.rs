@@ -700,6 +700,12 @@ store_interface! {
     /// ([`enrollment_token_hash`]) rather than by comparing tokens; `None`
     /// when no tenant has it.
     fn find_enrollment_tenant(&self, token: &str) -> StoreResult<Option<EnrollmentTenant>>;
+    /// Stores the pending record `rec` of an agent that asked with `token`,
+    /// in one transaction that first checks that `token` is still the token
+    /// of `rec.tenant_id` and that the tenant is not suspended (ADR-0021). A
+    /// token replaced, or a tenant suspended, after the request looked the
+    /// token up therefore stores nothing: false, with nothing written.
+    fn upsert_pending_agent(&self, rec: &AgentRecord, token: &str) -> StoreResult<bool>;
     /// 1 renamed (or already so named), 0 unknown tenant, [`NAME_TAKEN`].
     fn rename_tenant(&self, tenant_id: i64, name: &str) -> StoreResult<i32>;
     /// Suspends or resumes a tenant: 1 done, 0 unknown, [`BUILT_IN_TENANT`]

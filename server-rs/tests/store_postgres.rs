@@ -2747,3 +2747,51 @@ fn given_a_tenant_deletion_holding_the_viewer_group_when_a_users_last_group_is_r
     assert_eq!(removed.unwrap(), 1);
     assert_eq!(store.get_user(user_id).unwrap().unwrap().level, Level::Viewer);
 }
+
+#[test]
+fn given_a_token_being_replaced_when_a_pending_agent_is_stored_with_the_old_one_then_it_waits_and_stores_nothing() {
+    let schema = schema_or_skip!();
+    // GIVEN a tenant and its token
+    let (store, waiter_pid) = open_shared(&schema);
+    let tenant = store
+        .create_tenant(&format!("rotating-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    let old = store
+        .get_enrollment_token(tenant)
+        .unwrap()
+        .expect("every tenant has a token")
+        .token;
+    let agent_id = format!("rotating-agent-{}", unique_suffix());
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut stored: BackgroundCall<Result<bool, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(&schema);
+    let mut observer = side_connection(&schema);
+    let holder_pid = holder.backend_pid();
+
+    // WHEN a regenerate has replaced the token but not committed yet, a request that looked the old token up
+    // stores its pending agent, and the regenerate then commits
+    run(&mut holder, "BEGIN");
+    run(&mut holder, "SET LOCAL lock_timeout = '5s'");
+    run(
+        &mut holder,
+        &format!("UPDATE tenants SET enrollment_token_hash='replaced' WHERE tenant_id={tenant}"),
+    );
+    {
+        let store = Arc::clone(&store);
+        let record = AgentRecord {
+            agent_id: agent_id.clone(),
+            tenant_id: tenant,
+            ..AgentRecord::default()
+        };
+        stored.start(move || store.upsert_pending_agent(&record, &old));
+    }
+    let blocked = wait_until_blocked_by(&mut observer, waiter_pid, holder_pid) && stored.running();
+    run(&mut holder, "COMMIT");
+    let result = stored.get();
+
+    // THEN the store waited for the regenerate, then found the token replaced and stored nothing
+    assert!(blocked);
+    assert!(!result.unwrap());
+    assert!(store.get_agent(&agent_id).unwrap().is_none());
+}

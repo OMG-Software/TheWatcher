@@ -88,6 +88,11 @@ request affects that.
 - **No token, no enrollment.** A new agent is refused, with the same answer
   each time ("invalid enrollment token"), when it has no token, an unknown
   token, or the token of a suspended tenant. Only the server log says which.
+  The pending record is written in one transaction with a second check that
+  the token is still its tenant's and the tenant not suspended
+  (`Store::upsert_pending_agent`), so a token regenerated, or a tenant
+  suspended, while a request is under way creates nothing, also when several
+  servers share a PostgreSQL database.
 - **Pending enrollments belong to a tenant.** A pending enrollment belongs to
   the tenant its token named. Operators and admins of that tenant, or of the
   global tenant, approve or reject it. Each tenant can hold up to 1,000 pending

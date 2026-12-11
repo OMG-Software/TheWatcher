@@ -7,6 +7,7 @@ mod support;
 use serde_json::Value;
 use support::api::{ApiFixture, GLOBAL_TENANT_ID, Level};
 use support::captured_log::CapturedLog;
+use thewatcher_server::sodium;
 
 const PATH: &str = "/api/enrollment-token";
 
@@ -42,6 +43,25 @@ impl World {
 
 fn token_of(body: &Value) -> String {
     body["token"].as_str().expect("a token").to_string()
+}
+
+/// A login no other test uses. The captured log is the whole process's, and
+/// every test's fixture has the same tenant ids, so an audit line is told
+/// apart by its user.
+fn unique_login(prefix: &str) -> String {
+    format!("{prefix}-{}", sodium::random_hex(6).expect("random bytes"))
+}
+
+/// The audit line of the token regenerate `login` made.
+fn regenerate_audit_line(log: &CapturedLog, login: &str) -> String {
+    log.settle();
+    let text = log.read();
+    text.lines()
+        .find(|line| {
+            line.contains("AUDIT event=enrollment_token_regenerate") && line.contains(&format!("user=\"{login}\""))
+        })
+        .unwrap_or_else(|| panic!("no audit line of {login}: {text}"))
+        .to_string()
 }
 
 // ── Reading the token ───────────────────────────────────────────────────────
@@ -135,7 +155,9 @@ fn given_a_tenant_admin_when_it_replaces_the_token_then_the_answer_is_the_new_on
     let old = w.stored_token(w.acme);
 
     // WHEN the admin replaces it
-    let reply = w.fx.request("POST", PATH, "a-admin", None);
+    let admin = unique_login("a-admin");
+    w.fx.add_user_in(w.acme, &admin, Level::Admin);
+    let reply = w.fx.request("POST", PATH, &admin, None);
 
     // THEN the answer is a new token, which reading it again also answers
     assert_eq!(reply.status, 200, "{:?}", reply.body);
@@ -159,12 +181,9 @@ fn given_a_tenant_admin_when_it_replaces_the_token_then_the_answer_is_the_new_on
         GLOBAL_TENANT_ID
     );
     // AND the replacement is audited, with neither token
-    log.settle();
+    let line = regenerate_audit_line(&log, &admin);
+    assert!(line.contains("outcome=success"), "{line}");
     let text = log.read();
-    assert!(
-        text.contains("AUDIT event=enrollment_token_regenerate outcome=success user=\"a-admin\""),
-        "{text}"
-    );
     assert!(
         !text.contains(&old) && !text.contains(&new),
         "a token was logged: {text}"
@@ -181,20 +200,16 @@ fn given_a_global_admin_acting_in_a_tenant_when_it_replaces_the_token_then_that_
     let acme_before = w.stored_token(w.acme);
 
     // WHEN it replaces the token acting in Acme
-    let reply = w.fx.request_in(w.acme, "POST", PATH, "g-admin", None);
+    let admin = unique_login("g-admin");
+    w.fx.add_user(&admin, Level::Admin);
+    let reply = w.fx.request_in(w.acme, "POST", PATH, &admin, None);
 
     // THEN Acme's token changed and the global tenant's did not
     assert_eq!(reply.status, 200, "{:?}", reply.body);
     assert_ne!(w.stored_token(w.acme), acme_before);
     assert_eq!(w.stored_token(GLOBAL_TENANT_ID), global_before);
-    // AND its audit line names the tenant it acted in (the log is the process's:
-    // other tests' lines may be in it too)
-    log.settle();
-    let text = log.read();
-    let line = text
-        .lines()
-        .find(|line| line.contains("AUDIT event=enrollment_token_regenerate") && line.contains("user=\"g-admin\""))
-        .unwrap_or_else(|| panic!("no audit line: {text}"));
+    // AND its audit line names the tenant it acted in
+    let line = regenerate_audit_line(&log, &admin);
     assert!(line.contains(&format!("tenant={}", w.acme)), "{line}");
 }
 
