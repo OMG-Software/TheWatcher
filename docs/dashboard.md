@@ -588,7 +588,9 @@ still shows nothing of the old session. A sign-out in this tab that a read
 overtakes reads the session again once it is done, so it ends signed out (or
 on whoever signed in since). A new tenant's password that arrives while the
 session is read waits, and shows once the read finds the user who created the
-tenant; another user never sees it.
+tenant; another user never sees it. It also waits through an expiry, or a
+check given up for the login page, until that user signs in again; signing
+out of this tab drops it.
 Requests for the session, the tenants and Control Panel never name a tenant.
 An action that sends several requests (**Acknowledge & Archive**, the bulk
 alert actions and their batches) captures the tenant when it starts

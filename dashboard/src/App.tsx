@@ -56,15 +56,17 @@ export function App() {
   // page the user is on and while the session is checked again after another tab's change, so leaving Control
   // Panel, switching tenant or a check that finds the same user cannot lose it. Each answer waits in this queue
   // for its own dialog: a second tenant created meanwhile never replaces a password still on screen, whichever
-  // answer comes first. Only the user who created the tenant sees it: another user's session drops it.
+  // answer comes first. Only the user who created the tenant sees it. It waits through a time signed out that the
+  // user did not choose (an expiry, a check of the session given up for the login page), so signing in again as
+  // that user shows it; a sign-out here, or another user's session, drops it.
   const [created, setCreated] = React.useState<readonly CreatedEntry[]>([]);
   const nextCreatedKey = React.useRef(0);
   const userId = session?.user_id ?? null;
   const [createdFor, setCreatedFor] = React.useState(userId);
   if (createdFor !== userId) {
-    // Another user's session (or none): what the last user created is not for them.
     setCreatedFor(userId);
-    setCreated((queue) => queue.filter((entry) => entry.userId === userId));
+    // Another user is signed in now: what the last one created is not for them.
+    if (userId !== null) setCreated((queue) => queue.filter((entry) => entry.userId === userId));
   }
   const queueCreated = React.useCallback((createdBy: number, tenant: CreatedTenant) => {
     nextCreatedKey.current += 1;
@@ -109,7 +111,11 @@ export function App() {
         signOutError={signOutError}
         onCreated={(tenant) => queueCreated(session.user_id, tenant)}
         onDismissSignOutError={dismissSignOutError}
-        onSignOut={() => void signOut()}
+        onSignOut={() =>
+          void signOut().then((signedOut) => {
+            if (signedOut) setCreated([]);
+          })
+        }
       />
       {shown ? <TenantCreatedDialog key={shown.key} created={shown.tenant} onClose={() => setCreated((queue) => queue.filter((entry) => entry.key !== shown.key))} /> : null}
     </>

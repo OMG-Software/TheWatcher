@@ -28,10 +28,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `GET /api/session` now answer, with `user_id`), and is refused with `412`
   when the cookie now holds another session, even the same user's (sign-in
   and sign-out do not check it): the dashboard sends it with every request
-  made while signed in except its reads of `GET /api/session`, which ask who
-  is signed in now, so none goes out under a session signed in from another
-  tab since, and a `412` makes the tab read the session again as if the other
-  tab had said so.
+  made while signed in except sign-out and its reads of `GET /api/session`,
+  which ask who is signed in now, so none of those goes out under a session
+  signed in from another tab since, and a `412` makes the tab read the session
+  again as if the other tab had said so. A sign-out ends whatever session the
+  cookie holds then.
 - Tenants through the API: `GET /api/tenants` (every tenant with its agent and
   user counts for a global user, their own for anyone else), and for global
   admins `POST /api/tenants {name, admin_login}`, which creates the tenant, its

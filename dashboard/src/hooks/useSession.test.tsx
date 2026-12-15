@@ -75,7 +75,7 @@ describe('GIVEN a signed-in user who signs out', () => {
     vi.mocked(api.logout).mockReturnValueOnce(reply.promise);
     const { result } = await signedInHook();
 
-    let signingOut!: Promise<void>;
+    let signingOut!: Promise<boolean>;
     act(() => {
       signingOut = result.current.signOut();
     });
@@ -262,7 +262,7 @@ describe('GIVEN a signed-in tab reading the session again after a change elsewhe
     const { result } = await signedInAsAlice();
     const signingOut = deferred<undefined>();
     vi.mocked(api.logout).mockReturnValue(signingOut.promise as Promise<void>);
-    let done: Promise<void> = Promise.resolve();
+    let done: Promise<boolean> = Promise.resolve(false);
     act(() => {
       done = result.current.signOut();
     });
@@ -279,13 +279,33 @@ describe('GIVEN a signed-in tab reading the session again after a change elsewhe
 
     await waitFor(() => expect(result.current.session).toBeNull());
     expect(result.current.checking).toBe(false);
+    // the sign-out was overtaken, so it does not report the session ended by it
+    expect(await done).toBe(false);
+  });
+
+  it('WHEN nothing overtakes it THEN signing out reports the session ended, and a refused one reports it did not', async () => {
+    const { result } = await signedInAsAlice();
+    vi.mocked(api.logout).mockRejectedValueOnce(new api.ApiError(500, 'session store down'));
+    let refused = true;
+    await act(async () => {
+      refused = await result.current.signOut();
+    });
+    expect(refused).toBe(false);
+
+    vi.mocked(api.logout).mockResolvedValueOnce(undefined);
+    let ended = false;
+    await act(async () => {
+      ended = await result.current.signOut();
+    });
+    expect(ended).toBe(true);
+    expect(result.current.session).toBeNull();
   });
 
   it('WHEN it runs while this tab signs out, and someone signed in since THEN the tab shows that user', async () => {
     const { result } = await signedInAsAlice();
     const signingOut = deferred<undefined>();
     vi.mocked(api.logout).mockReturnValue(signingOut.promise as Promise<void>);
-    let done: Promise<void> = Promise.resolve();
+    let done: Promise<boolean> = Promise.resolve(false);
     act(() => {
       done = result.current.signOut();
     });
