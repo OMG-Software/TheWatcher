@@ -45,10 +45,16 @@ never reads; set up again what you still need.
    new first password to `initial-admin-password.txt`. Sign in as
    `thewatcher` with it and choose a new password
    ([Authentication](configuration.md#authentication-and-rbac)).
-5. Restart every agent's service. An agent asks to enroll each time it starts,
-   with the key it already has, so it appears under **Pending enrollments**;
-   approve it there. Its config needs no change while the server keeps its
-   key. If the server config, and with it the server key, was replaced, first
+5. Set `ENROLLMENT_TOKEN` in every agent's config to the global tenant's
+   token, shown to an admin on the dashboard's Agents page (or printed by
+   `TheWatcherServer --print-enrollment-token`). The old token is refused:
+   tokens now live in the database
+   ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
+   Then restart the agent's service. An agent asks to enroll each time it
+   starts, with the key it already has, so it appears under **Pending
+   enrollments**; approve it there. Apart from the token, its config needs no
+   change while the server keeps its key. If the server config, and with it
+   the server key, was replaced, first
    remove `SERVER_PUBLIC_KEY` and `SERVER_PUBLIC_KEY_FINGERPRINT` from the
    agent config: the agent refuses a server key other than the one it pinned.
 6. Create the users again, with their email addresses as logins.
@@ -503,7 +509,7 @@ Run an installer as Administrator. It sets its service up completely:
 | | Server installer | Agent installer |
 | --- | --- | --- |
 | Files | `C:\Program Files\TheWatcher\server` and `\dashboard` | `C:\Program Files\TheWatcher\agent` |
-| Config | `C:\ProgramData\TheWatcher\TheWatcherServer.conf`, created with a CURVE key pair, `API_HOST=127.0.0.1` and a random `ENROLLMENT_TOKEN` | `C:\ProgramData\TheWatcher\TheWatcherAgent.conf`, created from the server address and token you give it |
+| Config | `C:\ProgramData\TheWatcher\TheWatcherServer.conf`, created with a CURVE key pair and `API_HOST=127.0.0.1` | `C:\ProgramData\TheWatcher\TheWatcherAgent.conf`, created from the server address and the enrollment token you give it |
 | Service | `TheWatcherServer`, starts at boot, restarts after a failure | `TheWatcherAgent`, starts at boot, restarts after a failure |
 | Firewall | Inbound TCP 5555 and 5556 for the server program, on the Domain and Private profiles only | None (the agent only connects out) |
 | Started | Yes | Yes, once it has a server address |
@@ -511,8 +517,16 @@ Run an installer as Administrator. It sets its service up completely:
 `C:\ProgramData\TheWatcher` is limited to SYSTEM and Administrators, because
 it holds the CURVE secret keys. The server config keeps the HTTP API on
 loopback: publish the dashboard through a TLS reverse proxy,
-or change `API_HOST` if you must. Read the `ENROLLMENT_TOKEN` line from the
-server config as an administrator and give it to every agent.
+or change `API_HOST` if you must.
+
+**The enrollment token.** The server config holds no token. Each tenant has its
+own enrollment token in the database, and a new agent joins the tenant whose
+token it sends. An admin sees it on the dashboard's Agents page. To get the
+global tenant's before you can sign in to the dashboard, start the server once,
+then run
+`& 'C:\Program Files\TheWatcher\server\TheWatcherServer.exe' --print-enrollment-token`
+in an elevated prompt. Give it to every agent of that tenant
+([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
 
 **The server shows the dashboard password.** A first install of the server
 shows a page after installing with the password for the first sign-in to the
@@ -532,11 +546,12 @@ pass the address as `/SERVER=` and the token in the `ENROLLMENT_TOKEN`
 environment variable:
 
 ```powershell
-$env:ENROLLMENT_TOKEN = 'paste-the-server-token-here'
+$env:ENROLLMENT_TOKEN = 'paste-the-tenant-token-here'
 .\thewatcher-agent-windows-x86_64.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SERVER=monitor.example.internal
 ```
 
-The token is optional, for a server that sets no `ENROLLMENT_TOKEN`. It is an
+The token is always needed: it is the enrollment token of the tenant the agent
+joins. It is an
 environment variable and not a switch because Setup's `/LOG=` writes its whole
 command line to the log: a `/TOKEN=` switch would put the token in a file, while
 the environment is not logged. The server address may not contain spaces or
@@ -596,7 +611,7 @@ every monitored host; the packages are separate and independent.
 | | Server package | Agent package |
 | --- | --- | --- |
 | Service user | `thewatcher` | `thewatcher-agent` |
-| Config | `TheWatcherServer.conf`, created with a CURVE key pair, `API_HOST=127.0.0.1` and a random `ENROLLMENT_TOKEN`; `DB_PATH` in the data directory | `TheWatcherAgent.conf`, created from the server address and token you give it |
+| Config | `TheWatcherServer.conf`, created with a CURVE key pair and `API_HOST=127.0.0.1`; `DB_PATH` in the data directory | `TheWatcherAgent.conf`, created from the server address and the enrollment token you give it |
 | Config directory (mode 0700) | `/etc/thewatcher` (Linux only) | Linux `/etc/thewatcher-agent`, FreeBSD `/usr/local/etc/thewatcher-agent` |
 | Database | `/var/lib/thewatcher` (Linux only) | none |
 | Service | systemd unit `thewatcher-server` (deb, rpm, Arch), OpenRC `thewatcher-server` (Alpine); there is no FreeBSD server package | the same, named `thewatcher-agent` (rc.d `thewatcher_agent`) |
@@ -633,21 +648,24 @@ wrote before installing:
 
 ```bash
 # Linux (an assignment on the command line passes the variable on). Replace the
-# quoted text with the server's token; the quotes keep the shell from reading it.
-sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' apt install ./thewatcher-agent-debian-12-x86_64.deb
+# quoted text with the tenant's token; the quotes keep the shell from reading it.
+sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-tenant-token-here' apt install ./thewatcher-agent-debian-12-x86_64.deb
 ```
 
 `THEWATCHER_SERVER` is a host name or IP address; `ENROLLMENT_TOKEN` is the
-server's, if it sets one (read it from `TheWatcherServer.conf` as root). Without
+enrollment token of the tenant the agent joins (an admin sees it on the
+dashboard's Agents page; on the server host, once the server has started,
+`sudo -u thewatcher TheWatcherServer --print-enrollment-token --config /etc/thewatcher/TheWatcherServer.conf`
+prints the global tenant's). Without
 an address the service is enabled but not started, and the install prints how to
 finish. Some package managers do not pass the environment to install scripts. The
 setup is safe to repeat, so finish it by running the helper the packages
 install, with the same variables:
 
 ```bash
-sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' /usr/lib/thewatcher/service-setup-agent agent install
-# FreeBSD (omit ENROLLMENT_TOKEN only if the server sets none):
-sudo env THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' /usr/local/libexec/thewatcher/service-setup-agent agent setup
+sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-tenant-token-here' /usr/lib/thewatcher/service-setup-agent agent install
+# FreeBSD:
+sudo env THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-tenant-token-here' /usr/local/libexec/thewatcher/service-setup-agent agent setup
 ```
 
 The token is visible to other users on the host for the moment the command runs,

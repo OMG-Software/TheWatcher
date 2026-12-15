@@ -25,8 +25,6 @@ const ENROLLMENT_REPLY_TIMEOUT_MS: i32 = 10_000;
 pub struct ServerFixtureOptions {
     /// Generate a fresh CURVE keypair for the data plane (otherwise CURVE is off).
     pub curve: bool,
-    /// Pre-shared enrollment token (empty = none required).
-    pub enrollment_token: String,
     /// The config's `offline_after_seconds`, when not the default.
     pub offline_after_seconds: Option<i32>,
 }
@@ -35,13 +33,6 @@ impl ServerFixtureOptions {
     pub fn with_curve(enabled: bool) -> Self {
         Self {
             curve: enabled,
-            ..Self::default()
-        }
-    }
-
-    pub fn with_enrollment_token(token: &str) -> Self {
-        Self {
-            enrollment_token: token.to_string(),
             ..Self::default()
         }
     }
@@ -78,8 +69,8 @@ impl Default for ServerFixture {
 
 /// Builds a config with OS-assigned ZeroMQ endpoints and HTTP port (the
 /// runner reads the actual ones back into `config`) and a SQLite file in
-/// `dir`. Adds a CURVE keypair when `options.curve` is set, and the
-/// enrollment token.
+/// `dir`. Adds a CURVE keypair when `options.curve` is set. Enrollment
+/// tokens are in the database, not the config (ADR-0021).
 fn make_config(dir: &std::path::Path, options: &ServerFixtureOptions) -> ServerConfig {
     let mut config = ServerConfig {
         bind_address: "tcp://127.0.0.1:*".to_string(),
@@ -94,7 +85,6 @@ fn make_config(dir: &std::path::Path, options: &ServerFixtureOptions) -> ServerC
         config.server_public_key = keys.public_key_z85;
         config.server_secret_key = keys.secret_key_z85;
     }
-    config.enrollment_token.clone_from(&options.enrollment_token);
     if let Some(seconds) = options.offline_after_seconds {
         config.offline_after_seconds = seconds;
     }
@@ -146,11 +136,16 @@ impl ServerFixture {
         HttpClient::new(u16::try_from(self.runner.config.api_port).unwrap_or(0))
     }
 
-    /// Enrolls `agent_id` over the enrollment socket with a fresh keypair.
-    /// False when the server does not reply.
+    /// Enrolls `agent_id` into the global tenant over the enrollment socket
+    /// with a fresh keypair. False when the server does not reply.
     pub fn enroll_agent(&self, agent_id: &str, hostname: &str) -> bool {
         let keys = generate_curve_keypair().expect("generate the agent keys");
-        let request = make_enroll_request(agent_id, &keys.public_key_z85, hostname);
+        let request = make_enroll_request(
+            agent_id,
+            &keys.public_key_z85,
+            hostname,
+            &self.runner.enrollment_token(),
+        );
         exchange_enrollment_within(
             &self.runner.config.enrollment_address,
             &encode_enrollment(&request),
@@ -256,7 +251,12 @@ pub fn find_metrics(client: &HttpClient, agent_id: &str) -> Option<Value> {
 impl ServerFixture {
     /// Enrolls `agent_id` over the enrollment socket with a given key (no CURVE there by design).
     pub fn enroll_with_key(&self, agent_id: &str, public_key_z85: &str) -> bool {
-        let request = make_enroll_request(agent_id, public_key_z85, "identity-test-host");
+        let request = make_enroll_request(
+            agent_id,
+            public_key_z85,
+            "identity-test-host",
+            &self.runner.enrollment_token(),
+        );
         exchange_enrollment_within(
             &self.runner.config.enrollment_address,
             &encode_enrollment(&request),

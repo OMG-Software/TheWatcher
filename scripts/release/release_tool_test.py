@@ -629,17 +629,17 @@ class GivenTheAgentInstallerArguments(unittest.TestCase):
         self.assertNotIn("/TOKEN=", self.workflow)
         self.assertIn("the setup log does not contain the enrollment token", self.workflow)
 
-    def test_when_no_server_address_was_given_then_the_manual_steps_offer_the_token_and_keep_the_plain_command_valid(self):
-        """The agent reads its token from --enrollment-token only, never from ENROLLMENT_TOKEN, so a
-        config made by the manual command alone has an empty token, and rerunning the installer keeps it."""
+    def test_when_no_server_address_was_given_then_the_manual_command_carries_the_token(self):
+        """The agent reads its token from --enrollment-token only, never from ENROLLMENT_TOKEN, and every
+        tenant has a token (ADR-0021): a config made without one is refused by the server, and rerunning
+        the installer keeps it. So the manual command itself carries the token."""
         body = self.function("SetUpAgent")
-        self.assertIn("--enrollment-token YOUR_TOKEN", body)
         commands = [line for line in body.splitlines() if "--server-host YOUR_SERVER" in line]
         self.assertTrue(commands, "the manual command is gone")
         for line in commands:
-            # Pasted as it is, the command must work for a server that has no token.
-            self.assertNotIn("YOUR_TOKEN", line)
+            self.assertIn("--enrollment-token YOUR_TOKEN", line)
             self.assertNotIn("[", line)
+        self.assertIn("Agents page", body)
 
     def test_when_a_config_exists_and_a_server_address_is_given_then_the_installer_says_it_was_not_applied(self):
         """An upgrade keeps the config, which holds the agent's identity. A /SERVER= that is dropped

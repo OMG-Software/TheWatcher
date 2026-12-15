@@ -105,11 +105,14 @@ server, which an installer cannot guess. Give it in the environment, as in
 [Installation](installation.md#installing-a-package):
 
 ```bash
-sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-server-token-here' apt install ./thewatcher-agent-debian-12-x86_64.deb
+sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-tenant-token-here' apt install ./thewatcher-agent-debian-12-x86_64.deb
 ```
 
-Replace the quoted text with the server's token (the quotes stop the shell reading
-it as something else). Leave `ENROLLMENT_TOKEN` out if the server sets none.
+Replace the quoted text with the enrollment token of the tenant the agent joins
+(the quotes stop the shell reading it as something else). An admin of that tenant
+sees the token on the dashboard's Agents page. The agent needs it: the server
+refuses a new agent that sends none
+([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
 
 Without `THEWATCHER_SERVER` the agent service is enabled but not started, and
 the install prints the command that finishes it.
@@ -117,8 +120,8 @@ the install prints the command that finishes it.
 On Windows, run `thewatcher-agent-windows-x86_64.exe` or
 `thewatcher-server-windows-x86_64.exe` as Administrator. Each creates its
 config, registers and starts only its own service and uninstalls independently.
-The agent installer asks for the server address and token (or takes `/SERVER=`
-and the `ENROLLMENT_TOKEN` environment variable); the server installer also opens
+The agent installer asks for the server address and the tenant's enrollment
+token (or takes `/SERVER=` and the `ENROLLMENT_TOKEN` environment variable); the server installer also opens
 its ports in the Windows firewall.
 See [Installation](installation.md#windows-exe-installers).
 

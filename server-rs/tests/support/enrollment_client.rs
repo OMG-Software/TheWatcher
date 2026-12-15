@@ -6,19 +6,26 @@ use thewatcher::proto::{self, EnrollRequest, EnrollResponse, Frame, FrameType};
 
 pub const DEFAULT_TIMEOUT_MS: i32 = 2000;
 
-pub fn make_enroll_request(agent_id: &str, public_key_z85: &str, hostname: &str) -> EnrollRequest {
+/// A request carrying `enrollment_token`, the token of the tenant to join
+/// (ADR-0021): the global tenant's comes from `ServerRunner::enrollment_token`.
+pub fn make_enroll_request(
+    agent_id: &str,
+    public_key_z85: &str,
+    hostname: &str,
+    enrollment_token: &str,
+) -> EnrollRequest {
     EnrollRequest {
         agent_id: agent_id.to_string(),
         hostname: hostname.to_string(),
         platform: "windows".to_string(),
         curve_public_key_z85: public_key_z85.to_string(),
-        enrollment_token: String::new(),
+        enrollment_token: enrollment_token.to_string(),
     }
 }
 
 /// A valid request with the default hostname.
-pub fn valid_request(agent_id: &str, public_key_z85: &str) -> EnrollRequest {
-    make_enroll_request(agent_id, public_key_z85, "enroll-test-host")
+pub fn valid_request(agent_id: &str, public_key_z85: &str, enrollment_token: &str) -> EnrollRequest {
+    make_enroll_request(agent_id, public_key_z85, "enroll-test-host", enrollment_token)
 }
 
 /// An all-"A" key: 40 Z85 characters that no one holds the secret of.

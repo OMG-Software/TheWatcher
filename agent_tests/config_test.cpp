@@ -849,7 +849,7 @@ SCENARIO("A package may create an agent config without an enrollment token")
         {
             const bool created = AgentConfig::create_installed(path, "monitor.example.internal", "");
 
-            THEN("no ENROLLMENT_TOKEN line is written, so a server without a token still accepts it")
+            THEN("no ENROLLMENT_TOKEN line is written; the administrator adds the tenant's token later")
             {
                 // An empty read would also lack the token, so require the file first.
                 REQUIRE(created);

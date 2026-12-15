@@ -210,12 +210,7 @@ impl Server {
             config.db_path,
             config.offline_after_seconds
         );
-        let db_target = if config.db_type == "postgres" {
-            &config.postgres_dsn
-        } else {
-            &config.db_path
-        };
-        let store = make_store(&config.db_type, db_target, &|| {
+        let store = make_store(&config.db_type, config.database_target(), &|| {
             initial_password::read_or_write_new(initial_password_file).map_err(anyhow::Error::from)
         })?;
         initial_password::reconcile(&*store, initial_password_file)

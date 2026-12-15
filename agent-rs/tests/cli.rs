@@ -120,7 +120,8 @@ Options:
                     --server-host. An existing config is never changed.
   --server-host <h> With --init-config: host name or IP address of the server
                     (the agent uses ports 5555 and 5556 on it)
-  --enrollment-token <t> With --init-config: the server's ENROLLMENT_TOKEN
+  --enrollment-token <t> With --init-config: the enrollment token of the tenant
+                    to join (an admin sees it on the dashboard's Agents page)
   --service         Run under Windows Service Control Manager
   --service-name <n> Service name (default: TheWatcherAgent)
   --install-service Install the Windows service and exit

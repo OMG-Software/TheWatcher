@@ -69,7 +69,10 @@ expect_owner_and_mode /etc/thewatcher-agent "thewatcher-agent 700"
 expect_owner_and_mode "${agent_conf}" "thewatcher-agent 600"
 
 grep -q '^API_HOST=127.0.0.1$' "${server_conf}" || fail "the server API is not limited to loopback"
-grep -Eq '^ENROLLMENT_TOKEN=[0-9a-f]{48}$' "${server_conf}" || fail "the server config has no generated enrollment token"
+# Each tenant's enrollment token is in the database, not the config (ADR-0021).
+if grep -q '^ENROLLMENT_TOKEN=' "${server_conf}"; then
+    fail "the server config sets ENROLLMENT_TOKEN, which the database's per-tenant tokens replaced"
+fi
 grep -Eq '^SERVER_PUBLIC_KEY=.{40}$' "${server_conf}" || fail "the server config has no CURVE public key"
 grep -Eq '^SERVER_SECRET_KEY=.{40}$' "${server_conf}" || fail "the server config has no CURVE secret key"
 grep -q '^DB_PATH=/var/lib/thewatcher/thewatcher.db$' "${server_conf}" || fail "the database is not in /var/lib/thewatcher"
@@ -169,9 +172,18 @@ if ! wait_for_listen 5556 20; then
     fail "the server did not listen on the enrollment port as thewatcher with the generated config"
 fi
 
-# The server made up its own token. Give the agent that one. cat > keeps the
-# file's owner and mode, which sed -i or mv would not.
-server_token="$(sed -n 's/^ENROLLMENT_TOKEN=//p' "${server_conf}")"
+# The server made the global tenant's token with its database (ADR-0021). Read it
+# the headless way, with the server's CLI as the service user, while the server runs,
+# and give it to the agent. cat > keeps the file's owner and mode, which sed -i or mv
+# would not.
+start_as thewatcher 10 /tmp/smoke-token.out /usr/bin/TheWatcherServer --print-enrollment-token --config "${server_conf}"
+if ! wait "$!"; then
+    cat /tmp/smoke-token.out >&2
+    fail "--print-enrollment-token could not read the global tenant's enrollment token"
+fi
+server_token="$(cat /tmp/smoke-token.out)"
+printf '%s\n' "${server_token}" | grep -Eqx '[0-9a-f]{48}' ||
+    fail "--print-enrollment-token printed something other than a token: ${server_token}"
 agent_config_copy="$(mktemp)"
 sed "s/^ENROLLMENT_TOKEN=.*/ENROLLMENT_TOKEN=${server_token}/" "${agent_conf}" >"${agent_config_copy}"
 cat "${agent_config_copy}" >"${agent_conf}"
@@ -189,7 +201,7 @@ if ! grep -q 'Enrollment request agent_id=' /tmp/smoke-server.out; then
     cat /tmp/smoke-server.out /tmp/smoke-agent.out >&2
     fail "the server never received an enrollment request from the agent"
 fi
-if grep -q 'bad enrollment token' /tmp/smoke-server.out; then
+if grep -Eq 'Enrollment rejected: (no|unknown) enrollment token' /tmp/smoke-server.out; then
     fail "the server rejected the agent's enrollment token"
 fi
 if ! grep -q 'Enrollment pending' /tmp/smoke-agent.out; then

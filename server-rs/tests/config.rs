@@ -1,9 +1,12 @@
 //! `TheWatcherServer.conf` loading, saving and the installer entry point
 //! (port of `server_tests/config_test.cpp`).
 
+mod support;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use support::captured_log::CapturedLog;
 use tempfile::TempDir;
 use thewatcher::log_settings::LogLevel;
 use thewatcher_server::config::{ConfigError, ServerConfig, existing_path_or_legacy, lexically_normal};
@@ -235,9 +238,8 @@ fn given_a_saved_config_when_reloaded_then_every_persisted_value_matches() {
 
 #[test]
 fn given_a_config_with_every_setting_when_saved_then_the_keys_are_written_in_the_c_plus_plus_order() {
-    // GIVEN a config with an enrollment token and trusted proxies
+    // GIVEN a config with trusted proxies
     let cfg = ServerConfig {
-        enrollment_token: "tok".to_string(),
         trusted_proxies: vec!["10.0.0.1".to_string()],
         ..ServerConfig::default()
     };
@@ -261,7 +263,6 @@ fn given_a_config_with_every_setting_when_saved_then_the_keys_are_written_in_the
                     LOG_MAX_FILES=5\n\
                     SERVER_PUBLIC_KEY=\n\
                     SERVER_SECRET_KEY=\n\
-                    ENROLLMENT_TOKEN=tok\n\
                     TRUSTED_PROXIES=10.0.0.1\n";
     assert_eq!(fs::read_to_string(&path).expect("read"), expected);
 }
@@ -846,22 +847,115 @@ fn given_an_installer_created_config_when_loaded_then_the_plain_http_api_listens
 }
 
 #[test]
-fn given_an_installer_created_config_when_loaded_then_a_random_48_character_hex_enrollment_token_is_set() {
+fn given_an_installer_created_config_when_read_then_it_has_no_enrollment_token() {
     // GIVEN a config the installer created
     let dir = scratch();
     let path = dir.path().join("TheWatcherServer.conf");
     ServerConfig::create_installed_default(&path, "").expect("created");
 
+    // WHEN its text is read
+    let text = fs::read_to_string(&path).expect("read");
+
+    // THEN no line sets ENROLLMENT_TOKEN: each tenant's token is in the database (ADR-0021)
+    assert!(!text.contains("ENROLLMENT_TOKEN"), "{text}");
+}
+
+#[test]
+fn given_a_config_from_an_earlier_release_with_an_enrollment_token_when_loaded_then_it_loads_and_the_key_is_reported_as_retired()
+ {
+    // GIVEN a config an earlier release wrote, with ENROLLMENT_TOKEN set twice
+    let dir = scratch();
+    let path = write_config(
+        dir.path(),
+        &[
+            "ENROLLMENT_TOKEN=first-value",
+            "API_PORT=9090",
+            "ENROLLMENT_TOKEN=old-token-value",
+        ],
+    );
+
     // WHEN it is loaded
     let cfg = load(&path);
 
-    // THEN a random 48 character hexadecimal enrollment token is set
-    assert_eq!(cfg.enrollment_token.len(), 48);
+    // THEN it loads, and the key is reported once as retired, not as a typo
+    assert_eq!(cfg.api_port, 9090);
+    assert_eq!(cfg.retired_keys, ["ENROLLMENT_TOKEN"]);
+    assert!(cfg.unknown_keys.is_empty());
+    // AND nothing of the value is kept
+    let debug = format!("{cfg:?}");
     assert!(
-        cfg.enrollment_token
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        !debug.contains("old-token-value") && !debug.contains("first-value"),
+        "{debug}"
     );
+}
+
+#[test]
+fn given_a_config_with_an_enrollment_token_on_two_lines_when_loaded_then_one_warning_says_where_the_token_is_now() {
+    // GIVEN a config that sets ENROLLMENT_TOKEN on lines 4 and 6
+    let log = CapturedLog::new();
+    let dir = scratch();
+    let path = write_config(
+        dir.path(),
+        &[
+            "API_PORT=9090",
+            "# a comment",
+            "",
+            "ENROLLMENT_TOKEN=earlier-line-secret",
+            "OFFLINE_AFTER_SECONDS=30",
+            "ENROLLMENT_TOKEN=last-line-secret",
+        ],
+    );
+
+    // WHEN it is loaded
+    load(&path);
+    log.settle();
+
+    // THEN one warning, for the line that counts, names the key and where each tenant's token is now
+    let text = log.read();
+    assert!(
+        text.contains(
+            "Ignoring server config key ENROLLMENT_TOKEN (line 6): each tenant has its own enrollment token in the \
+             database now (ADR-0021)"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("--print-enrollment-token"), "{text}");
+    assert!(!text.contains("ENROLLMENT_TOKEN (line 4)"), "{text}");
+    // AND neither value is logged
+    assert!(
+        !text.contains("earlier-line-secret") && !text.contains("last-line-secret"),
+        "{text}"
+    );
+}
+
+#[test]
+fn given_a_loaded_config_with_a_retired_key_when_saved_then_the_key_is_not_written_back() {
+    // GIVEN a loaded config that set ENROLLMENT_TOKEN
+    let dir = scratch();
+    let path = write_config(dir.path(), &["ENROLLMENT_TOKEN=old-token-value"]);
+    let cfg = load(&path);
+
+    // WHEN it is saved elsewhere
+    let saved = dir.path().join("saved.conf");
+    cfg.save(&saved).expect("save");
+
+    // THEN the saved file has no ENROLLMENT_TOKEN
+    let text = fs::read_to_string(&saved).expect("read");
+    assert!(!text.contains("ENROLLMENT_TOKEN"), "{text}");
+}
+
+#[test]
+fn given_no_config_file_when_loaded_without_creating_then_it_fails_and_creates_nothing() {
+    // GIVEN a directory with no config
+    let dir = scratch();
+    let path = dir.path().join("TheWatcherServer.conf");
+
+    // WHEN it is loaded with `load`, which never creates a config
+    let result = ServerConfig::load(&path);
+
+    // THEN it fails, and there is still no file
+    assert!(matches!(result, Err(ConfigError::Io(_))), "{result:?}");
+    assert!(!path.exists());
 }
 
 #[test]
@@ -975,7 +1069,7 @@ fn given_a_config_path_with_no_file_when_the_installer_asks_for_a_config_then_it
 }
 
 #[test]
-fn given_two_clean_config_directories_when_the_installer_creates_both_then_the_tokens_and_key_pairs_differ() {
+fn given_two_clean_config_directories_when_the_installer_creates_both_then_the_key_pairs_differ() {
     // GIVEN two clean config directories
     let first_dir = scratch();
     let second_dir = scratch();
@@ -986,10 +1080,9 @@ fn given_two_clean_config_directories_when_the_installer_creates_both_then_the_t
     ServerConfig::create_installed_default(&first_path, "").expect("created");
     ServerConfig::create_installed_default(&second_path, "").expect("created");
 
-    // THEN the tokens and the key pairs differ
+    // THEN the key pairs differ
     let first = load(&first_path);
     let second = load(&second_path);
-    assert_ne!(first.enrollment_token, second.enrollment_token);
     assert_ne!(first.server_secret_key, second.server_secret_key);
 }
 
@@ -1124,10 +1217,9 @@ fn given_crlf_line_endings_when_the_config_is_loaded_then_values_are_trimmed_of_
 
 #[test]
 fn given_a_config_holding_secrets_when_it_is_debug_printed_then_the_secrets_are_redacted() {
-    // GIVEN a config with a secret key, a token and a DSN password
+    // GIVEN a config with a secret key and a DSN password
     let cfg = ServerConfig {
         server_secret_key: "secret-material".to_string(),
-        enrollment_token: "token-material".to_string(),
         postgres_dsn: "host=db password=dsn-material".to_string(),
         ..ServerConfig::default()
     };
@@ -1136,7 +1228,7 @@ fn given_a_config_holding_secrets_when_it_is_debug_printed_then_the_secrets_are_
     let text = format!("{cfg:?}");
 
     // THEN none of the secrets appear
-    for secret in ["secret-material", "token-material", "dsn-material"] {
+    for secret in ["secret-material", "dsn-material"] {
         assert!(!text.contains(secret), "{secret} leaked: {text}");
     }
 }

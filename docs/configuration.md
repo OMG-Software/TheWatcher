@@ -121,7 +121,7 @@ Options:
 | `OFFLINE_AFTER_SECONDS` | `60` | Default offline timeout. Approved connected agents are marked disconnected when `last_seen` is older than the effective timeout `max(base, 3 x the agent's heartbeat interval)`, where base is the `offline_after_seconds` runtime setting if saved in the dashboard, else this value. Must be a number from 0 to 604800; negative values are rejected. `0` disables automatic offline marking (a warning is logged at startup), unless a positive `offline_after_seconds` is saved in the dashboard, which then takes over. |
 | `SERVER_PUBLIC_KEY` | generated | Server CURVE public key. Approved enrollment responses include this key and its fingerprint so agents can learn and pin it. |
 | `SERVER_SECRET_KEY` | generated | Server CURVE secret key. Keep this private. |
-| `ENROLLMENT_TOKEN` | empty | Optional pre-shared token. When set, every enrollment request must carry a matching token (`ENROLLMENT_TOKEN` in the agent config), so arbitrary hosts cannot create pending-agent records. Leave empty for tokenless first-run enrollment. |
+| `ENROLLMENT_TOKEN` | retired | No longer a server setting. Each tenant has its own enrollment token in the database ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)): an admin sees it on the dashboard's Agents page, and `TheWatcherServer --print-enrollment-token` prints the global tenant's. A config that still sets this key loads, with a warning, and the value is ignored. |
 | `LOG_LEVEL` | `info` | Minimum level written to the log file: `trace`, `debug`, `info`, `notice`, `warning`, `error`, `critical` or `off` (case-insensitive). The console stays at `info` unless this is set higher. Overridden by `--log-level`. An invalid value stops startup. |
 | `LOG_MAX_SIZE_MB` | `10` | Size at which the log file is rotated. `0` disables rotation. |
 | `LOG_MAX_FILES` | `5` | Rotated backups kept (`<log>.1` newest to `<log>.N`). `0` keeps none: the file is emptied at the size limit. |
@@ -415,7 +415,7 @@ Options:
 | `SERVER_PUBLIC_KEY` | empty | Server CURVE public key. Normal first enrollment learns this from the approved enrollment response. Set it manually only when pre-pinning a known server key or using `--server-key`. Once set it is a pin: an enrollment reply presenting a different key is rejected. |
 | `SERVER_PUBLIC_KEY_FINGERPRINT` | empty | BLAKE2b-256 hex fingerprint of `SERVER_PUBLIC_KEY`. The agent writes this after approval and rejects future approved enrollment responses whose fingerprint does not match. |
 | `ALLOW_INSECURE` | `0` | Explicit opt-in to connect without CURVE. When `0` (default), an approved enrollment reply without a server key pin is a hard error — the agent never silently runs an unencrypted data plane. |
-| `ENROLLMENT_TOKEN` | empty | Pre-shared enrollment token matching the server's `ENROLLMENT_TOKEN`. Required when the server configures one. |
+| `ENROLLMENT_TOKEN` | empty | The enrollment token of the tenant the agent joins. An admin of that tenant sees it on the dashboard's Agents page. Always needed: the server refuses a new agent that sends no token, an unknown one or the token of a suspended tenant. An agent that is already approved is not affected by a regenerated token. |
 | `AGENT_ID` | generated UUID | Stable agent identity used for enrollment, data-plane frames, and dashboard rows. Valid characters are letters, digits, `.`, `_`, and `-` (max 64). |
 | `AGENT_PUBLIC_KEY` | generated | Agent CURVE public key sent during enrollment and approved by the server. |
 | `AGENT_SECRET_KEY` | generated | Agent CURVE secret key. Keep this private. |
@@ -585,6 +585,7 @@ fails enrollment unless the agent runs with `--insecure` / `ALLOW_INSECURE=1`.
 --genkey
 --init-config
 --db-path <absolute path>
+--print-enrollment-token
 --version
 --help
 ```
@@ -596,6 +597,16 @@ sets the log file level for this process and wins over `LOG_LEVEL` in the config
 [Creating the first config](#creating-the-first-config). `--db-path` belongs to
 it and is refused without it.
 
+`--print-enrollment-token` prints the global tenant's enrollment token (the
+token and a newline, nothing else) and exits. It reads the database the config
+names, so run it as the service account, for example
+`sudo -u thewatcher TheWatcherServer --print-enrollment-token --config /etc/thewatcher/TheWatcherServer.conf`,
+or in an elevated prompt on Windows. It creates nothing: with no config, no
+database, or a database no server has started on yet, it exits `1` and says so
+on stderr, so start the server once first. Other tenants' tokens are on the
+dashboard's Agents page; see
+[ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md).
+
 ### Creating the first config
 
 `--init-config` is what the packages and the Windows installers run to create
@@ -605,7 +616,7 @@ the file that holds the password for the first dashboard sign-in.
 
 ```bash
 TheWatcherServer --init-config --config /etc/thewatcher/TheWatcherServer.conf --db-path /var/lib/thewatcher/thewatcher.db
-TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.conf --server-host monitor.example.internal --enrollment-token 'paste-the-server-token-here'
+TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.conf --server-host monitor.example.internal --enrollment-token 'paste-the-tenant-token-here'
 ```
 
 - **An existing config is never read or changed.** The command prints that the
@@ -613,12 +624,12 @@ TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.con
   file first to have a new one made (that also makes a new key pair).
 - **Server.** The new config has a generated CURVE key pair, `API_HOST=127.0.0.1`
   (the HTTP API is plain HTTP, so it stays off the network until a TLS reverse
-  proxy is in front) and a random 48-character hexadecimal `ENROLLMENT_TOKEN`
-  (192 bits), so agents cannot create pending enrollments without it. The token
-  is not printed; read it from the config as its owner. `--db-path` puts the
-  SQLite database somewhere other than beside the config, which the packages use
-  so the config directory holds only config and keys. It must be an absolute
-  path on one line.
+  proxy is in front). It holds no enrollment token: each tenant has its own in
+  the database, made when the tenant is, and the global tenant's when the
+  server first sets up its database. Read it on the Agents page or with
+  `--print-enrollment-token`. `--db-path` puts the SQLite database somewhere
+  other than beside the config, which the packages use so the config directory
+  holds only config and keys. It must be an absolute path on one line.
 - **The first dashboard password (server).** When the database the new config
   names does not exist yet, a new password for the built-in admin `thewatcher`
   is written to `initial-admin-password.txt` beside the config, owner-only like
@@ -636,7 +647,9 @@ TheWatcherAgent --init-config --config /etc/thewatcher-agent/TheWatcherAgent.con
   uses ports 5555 and 5556. The new config has the agent's id and CURVE key pair
   as well. Without `--server-host` the command fails and writes nothing, because
   an agent that defaults to `127.0.0.1` looks configured and monitors nothing.
-  `--enrollment-token` is optional, for a server that sets `ENROLLMENT_TOKEN`.
+  `--enrollment-token` is the enrollment token of the tenant the agent joins
+  (an admin sees it on the dashboard's Agents page). It is not optional now:
+  an agent without it is refused when it enrolls.
 - **Nothing is written on a bad value.** A line break in any value, a relative
   `--db-path`, a `--db-path` that names a directory or an unbracketed IPv6
   address is refused with exit status `1`.

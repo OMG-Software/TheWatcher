@@ -131,7 +131,7 @@ fn agent_binary() -> String {
 }
 
 /// The Rust server running in this process with CURVE keys, and a C++ agent
-/// configured to enroll with it.
+/// configured to enroll with it, with the global tenant's token (ADR-0021).
 struct Rig {
     // Dropped in order: the agent dies before the server and its directory go.
     agent: ChildGuard,
@@ -172,6 +172,7 @@ impl Rig {
             agent_secret_key: keys.secret_key_z85,
             server_address: server.runner.config.bind_address.clone(),
             enrollment_address: server.runner.config.enrollment_address.clone(),
+            enrollment_token: server.runner.enrollment_token(),
             collection_interval: 1,
             heartbeat_interval: 1,
             ..AgentConfig::default()

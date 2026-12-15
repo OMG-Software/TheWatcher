@@ -72,7 +72,12 @@ fn approved_running_agent() -> Lifecycle {
     ));
     let pending = enroll(
         &agent_config.enrollment_address,
-        &make_enroll_request(&agent_id, &agent_keys.public_key_z85, "integration-host"),
+        &make_enroll_request(
+            &agent_id,
+            &agent_keys.public_key_z85,
+            "integration-host",
+            &fx.runner.enrollment_token(),
+        ),
     )
     .expect("the server answers the enrollment");
     assert!(!pending.approved);

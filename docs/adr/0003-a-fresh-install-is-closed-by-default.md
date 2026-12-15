@@ -24,7 +24,10 @@ and is not exposed.
   on purpose.
 - **Enrollment needs a token.** A new server config has a random 192-bit
   `ENROLLMENT_TOKEN`, written as 48 hexadecimal characters and never printed. The
-  agent installers take the same value.
+  agent installers take the same value. Since 0.13.0 each tenant's token is in
+  the database instead, and no setting turns the check off
+  ([ADR-0021](0021-each-tenant-enrolls-agents-with-its-own-token.md)); the rule
+  that enrollment needs a token stands.
 - **Only the agent ports are opened, and only on first install.** TCP 5555 and
   5556, never 8080. On Windows the rule is for the server executable on the Domain
   and Private profiles only. On Linux it is added when `ufw` or `firewalld` is

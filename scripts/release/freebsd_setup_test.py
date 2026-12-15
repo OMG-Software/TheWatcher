@@ -426,6 +426,13 @@ class GivenAnAgentPackageOnFreeBSD(HostCase):
         )
         self.assertEqual(self.host.rc("thewatcher_agent_enable"), "YES")
         self.assertTrue(self.host.called("service thewatcher_agent start"), self.host.calls())
+        self.assertNotIn("no ENROLLMENT_TOKEN", result.stderr)
+
+    def test_when_there_is_no_token_then_the_setup_warns_that_the_agent_cannot_enroll(self):
+        result = self.host.run("agent", "setup", THEWATCHER_SERVER="monitor.example.internal")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning: no ENROLLMENT_TOKEN was given, so this agent cannot enroll", result.stderr)
+        self.assertIn("TheWatcherAgent.conf", result.stderr)
 
     def test_when_the_agent_runs_then_it_has_its_own_user(self):
         self.host.run("agent", "setup", THEWATCHER_SERVER="monitor.example.internal")
@@ -449,7 +456,9 @@ class GivenAnAgentPackageOnFreeBSD(HostCase):
         self.assertIn("/usr/local/libexec/thewatcher/service-setup-agent agent setup", output)
         # onestart: a plain start is refused by rc.subr while the service is not enabled.
         self.assertIn("service thewatcher_agent onestart", output)
-        self.assertRegex(output, r"or create [^\n]*\n[^\n]*ENROLLMENT_TOKEN=YOUR_TOKEN if the server has an enrollment token")
+        self.assertRegex(output, r"or create [^\n]*\n[^\n]*ENROLLMENT_TOKEN=YOUR_TOKEN, and run:")
+        # Every tenant has a token, and the message says where its admins find it (ADR-0021).
+        self.assertIn("the dashboard's Agents page", output)
 
     def test_when_the_agent_has_no_server_address_then_the_command_it_prints_is_safe_to_paste(self):
         result = self.host.run("agent", "setup")

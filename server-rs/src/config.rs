@@ -26,8 +26,15 @@ use thewatcher::secure_file;
 pub use private_directory::ensure_private_directory;
 
 const MAX_CONFIG_LINE_BYTES: usize = 8 * 1024;
-/// 24 random bytes (192 bits) as 48 hex characters.
-const INSTALLED_ENROLLMENT_TOKEN_BYTES: usize = 24;
+
+/// Keys an earlier release read and this one does not, each with what took
+/// its place. A config that still sets one loads, with a warning that says
+/// so, and nothing of its value is kept.
+const RETIRED_KEYS: [(&str, &str); 1] = [(
+    "ENROLLMENT_TOKEN",
+    "each tenant has its own enrollment token in the database now (ADR-0021): an admin sees it on the dashboard's \
+     Agents page, and `TheWatcherServer --print-enrollment-token` prints the global tenant's. Remove the line",
+)];
 /// `OFFLINE_AFTER_SECONDS` may be at most a week.
 const MAX_OFFLINE_AFTER_SECONDS: i32 = 7 * 24 * 60 * 60;
 
@@ -49,11 +56,6 @@ pub struct ServerConfig {
     pub server_public_key: String,
     pub server_secret_key: String,
 
-    /// SEC-05: optional pre-shared enrollment token. When non-empty, every
-    /// enrollment request must carry a matching token, so unauthenticated
-    /// hosts can no longer create pending-agent records at will.
-    pub enrollment_token: String,
-
     /// Reverse-proxy addresses whose X-Forwarded-For / X-Real-IP headers the
     /// API trusts for login throttling. Empty = trust none.
     /// Config key TRUSTED_PROXIES (comma-separated).
@@ -69,6 +71,12 @@ pub struct ServerConfig {
     /// each; they are not an error so a config written by a newer release
     /// still loads after a downgrade. Never written by `save`.
     pub unknown_keys: Vec<String>,
+
+    /// Keys found in the loaded file that an earlier release read and this
+    /// one ignores, such as ENROLLMENT_TOKEN (ADR-0021). Set by
+    /// `load_or_create`, which logs a warning for each saying what replaced
+    /// it. Their values are not kept, and `save` never writes them.
+    pub retired_keys: Vec<String>,
 }
 
 impl Default for ServerConfig {
@@ -84,10 +92,10 @@ impl Default for ServerConfig {
             offline_after_seconds: 60,
             server_public_key: String::new(),
             server_secret_key: String::new(),
-            enrollment_token: String::new(),
             trusted_proxies: Vec::new(),
             log: LogSettings::default(),
             unknown_keys: Vec::new(),
+            retired_keys: Vec::new(),
         }
     }
 }
@@ -108,10 +116,10 @@ impl std::fmt::Debug for ServerConfig {
             .field("offline_after_seconds", &self.offline_after_seconds)
             .field("server_public_key", &self.server_public_key)
             .field("server_secret_key", &redacted(&self.server_secret_key))
-            .field("enrollment_token", &redacted(&self.enrollment_token))
             .field("trusted_proxies", &self.trusted_proxies)
             .field("log", &self.log)
             .field("unknown_keys", &self.unknown_keys)
+            .field("retired_keys", &self.retired_keys)
             .finish()
     }
 }
@@ -252,6 +260,12 @@ fn apply_key_value(cfg: &mut ServerConfig, entries: &[ConfigEntry]) -> Result<()
         if last_index.get(key) != Some(&index) {
             continue;
         }
+        if let Some((_, replacement)) = RETIRED_KEYS.iter().find(|(retired, _)| *retired == key) {
+            // Only the last line of a key gets here, so this warns once.
+            cfg.retired_keys.push(key.to_string());
+            log::warn!("Ignoring server config key {key} (line {}): {replacement}", entry.line);
+            continue;
+        }
         match key {
             "BIND_ADDRESS" => cfg.bind_address = entry.value.clone(),
             "ENROLLMENT_ADDRESS" => cfg.enrollment_address = entry.value.clone(),
@@ -277,7 +291,6 @@ fn apply_key_value(cfg: &mut ServerConfig, entries: &[ConfigEntry]) -> Result<()
                 cfg.server_secret_key = entry.value.clone();
                 secret_key_entry = entry.clone();
             }
-            "ENROLLMENT_TOKEN" => cfg.enrollment_token = entry.value.clone(),
             "TRUSTED_PROXIES" => cfg.trusted_proxies = split_csv(&entry.value),
             "LOG_LEVEL" | "LOG_MAX_SIZE_MB" | "LOG_MAX_FILES" => {
                 // The setters validate; name the key and line like the others.
@@ -477,21 +490,7 @@ impl ServerConfig {
             .map_err(|error| ConfigError::Io(format!("Cannot inspect {}: {error}", path.display())))?;
         if exists {
             log::debug!("Server config exists; loading KEY=VALUE");
-            let mut cfg = Self::default();
-            apply_key_value(&mut cfg, &read_key_value_file(path)?)?;
-            resolve_runtime_paths(&mut cfg, path)?;
-            warn_if_readable_by_others(path);
-            log::debug!(
-                "Loaded server config bind={} enrollment={} api={}:{} db_type={} db_path={} offline_after={}",
-                cfg.bind_address,
-                cfg.enrollment_address,
-                cfg.api_host,
-                cfg.api_port,
-                cfg.db_type,
-                cfg.db_path,
-                cfg.offline_after_seconds
-            );
-            return Ok(cfg);
+            return Self::load(path);
         }
 
         log::info!("Server config does not exist; creating a new config with generated CURVE keys");
@@ -502,10 +501,41 @@ impl ServerConfig {
         Ok(cfg)
     }
 
+    /// What the store opens: the PostgreSQL DSN when DB_TYPE is postgres,
+    /// otherwise the SQLite DB_PATH.
+    pub fn database_target(&self) -> &str {
+        if self.db_type == "postgres" {
+            &self.postgres_dsn
+        } else {
+            &self.db_path
+        }
+    }
+
+    /// Loads the existing KEY=VALUE config at `path`, as `load_or_create` does,
+    /// and never creates one: a missing file fails with `Io`. For commands
+    /// that read an installed server's settings (`--print-enrollment-token`).
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let mut cfg = Self::default();
+        apply_key_value(&mut cfg, &read_key_value_file(path)?)?;
+        resolve_runtime_paths(&mut cfg, path)?;
+        warn_if_readable_by_others(path);
+        log::debug!(
+            "Loaded server config bind={} enrollment={} api={}:{} db_type={} db_path={} offline_after={}",
+            cfg.bind_address,
+            cfg.enrollment_address,
+            cfg.api_host,
+            cfg.api_port,
+            cfg.db_type,
+            cfg.db_path,
+            cfg.offline_after_seconds
+        );
+        Ok(cfg)
+    }
+
     /// For package and installer scripts (`--init-config`): creates the config
     /// at `path` when it does not exist and returns `Ok(true)`. It has the
-    /// generated CURVE key pair, API_HOST=127.0.0.1 (the HTTP API is plain
-    /// HTTP) and a random ENROLLMENT_TOKEN. An existing file is neither read
+    /// generated CURVE key pair and API_HOST=127.0.0.1 (the HTTP API is plain
+    /// HTTP); enrollment tokens are in the database (ADR-0021). An existing file is neither read
     /// nor written and the function returns `Ok(false)`, so it is safe on
     /// every upgrade. A non-empty `database_path` becomes DB_PATH instead of
     /// the default beside the config; it must be absolute, on one line and not
@@ -592,12 +622,9 @@ impl ServerConfig {
 
         log::info!("Creating server config {} for a new installation", path.display());
         let mut cfg = new_config_with_keys(path)?;
-        // Safe defaults for a fresh install: the API is plain HTTP, so keep it off
-        // the network until an administrator puts a TLS reverse proxy in front, and
-        // require a token so arbitrary hosts cannot create pending enrollments.
+        // A safe default for a fresh install: the API is plain HTTP, so keep it off
+        // the network until an administrator puts a TLS reverse proxy in front.
         cfg.api_host = "127.0.0.1".to_string();
-        cfg.enrollment_token = crypto::generate_hex_token(INSTALLED_ENROLLMENT_TOKEN_BYTES)
-            .map_err(|error| ConfigError::Io(error.to_string()))?;
         // The config directory is for config and keys; a package puts the database
         // in the data directory (backups, ownership and disk space differ).
         if !database_path.is_empty() {
@@ -611,7 +638,7 @@ impl ServerConfig {
     /// Writes the config to `path` atomically (SEC-15): an owner-only temp file
     /// is flushed, then renamed over the target, so a crash cannot truncate an
     /// existing config. On Linux, directories created here are limited to the
-    /// owner. ENROLLMENT_TOKEN and TRUSTED_PROXIES are written only when set.
+    /// owner. TRUSTED_PROXIES is written only when set.
     /// Fails with `Io` on an empty filename or any directory, write or rename
     /// failure.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
@@ -679,9 +706,6 @@ impl ServerConfig {
         let _ = writeln!(out, "LOG_MAX_FILES={}", self.log.max_files);
         let _ = writeln!(out, "SERVER_PUBLIC_KEY={}", self.server_public_key);
         let _ = writeln!(out, "SERVER_SECRET_KEY={}", self.server_secret_key);
-        if !self.enrollment_token.is_empty() {
-            let _ = writeln!(out, "ENROLLMENT_TOKEN={}", self.enrollment_token);
-        }
         if !self.trusted_proxies.is_empty() {
             let _ = writeln!(out, "TRUSTED_PROXIES={}", self.trusted_proxies.join(","));
         }

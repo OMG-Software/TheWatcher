@@ -12,14 +12,14 @@ installers, ACL details) in [Installation](installation.md).
 All commands run in an **elevated** PowerShell (Run as administrator).
 
 > **The installers set the service up (0.10.3 and later).** The server installer
-> creates the config (a CURVE key pair, the API on loopback and an enrollment
-> token), registers the service with restart-on-failure, opens ports 5555 and
-> 5556 on the Domain and Private firewall profiles (first install only) and
-> starts it. The agent installer asks for the server address and enrollment
-> token (or takes `/SERVER=<host>` and the `ENROLLMENT_TOKEN` environment
-> variable for a silent install). Given an address it creates the config,
-> registers the service and starts it; **without one** it registers the service
-> with a manual start type and does not start it, and step 3 below finishes it.
+> creates the config (a CURVE key pair and the API on loopback), registers the
+> service with restart-on-failure, opens ports 5555 and 5556 on the Domain and
+> Private firewall profiles (first install only) and starts it. The agent
+> installer asks for the server address and the enrollment token of the tenant
+> the agent joins (or takes `/SERVER=<host>` and the `ENROLLMENT_TOKEN`
+> environment variable for a silent install). Given an address it creates the
+> config, registers the service and starts it; **without one** it registers the
+> service with a manual start type and does not start it, and step 3 below finishes it.
 > See [Installation](installation.md#windows-exe-installers). After an installer
 > run, skip the first-run steps below (2.1 and the service registration) and use
 > this guide to check the result, edit the config, approve agents and
@@ -117,12 +117,6 @@ generated:
 API_HOST=127.0.0.1
 API_PORT=8080
 
-# Optional but recommended: agents must present this token to enroll, so
-# arbitrary hosts cannot create pending-agent records. Generate one in
-# PowerShell with:
-#   $b = [byte[]]::new(24); [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b); -join ($b | ForEach-Object { '{0:x2}' -f $_ })
-ENROLLMENT_TOKEN=<long-random-token>
-
 # Only with a reverse proxy: the proxy address(es) whose X-Real-IP /
 # X-Forwarded-For headers are believed for login throttling.
 TRUSTED_PROXIES=127.0.0.1,::1
@@ -192,13 +186,18 @@ Repeat on every monitored host.
 
 Create the agent config. The agent generates its `AGENT_ID` and CURVE key pair
 on first start and learns the server's public key when you approve it, so only
-the server address (and the token, if the server sets one) belongs in the file:
+the server address and the enrollment token belong in the file. Each tenant has
+its own token, kept in the database and not in the server config; an admin sees
+it on the dashboard's Agents page, and on the server host, once the server has
+started, `& 'C:\Program Files\TheWatcher\server\TheWatcherServer.exe' --print-enrollment-token`
+prints the global tenant's
+([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)):
 
 ```powershell
 @'
 THEWATCHER_SERVER=monitor.example.internal
-# Only when the server sets ENROLLMENT_TOKEN:
-ENROLLMENT_TOKEN=<the same token>
+# The enrollment token of the tenant this agent joins:
+ENROLLMENT_TOKEN=<the tenant's token>
 '@ | Set-Content -Encoding ascii C:\ProgramData\TheWatcher\TheWatcherAgent.conf
 
 sc.exe start TheWatcherAgent
@@ -237,8 +236,8 @@ The agent enrolls and then keeps retrying until an operator approves it.
 
 1. Sign in to the dashboard.
 2. Open **Pending Enrollments** and check that the host and address are the
-   machine you expect. Enrollment is trust-on-first-use, which is why the
-   `ENROLLMENT_TOKEN` above is recommended.
+   machine you expect. Enrollment is trust-on-first-use; the tenant's
+   enrollment token only lets a host ask, and you decide here.
 3. Approve it and assign a group.
 4. Within a few seconds the agent writes `SERVER_PUBLIC_KEY` and
    `SERVER_PUBLIC_KEY_FINGERPRINT` into its config, reconnects over CURVE and
@@ -297,7 +296,7 @@ Delete it yourself if you want the keys and database gone.
 | Server refuses to start naming a directory and a reason | The config directory, or one above it, lets another account write. See [Fixing a rejected config directory](#fixing-a-rejected-config-directory). |
 | `sc.exe start` reports error 1053 or the service stops at once | Read `TheWatcherServer.log` and the System event log. A bad config value stops startup with the key and line named. |
 | Port already in use | `Get-NetTCPConnection -LocalPort 5555,5556,8080 -State Listen` shows the owner. Change `BIND_ADDRESS`, `ENROLLMENT_ADDRESS` or `API_PORT`. |
-| Agent stays pending forever | Nobody approved it, or the `ENROLLMENT_TOKEN` values differ. Check the agent log. |
+| Agent stays pending forever | Nobody approved it, or the server refuses its token. The server log says `Enrollment rejected: unknown enrollment token` or `no enrollment token`, and the agent keeps retrying. Copy the token from the dashboard's Agents page into the agent's `ENROLLMENT_TOKEN` (a regenerated token replaces the old one) and restart the service. |
 | Agent cannot reach the server | `Test-NetConnection monitor.example.internal -Port 5555` (and `5556`) from the agent host; check the firewall on the server. |
 | Agent log says the enrollment reply has no key | The server runs without CURVE because its config has no key pair. Step 2.1 does not repair this: it loads an existing config as it is and generates keys only when there is no file. Stop the service, rename the config (`Rename-Item C:\ProgramData\TheWatcher\TheWatcherServer.conf TheWatcherServer.conf.bak`), repeat 2.1 to generate a new one, reapply the settings from 2.2, and start the service. If you have a backup of the original config, restore its `SERVER_PUBLIC_KEY` and `SERVER_SECRET_KEY` into the new file instead of keeping new keys, and agents carry on. With new keys, an agent that already pinned the old key rejects the new one: delete `SERVER_PUBLIC_KEY` and `SERVER_PUBLIC_KEY_FINGERPRINT` from its `TheWatcherAgent.conf` and restart the service, and it enrolls again and learns the new key (approve it again if it shows as pending). Do not use `--insecure` as a fix. |
 | Dashboard signs you out at once or every save fails with 403 | Not using HTTPS, or the proxy is not forwarding `Host` and `X-Forwarded-Proto`. See [Reverse proxy](reverse-proxy.md#troubleshooting). |

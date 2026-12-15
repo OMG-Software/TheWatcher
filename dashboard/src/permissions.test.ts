@@ -4,6 +4,7 @@ import {
   canDeleteAgents,
   canEditWebhooks,
   canManageAccount,
+  canManageEnrollmentToken,
   canManageUsers,
   canOperate,
   canViewSettings,
@@ -24,7 +25,8 @@ describe('GIVEN the level helpers in permissions', () => {
     expect(levelsWhere(canManageUsers)).toEqual(['admin']);
   });
 
-  it('WHEN canDeleteAgents, canChangeLogMonitors or canWriteGenericRunbooks is asked THEN only admins qualify', () => {
+  it('WHEN canDeleteAgents, canChangeLogMonitors, canWriteGenericRunbooks or canManageEnrollmentToken is asked THEN only admins qualify', () => {
+    expect(levelsWhere(canManageEnrollmentToken)).toEqual(['admin']);
     expect(levelsWhere(canDeleteAgents)).toEqual(['admin']);
     expect(levelsWhere(canChangeLogMonitors)).toEqual(['admin']);
     expect(levelsWhere(canWriteGenericRunbooks)).toEqual(['admin']);

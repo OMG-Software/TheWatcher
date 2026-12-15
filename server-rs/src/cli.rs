@@ -23,8 +23,10 @@ use thewatcher::log_settings::LogSettings;
 use thewatcher::version::VERSION;
 use thewatcher_host::service_definition::{ServiceDefinition, StartType};
 
+use crate::access::GLOBAL_TENANT_ID;
 use crate::config::{ConfigError, ServerConfig, ensure_private_directory, sqlite_database_exists};
 use crate::initial_password;
+use crate::store::{UNSET_DATABASE, open_existing_store};
 
 /// The service name used when `--service-name` is not given.
 pub const DEFAULT_SERVICE_NAME: &str = "TheWatcherServer";
@@ -55,6 +57,12 @@ pub enum Invocation {
     /// so a machine with a loose or missing config directory can still
     /// uninstall. Logs to the console only.
     UninstallService { service_name: String },
+    /// `--print-enrollment-token`: print the global tenant's enrollment token
+    /// from the database of the config at `config_path` (the platform default
+    /// when `None`) and exit, for headless installs and the release smoke
+    /// tests (ADR-0021). Wins over `--init-config`, `--service` and
+    /// `--install-service`, as the other commands that exit do.
+    PrintEnrollmentToken { config_path: Option<String> },
     /// Everything else: `--init-config`, `--install-service`, `--service` or a
     /// normal run.
     Run(Options),
@@ -114,6 +122,8 @@ pub enum CliError {
     CannotWriteInitialPassword(String),
     /// `--log-level` is not a level.
     InvalidLogLevel(String),
+    /// `--print-enrollment-token` could not read the token; the text says why.
+    CannotReadEnrollmentToken(String),
     /// An argument that is not valid Unicode, shown with its invalid code
     /// units replaced.
     NotUnicode(String),
@@ -130,6 +140,7 @@ impl CliError {
             Self::ConfigDirectory(reason)
             | Self::InvalidLogLevel(reason)
             | Self::CannotWriteInitialPassword(reason) => reason.clone(),
+            Self::CannotReadEnrollmentToken(reason) => format!("Cannot read the enrollment token: {reason}"),
             Self::CannotCreateConfig(reason) => format!("Cannot create the config: {reason}"),
             Self::NotUnicode(argument) => format!("Argument is not valid Unicode: {argument}"),
         }
@@ -208,6 +219,7 @@ where
     let mut options = Options::default();
     let mut genkey = false;
     let mut uninstall_service = false;
+    let mut print_enrollment_token = false;
 
     while let Some(arg) = args.next() {
         let arg = arg.into_text()?;
@@ -221,6 +233,7 @@ where
             "--service" => options.service = true,
             "--install-service" => options.install_service = true,
             "--uninstall-service" => uninstall_service = true,
+            "--print-enrollment-token" => print_enrollment_token = true,
             "--service-name" => options.service_name = value_of(&mut args, arg)?,
             "--log-level" => options.log_level = non_empty(value_of(&mut args, arg)?),
             "--config" => options.config_path = non_empty(value_of(&mut args, arg)?),
@@ -239,6 +252,11 @@ where
     if !options.init_config && options.init_db_path.is_some() {
         return Err(CliError::DbPathWithoutInitConfig);
     }
+    if print_enrollment_token {
+        return Ok(Invocation::PrintEnrollmentToken {
+            config_path: options.config_path,
+        });
+    }
     Ok(Invocation::Run(options))
 }
 
@@ -252,12 +270,17 @@ Options:\n\
 \x20                   critical or off (overrides LOG_LEVEL in the config)\n\
 \x20 --genkey          Print a new CURVE keypair and exit\n\
 \x20 --init-config     Create the config if it does not exist, then exit. The new\n\
-\x20                   config has a CURVE keypair, API_HOST=127.0.0.1 and a random\n\
-\x20                   ENROLLMENT_TOKEN. Unless its database exists, the password\n\
-\x20                   for the first sign-in as thewatcher is written beside it.\n\
-\x20                   An existing config is never changed.\n\
+\x20                   config has a CURVE keypair and API_HOST=127.0.0.1. Unless\n\
+\x20                   its database exists, the password for the first sign-in\n\
+\x20                   as thewatcher is written beside it. An existing config is\n\
+\x20                   never changed.\n\
 \x20 --db-path <path>  With --init-config: absolute path of the SQLite database\n\
 \x20                   (default: thewatcher.db beside the config)\n\
+\x20 --print-enrollment-token\n\
+\x20                   Print the global tenant's enrollment token from the\n\
+\x20                   database, then exit. Run it as the service account; it\n\
+\x20                   creates nothing. Each tenant's admins also see its token\n\
+\x20                   on the dashboard's Agents page.\n\
 \x20 --service         Run under Windows Service Control Manager\n\
 \x20 --service-name <n> Service name (default: TheWatcherServer)\n\
 \x20 --install-service Install the Windows service and exit\n\
@@ -288,7 +311,12 @@ pub fn genkey_text(keys: &CurveKeyPair) -> String {
 
 /// The config file to use: `--config`, else the platform default.
 pub fn config_path(options: &Options) -> Result<PathBuf, CliError> {
-    match &options.config_path {
+    config_path_or_default(options.config_path.as_deref())
+}
+
+/// `path` when given, else the platform default config path.
+pub fn config_path_or_default(path: Option<&str>) -> Result<PathBuf, CliError> {
+    match path {
         Some(path) => Ok(PathBuf::from(path)),
         None => ServerConfig::default_path().map_err(|error| CliError::CannotChooseConfigPath(error.to_string())),
     }
@@ -374,6 +402,35 @@ pub fn init_config(config_path: &Path, database_path: Option<&str>) -> Result<St
         ));
     }
     Ok(format!("Created {}\n{database_line}", config_path.display()))
+}
+
+/// `--print-enrollment-token`: the global tenant's enrollment token, read from
+/// the database of the config at `config_path`, with its newline, for
+/// standard output (ADR-0021). Headless installs and the release smoke tests
+/// use it; run it as the service account. It creates nothing: a missing
+/// config, a missing SQLite database and one no server has set up yet are
+/// errors. A config that is not private is refused as the server refuses it.
+pub fn print_enrollment_token(config_path: &Path) -> Result<String, CliError> {
+    let unreadable = CliError::CannotReadEnrollmentToken;
+    // Checked first: preparing the directory would create a missing one.
+    let exists = config_path
+        .try_exists()
+        .map_err(|error| unreadable(format!("cannot inspect {}: {error}", config_path.display())))?;
+    if !exists {
+        return Err(unreadable(format!(
+            "there is no server config at {}",
+            config_path.display()
+        )));
+    }
+    prepare_config_directory(config_path)?;
+    let config = ServerConfig::load(config_path).map_err(|error| unreadable(error.to_string()))?;
+    let store = open_existing_store(&config.db_type, config.database_target())
+        .map_err(|error| unreadable(format!("{error:#}")))?;
+    let token = store
+        .get_enrollment_token(GLOBAL_TENANT_ID)
+        .map_err(|error| unreadable(error.to_string()))?
+        .ok_or_else(|| unreadable(UNSET_DATABASE.to_string()))?;
+    Ok(format!("{}\n", token.token))
 }
 
 /// Why `--init-config` failed: creating the config, or the step done just
@@ -734,6 +791,51 @@ mod tests {
     }
 
     #[test]
+    fn given_print_enrollment_token_when_parsed_then_it_is_requested_with_the_config_path() {
+        // GIVEN --print-enrollment-token, with and without --config
+        // WHEN parsed
+        // THEN it is requested, carrying the config path when one is given
+        assert_eq!(
+            parse(&["--print-enrollment-token", "--config", "/etc/x.conf"]),
+            Ok(Invocation::PrintEnrollmentToken {
+                config_path: Some("/etc/x.conf".to_string())
+            })
+        );
+        assert_eq!(
+            parse(&["--print-enrollment-token"]),
+            Ok(Invocation::PrintEnrollmentToken { config_path: None })
+        );
+    }
+
+    #[test]
+    fn given_print_enrollment_token_with_a_command_that_runs_or_writes_when_parsed_then_printing_wins() {
+        // GIVEN --print-enrollment-token beside --init-config, --service or --install-service
+        for other in ["--init-config", "--service", "--install-service"] {
+            // WHEN parsed
+            let result = parse(&[other, "--print-enrollment-token"]);
+
+            // THEN only the token is printed: nothing is created, started or installed
+            assert_eq!(
+                result,
+                Ok(Invocation::PrintEnrollmentToken { config_path: None }),
+                "{other}"
+            );
+        }
+        // AND --genkey still wins over it, as over everything
+        assert_eq!(parse(&["--print-enrollment-token", "--genkey"]), Ok(Invocation::Genkey));
+    }
+
+    #[test]
+    fn given_print_enrollment_token_with_db_path_when_parsed_then_db_path_is_still_refused() {
+        // GIVEN --db-path without --init-config
+        // WHEN parsed with --print-enrollment-token
+        let result = parse(&["--print-enrollment-token", "--db-path", "/d.db"]);
+
+        // THEN --db-path is refused rather than ignored
+        assert_eq!(result, Err(CliError::DbPathWithoutInitConfig));
+    }
+
+    #[test]
     fn given_agent_only_options_when_parsed_then_they_are_unknown_to_the_server() {
         // GIVEN options of the agent
         for option in [
@@ -802,12 +904,17 @@ Options:\n  \
 critical or off (overrides LOG_LEVEL in the config)\n  \
 --genkey          Print a new CURVE keypair and exit\n  \
 --init-config     Create the config if it does not exist, then exit. The new\n                    \
-config has a CURVE keypair, API_HOST=127.0.0.1 and a random\n                    \
-ENROLLMENT_TOKEN. Unless its database exists, the password\n                    \
-for the first sign-in as thewatcher is written beside it.\n                    \
-An existing config is never changed.\n  \
+config has a CURVE keypair and API_HOST=127.0.0.1. Unless\n                    \
+its database exists, the password for the first sign-in\n                    \
+as thewatcher is written beside it. An existing config is\n                    \
+never changed.\n  \
 --db-path <path>  With --init-config: absolute path of the SQLite database\n                    \
 (default: thewatcher.db beside the config)\n  \
+--print-enrollment-token\n                    \
+Print the global tenant's enrollment token from the\n                    \
+database, then exit. Run it as the service account; it\n                    \
+creates nothing. Each tenant's admins also see its token\n                    \
+on the dashboard's Agents page.\n  \
 --service         Run under Windows Service Control Manager\n  \
 --service-name <n> Service name (default: TheWatcherServer)\n  \
 --install-service Install the Windows service and exit\n  \
@@ -833,6 +940,7 @@ An existing config is never changed.\n  \
             "--service-name",
             "--install-service",
             "--uninstall-service",
+            "--print-enrollment-token",
             "--version",
             "--help",
         ] {
@@ -1014,11 +1122,11 @@ An existing config is never changed.\n  \
         );
         let cfg = ServerConfig::load_or_create(&path).expect("loads");
         assert_eq!(cfg.api_host, "127.0.0.1");
-        assert_eq!(cfg.enrollment_token.len(), 48);
         assert_eq!(cfg.server_public_key.len(), 40);
         assert_eq!(cfg.server_secret_key.len(), 40);
-        // AND the token is not in the output: package managers log it
-        assert!(!output.contains(&cfg.enrollment_token));
+        // AND it sets no enrollment token: each tenant's is in the database (ADR-0021)
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(!text.contains("ENROLLMENT_TOKEN"), "{text}");
         // AND nothing but the config and the password file was written (no log file)
         let mut names: Vec<_> = std::fs::read_dir(dir.path())
             .expect("list")

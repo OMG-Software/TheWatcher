@@ -4,6 +4,7 @@ import type {
   AlertRecord,
   ControlAgentRecord,
   ControlUserRecord,
+  EnrollmentToken,
   GroupRecord,
   LogMatchRecord,
   MaintenanceWindowRecord,
@@ -587,6 +588,16 @@ export async function createRunbook(indicator: string, status: string, url: stri
 
 export async function deleteRunbook(runbookId: number): Promise<void> {
   await mutateJson<{ ok: boolean }>(`/api/runbooks/${runbookId}`, { method: 'DELETE' });
+}
+
+/** The acting tenant's enrollment token; admins only (ADR-0021). */
+export async function fetchEnrollmentToken(signal?: AbortSignal): Promise<EnrollmentToken> {
+  return fetchJson<EnrollmentToken>('/api/enrollment-token', false, signal);
+}
+
+/** Replaces the acting tenant's enrollment token and answers the new one; the old one enrolls no new agent. */
+export async function regenerateEnrollmentToken(): Promise<EnrollmentToken> {
+  return mutateJson<EnrollmentToken>('/api/enrollment-token', { method: 'POST' });
 }
 
 /** Every tenant for a global user, their own for anyone else. Always asked in the user's own tenant. */

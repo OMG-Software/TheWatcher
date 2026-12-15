@@ -14,7 +14,7 @@ use crate::access::{BUILT_IN_ADMIN_LOGIN, GLOBAL_TENANT_ID, GLOBAL_TENANT_NAME, 
 use crate::store::postgres::raii::Connection;
 use crate::store::postgres::{create_tenant_rows, create_user_row};
 use crate::store::{
-    EARLIER_DATABASE, INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, SCHEMA_VERSION,
+    EARLIER_DATABASE, ExistingSchema, INITIAL_ADMIN_PASSWORD_HASH_SETTING, InitialAdminPassword, SCHEMA_VERSION,
     SCHEMA_VERSION_SETTING, StoreError, StoreResult, check_schema_version, hash_initial_admin_password, store_now_ms,
 };
 
@@ -27,7 +27,12 @@ const CREATE_TENANTS: &str = r"
         name       TEXT NOT NULL UNIQUE,
         is_global  BOOLEAN NOT NULL DEFAULT FALSE,
         suspended  BOOLEAN NOT NULL DEFAULT FALSE,
-        created_at BIGINT NOT NULL
+        created_at BIGINT NOT NULL,
+        -- ADR-0021: the tenant's one enrollment token, readable for its
+        -- admins, and its generic hash, which enrollment looks it up by.
+        enrollment_token            TEXT NOT NULL,
+        enrollment_token_hash       TEXT NOT NULL UNIQUE,
+        enrollment_token_created_at BIGINT NOT NULL
     );";
 
 /// Each tenant's three groups (ADR-0019); `level` is `Level::rank`.
@@ -241,11 +246,12 @@ const CREATE_INDEXES: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS idx_log_matches_agent_ts ON log_matches(agent_id, created_at DESC);",
 ];
 
-pub(super) fn init_schema(conn: &mut Connection) -> StoreResult<()> {
-    // ADR-0023: an earlier release's database has agents and users but no
-    // tenants. Nothing is added to it: its old tables would stay beside the
-    // new ones, holding users, password hashes and agent keys. The error rolls
-    // the migration transaction back, so nothing was created.
+/// Judges the database the connection's schema already holds, reading only
+/// (ADR-0023). An earlier release's database has agents and users but no
+/// tenants, and is refused whole: its old tables would stay beside the new
+/// ones, holding users, password hashes and agent keys. A multi-tenant one
+/// must record this build's schema version.
+pub(super) fn existing_schema(conn: &mut Connection) -> StoreResult<ExistingSchema> {
     let tables = conn.exec(
         "earlier database check",
         "SELECT table_name FROM information_schema.tables \
@@ -267,10 +273,19 @@ pub(super) fn init_schema(conn: &mut Connection) -> StoreResult<()> {
         } else {
             None
         };
-        return check_schema_version(stored.as_deref());
+        check_schema_version(stored.as_deref())?;
+        return Ok(ExistingSchema::Current);
     }
     if has("agents") || has("users") {
         return Err(StoreError::failed(EARLIER_DATABASE));
+    }
+    Ok(ExistingSchema::Empty)
+}
+
+pub(super) fn init_schema(conn: &mut Connection) -> StoreResult<()> {
+    // A refusal rolls the migration transaction back, so nothing is created.
+    if existing_schema(conn)? == ExistingSchema::Current {
+        return Ok(());
     }
     for sql in [
         CREATE_TENANTS,

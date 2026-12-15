@@ -944,7 +944,9 @@ class GivenAnAgentInstalledWithoutAServerAddress(HostCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         # The manual alternative needs its own line for the token: the helper command above it
         # already names the variable, so a bare containment check would pass without it.
-        self.assertRegex(result.stdout + result.stderr, r"or create [^\n]*\n[^\n]*ENROLLMENT_TOKEN=YOUR_TOKEN if the server has an enrollment token")
+        self.assertRegex(result.stdout + result.stderr, r"or create [^\n]*\n[^\n]*ENROLLMENT_TOKEN=YOUR_TOKEN, and run:")
+        # Every tenant has a token, and the message says where its admins find it (ADR-0021).
+        self.assertIn("the dashboard's Agents page", result.stdout + result.stderr)
 
 
 @needs_posix_shell
@@ -1292,6 +1294,19 @@ class GivenAnAgentPackageJustInstalled(HostCase):
         init_calls = [c for c in self.host.calls() if "--init-config" in c]
         self.assertEqual(len(init_calls), 1)
         self.assertNotIn("--enrollment-token", init_calls[0])
+
+    def test_when_there_is_no_token_then_the_install_warns_that_the_agent_cannot_enroll(self):
+        result = self.host.run("agent", "install", THEWATCHER_SERVER="monitor.example.internal")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning: no ENROLLMENT_TOKEN was given, so this agent cannot enroll", result.stderr)
+        self.assertIn("TheWatcherAgent.conf", result.stderr)
+
+    def test_when_a_token_is_given_then_the_install_does_not_warn_about_it(self):
+        result = self.host.run(
+            "agent", "install", THEWATCHER_SERVER="monitor.example.internal", ENROLLMENT_TOKEN="abc123"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("no ENROLLMENT_TOKEN", result.stderr)
 
     def test_when_the_server_address_is_known_then_the_agent_runs_as_its_own_user_and_starts(self):
         self.host.run("agent", "install", THEWATCHER_SERVER="monitor.example.internal")

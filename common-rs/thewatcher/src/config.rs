@@ -59,7 +59,8 @@ pub struct AgentConfig {
     /// `LOG_LEVEL`, `LOG_MAX_SIZE_MB`, `LOG_MAX_FILES`.
     pub log: LogSettings,
     pub config_path: String,
-    /// SEC-05 pre-shared enrollment token; empty when unused.
+    /// The enrollment token of the tenant the agent joins (ADR-0021). The
+    /// server refuses a new agent without its tenant's token (SEC-05).
     pub enrollment_token: String,
     /// Issue #150: the file values of fields replaced by a command-line
     /// override. `save` writes these, not the overrides. `None` means "not

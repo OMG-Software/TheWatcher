@@ -26,8 +26,8 @@ use thewatcher_server::store::postgres::PostgresStore;
 use thewatcher_server::store::postgres::raii::Connection;
 use thewatcher_server::store::{
     AgentConfigUpdate, AgentRecord, AlertCursor, AlertQuery, AlertRecord, Backend, EARLIER_DATABASE, GroupRecord,
-    LAST_ADMIN, LogMatchRecord, MetricsRow, NEWER_SCHEMA, OLDER_SCHEMA, PasswordChangeStatus, SCHEMA_VERSION,
-    SCHEMA_VERSION_SETTING, SessionRecord, Store, StoreError, Synchronized, TENANT_IN_USE, WallClock,
+    LAST_ADMIN, LogMatchRecord, MetricsRow, NEWER_SCHEMA, OLDER_SCHEMA, PasswordChangeStatus, PendingWrite,
+    SCHEMA_VERSION, SCHEMA_VERSION_SETTING, SessionRecord, Store, StoreError, Synchronized, TENANT_IN_USE, WallClock,
 };
 
 /// A PostgreSQL test needs a schema of its own; without a server it skips.
@@ -2740,4 +2740,109 @@ fn given_a_tenant_deletion_holding_the_groups_when_a_users_last_group_is_removed
     assert!(race.change_waited);
     assert_eq!(race.deleted.unwrap(), 1, "the deletion deadlocked with the removal");
     assert_eq!(race.changed.unwrap(), 0, "the removal deadlocked with the deletion");
+}
+
+#[test]
+fn given_a_token_being_replaced_when_a_pending_agent_is_stored_with_the_old_one_then_it_waits_and_stores_nothing() {
+    let schema = schema_or_skip!();
+    // GIVEN a tenant and its token
+    let (store, waiter_pid) = open_shared(&schema);
+    let tenant = store
+        .create_tenant(&format!("rotating-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    let old = store
+        .get_enrollment_token(tenant)
+        .unwrap()
+        .expect("every tenant has a token")
+        .token;
+    let agent_id = format!("rotating-agent-{}", unique_suffix());
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut stored: BackgroundCall<Result<PendingWrite, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(&schema);
+    let mut observer = side_connection(&schema);
+    let holder_pid = holder.backend_pid();
+
+    // WHEN a regenerate has replaced the token but not committed yet, a request that looked the old token up
+    // stores its pending agent, and the regenerate then commits
+    run(&mut holder, "BEGIN");
+    run(&mut holder, "SET LOCAL lock_timeout = '5s'");
+    run(
+        &mut holder,
+        &format!("UPDATE tenants SET enrollment_token_hash='replaced' WHERE tenant_id={tenant}"),
+    );
+    {
+        let store = Arc::clone(&store);
+        let record = AgentRecord {
+            agent_id: agent_id.clone(),
+            tenant_id: tenant,
+            ..AgentRecord::default()
+        };
+        stored.start(move || store.upsert_pending_agent(&record, &old));
+    }
+    let blocked = wait_until_blocked_by(&mut observer, waiter_pid, holder_pid) && stored.running();
+    run(&mut holder, "COMMIT");
+    let result = stored.get();
+
+    // THEN the store waited for the regenerate, then found the token replaced and stored nothing
+    assert!(blocked);
+    assert_eq!(result.unwrap(), PendingWrite::TokenChanged);
+    assert!(store.get_agent(&agent_id).unwrap().is_none());
+}
+
+#[test]
+fn given_another_server_storing_the_same_new_agent_in_another_tenant_when_a_pending_agent_is_stored_then_it_waits_and_stores_nothing()
+ {
+    let schema = schema_or_skip!();
+    // GIVEN tenant Acme and its token
+    let (store, waiter_pid) = open_shared(&schema);
+    let acme = store
+        .create_tenant(&format!("racing-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    let token = store
+        .get_enrollment_token(acme)
+        .unwrap()
+        .expect("every tenant has a token")
+        .token;
+    let agent_id = format!("racing-agent-{}", unique_suffix());
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut stored: BackgroundCall<Result<PendingWrite, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(&schema);
+    let mut observer = side_connection(&schema);
+    let holder_pid = holder.backend_pid();
+
+    // WHEN another server has inserted the agent, pending in the global tenant with key K, but not committed, this
+    // server stores it for Acme with key ATTACKER after reading no record, and the other server then commits
+    run(&mut holder, "BEGIN");
+    run(&mut holder, "SET LOCAL lock_timeout = '5s'");
+    run(
+        &mut holder,
+        &format!(
+            "INSERT INTO agents(agent_id,tenant_id,curve_public_key_z85,hostname) \
+             VALUES('{agent_id}',{GLOBAL_TENANT_ID},'K','first')"
+        ),
+    );
+    {
+        let store = Arc::clone(&store);
+        let record = AgentRecord {
+            agent_id: agent_id.clone(),
+            tenant_id: acme,
+            curve_public_key_z85: "ATTACKER".to_string(),
+            hostname: "second".to_string(),
+            ..AgentRecord::default()
+        };
+        stored.start(move || store.upsert_pending_agent(&record, &token));
+    }
+    let blocked = wait_until_blocked_by(&mut observer, waiter_pid, holder_pid) && stored.running();
+    run(&mut holder, "COMMIT");
+    let result = stored.get();
+
+    // THEN the store waited for the other insert, then found the record another tenant's and wrote nothing
+    assert!(blocked);
+    assert_eq!(result.unwrap(), PendingWrite::RecordChanged);
+    let agent = store.get_agent(&agent_id).unwrap().expect("the other server's record");
+    assert_eq!(agent.tenant_id, GLOBAL_TENANT_ID);
+    assert_eq!(agent.curve_public_key_z85, "K");
+    assert_eq!(agent.hostname, "first");
 }

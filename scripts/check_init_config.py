@@ -8,6 +8,8 @@ in a temporary directory and checks, in GIVEN / WHEN / THEN form:
   * a missing config is created with the packaging defaults;
   * a new server config gets the built-in admin's first password beside it,
     unless its database exists, and the password is never printed (ADR-0016);
+  * a new server config has no enrollment token: each tenant's is in the
+    database, and `--print-enrollment-token` creates no database (ADR-0021);
   * an existing config is left byte for byte unchanged;
   * bad input is refused and nothing is written.
 
@@ -86,15 +88,22 @@ def server_scenarios(root):
     if config.is_file():
         found = values(config)
         check(found.get("API_HOST") == "127.0.0.1", "server: the API listens on loopback only")
-        check(re.fullmatch(r"[0-9a-f]{48}", found.get("ENROLLMENT_TOKEN", "")) is not None,
-              "server: a 48 character hex ENROLLMENT_TOKEN was generated")
+        check("ENROLLMENT_TOKEN" not in found,
+              "server: no ENROLLMENT_TOKEN is written: each tenant's is in the database (ADR-0021)")
         check(len(found.get("SERVER_PUBLIC_KEY", "")) == 40 and len(found.get("SERVER_SECRET_KEY", "")) == 40,
               "server: a CURVE key pair was generated")
         check(sorted(p.name for p in config.parent.iterdir()) == sorted([SERVER_CONF, INITIAL_PASSWORD_FILE]),
               "server: nothing but the config and the first password was written (no log file)")
-        # The token must not appear on stdout/stderr: package managers log both.
-        check(found.get("ENROLLMENT_TOKEN", "x") not in result.stdout + result.stderr,
-              "server: the token is not printed")
+
+        # AND --print-enrollment-token, before any server has set the database up, fails
+        # with nothing on stdout and creates no database: the token is made with it.
+        before_print = sorted(p.name for p in config.parent.iterdir())
+        printed = run("server", "--print-enrollment-token", "--config", str(config))
+        check(printed.returncode != 0 and printed.stdout == "",
+              f"server: --print-enrollment-token fails before the database exists (rc={printed.returncode}, "
+              f"stdout={printed.stdout.strip()!r})")
+        check(sorted(p.name for p in config.parent.iterdir()) == before_print,
+              "server: --print-enrollment-token created nothing")
 
     # AND the built-in admin's first password is beside it, in its generated form, named
     # on stdout but never printed: the installers show it themselves.

@@ -1,13 +1,15 @@
 //! The process shell: the order of operations of `server/main.cpp`.
 //!
 //! Signal handling first, then the command line, the early-exit commands
-//! (`--help`, `--version`, `--genkey`, `--uninstall-service`), the config
+//! (`--help`, `--version`, `--genkey`, `--uninstall-service`,
+//! `--print-enrollment-token`), the config
 //! path and its private directory, `--init-config`, logging,
 //! `--install-service`, the config, and finally the server until a signal, a
 //! service stop or a failure ends it.
 //!
 //! Exit status: 0 after a clean stop or a finished early-exit command; 1 for
-//! a refused command line, a bad `--log-level`, a failed `--init-config`, a
+//! a refused command line, a bad `--log-level`, a failed `--init-config` or
+//! `--print-enrollment-token`, a
 //! config that cannot be loaded, a server that does not start or died, a
 //! failed service command or a fatal error. The SCM and systemd restart only
 //! after a non-zero status (ADR-0004).
@@ -88,6 +90,9 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> ExitCode {
             logging::install().set_console_level(LogLevel::Info);
             uninstall_service(&service_name)
         }
+        // Reads only, and prints nothing but the token on standard output, so
+        // no logger is installed: the console log is standard output too.
+        Ok(Invocation::PrintEnrollmentToken { config_path }) => print_enrollment_token(config_path.as_deref()),
         Ok(Invocation::Run(options)) => run_options(&options, &stop, signals),
         Err(error) => refuse(&program, &error),
     }
@@ -108,6 +113,17 @@ fn genkey() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => failure(&format!("Cannot generate a key pair: {error}")),
+    }
+}
+
+fn print_enrollment_token(config_path: Option<&str>) -> ExitCode {
+    let printed = cli::config_path_or_default(config_path).and_then(|path| cli::print_enrollment_token(&path));
+    match printed {
+        Ok(line) => {
+            print_out(&line);
+            ExitCode::SUCCESS
+        }
+        Err(error) => refuse("", &error),
     }
 }
 
