@@ -17,10 +17,10 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use crate::access::Level;
+use crate::access::{GLOBAL_TENANT_ID, Level};
 use crate::initial_password;
 use crate::json;
-use crate::store::{AgentRecord, NewTenant, TenantRecord, UserRecord};
+use crate::store::{AgentRecord, BUILT_IN_TENANT, NewTenant, TenantRecord, UserRecord};
 use crate::validation;
 
 use super::Api;
@@ -163,6 +163,16 @@ fn set_suspended(api: &Api, req: &Request, res: &mut Response, suspended: bool) 
     // the tenant is bound once the suspension is done, and none is missed by
     // a resume.
     let (_change_guard, session) = api.change_lock_authorized(|| api.require_global_level(req, Level::Admin))?;
+    // Refused before anything is written: the global tenant cannot be
+    // suspended, and a tenant that does not exist is not found. Under the
+    // change lock, so the flag read here is the one the change replaces.
+    if tenant_id == GLOBAL_TENANT_ID {
+        check_refusal(BUILT_IN_TENANT)?;
+    }
+    let was_suspended = api
+        .store()
+        .tenant_suspended(tenant_id)?
+        .ok_or_else(|| ApiError::not_found("tenant not found"))?;
     // Read before the flag changes: once the store has committed it, nothing
     // that can fail is left, so the keys always end up as the flag says.
     let tenant_agents: Vec<AgentRecord> = api
@@ -183,7 +193,7 @@ fn set_suspended(api: &Api, req: &Request, res: &mut Response, suspended: bool) 
         if suspended { "suspend_tenant" } else { "resume_tenant" },
         &tenant_id.to_string(),
     );
-    if !suspended {
+    if !suspended && was_suspended {
         // The offline sweep leaves a suspended tenant's agents alone, and
         // their last frame is as old as the suspension. Restart the timeout
         // of those that still count as connected, so they have a full one to

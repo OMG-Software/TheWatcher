@@ -414,6 +414,32 @@ fn given_a_suspended_tenant_with_a_connected_agent_and_one_that_dropped_when_it_
 }
 
 #[test]
+fn given_connected_agents_when_a_resume_is_refused_or_finds_the_tenant_active_then_no_agent_is_touched() {
+    // GIVEN a connected agent of the global tenant and one of an active tenant, both last seen long ago
+    let w = world();
+    w.fx.add_agent_in(GLOBAL_TENANT_ID, "global-agent", true);
+    w.fx.store.touch_agent("global-agent", 1000, true, "").unwrap();
+    w.fx.store.touch_agent("other-agent", 1000, true, "").unwrap();
+
+    // WHEN a global admin resumes the global tenant, a tenant that does not exist, and the active tenant
+    let resume = |tenant_id: i64| {
+        w.fx.request("POST", &format!("/api/tenants/{tenant_id}/resume"), "g-admin", None)
+            .status
+    };
+    let refused_global = resume(GLOBAL_TENANT_ID);
+    let refused_missing = resume(9999);
+    let active = resume(w.other);
+
+    // THEN the first two are refused, the third changes nothing, and neither agent's timeout restarts
+    assert_eq!(refused_global, 409);
+    assert_eq!(refused_missing, 404);
+    assert_eq!(active, 200);
+    let last_seen = |id: &str| w.fx.store.get_agent(id).unwrap().expect("the agent").last_seen;
+    assert_eq!(last_seen("global-agent"), 1000);
+    assert_eq!(last_seen("other-agent"), 1000);
+}
+
+#[test]
 fn given_commands_queued_for_agents_of_two_tenants_when_one_tenant_is_suspended_then_only_its_commands_are_dropped() {
     // GIVEN a command queued, and not yet sent, for an agent of tenant Other and one for an agent of the global tenant
     let w = world();

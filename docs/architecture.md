@@ -471,6 +471,12 @@ action taken in another tenant.
   resume routes take it exclusively while they store the flag and move the
   keys, so a frame or command read as active is done with before the
   suspension is stored, and nothing of the tenant is stored or sent after it.
+  The offline scan holds the gate too, from reading the agents to raising
+  their alerts, so it never pairs an agent read before a resume restarted its
+  timeout with the flag from after it, and never alerts on an agent whose
+  tenant was suspended after it was read. A resume restarts the timeouts only
+  of a tenant that was suspended, after the refusals (the global tenant, one
+  that does not exist), so a refused resume changes nothing.
   The loop never waits for the change lock while it holds the gate, so the
   two cannot deadlock.
   `server::bind_approved_agent_keys` skips the keys at startup, so after a

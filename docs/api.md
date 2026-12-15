@@ -83,13 +83,16 @@ it. The session does not keep the choice: every request names its tenant.
 - Changes made in another tenant are audited with ` tenant=<id>` at the end of
   the line (see [logging](logging.md)).
 
-A request may also name, in `X-TheWatcher-Session-User`, the user it was made
-for: the `user_id` of `GET /api/session`. The dashboard sends it with every
-step of an action that takes several requests, because the session cookie is
-shared by all its tabs and another tab may have signed in as someone else
-since the action started. A request whose session belongs to another user is
-refused with `412`, and nothing is done; a value that is not a user id is
-`400`. A request without the header is not checked.
+A request to a route that needs a session may also name, in
+`X-TheWatcher-Session-User`, the user it was made for: the `user_id` of
+`GET /api/session`. The dashboard sends it with every such request, because
+the session cookie is shared by all its tabs and another tab may have signed
+in as someone else since the page showed who is signed in. A request whose
+session belongs to another user is refused with `412`, and nothing is done; a
+value that is not a user id is `400`. A request without the header is not
+checked. `POST /api/login` and `POST /api/logout` do not check it: they
+sign in, or end whatever session the cookie holds. The dashboard does not send
+it to them, nor to `GET /api/session`, whose answer is who is signed in now.
 
 A loopback dashboard on another port may send the headers: the preflight
 answer allows `Content-Type, X-TheWatcher-Tenant, X-TheWatcher-Session-User`.

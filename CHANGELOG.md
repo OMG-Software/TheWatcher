@@ -26,9 +26,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   tenant. A request may name the user it was made for in
   `X-TheWatcher-Session-User` (the `user_id` that `POST /api/login` and
   `GET /api/session` now answer), and is refused with `412` when its session
-  belongs to another user: the dashboard sends it with every step of an
-  action, so a step never goes out as someone who signed in from another tab
-  since.
+  belongs to another user (sign-in and sign-out do not check it): the
+  dashboard sends it with every request made while signed in,
+  so none goes out as someone who signed in from another tab since, and a
+  `412` makes the tab read the session again as if the other tab had said
+  so.
 - Tenants through the API: `GET /api/tenants` (every tenant with its agent and
   user counts for a global user, their own for anyone else), and for global
   admins `POST /api/tenants {name, admin_login}`, which creates the tenant, its

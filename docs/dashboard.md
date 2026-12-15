@@ -578,9 +578,17 @@ signed in, reads `GET /api/session` again and starts over in that user's own
 tenant (or on the login page). An action that takes several requests
 (acknowledge then archive, a bulk change in batches) captures its tenant and
 session when it starts: once the tab knows the session changed, no further
-step is sent, and every step names the user it was made for
-(`X-TheWatcher-Session-User`), so the server refuses one that goes out before
-the tab knows, or in a browser without `BroadcastChannel`.
+step is sent. Every request made while signed in, and every step of such an
+action, names the user it was made for (`X-TheWatcher-Session-User`), so the
+server refuses one that goes out before the tab knows, or in a browser without
+`BroadcastChannel`; the `412` then makes the tab read the session again, as
+the channel would have. That read gives up after ten seconds: the tab then
+says it could not check who is signed in, with **Retry** and **Sign in**, and
+still shows nothing of the old session. A sign-out in this tab that a read
+overtakes reads the session again once it is done, so it ends signed out (or
+on whoever signed in since). A new tenant's password that arrives while the
+session is read waits, and shows once the read finds the user who created the
+tenant; another user never sees it.
 Requests for the session, the tenants and Control Panel never name a tenant.
 An action that sends several requests (**Acknowledge & Archive**, the bulk
 alert actions and their batches) captures the tenant when it starts

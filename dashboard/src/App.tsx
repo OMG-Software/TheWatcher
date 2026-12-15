@@ -41,32 +41,78 @@ import {
 import { summaryCounts, toDisplayAlerts } from './status';
 import { NAV_ITEMS, levelLabel, colorLabel, type DashboardView } from './uiLogic';
 
+/** A new tenant's first admin password, waiting for its dialog, and the user who created the tenant. */
+interface CreatedEntry {
+  readonly key: number;
+  readonly userId: number;
+  readonly tenant: CreatedTenant;
+}
+
 /** Session gate: the login page until signed in, then the dashboard. */
 export function App() {
-  const { session, sessionKey, checking, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError } = useSession();
+  const { session, sessionKey, checking, checkError, retryCheck, abandonCheck, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError } =
+    useSession();
+  // A new tenant's first admin password is shown once. The answer arrives here, in what stays mounted whichever
+  // page the user is on and while the session is checked again after another tab's change, so leaving Control
+  // Panel, switching tenant or a check that finds the same user cannot lose it. Each answer waits in this queue
+  // for its own dialog: a second tenant created meanwhile never replaces a password still on screen, whichever
+  // answer comes first. Only the user who created the tenant sees it: another user's session drops it.
+  const [created, setCreated] = React.useState<readonly CreatedEntry[]>([]);
+  const nextCreatedKey = React.useRef(0);
+  const userId = session?.user_id ?? null;
+  const [createdFor, setCreatedFor] = React.useState(userId);
+  if (createdFor !== userId) {
+    // Another user's session (or none): what the last user created is not for them.
+    setCreatedFor(userId);
+    setCreated((queue) => queue.filter((entry) => entry.userId === userId));
+  }
+  const queueCreated = React.useCallback((createdBy: number, tenant: CreatedTenant) => {
+    nextCreatedKey.current += 1;
+    const key = nextCreatedKey.current;
+    setCreated((queue) => [...queue, { key, userId: createdBy, tenant }]);
+  }, []);
+
   if (checking) {
-    // Another tab signed in or out: nothing of the old session stays on screen, polls or acts with the new cookie.
+    // Another tab signed in or out, or the server found the cookie is another user's: nothing of the old session
+    // stays on screen, polls or acts with the new cookie.
     return (
       <main className="login-wrap">
-        <div className="banner" role="status">
-          Your session changed in another tab. Checking who is signed in…
-        </div>
+        {checkError ? (
+          <div className="banner error" role="alert">
+            {checkError}
+            <button className="text-button banner-action" onClick={retryCheck} type="button">
+              Retry
+            </button>
+            <button className="text-button banner-action" onClick={abandonCheck} type="button">
+              Sign in
+            </button>
+          </div>
+        ) : (
+          <div className="banner" role="status">
+            Your session changed in another tab. Checking who is signed in…
+          </div>
+        )}
       </main>
     );
   }
   if (!session) {
     return <LoginPage onLogin={signIn} notice={expired ? 'Your session expired. Sign in again.' : null} />;
   }
+  const shown = created.find((entry) => entry.userId === session.user_id);
   return (
-    // Keyed by the session: one changed in another tab starts over in the new user's own tenant.
-    <Workspace
-      key={sessionKey}
-      session={session}
-      signingOut={signingOut}
-      signOutError={signOutError}
-      onDismissSignOutError={dismissSignOutError}
-      onSignOut={() => void signOut()}
-    />
+    <>
+      {/* Keyed by the session: one changed in another tab starts over in the new user's own tenant. */}
+      <Workspace
+        key={sessionKey}
+        session={session}
+        signingOut={signingOut}
+        signOutError={signOutError}
+        onCreated={(tenant) => queueCreated(session.user_id, tenant)}
+        onDismissSignOutError={dismissSignOutError}
+        onSignOut={() => void signOut()}
+      />
+      {shown ? <TenantCreatedDialog key={shown.key} created={shown.tenant} onClose={() => setCreated((queue) => queue.filter((entry) => entry.key !== shown.key))} /> : null}
+    </>
   );
 }
 
@@ -92,12 +138,14 @@ function Workspace({
   session,
   signingOut,
   signOutError,
+  onCreated,
   onDismissSignOutError,
   onSignOut,
 }: {
   session: SessionInfo;
   signingOut: boolean;
   signOutError: string | null;
+  onCreated: (tenant: CreatedTenant) => void;
   onDismissSignOutError: () => void;
   onSignOut: () => void;
 }) {
@@ -106,17 +154,6 @@ function Workspace({
   React.useEffect(() => setActingTenant(null), []);
   const switcher = canSwitchTenant(session);
   const { data: tenants, error: tenantsError, refresh: refreshTenants } = usePolling(fetchTenants, { enabled: switcher, intervalMs: TENANT_POLL_MS });
-  // A new tenant's first admin password is shown once. The answer arrives here, in what stays mounted whichever
-  // page the user is on, so leaving Control Panel (or switching tenant) while it is created cannot lose it. Each
-  // answer waits in this queue for its own dialog: a second tenant created meanwhile (from Control Panel opened
-  // again) never replaces a password still on screen, whichever answer comes first.
-  const [created, setCreated] = React.useState<readonly { key: number; tenant: CreatedTenant }[]>([]);
-  const nextCreatedKey = React.useRef(0);
-  const queueCreated = (tenant: CreatedTenant) => {
-    nextCreatedKey.current += 1;
-    const key = nextCreatedKey.current;
-    setCreated((queue) => [...queue, { key, tenant }]);
-  };
 
   const go = (next: Place) => {
     // The user's own tenant is named by no header at all.
@@ -148,32 +185,20 @@ function Workspace({
       if (switcher) void refreshTenants();
     },
   };
-  const shown = created[0];
-  const createdDialog = shown ? (
-    <TenantCreatedDialog key={shown.key} created={shown.tenant} onClose={() => setCreated((queue) => queue.filter((entry) => entry.key !== shown.key))} />
-  ) : null;
 
   if (place.kind === 'control') {
     return (
-      <>
-        <ControlPanelPage
-          key={CONTROL_PANEL}
-          chrome={chrome}
-          onCreated={(name, login, answer) => queueCreated(createdTenant(name, login, answer))}
-          onOpen={(tenantId, view) => go({ kind: 'tenant', tenantId, view })}
-          onTenantsChanged={() => void refreshTenants()}
-        />
-        {createdDialog}
-      </>
+      <ControlPanelPage
+        key={CONTROL_PANEL}
+        chrome={chrome}
+        onCreated={(name, login, answer) => onCreated(createdTenant(name, login, answer))}
+        onOpen={(tenantId, view) => go({ kind: 'tenant', tenantId, view })}
+        onTenantsChanged={() => void refreshTenants()}
+      />
     );
   }
   const workingIn = place.tenantId === null ? null : (tenants?.find((tenant) => tenant.tenant_id === place.tenantId)?.name ?? `tenant ${place.tenantId}`);
-  return (
-    <>
-      <Dashboard key={`tenant-${place.tenantId ?? 'own'}`} chrome={chrome} initialView={place.view} session={sessionInTenant(session, place.tenantId)} workingIn={workingIn} />
-      {createdDialog}
-    </>
-  );
+  return <Dashboard key={`tenant-${place.tenantId ?? 'own'}`} chrome={chrome} initialView={place.view} session={sessionInTenant(session, place.tenantId)} workingIn={workingIn} />;
 }
 
 /**

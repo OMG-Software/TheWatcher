@@ -471,7 +471,16 @@ impl Server {
     /// The once-a-second work: offline scan and route expiry, escalation,
     /// maintenance, command eviction and the scheduled report.
     fn tick(&self, state: &mut LoopState, router: &zmq::Socket, now: i64) -> anyhow::Result<()> {
-        let scanned = Self::scan_offline_agents(state, now);
+        // The whole scan, from reading the agents to raising their alerts, is
+        // one step for a suspension or resume (Api::suspension_gate): it never
+        // reads an agent from before a resume restarted its timeout with the
+        // tenant's flag from after it, and never alerts on an agent whose
+        // tenant was suspended after it was read. The scan waits for no lock
+        // of the API, and queues the alerts' webhooks rather than sending them.
+        let scanned = {
+            let _suspension_gate = self.api.api().suspension_gate();
+            Self::scan_offline_agents(state, now)
+        };
         // Routes expire whether or not offline detection is on, and whether
         // or not the scan worked: the API refuses commands for an agent with
         // no route, and a silent agent's route is dead whether or not its

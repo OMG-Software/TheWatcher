@@ -13,6 +13,7 @@ import {
   fetchControlUsers,
   fetchSession,
   fetchTenants,
+  logout,
   markSessionChanged,
   onSessionChangedElsewhere,
   renameTenant,
@@ -227,7 +228,7 @@ describe('GIVEN dashboard tabs that share the session cookie', () => {
 });
 
 describe('GIVEN an action captured while a user is signed in', () => {
-  it('WHEN its steps are sent THEN each names the user it was made for, and a single request names no one', async () => {
+  it('WHEN its steps and other requests are sent THEN each names the user it was made for, and the session reads, sign-in and sign-out name no one', async () => {
     const fetchMock = stubFetch();
     setSessionUser(5);
     const tenant = captureActingTenant();
@@ -235,9 +236,12 @@ describe('GIVEN an action captured while a user is signed in', () => {
     await acknowledgeAlert(5, '', tenant);
     await archiveAlert(5, tenant);
     await approveAgent('agent-1');
+    await suspendTenant(3);
+    await fetchSession();
+    await logout();
 
     const named = fetchMock.mock.calls.map(([, init]) => ((init as RequestInit).headers as Record<string, string> | undefined)?.['X-TheWatcher-Session-User'] ?? null);
-    expect(named).toEqual(['5', '5', null]);
+    expect(named).toEqual(['5', '5', '5', '5', null, null]);
   });
 
   it('WHEN the server finds the cookie is another user\'s now (412) THEN the step fails as a changed session, before this tab has heard of it', async () => {
@@ -246,5 +250,22 @@ describe('GIVEN an action captured while a user is signed in', () => {
     const tenant = captureActingTenant();
 
     await expect(archiveAlert(5, tenant)).rejects.toBeInstanceOf(SessionChangedError);
+  });
+
+  it('WHEN a single request is refused with 412 THEN the tab reads the session again, drops its tenant and refuses what it captured', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 412, statusText: 'Precondition Failed', json: async () => ({ error: 'the session belongs to another user now' }) }));
+    setSessionUser(5);
+    setActingTenant(7);
+    const captured = captureActingTenant();
+    const rechecks = vi.fn();
+    const unsubscribe = onSessionChangedElsewhere(rechecks);
+
+    await expect(approveAgent('agent-1')).rejects.toBeInstanceOf(SessionChangedError);
+
+    expect(rechecks).toHaveBeenCalledTimes(1);
+    expect(captureActingTenant().tenantId).toBeNull();
+    await expect(archiveAlert(5, captured)).rejects.toBeInstanceOf(SessionChangedError);
+    expect(rechecks).toHaveBeenCalledTimes(1);
+    unsubscribe();
   });
 });

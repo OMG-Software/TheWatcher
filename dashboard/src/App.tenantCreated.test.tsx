@@ -66,6 +66,47 @@ describe('GIVEN a tenant that is slow to create', () => {
     await waitFor(() => expect(screen.queryByText(PASSWORD)).toBeNull());
   });
 
+  it('WHEN another tab signs in as the same user before it finishes THEN the password shows once the session is checked', async () => {
+    const slow = deferred<FakeReply>();
+    const api = baseApi().on('POST /api/tenants', () => slow.promise);
+    await openControlPanel(api);
+    startCreate();
+    await waitFor(() => expect(api.count('POST /api/tenants')).toBe(1));
+
+    const checked = deferred<FakeReply>();
+    api.on('GET /api/session', () => checked.promise);
+    const otherTab = new BroadcastChannel('thewatcher-session');
+    otherTab.postMessage('changed');
+    otherTab.close();
+    await screen.findByText(/Checking who is signed in/);
+    slow.resolve(created);
+    await waitFor(() => expect(api.count('POST /api/tenants')).toBe(1));
+    checked.resolve(ok({ user_id: 2, login: 'tester', level: 'admin', tenant_id: 1, global: true }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Tenant created' });
+    expect(within(dialog).getByText(PASSWORD)).toBeInTheDocument();
+  });
+
+  it('WHEN another tab signs in as someone else before it finishes THEN that user never sees the password', async () => {
+    const slow = deferred<FakeReply>();
+    const api = baseApi().on('POST /api/tenants', () => slow.promise);
+    await openControlPanel(api);
+    startCreate();
+    await waitFor(() => expect(api.count('POST /api/tenants')).toBe(1));
+
+    api.on('GET /api/session', ok({ user_id: 7, login: 'someone-else', level: 'admin', tenant_id: 1, global: true }));
+    const otherTab = new BroadcastChannel('thewatcher-session');
+    otherTab.postMessage('changed');
+    otherTab.close();
+    await screen.findByText('someone-else');
+    slow.resolve(created);
+    await waitFor(() => expect(api.count('POST /api/tenants')).toBe(1));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(screen.queryByText(PASSWORD)).toBeNull();
+    expect(screen.queryByRole('dialog', { name: 'Tenant created' })).toBeNull();
+  });
+
   it('WHEN the user leaves Control Panel for their own tenant before it finishes THEN the password shows there', async () => {
     const slow = deferred<FakeReply>();
     const api = baseApi().on('POST /api/tenants', () => slow.promise);

@@ -2,7 +2,7 @@ import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionInfo } from '../models';
 import { deferred } from '../testing/fakeApi';
-import { useSession } from './useSession';
+import { SESSION_CHECK_MS, useSession } from './useSession';
 
 vi.mock('../api', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../api')>()),
@@ -206,5 +206,97 @@ describe('GIVEN a signed-in tab and another tab of the dashboard', () => {
 
     await waitFor(() => expect(result.current.session).toBeNull());
     expect(result.current.expired).toBe(false);
+  });
+});
+
+describe('GIVEN a signed-in tab reading the session again after a change elsewhere', () => {
+  async function signedInAsAlice() {
+    vi.mocked(api.fetchSession).mockResolvedValue(alice);
+    const hook = renderHook(() => useSession());
+    await act(async () => undefined);
+    return hook;
+  }
+
+  it('WHEN the read fails other than with 401 THEN the old workspace stays down with the error, and a retry that works restores it', async () => {
+    const { result } = await signedInAsAlice();
+
+    vi.mocked(api.fetchSession).mockRejectedValue(new Error('network down'));
+    await act(async () => result.current.retryCheck());
+
+    expect(result.current.checking).toBe(true);
+    expect(result.current.checkError).toContain('network down');
+
+    vi.mocked(api.fetchSession).mockResolvedValue(alice);
+    await act(async () => result.current.retryCheck());
+
+    expect(result.current.checking).toBe(false);
+    expect(result.current.checkError).toBeNull();
+    expect(result.current.session).toEqual(alice);
+  });
+
+  it('WHEN the read never finishes THEN it fails after the deadline, and giving up goes to the login page', async () => {
+    const { result } = await signedInAsAlice();
+    vi.useFakeTimers();
+    try {
+      vi.mocked(api.fetchSession).mockReturnValue(new Promise<SessionInfo>(() => undefined));
+      act(() => result.current.retryCheck());
+      expect(result.current.checkError).toBeNull();
+
+      await act(async () => vi.advanceTimersByTime(SESSION_CHECK_MS));
+
+      expect(result.current.checking).toBe(true);
+      expect(result.current.checkError).toContain('did not answer in time');
+      expect(vi.mocked(api.fetchSession).mock.calls.at(-1)?.[0]?.aborted).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    act(() => result.current.abandonCheck());
+
+    expect(result.current.checking).toBe(false);
+    expect(result.current.session).toBeNull();
+    expect(result.current.expired).toBe(false);
+  });
+
+  it('WHEN it runs while this tab signs out, and finds the session the sign-out then ends THEN the tab still ends up signed out', async () => {
+    const { result } = await signedInAsAlice();
+    const signingOut = deferred<undefined>();
+    vi.mocked(api.logout).mockReturnValue(signingOut.promise as Promise<void>);
+    let done: Promise<void> = Promise.resolve();
+    act(() => {
+      done = result.current.signOut();
+    });
+
+    // The read lands before the server ends the session, so it still finds alice
+    await act(async () => result.current.retryCheck());
+    expect(result.current.session).toEqual(alice);
+
+    vi.mocked(api.fetchSession).mockRejectedValue(new api.ApiError(401, 'not signed in'));
+    await act(async () => {
+      signingOut.resolve(undefined);
+      await done;
+    });
+
+    await waitFor(() => expect(result.current.session).toBeNull());
+    expect(result.current.checking).toBe(false);
+  });
+
+  it('WHEN it runs while this tab signs out, and someone signed in since THEN the tab shows that user', async () => {
+    const { result } = await signedInAsAlice();
+    const signingOut = deferred<undefined>();
+    vi.mocked(api.logout).mockReturnValue(signingOut.promise as Promise<void>);
+    let done: Promise<void> = Promise.resolve();
+    act(() => {
+      done = result.current.signOut();
+    });
+    await act(async () => result.current.retryCheck());
+
+    vi.mocked(api.fetchSession).mockResolvedValue(bob);
+    await act(async () => {
+      signingOut.resolve(undefined);
+      await done;
+    });
+
+    await waitFor(() => expect(result.current.session).toEqual(bob));
   });
 });
