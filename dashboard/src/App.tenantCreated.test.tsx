@@ -152,6 +152,33 @@ describe('GIVEN a tenant that is slow to create', () => {
     expect(screen.queryByText(PASSWORD)).toBeNull();
   });
 
+  it('WHEN the user signs out while another tab\'s change is being checked THEN the password is gone when they sign in again', async () => {
+    const signingOut = deferred<FakeReply>();
+    const api = baseApi().on('POST /api/tenants', created).on('POST /api/logout', () => signingOut.promise);
+    await openControlPanel(api);
+    startCreate();
+    await screen.findByRole('dialog', { name: 'Tenant created' });
+
+    // the user signs out; before the server answers, another tab's change makes this tab read the session, which
+    // still finds them
+    fireEvent.click(screen.getByRole('button', { name: 'Log out' }));
+    await waitFor(() => expect(api.count('POST /api/logout')).toBe(1));
+    const otherTab = new BroadcastChannel('thewatcher-session');
+    otherTab.postMessage('changed');
+    otherTab.close();
+    await waitFor(() => expect(api.count('GET /api/session')).toBe(2));
+    await screen.findByRole('navigation', { name: 'Dashboard views' });
+
+    // the sign-out then ends the session
+    api.on('GET /api/session', fail(401, 'authentication required'));
+    signingOut.resolve(ok());
+    await screen.findByLabelText('Password');
+    await signInAs(api, 2);
+    await screen.findByRole('navigation', { name: 'Dashboard views' });
+
+    expect(screen.queryByText(PASSWORD)).toBeNull();
+  });
+
   it('WHEN the user leaves Control Panel for their own tenant before it finishes THEN the password shows there', async () => {
     const slow = deferred<FakeReply>();
     const api = baseApi().on('POST /api/tenants', () => slow.promise);

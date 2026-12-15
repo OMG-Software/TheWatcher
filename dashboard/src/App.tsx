@@ -111,11 +111,14 @@ export function App() {
         signOutError={signOutError}
         onCreated={(tenant) => queueCreated(session.user_id, tenant)}
         onDismissSignOutError={dismissSignOutError}
-        onSignOut={() =>
-          void signOut().then((signedOut) => {
-            if (signedOut) setCreated([]);
-          })
-        }
+        onSignOut={() => {
+          // Only what was queued before the user chose to sign out goes: an answer that comes in later is for
+          // whoever is signed in by then, if it is the user who created the tenant.
+          const queuedBefore = nextCreatedKey.current;
+          void signOut().then((ended) => {
+            if (ended) setCreated((queue) => queue.filter((entry) => entry.key > queuedBefore));
+          });
+        }}
       />
       {shown ? <TenantCreatedDialog key={shown.key} created={shown.tenant} onClose={() => setCreated((queue) => queue.filter((entry) => entry.key !== shown.key))} /> : null}
     </>

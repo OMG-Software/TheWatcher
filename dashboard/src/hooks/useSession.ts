@@ -150,8 +150,8 @@ export function useSession() {
     [changeSession, setSession],
   );
 
-  // Resolves true once this sign-out has ended the session, false otherwise (refused, already under way, or
-  // overtaken by another change of session).
+  // Resolves true once the server has ended the session this sign-out was for, even when another change of
+  // session overtook it here; false when it was refused or already under way.
   const signOut = React.useCallback(async (): Promise<boolean> => {
     if (signingOutRef.current) return false;
     signingOutRef.current = true;
@@ -178,7 +178,7 @@ export function useSession() {
       // may have found the session this sign-out has just ended. Read it again now: the login page if no one is
       // signed in, or whoever signed in since.
       if (rechecksRef.current !== rechecks) recheck();
-      return false;
+      return true;
     }
     changeSession();
     activeRef.current = false;

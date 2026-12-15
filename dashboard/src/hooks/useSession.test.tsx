@@ -279,8 +279,8 @@ describe('GIVEN a signed-in tab reading the session again after a change elsewhe
 
     await waitFor(() => expect(result.current.session).toBeNull());
     expect(result.current.checking).toBe(false);
-    // the sign-out was overtaken, so it does not report the session ended by it
-    expect(await done).toBe(false);
+    // the server ended the session, so the sign-out says so though a read overtook it here
+    expect(await done).toBe(true);
   });
 
   it('WHEN nothing overtakes it THEN signing out reports the session ended, and a refused one reports it did not', async () => {
