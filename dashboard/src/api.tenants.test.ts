@@ -13,14 +13,19 @@ import {
   fetchControlUsers,
   fetchSession,
   fetchTenants,
+  logout,
   markSessionChanged,
+  onSessionChangedElsewhere,
   renameTenant,
   SessionChangedError,
   resumeTenant,
   setActingTenant,
+  setSessionId,
   suspendTenant,
   updateSettings,
 } from './api';
+
+const SESSION = 'ab'.repeat(16);
 
 function stubFetch(body: unknown = { ok: true }) {
   const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => body });
@@ -30,6 +35,7 @@ function stubFetch(body: unknown = { ok: true }) {
 
 afterEach(() => {
   setActingTenant(null);
+  setSessionId(null);
   vi.unstubAllGlobals();
 });
 
@@ -185,5 +191,104 @@ describe('GIVEN an action that sends several requests', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toMatchObject({ 'X-TheWatcher-Tenant': '7' });
+  });
+});
+
+describe('GIVEN dashboard tabs that share the session cookie', () => {
+  it('WHEN another tab changes the session between the steps of an action THEN the later steps are not sent, and this tab is told', async () => {
+    const fetchMock = stubFetch();
+    setActingTenant(7);
+    const tenant = captureActingTenant();
+    await acknowledgeAlert(5, '', tenant);
+    const told = new Promise<void>((resolve) => {
+      const stop = onSessionChangedElsewhere(() => {
+        stop();
+        resolve();
+      });
+    });
+
+    const otherTab = new BroadcastChannel('thewatcher-session');
+    otherTab.postMessage('changed'); // signed out there, and someone else signed in
+    await told;
+    otherTab.close();
+
+    await expect(archiveAlert(5, tenant)).rejects.toBeInstanceOf(SessionChangedError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('WHEN this tab changes the session THEN the other tabs are told', async () => {
+    const otherTab = new BroadcastChannel('thewatcher-session');
+    const heard = new Promise<unknown>((resolve) => {
+      otherTab.addEventListener('message', (event) => resolve((event as MessageEvent).data));
+    });
+
+    markSessionChanged();
+
+    await expect(heard).resolves.toBe('changed');
+    otherTab.close();
+  });
+});
+
+describe('GIVEN an action captured while a user is signed in', () => {
+  it('WHEN its steps and other requests are sent THEN each names the session it was made under, and the session reads, sign-in and sign-out name no one', async () => {
+    const fetchMock = stubFetch();
+    setSessionId(SESSION);
+    const tenant = captureActingTenant();
+
+    await acknowledgeAlert(5, '', tenant);
+    await archiveAlert(5, tenant);
+    await approveAgent('agent-1');
+    await suspendTenant(3);
+    await fetchSession();
+    await logout();
+
+    const named = fetchMock.mock.calls.map(([, init]) => ((init as RequestInit).headers as Record<string, string> | undefined)?.['X-TheWatcher-Session'] ?? null);
+    expect(named).toEqual([SESSION, SESSION, SESSION, SESSION, null, null]);
+  });
+
+  it('WHEN the server finds the cookie holds another session now (412), even the same user\'s THEN the step fails as a changed session, before this tab has heard of it', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 412, statusText: 'Precondition Failed', json: async () => ({ error: 'the session changed since this request was made' }) }));
+    setSessionId(SESSION);
+    const tenant = captureActingTenant();
+
+    await expect(archiveAlert(5, tenant)).rejects.toBeInstanceOf(SessionChangedError);
+  });
+
+  it('WHEN the tab switches tenant and learns of a new session meanwhile THEN a captured step still names the session and tenant it was captured under, and the server refuses it with 412 when that session is gone', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ok: true }) })
+      .mockResolvedValueOnce({ ok: false, status: 412, statusText: 'Precondition Failed', json: async () => ({ error: 'the session changed since this request was made' }) });
+    vi.stubGlobal('fetch', fetchMock);
+    setSessionId(SESSION);
+    setActingTenant(7);
+    const tenant = captureActingTenant();
+    await acknowledgeAlert(5, '', tenant);
+
+    // the same user signed in again from another tab: a new session, and this tab has moved to another tenant
+    setActingTenant(8);
+    setSessionId('cd'.repeat(16));
+    await expect(archiveAlert(5, tenant)).rejects.toBeInstanceOf(SessionChangedError);
+
+    const sent = fetchMock.mock.calls.map(([, init]) => (init as RequestInit).headers as Record<string, string>);
+    expect(sent.map((headers) => headers['X-TheWatcher-Session'])).toEqual([SESSION, SESSION]);
+    expect(sent.map((headers) => headers['X-TheWatcher-Tenant'])).toEqual(['7', '7']);
+  });
+
+  it('WHEN a single request is refused with 412 THEN the tab reads the session again, drops its tenant and refuses what it captured', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 412, statusText: 'Precondition Failed', json: async () => ({ error: 'the session changed since this request was made' }) }));
+    setSessionId(SESSION);
+    setActingTenant(7);
+    const captured = captureActingTenant();
+    const rechecks = vi.fn();
+    const unsubscribe = onSessionChangedElsewhere(rechecks);
+
+    await expect(approveAgent('agent-1')).rejects.toBeInstanceOf(SessionChangedError);
+
+    expect(rechecks).toHaveBeenCalledTimes(1);
+    expect(captureActingTenant().tenantId).toBeNull();
+    await expect(archiveAlert(5, captured)).rejects.toBeInstanceOf(SessionChangedError);
+    expect(rechecks).toHaveBeenCalledTimes(1);
+    unsubscribe();
   });
 });

@@ -38,7 +38,7 @@ export class FakeApi {
   private readonly routes = new Map<string, Handler>();
 
   constructor(level: UserLevel = 'admin', global = true) {
-    this.on('GET /api/session', ok({ login: 'tester', level, tenant_id: 1, global }));
+    this.on('GET /api/session', ok({ session_id: 'f0'.repeat(16), user_id: 2, login: 'tester', level, tenant_id: 1, global }));
     this.on('GET /api/agents', ok([agentRecord('agent-1', 'web-01')]));
     this.on('GET /api/metrics', ok([]));
   }

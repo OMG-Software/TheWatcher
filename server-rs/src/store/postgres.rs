@@ -2280,6 +2280,9 @@ impl Backend for PostgresStore {
         SELECT a.agent_id FROM agents a WHERE a.approved=TRUE AND a.connected=FALSE
         AND a.maintenance=FALSE AND a.last_seen>0
         AND NOT EXISTS (
+            SELECT 1 FROM tenants t WHERE t.tenant_id=a.tenant_id AND t.suspended
+        )
+        AND NOT EXISTS (
             SELECT 1 FROM alerts al WHERE al.agent_id=a.agent_id
             AND al.indicator='Heartbeat' AND al.deleted_at=0
         );

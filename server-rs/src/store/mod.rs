@@ -886,6 +886,8 @@ store_interface! {
     fn clear_active_alerts_for_agent(&self, agent_id: &str, cleared_at: i64) -> StoreResult<()>;
     fn set_agent_description(&self, agent_id: &str, description: &str) -> StoreResult<()>;
     fn set_agent_runbook(&self, agent_id: &str, markdown: &str) -> StoreResult<()>;
+    /// Approved, disconnected agents out of maintenance with no open
+    /// Heartbeat alert, leaving out agents of a suspended tenant (ADR-0018).
     fn get_offline_unalerted_agent_ids(&self) -> StoreResult<Vec<String>>;
     /// True when an alert for agent_id/indicator with this new_status is still
     /// open: neither acknowledged nor deleted. Used to de-duplicate alerts.

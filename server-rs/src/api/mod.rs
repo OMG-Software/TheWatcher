@@ -77,8 +77,8 @@ mod write_timeout;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, TryLockError};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::Duration;
 
 use crate::sodium;
@@ -139,6 +139,14 @@ pub struct Api {
     cmd_queue: Mutex<std::collections::VecDeque<PendingCommand>>,
     /// See [`Api::change_lock`].
     change_mutex: Mutex<()>,
+    /// See [`Api::suspension_gate`].
+    suspension_rwlock: RwLock<()>,
+    /// Threads waiting for the suspension gate (see [`Api::suspension_gate_waiters`]).
+    suspension_waiters: AtomicUsize,
+    /// Suspensions made since the server started, and the count at each
+    /// tenant's latest (see [`Api::suspended_since`]).
+    suspensions: AtomicU64,
+    last_suspension: Mutex<HashMap<i64, u64>>,
     login: Mutex<LoginState>,
     login_lockout_ms: i64,
     login_ip_window_ms: i64,
@@ -212,6 +220,10 @@ impl Api {
             connectivity_check: RwLock::new(None),
             cmd_queue: Mutex::new(std::collections::VecDeque::new()),
             change_mutex: Mutex::new(()),
+            suspension_rwlock: RwLock::new(()),
+            suspension_waiters: AtomicUsize::new(0),
+            suspensions: AtomicU64::new(0),
+            last_suspension: Mutex::new(HashMap::new()),
             login: Mutex::new(LoginState::default()),
             login_lockout_ms,
             login_ip_window_ms,
@@ -276,6 +288,42 @@ impl Api {
         }
     }
 
+    /// The suspension gate, shared (ADR-0018): the data plane holds it from
+    /// reading whether an agent's tenant is suspended to the last thing it
+    /// does with that agent's frame or command (storing, alerting, answering,
+    /// sending). A suspension or resume takes it exclusively, through
+    /// [`Api::suspension_change`], while it stores the flag. A frame that read
+    /// the tenant as active is therefore done with before the suspension is
+    /// stored, and every later frame reads it suspended: nothing of the
+    /// tenant is stored or sent once its suspension is.
+    ///
+    /// The server loop is its only shared holder, and it never waits for the
+    /// change lock while holding it, so the suspension route, which holds the
+    /// change lock, cannot deadlock with it.
+    pub(crate) fn suspension_gate(&self) -> RwLockReadGuard<'_, ()> {
+        match self.suspension_rwlock.try_read() {
+            Ok(guard) => return guard,
+            Err(TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        self.suspension_waiters.fetch_add(1, Ordering::SeqCst);
+        let guard = self.suspension_rwlock.read().unwrap_or_else(PoisonError::into_inner);
+        self.suspension_waiters.fetch_sub(1, Ordering::SeqCst);
+        guard
+    }
+
+    /// How many threads are waiting for the suspension gate now: the server
+    /// loop, while a suspension or resume holds it. Lets a test see that the
+    /// loop has reached the gate with a frame or command in hand.
+    pub fn suspension_gate_waiters(&self) -> usize {
+        self.suspension_waiters.load(Ordering::SeqCst)
+    }
+
+    /// The suspension gate, exclusive: see [`Api::suspension_gate`].
+    pub(crate) fn suspension_change(&self) -> RwLockWriteGuard<'_, ()> {
+        self.suspension_rwlock.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Takes the change lock, then authorizes the request again with
     /// `authorize` and returns the lock with what that returned. The route has
     /// already authorized the request once, so a client without access is
@@ -295,6 +343,17 @@ impl Api {
         let guard = self.change_lock();
         let authorized = authorize()?;
         Ok((guard, authorized))
+    }
+
+    /// Test seam: runs on the request thread inside the change lock, after a
+    /// route made its checks and before its write, with the route's name
+    /// (`approve_agent`, `delete_agent`, `configure_agent`, `update_view`,
+    /// `suspend_tenant`, `resume_tenant`) and the id it changes, so a test can
+    /// send a competing request from inside that window. The tenant routes run
+    /// it holding the suspension gate as well (see [`Api::suspension_gate`]).
+    /// `None` in production.
+    pub fn set_change_window_test_hook(&self, hook: Option<ChangeWindowHook>) {
+        write_hook(&self.change_window_hook, hook);
     }
 
     /// The change window test seam: a no-op in production.
@@ -558,13 +617,9 @@ impl ApiServer {
         write_hook(&self.api.password_change_hook, after_current_password_verified);
     }
 
-    /// Test seam: runs on the request thread inside the change lock, after a
-    /// route made its checks and before its write, with the route's name
-    /// (`approve_agent`, `delete_agent`, `configure_agent`, `update_view`) and
-    /// the id it changes, so a test can send a competing request from inside
-    /// that window. `None` in production.
+    /// See [`Api::set_change_window_test_hook`].
     pub fn set_change_window_test_hook(&self, hook: Option<ChangeWindowHook>) {
-        write_hook(&self.api.change_window_hook, hook);
+        self.api.set_change_window_test_hook(hook);
     }
 
     /// Test seam: replaces the monotonic clock (milliseconds) that spaces the

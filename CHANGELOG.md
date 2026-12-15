@@ -48,7 +48,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   says whether it exists; a value that is not a tenant id is `400`. Your own
   password and `GET /api/session` do not read the header, so they stay yours
   whatever it holds, and the server settings answer only in the global
-  tenant.
+  tenant. A request may name the session it was made under in
+  `X-TheWatcher-Session` (the `session_id` that `POST /api/login` and
+  `GET /api/session` now answer, with `user_id`), and is refused with `412`
+  when the cookie now holds another session, even the same user's (sign-in
+  and sign-out do not check it): the dashboard sends it with every request
+  made while signed in except its reads of `GET /api/session`, which ask who
+  is signed in now, so none goes out under a session signed in from another
+  tab since, and a `412` makes the tab read the session again as if the other
+  tab had said so.
 - Tenants through the API: `GET /api/tenants` (every tenant with its agent and
   user counts for a global user, their own for anyone else), and for global
   admins `POST /api/tenants {name, admin_login}`, which creates the tenant, its
@@ -62,9 +70,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   keys at all, which refuses them as well), dropping every frame they send,
   with CURVE or without, and sending them no command: a command to one of
   them is refused with `409`, and one queued before the suspension is never
-  sent; and refuses approvals of its agents. Resuming accepts the keys again,
-  and an agent's connection kept open through the suspension delivers again
-  without reconnecting. Only a suspended tenant with
+  sent; and refuses approvals of its agents. Its agents' silence raises no
+  offline alert while it lasts. Resuming accepts the keys again, an agent's
+  connection kept open through the suspension delivers again without
+  reconnecting, and the agents still counted as connected get a full offline
+  timeout from the resume before they can count as offline. Only a suspended tenant with
   no agents is deleted, and the global tenant is never suspended or deleted.
   Audited as `tenant_create`, `tenant_rename`, `tenant_suspend`,
   `tenant_resume` and `tenant_delete`.

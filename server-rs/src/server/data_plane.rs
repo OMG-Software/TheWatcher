@@ -209,7 +209,9 @@ impl Server {
         // their frames are dropped and nothing is sent to them until it is
         // resumed. With CURVE, ZAP also holds their keys, which refuses new
         // handshakes; without it, this is the only check. A tenant that is
-        // gone counts as suspended.
+        // gone counts as suspended. The gate is held to the end of the frame,
+        // so a suspension stored while it is handled waits for it.
+        let _suspension_gate = self.api.api().suspension_gate();
         if self.store.tenant_suspended(record.tenant_id)?.unwrap_or(true) {
             log::debug!(
                 "Dropping frame from agent_id={log_id} of suspended tenant_id={} type={type_name}",
@@ -348,10 +350,14 @@ impl Server {
         };
         let encoded = proto::encode_frame(&response);
         // SEC-04: reply to the peer's real routing identity, not to the
-        // agent_id claimed in the request payload.
-        router.send(&identity_msg[..], zmq::SNDMORE)?;
-        router.send(&[][..], zmq::SNDMORE)?;
-        router.send(&encoded[..], 0)?;
+        // agent_id claimed in the request payload. Without waiting, as for a
+        // command: the frame's handler holds the suspension gate, so an agent
+        // that does not read its replies must not stall the loop, and with it
+        // a suspension and every API change. A reply that does not fit is
+        // dropped; the agent asks again at its next config poll.
+        if !send_to_peer(router, &identity_msg[..], &encoded)? {
+            log::warn!("Config update not delivered (send queue full) agent_id={agent_id}");
+        }
         Ok(())
     }
 
@@ -446,20 +452,28 @@ impl Server {
 
     // ── Command dispatch ──────────────────────────────────────────────────────
 
+    /// Whether a command queued for `agent_id` must not be sent because of
+    /// its tenant: suspended now (a tenant that is gone counts as suspended),
+    /// or suspended since the command was queued, though resumed already.
+    /// False for an agent that is not stored.
+    fn command_cut_off(&self, agent_id: &str, queued_after_suspensions: u64) -> anyhow::Result<bool> {
+        Ok(match self.store.get_agent(agent_id)? {
+            Some(agent) => {
+                self.store.tenant_suspended(agent.tenant_id)?.unwrap_or(true)
+                    || self
+                        .api
+                        .api()
+                        .suspended_since(agent.tenant_id, queued_after_suspensions)
+            }
+            None => false,
+        })
+    }
+
     /// Takes pending commands from the API queue and sends each to its agent
     /// through the ROUTER. Each sent command is recorded with its target
     /// agent (SEC-04) to match its ACK. Commands go to the agent's learned
     /// route (issue #141); a command for an agent with no learned route, or
     /// whose send fails, is logged and dropped (#54).
-    /// Whether `agent_id`'s tenant is suspended, a tenant that is gone
-    /// counting as suspended. False for an agent that is not stored.
-    fn agent_tenant_suspended(&self, agent_id: &str) -> anyhow::Result<bool> {
-        Ok(match self.store.get_agent(agent_id)? {
-            Some(agent) => self.store.tenant_suspended(agent.tenant_id)?.unwrap_or(true),
-            None => false,
-        })
-    }
-
     pub(super) fn dispatch_commands(&self, state: &mut LoopState, router: &zmq::Socket) {
         let commands = self.api.drain_commands();
         if !commands.is_empty() {
@@ -481,8 +495,10 @@ impl Server {
 
             // ADR-0018: a command admitted before its agent's tenant was
             // suspended is not sent after it. The route goes too, as when a
-            // frame of the agent is dropped. A failed read sends nothing.
-            match self.agent_tenant_suspended(&agent_id) {
+            // frame of the agent is dropped. A failed read sends nothing. The
+            // gate is held to the send, so a suspension stored meanwhile waits.
+            let _suspension_gate = self.api.api().suspension_gate();
+            match self.command_cut_off(&agent_id, pending.queued_after_suspensions) {
                 Ok(false) => {}
                 Ok(true) => {
                     log::warn!(

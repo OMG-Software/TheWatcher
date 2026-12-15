@@ -173,6 +173,11 @@ offline and then raises their `Heartbeat` alerts through `AlertPipeline`:
 - The saved setting overrides the config value in both directions: a saved
   value of 0 or less disables offline detection, and a saved positive value
   enables it even when `OFFLINE_AFTER_SECONDS` is 0 in the config.
+- Agents of a suspended tenant are left out of both steps (ADR-0018): the
+  data plane drops their frames on purpose, so their silence is no loss. The
+  resume restarts the timeout of those still counted as connected (it sets
+  their `last_seen` to the resume), so they have a full timeout to deliver
+  again before the scan counts them offline and alerts.
 - The same per-agent timeout expires an agent's learned command route when it
   has sent no frame for that long. With offline detection off, routes still
   expire, after three heartbeat intervals (the floor of the rule above), so
@@ -452,7 +457,28 @@ action taken in another tenant.
   follow the same rule: command admission (`Api::admit_command`) answers 409
   for an agent of a suspended tenant even while the server still holds its
   connection, maintenance sends it no PAUSE, and `dispatch_commands` drops a
-  command queued before the suspension and forgets the route.
+  command queued before the suspension and forgets the route; the suspension
+  itself takes the tenant's commands still in the queue out of it, so a resume
+  that follows at once cannot send them. Each queued command also records how
+  many suspensions the server had made when it was queued, and each tenant
+  the count at its latest one (`Api::suspended_since`), so a command the loop
+  had already taken from the queue is dropped even if its tenant is resumed
+  before the loop gets to it. A `CONFIG_REQUEST` is answered
+  without waiting, as a command is sent, so an agent that does not read its
+  replies cannot keep the loop, and so the suspension gate, held. The loop holds
+  the suspension gate (`Api::suspension_gate`, shared) from reading a frame's
+  or command's tenant to the last thing it does with it, and the suspend and
+  resume routes take it exclusively while they store the flag and move the
+  keys, so a frame or command read as active is done with before the
+  suspension is stored, and nothing of the tenant is stored or sent after it.
+  The offline scan holds the gate too, from reading the agents to raising
+  their alerts, so it never pairs an agent read before a resume restarted its
+  timeout with the flag from after it, and never alerts on an agent whose
+  tenant was suspended after it was read. A resume restarts the timeouts only
+  of a tenant that was suspended, after the refusals (the global tenant, one
+  that does not exist), so a refused resume changes nothing.
+  The loop never waits for the change lock while it holds the gate, so the
+  two cannot deadlock.
   `server::bind_approved_agent_keys` skips the keys at startup, so after a
   restart they are not held but absent until the resume binds them.
 - An agent's tenant is written when its record is created and never by

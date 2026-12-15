@@ -6,11 +6,13 @@
 mod support;
 
 use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use support::api::{ApiFixture, ApiReply, GLOBAL_TENANT_ID, Level};
 use support::captured_log::CapturedLog;
 use support::faulty_sqlite::FaultySqlite;
+use thewatcher::commands::CommandType;
 use thewatcher::crypto::generate_curve_keypair;
 use thewatcher_server::server::bind_approved_agent_keys;
 use thewatcher_server::store::AgentRecord;
@@ -386,6 +388,116 @@ fn given_a_suspended_tenant_whose_agent_still_counts_as_connected_when_a_global_
 }
 
 #[test]
+fn given_a_suspended_tenant_with_a_connected_agent_and_one_that_dropped_when_it_is_resumed_then_the_connected_one_gets_a_full_timeout()
+ {
+    // GIVEN a suspended tenant: its agent still counts as connected but its last frame is as old as the
+    // suspension, and a second agent had dropped before
+    let w = world();
+    w.fx.add_agent_in(w.other, "dropped-agent", true);
+    w.fx.store.touch_agent("other-agent", 1000, true, "").unwrap();
+    w.fx.store.touch_agent("dropped-agent", 1000, false, "").unwrap();
+    let suspend = format!("/api/tenants/{}/suspend", w.other);
+    assert_eq!(w.fx.request("POST", &suspend, "g-admin", None).status, 200);
+    let before = now_ms();
+
+    // WHEN a global admin resumes it
+    let resume = format!("/api/tenants/{}/resume", w.other);
+    assert_eq!(w.fx.request("POST", &resume, "g-admin", None).status, 200);
+
+    // THEN the connected agent's offline timeout starts again from the resume, so the sweep does not page about
+    // it at once; the one that had dropped is left as it was
+    let agent = |id: &str| w.fx.store.get_agent(id).unwrap().expect("the agent");
+    assert!(agent("other-agent").last_seen >= before);
+    assert!(agent("other-agent").connected);
+    assert_eq!(agent("dropped-agent").last_seen, 1000);
+    assert!(!agent("dropped-agent").connected);
+}
+
+#[test]
+fn given_connected_agents_when_a_resume_is_refused_or_finds_the_tenant_active_then_no_agent_is_touched() {
+    // GIVEN a connected agent of the global tenant and one of an active tenant, both last seen long ago
+    let w = world();
+    w.fx.add_agent_in(GLOBAL_TENANT_ID, "global-agent", true);
+    w.fx.store.touch_agent("global-agent", 1000, true, "").unwrap();
+    w.fx.store.touch_agent("other-agent", 1000, true, "").unwrap();
+
+    // WHEN a global admin resumes the global tenant, a tenant that does not exist, and the active tenant
+    let resume = |tenant_id: i64| {
+        w.fx.request("POST", &format!("/api/tenants/{tenant_id}/resume"), "g-admin", None)
+            .status
+    };
+    let refused_global = resume(GLOBAL_TENANT_ID);
+    let refused_missing = resume(9999);
+    let active = resume(w.other);
+
+    // THEN the first two are refused, the third changes nothing, and neither agent's timeout restarts
+    assert_eq!(refused_global, 409);
+    assert_eq!(refused_missing, 404);
+    assert_eq!(active, 200);
+    let last_seen = |id: &str| w.fx.store.get_agent(id).unwrap().expect("the agent").last_seen;
+    assert_eq!(last_seen("global-agent"), 1000);
+    assert_eq!(last_seen("other-agent"), 1000);
+}
+
+#[test]
+fn given_commands_queued_for_agents_of_two_tenants_when_one_tenant_is_suspended_then_only_its_commands_are_dropped() {
+    // GIVEN a command queued, and not yet sent, for an agent of tenant Other and one for an agent of the global tenant
+    let w = world();
+    w.fx.add_agent_in(GLOBAL_TENANT_ID, "global-agent", true);
+    let api = w.fx.api.api();
+    api.enqueue_simple_command("other-agent", CommandType::GetStatus)
+        .unwrap();
+    api.enqueue_simple_command("global-agent", CommandType::GetStatus)
+        .unwrap();
+
+    // WHEN tenant Other is suspended
+    let suspend = format!("/api/tenants/{}/suspend", w.other);
+    assert_eq!(w.fx.request("POST", &suspend, "g-admin", None).status, 200);
+
+    // THEN its agent's command is gone, so a resume soon after cannot send it, and the other one is still queued
+    let queued: Vec<String> =
+        w.fx.api
+            .drain_commands()
+            .into_iter()
+            .map(|pending| pending.agent_id)
+            .collect();
+    assert_eq!(queued, vec!["global-agent".to_string()]);
+}
+
+#[test]
+fn given_commands_the_loop_has_taken_from_the_queue_when_their_tenant_is_suspended_and_resumed_before_they_are_sent_then_they_count_as_cut_off()
+ {
+    // GIVEN commands for an agent of tenant Other and for a global agent, taken from the queue by the server loop
+    // and not sent yet
+    let w = world();
+    w.fx.add_agent_in(GLOBAL_TENANT_ID, "global-agent", true);
+    let api = w.fx.api.api();
+    api.enqueue_simple_command("other-agent", CommandType::GetStatus)
+        .unwrap();
+    api.enqueue_simple_command("global-agent", CommandType::GetStatus)
+        .unwrap();
+    let taken = w.fx.api.drain_commands();
+
+    // WHEN tenant Other is suspended and resumed before the loop sends them, and a command is queued after
+    let suspend = format!("/api/tenants/{}/suspend", w.other);
+    let resume = format!("/api/tenants/{}/resume", w.other);
+    assert_eq!(w.fx.request("POST", &suspend, "g-admin", None).status, 200);
+    assert_eq!(w.fx.request("POST", &resume, "g-admin", None).status, 200);
+    api.enqueue_simple_command("other-agent", CommandType::GetStatus)
+        .unwrap();
+    let after = w.fx.api.drain_commands();
+
+    // THEN the one for Other's agent was suspended since it was queued, so the dispatcher drops it though the
+    // tenant is active again; the global agent's and the one queued after the resume are not
+    let since = |command: &thewatcher_server::api::PendingCommand, tenant: i64| {
+        api.suspended_since(tenant, command.queued_after_suspensions)
+    };
+    assert!(since(&taken[0], w.other));
+    assert!(!since(&taken[1], GLOBAL_TENANT_ID));
+    assert!(!since(&after[0], w.other));
+}
+
+#[test]
 fn given_agents_that_cannot_be_read_when_a_tenant_is_suspended_then_it_fails_before_anything_changes() {
     // GIVEN a tenant with an approved agent, on a store whose agents can no longer be read
     let faulty = FaultySqlite::new();
@@ -620,4 +732,8 @@ fn given_callers_other_than_a_global_admin_at_home_when_they_read_the_server_wid
         assert_eq!(operator.status, 403, "{path}");
         assert_eq!(viewing.status, 403, "{path}");
     }
+}
+
+fn now_ms() -> i64 {
+    i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis()).unwrap()
 }

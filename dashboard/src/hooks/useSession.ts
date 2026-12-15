@@ -1,6 +1,26 @@
 import React from 'react';
-import { ApiError, errorMessage, fetchSession, logout, markSessionChanged, onUnauthorized } from '../api';
+import { ApiError, errorMessage, fetchSession, logout, markSessionChanged, onSessionChangedElsewhere, onUnauthorized, setSessionId } from '../api';
 import type { SessionInfo } from '../models';
+
+/** How long the check that follows another tab's change of session may take, body included, before it counts as failed. */
+export const SESSION_CHECK_MS = 10000;
+
+/** `fetchSession`, abandoned (and its request aborted) once `ms` have passed without a whole answer. */
+async function fetchSessionWithin(ms: number): Promise<SessionInfo> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error('the server did not answer in time'));
+    }, ms);
+  });
+  try {
+    return await Promise.race([fetchSession(controller.signal), late]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Owns the signed-in session: restores it on page load, and returns to the
@@ -10,22 +30,87 @@ import type { SessionInfo } from '../models';
  * was already gone and counts as signed out; any other failure leaves the session active and sets
  * `signOutError`, because the server-side session (and its cookie) may still be valid and a reload
  * would restore it. Call `signOut()` again to retry.
+ *
+ * When another tab signs in or out, or the server refuses a request because the cookie is now another user's
+ * (412), the session is read again, as on page load; `checking` is true meanwhile, so the workspace of the old
+ * session is taken down at once instead of polling and acting with the new cookie. That read is bounded
+ * (`SESSION_CHECK_MS`): if it fails other than with a 401, `checkError` says why, the workspace stays down, and
+ * `retryCheck()` reads again or `abandonCheck()` goes to the login page. `sessionKey` changes with every change of
+ * session, here or in another tab, so what is keyed by it starts over for the session now in force.
  */
 export function useSession() {
-  const [session, setSession] = React.useState<SessionInfo | null>(null);
+  const [session, setSessionState] = React.useState<SessionInfo | null>(null);
   const [expired, setExpired] = React.useState(false);
   const [signingOut, setSigningOut] = React.useState(false);
   const [signOutError, setSignOutError] = React.useState<string | null>(null);
   const activeRef = React.useRef(false); // true while signed in, so late 401s after a deliberate logout are ignored
   const signingOutRef = React.useRef(false); // synchronous guard so two clicks send one request
   const generationRef = React.useRef(0); // bumped on every session change, so a slow startup probe cannot overwrite a newer one
+  const rechecksRef = React.useRef(0); // bumped by every read of the session another tab's change started
+  const [sessionKey, setSessionKey] = React.useState(0);
+  const [checking, setChecking] = React.useState(false);
+  const [checkError, setCheckError] = React.useState<string | null>(null);
+
+  // The API client names this session in every request from now on. Told here, not in an effect, so the first
+  // requests of the workspace mounted for a new session, whose effects run before this hook's, name the new user.
+  const setSession = React.useCallback((next: SessionInfo | null) => {
+    setSessionId(next?.session_id ?? null);
+    setSessionState(next);
+  }, []);
 
   // Every change of session also tells the API client, so a 401 from a request that started
   // under the old session cannot end the new one.
   const changeSession = React.useCallback(() => {
     generationRef.current++;
+    setSessionKey((key) => key + 1);
+    setChecking(false); // a read started for another tab's change no longer counts
+    setCheckError(null);
     markSessionChanged();
   }, []);
+
+  // The cookie changed elsewhere: read the session it left, without telling the other tabs again.
+  const recheck = React.useCallback(() => {
+    generationRef.current++;
+    rechecksRef.current++;
+    const generation = generationRef.current;
+    setChecking(true);
+    setCheckError(null);
+    void fetchSessionWithin(SESSION_CHECK_MS)
+      .then((restored) => {
+        if (generation !== generationRef.current) return;
+        activeRef.current = true;
+        setSessionKey((key) => key + 1);
+        setSignOutError(null);
+        setSession(restored);
+        setChecking(false);
+      })
+      .catch((err: unknown) => {
+        if (generation !== generationRef.current) return;
+        if (err instanceof ApiError && err.status === 401) {
+          // No one is signed in now.
+          activeRef.current = false;
+          setSessionKey((key) => key + 1);
+          setExpired(false);
+          setSignOutError(null);
+          setSession(null);
+          setChecking(false);
+          return;
+        }
+        // Who is signed in is unknown: the old workspace stays down, and the user retries or signs in.
+        setCheckError(`Could not check who is signed in: ${errorMessage(err, 'the server could not be reached')}.`);
+      });
+  }, [setSession]);
+
+  React.useEffect(() => onSessionChangedElsewhere(recheck), [recheck]);
+
+  // Leaves a failed check for the login page, without knowing who the cookie belongs to.
+  const abandonCheck = React.useCallback(() => {
+    changeSession();
+    activeRef.current = false;
+    setExpired(false);
+    setSignOutError(null);
+    setSession(null);
+  }, [changeSession, setSession]);
 
   React.useEffect(() => {
     const generation = generationRef.current;
@@ -38,7 +123,7 @@ export function useSession() {
       .catch(() => {
         if (generation === generationRef.current) setSession(null);
       });
-  }, []);
+  }, [setSession]);
 
   // Registers the 401 listener now; the returned unsubscribe runs on cleanup.
   React.useEffect(
@@ -51,7 +136,7 @@ export function useSession() {
         setSignOutError(null);
         setSession(null);
       }),
-    [changeSession],
+    [changeSession, setSession],
   );
 
   const signIn = React.useCallback(
@@ -62,13 +147,14 @@ export function useSession() {
       setSignOutError(null);
       setSession(next);
     },
-    [changeSession],
+    [changeSession, setSession],
   );
 
   const signOut = React.useCallback(async (): Promise<void> => {
     if (signingOutRef.current) return;
     signingOutRef.current = true;
     const generation = generationRef.current;
+    const rechecks = rechecksRef.current;
     setSigningOut(true);
     setSignOutError(null);
     try {
@@ -85,14 +171,33 @@ export function useSession() {
       signingOutRef.current = false;
       setSigningOut(false);
     }
-    if (generation !== generationRef.current) return;
+    if (generation !== generationRef.current) {
+      // Another tab's change started a read of the session while this sign-out was under way, and that read
+      // may have found the session this sign-out has just ended. Read it again now: the login page if no one is
+      // signed in, or whoever signed in since.
+      if (rechecksRef.current !== rechecks) recheck();
+      return;
+    }
     changeSession();
     activeRef.current = false;
     setExpired(false);
     setSession(null);
-  }, [changeSession]);
+  }, [changeSession, recheck, setSession]);
 
   const dismissSignOutError = React.useCallback(() => setSignOutError(null), []);
 
-  return { session, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError };
+  return {
+    session,
+    sessionKey,
+    checking,
+    checkError,
+    retryCheck: recheck,
+    abandonCheck,
+    expired,
+    signingOut,
+    signOutError,
+    signIn,
+    signOut,
+    dismissSignOutError,
+  };
 }

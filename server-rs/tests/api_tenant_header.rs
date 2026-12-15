@@ -7,7 +7,9 @@ mod support;
 use serde_json::{Value, json};
 use support::api::{ApiFixture, ApiReply, GLOBAL_TENANT_ID, Level, now_ms};
 use support::captured_log::CapturedLog;
+use thewatcher_server::session_token::public_session_id;
 use thewatcher_server::sodium;
+use thewatcher_server::store::SessionRecord;
 
 const HOUR_MS: i64 = 3_600_000;
 
@@ -16,6 +18,8 @@ const HOUR_MS: i64 = 3_600_000;
 struct World {
     fx: ApiFixture,
     other: i64,
+    viewer_id: i64,
+    admin_id: i64,
 }
 
 fn world() -> World {
@@ -23,10 +27,15 @@ fn world() -> World {
     let other = fx.add_tenant("Other");
     fx.add_agent_in(GLOBAL_TENANT_ID, "global-agent", true);
     fx.add_agent_in(other, "other-agent", true);
-    fx.add_user("g-viewer", Level::Viewer);
-    fx.add_user("g-admin", Level::Admin);
+    let viewer_id = fx.add_user("g-viewer", Level::Viewer);
+    let admin_id = fx.add_user("g-admin", Level::Admin);
     fx.add_user_in(other, "o-admin", Level::Admin);
-    World { fx, other }
+    World {
+        fx,
+        other,
+        viewer_id,
+        admin_id,
+    }
 }
 
 /// A password the test knows, made at run time: a test account's, never a
@@ -349,4 +358,119 @@ fn given_a_tenant_admin_naming_another_tenant_when_it_resets_another_users_passw
     );
     // THEN only its own password ignores the header: this is refused like any other named tenant
     assert_eq!(reply.status, 403, "{:?}", reply.body);
+}
+
+// ── The session header ───────────────────────────────────────────────────────
+
+/// The public id of the fixture session `token-<user>`.
+fn session_id_of(user: &str) -> String {
+    public_session_id(&format!("token-{user}")).unwrap()
+}
+
+/// Sends a request with the session cookie `token` and `session` as the
+/// session header's raw value; returns the status (0: no answer).
+fn send_with(w: &World, method: &str, path: &str, token: &str, session: &str) -> u16 {
+    let cookie = format!("tw_session={token}");
+    let headers = [("Cookie", cookie.as_str()), ("X-TheWatcher-Session", session)];
+    w.fx.client
+        .send(method, path, &headers, Some(("application/json", b"{}")))
+        .map_or(0, |reply| reply.status)
+}
+
+/// [`send_with`] with `as_user`'s fixture session.
+fn send_as(w: &World, method: &str, path: &str, as_user: &str, session: &str) -> u16 {
+    send_with(w, method, path, &format!("token-{as_user}"), session)
+}
+
+#[test]
+fn given_a_signed_in_user_when_their_session_is_read_then_it_gives_its_session_id_and_their_user_id() {
+    // GIVEN a global viewer
+    let w = world();
+    let viewer = w.viewer_id;
+    // WHEN they read their session
+    let session = w.fx.request("GET", "/api/session", "g-viewer", None);
+    // THEN it names the session's public id, the value every request then sends back, and the user's id
+    assert_eq!(session.status, 200);
+    assert_eq!(session.body["session_id"], session_id_of("g-viewer"));
+    assert_eq!(session.body["user_id"], viewer);
+}
+
+#[test]
+fn given_a_request_made_under_the_session_it_carries_when_it_is_sent_then_it_goes_through() {
+    // GIVEN a global admin
+    let w = world();
+    // WHEN a request made under their session deletes an agent with that session
+    let status = send_as(
+        &w,
+        "DELETE",
+        "/api/agents/global-agent",
+        "g-admin",
+        &session_id_of("g-admin"),
+    );
+    // THEN it is done
+    assert_eq!(status, 200);
+    assert!(w.fx.store.get_agent("global-agent").unwrap().is_none());
+}
+
+#[test]
+fn given_a_request_made_under_one_users_session_when_the_cookie_now_holds_another_users_then_it_is_refused_with_412_and_nothing_changes()
+ {
+    // GIVEN a request made under the global viewer's session, and a cookie that is now the global admin's (another
+    // tab signed in as the admin meanwhile)
+    let w = world();
+    let viewer = session_id_of("g-viewer");
+    // WHEN it goes out with the admin's session
+    let deleted = send_as(&w, "DELETE", "/api/agents/global-agent", "g-admin", &viewer);
+    let read = send_as(&w, "GET", "/api/agents", "g-admin", &viewer);
+    // THEN neither is answered as the admin, and the agent is still there
+    assert_eq!(deleted, 412);
+    assert_eq!(read, 412);
+    assert!(w.fx.store.get_agent("global-agent").unwrap().is_some());
+}
+
+#[test]
+fn given_a_request_made_under_a_session_when_the_same_user_has_signed_in_again_since_then_it_is_refused_with_412() {
+    // GIVEN a request made under the global admin's session, and a new session of the same admin in the cookie
+    // (another tab signed out and in again meanwhile)
+    let w = world();
+    let created_at = now_ms();
+    w.fx.store
+        .create_session(&SessionRecord {
+            token: "token-g-admin-again".to_string(),
+            user_id: w.admin_id,
+            created_at,
+            expires_at: created_at + HOUR_MS,
+            ..SessionRecord::default()
+        })
+        .unwrap();
+    let old = session_id_of("g-admin");
+    // WHEN it goes out with the new session
+    let deleted = send_with(&w, "DELETE", "/api/agents/global-agent", "token-g-admin-again", &old);
+    // THEN it is refused, though the user is the same, and the agent is still there; a request made under the new
+    // session goes through
+    assert_eq!(deleted, 412);
+    assert!(w.fx.store.get_agent("global-agent").unwrap().is_some());
+    let new = public_session_id("token-g-admin-again").unwrap();
+    assert_eq!(send_with(&w, "GET", "/api/agents", "token-g-admin-again", &new), 200);
+}
+
+#[test]
+fn given_a_session_header_that_is_not_a_session_id_when_a_request_carries_it_then_it_is_400() {
+    // GIVEN a global admin
+    let w = world();
+    let upper = session_id_of("g-admin").to_uppercase();
+    let short = &session_id_of("g-admin")[..31];
+    let not_hex = "g".repeat(32);
+    // WHEN a request names a session that is not a session id
+    let cases = [
+        ("a word", "admin"),
+        ("a number", "1"),
+        ("one digit short", short),
+        ("capitals", upper.as_str()),
+        ("not hex", not_hex.as_str()),
+    ];
+    for (case, value) in cases {
+        // THEN it is refused as malformed (the message names the case, not the value: it holds a session id)
+        assert_eq!(send_as(&w, "GET", "/api/agents", "g-admin", value), 400, "{case}");
+    }
 }

@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::access::{GLOBAL_TENANT_ID, login_key};
 use crate::initial_password;
 use crate::json;
+use crate::session_token::public_session_id;
 use crate::sodium;
 use crate::store::{DEFAULT_ADMIN_PASSWORD, INITIAL_ADMIN_PASSWORD_HASH_SETTING, SessionRecord};
 use crate::validation::{self, limits};
@@ -203,19 +204,21 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
             session.token
         ),
     );
-    res.set_json(&session_to_json(&session));
+    res.set_json(&session_to_json(&session)?);
     Ok(())
 }
 
 /// Who is signed in: the login, the level, the user's own tenant (whichever
 /// tenant the request named) and whether it is the global one.
-fn session_to_json(session: &SessionRecord) -> Value {
-    json!({
+fn session_to_json(session: &SessionRecord) -> Result<Value, ApiError> {
+    Ok(json!({
+        "session_id": public_session_id(&session.token)?,
+        "user_id": session.user_id,
         "login": session.login,
         "level": session.level.name(),
         "tenant_id": session.user_tenant_id,
         "global": session.global,
-    })
+    }))
 }
 
 fn logout(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
@@ -244,6 +247,6 @@ fn session(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // The user's own, whatever tenant the request names: the tenant header is
     // not read, so a stale or unknown tenant in it cannot hide who is signed in.
     let session = api.require_signed_in(req)?;
-    res.set_json(&session_to_json(&session));
+    res.set_json(&session_to_json(&session)?);
     Ok(())
 }

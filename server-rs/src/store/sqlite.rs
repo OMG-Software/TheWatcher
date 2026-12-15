@@ -1841,6 +1841,9 @@ impl Backend for SqliteStore {
             "SELECT a.agent_id FROM agents a WHERE a.approved=1 AND a.connected=0 \
              AND a.maintenance=0 AND a.last_seen>0 \
              AND NOT EXISTS (\
+               SELECT 1 FROM tenants t WHERE t.tenant_id=a.tenant_id AND t.suspended<>0\
+             ) \
+             AND NOT EXISTS (\
                SELECT 1 FROM alerts al WHERE al.agent_id=a.agent_id \
                AND al.indicator='Heartbeat' AND al.deleted_at=0\
              );",

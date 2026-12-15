@@ -14,9 +14,28 @@ use thewatcher_server::status_engine::StatusEngine;
 use thewatcher_server::store::{AgentRecord, MaintenanceWindowRecord, Store};
 
 fn put_agent(store: &dyn Store, agent_id: &str, last_seen: i64, heartbeat_interval: i32, connected: bool) {
+    put_agent_in(
+        store,
+        GLOBAL_TENANT_ID,
+        agent_id,
+        last_seen,
+        heartbeat_interval,
+        connected,
+    );
+}
+
+fn put_agent_in(
+    store: &dyn Store,
+    tenant_id: i64,
+    agent_id: &str,
+    last_seen: i64,
+    heartbeat_interval: i32,
+    connected: bool,
+) {
     store
         .upsert_agent(&AgentRecord {
             agent_id: agent_id.to_string(),
+            tenant_id,
             hostname: "status-host".to_string(),
             platform: "linux".to_string(),
             approved: true,
@@ -130,6 +149,39 @@ fn given_a_setting_with_a_non_string_entry_when_the_server_starts_then_no_agent_
 
     // THEN the whole setting is ignored, as the C++ did
     assert!(!offline.is_operator_disconnected("a1"));
+}
+
+// -- Suspended tenants (ADR-0018) ---------------------------------------------
+
+#[test]
+fn given_agents_of_a_suspended_tenant_when_the_offline_scan_runs_past_their_timeout_then_none_goes_offline_or_alerts() {
+    // GIVEN a suspended tenant with an agent still counted as connected and one already offline, both silent
+    // since long before the timeout, and a silent agent of the global tenant
+    let store = memory_store();
+    let tenant = store.create_tenant("Remote", 1).unwrap().expect("a free name");
+    put_agent_in(store.as_ref(), tenant, "cut-off", 1000, 5, true);
+    put_agent_in(store.as_ref(), tenant, "dropped", 1000, 5, false);
+    put_agent(store.as_ref(), "global-silent", 1000, 5, true);
+    assert_eq!(store.set_tenant_suspended(tenant, true).unwrap(), 1);
+    let offline = offline_alerts(&store, 60);
+
+    // WHEN the offline scan runs an hour later
+    let raised = offline.raise_for_offline_agents(3_601_000).expect("scan");
+
+    // THEN only the global agent goes offline and alerts: the suspended tenant's agents are silent on purpose
+    assert_eq!(raised, 1);
+    let alerts = store.list_alerts(false).expect("alerts");
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].agent_id, "global-silent");
+    assert!(connected(store.as_ref(), "cut-off"));
+
+    // WHEN the tenant is resumed and its agents stay silent
+    assert_eq!(store.set_tenant_suspended(tenant, false).unwrap(), 1);
+    let raised = offline.raise_for_offline_agents(3_602_000).expect("scan");
+
+    // THEN they are offline detection's again
+    assert_eq!(raised, 2);
+    assert!(!connected(store.as_ref(), "cut-off"));
 }
 
 // -- Offline detection (#46) ----------------------------------------------------

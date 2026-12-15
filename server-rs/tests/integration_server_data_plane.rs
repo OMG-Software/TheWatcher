@@ -11,6 +11,8 @@
 mod support;
 
 use std::ops::Deref;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -97,6 +99,45 @@ impl DataPlaneFixture {
     fn set_suspended(&self, tenant_id: i64, suspended: bool) {
         let action = if suspended { "suspend" } else { "resume" };
         assert!(post_ok(&self.0.client, &format!("/api/tenants/{tenant_id}/{action}")));
+    }
+
+    /// Suspends tenant `tenant_id` through the API, and runs `during` inside
+    /// the suspension: after its checks, holding the change lock and the
+    /// suspension gate, before the flag is stored. The suspension stays there
+    /// until the server loop is waiting at the gate with what `during` sent,
+    /// which it asserts, so the loop has read it before the flag is stored.
+    fn suspend_with_window(&self, tenant_id: i64, during: impl FnOnce()) {
+        // The hook tells the test it is in the window, then waits until the test has seen the loop reach the gate.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (acted_tx, acted_rx) = mpsc::channel();
+        let (entered_tx, acted_rx) = (Mutex::new(entered_tx), Mutex::new(acted_rx));
+        let id = tenant_id.to_string();
+        let api = self.0.runner.server.api();
+        api.set_change_window_test_hook(Some(Arc::new(move |route: &str, changed: &str| {
+            if route == "suspend_tenant" && changed == id {
+                let _ = entered_tx.lock().expect("entered").send(());
+                let _ = acted_rx.lock().expect("acted").recv_timeout(WAIT);
+            }
+        })));
+        let client = &self.0.client;
+        thread::scope(|scope| {
+            let suspension = scope.spawn(|| post_ok(client, &format!("/api/tenants/{tenant_id}/suspend")));
+            entered_rx
+                .recv_timeout(WAIT)
+                .expect("the suspension reaches its window");
+            during();
+            let reached = eventually(|| api.suspension_gate_waiters() == 1, WAIT, POLL);
+            let _ = acted_tx.send(());
+            assert!(
+                suspension.join().expect("the suspension returns"),
+                "the tenant is suspended"
+            );
+            assert!(
+                reached,
+                "the server loop waits at the suspension gate with what was sent"
+            );
+        });
+        api.set_change_window_test_hook(None);
     }
 
     /// As [`ServerFixture::metric_rows`], read in tenant `tenant_id`.
@@ -728,7 +769,8 @@ fn given_a_server_without_curve_and_an_agent_of_a_tenant_when_the_tenant_is_susp
 }
 
 #[test]
-fn given_a_command_admitted_for_an_agent_when_its_tenant_is_suspended_before_it_is_sent_then_it_is_never_sent() {
+fn given_a_command_queued_for_an_agent_while_its_tenant_is_being_suspended_when_the_suspension_is_stored_then_it_is_never_sent()
+ {
     // GIVEN a CURVE server with an approved agent of tenant Remote whose route the server has learned
     let fx = DataPlaneFixture::start();
     let keys = keys();
@@ -736,20 +778,18 @@ fn given_a_command_admitted_for_an_agent_when_its_tenant_is_suspended_before_it_
     let session = fx.connect(&keys, "");
     session.send_cpu("dp-remote", 10.0);
     assert!(fx.wait_for_rows_in(tenant, "dp-remote", 1));
-
-    // WHEN the tenant is suspended, and a command admitted before the suspension then reaches the queue
-    fx.set_suspended(tenant, true);
-    assert!(
-        fx.runner.server.has_route("dp-remote"),
-        "no frame has come since the suspension"
-    );
     let api = fx.runner.server.api();
     let command = |command_id: &str| CommandMessage {
         command_type: CommandType::GetStatus as u8,
         command_id: command_id.to_string(),
         args: Vec::new(),
     };
-    api.enqueue_command("dp-remote", command("admitted-before-suspension"));
+
+    // WHEN a command admitted while the tenant was active is queued, and the server loop takes it, while the
+    // suspension is under way but not yet stored
+    fx.suspend_with_window(tenant, || {
+        api.enqueue_command("dp-remote", command("admitted-before-suspension"));
+    });
 
     // THEN it is not sent on the route the server still knew, and the route is dropped
     assert!(fx.wait_for_route_dropped("dp-remote"));
@@ -763,4 +803,23 @@ fn given_a_command_admitted_for_an_agent_when_its_tenant_is_suspended_before_it_
 
     // THEN it is sent
     assert_eq!(receive_command(&session).command_id, "after-resume");
+}
+
+#[test]
+fn given_an_agent_whose_frame_arrives_while_its_tenant_is_being_suspended_when_the_suspension_is_stored_then_the_frame_is_dropped()
+ {
+    // GIVEN a server without CURVE keys and an approved agent of tenant Remote, delivering through a plain peer
+    let fx = DataPlaneFixture::start_with(&ServerFixtureOptions::with_curve(false));
+    let tenant = fx.agent_in_new_tenant("dp-plain", "");
+    let peer = AgentPeer::connect_plain(&fx.runner.config.bind_address, "");
+    peer.send_cpu("dp-plain", 10.0);
+    assert!(fx.wait_for_rows_in(tenant, "dp-plain", 1));
+
+    // WHEN the agent sends metrics, which the server loop reads, while the suspension is under way but not yet
+    // stored
+    fx.suspend_with_window(tenant, || peer.send_cpu("dp-plain", 20.0));
+
+    // THEN the frame is handled as the suspended tenant's: dropped, with the route
+    assert!(fx.wait_for_route_dropped("dp-plain"));
+    assert_eq!(fx.metric_rows_in(tenant, "dp-plain"), 1);
 }
