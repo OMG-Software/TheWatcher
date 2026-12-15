@@ -7,7 +7,7 @@ use thewatcher::metrics::SystemMetrics;
 use crate::json::{ToJson, float};
 use crate::store::{
     AgentRecord, AlertRecord, GroupRecord, MaintenanceWindowRecord, MetricsRow, RunbookRecord, SilenceRecord,
-    StatusHistoryRow, UserRecord,
+    StatusHistoryRow, TenantRecord, UserRecord,
 };
 
 pub fn agent_to_json(a: &AgentRecord) -> Value {
@@ -45,6 +45,19 @@ fn thresholds(warning: f64, degraded: f64, critical: f64) -> Value {
         "warning_pct_of_avg": float(warning),
         "degraded_pct_of_avg": float(degraded),
         "critical_pct_of_avg": float(critical),
+    })
+}
+
+/// A tenant, with how many agents and users it has.
+pub fn tenant_to_json(tenant: &TenantRecord) -> Value {
+    json!({
+        "tenant_id": tenant.tenant_id,
+        "name": tenant.name,
+        "global": tenant.is_global,
+        "suspended": tenant.suspended,
+        "created_at": tenant.created_at,
+        "agent_count": tenant.agent_count,
+        "user_count": tenant.user_count,
     })
 }
 

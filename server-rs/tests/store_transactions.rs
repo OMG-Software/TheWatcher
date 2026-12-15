@@ -168,14 +168,14 @@ store_scenarios! {
 
 #[test]
 fn given_a_membership_write_that_fails_when_the_default_admin_is_bootstrapped_then_nothing_is_left_behind() {
-    // GIVEN a SQLite database whose bootstrap rows are gone (the tables stay,
-    // so it is not an earlier release's), and whose next group membership
-    // write fails
+    // GIVEN a SQLite database whose bootstrap rows are gone (the tables and
+    // the recorded schema version stay, so it is neither an earlier release's
+    // nor an earlier build's), and whose next group membership write fails
     let faulty = FaultySqlite::new();
     let raw = faulty.raw();
     raw.execute_batch(
         "DELETE FROM user_groups; DELETE FROM users; DELETE FROM groups; DELETE FROM tenants; \
-         DELETE FROM server_settings;",
+         DELETE FROM server_settings WHERE key<>'schema_version';",
     )
     .expect("remove the bootstrap rows");
     faulty.fail("INSERT", "user_groups");

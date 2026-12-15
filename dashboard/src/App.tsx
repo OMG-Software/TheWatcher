@@ -1,6 +1,6 @@
 import React from 'react';
-import { LogOut, RefreshCw } from 'lucide-react';
 import { canManageAgent } from './agentActions';
+import { fetchTenants, setActingTenant } from './api';
 import { ActionErrorBanner } from './components/ActionError';
 import { AgentConfigModal } from './components/AgentConfigModal';
 import { AgentIdentity } from './components/AgentIdentity';
@@ -8,12 +8,16 @@ import { AppFooter } from './components/AppFooter';
 import { LoadFailed } from './components/LoadFailed';
 import { NavTab } from './components/NavTab';
 import { SummaryCard } from './components/SummaryCard';
+import { createdTenant, TenantCreatedDialog, type CreatedTenant } from './components/TenantCreatedDialog';
+import { CONTROL_PANEL, SignOutError, TenantListError, TenantPicker, TopBar, type Chrome } from './components/TopBar';
 import { useActiveView } from './hooks/useActiveView';
 import { useDashboardData } from './hooks/useDashboardData';
+import { usePolling } from './hooks/usePolling';
 import { ActionFailureContext, useRunAction } from './hooks/useRunAction';
 import { useSession } from './hooks/useSession';
 import { AgentsPage } from './pages/AgentsPage';
 import { AlertsPage } from './pages/AlertsPage';
+import { ControlPanelPage } from './pages/ControlPanelPage';
 import { LoginPage } from './pages/LoginPage';
 import { MaintenancePage } from './pages/MaintenancePage';
 import { MonitoringPage } from './pages/MonitoringPage';
@@ -23,42 +27,196 @@ import { SilencesPage } from './pages/SilencesPage';
 import { UsersPage } from './pages/UsersPage';
 import { ViewsPage } from './pages/ViewsPage';
 import type { SessionInfo } from './models';
-import { canChangeLogMonitors, canDeleteAgents, canEditWebhooks, canOperate, canViewSettings, canWriteGenericRunbooks } from './permissions';
+import {
+  canChangeLogMonitors,
+  canDeleteAgents,
+  canEditWebhooks,
+  canOperate,
+  canSwitchTenant,
+  canUseControlPanel,
+  canViewSettings,
+  canWriteGenericRunbooks,
+  sessionInTenant,
+} from './permissions';
 import { summaryCounts, toDisplayAlerts } from './status';
 import { NAV_ITEMS, levelLabel, colorLabel, type DashboardView } from './uiLogic';
 
+/** A new tenant's first admin password, waiting for its dialog, and the user who created the tenant. */
+interface CreatedEntry {
+  readonly key: number;
+  readonly userId: number;
+  readonly tenant: CreatedTenant;
+}
+
 /** Session gate: the login page until signed in, then the dashboard. */
 export function App() {
-  const { session, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError } = useSession();
+  const { session, sessionKey, checking, checkError, retryCheck, abandonCheck, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError } =
+    useSession();
+  // A new tenant's first admin password is shown once. The answer arrives here, in what stays mounted whichever
+  // page the user is on and while the session is checked again after another tab's change, so leaving Control
+  // Panel, switching tenant or a check that finds the same user cannot lose it. Each answer waits in this queue
+  // for its own dialog: a second tenant created meanwhile never replaces a password still on screen, whichever
+  // answer comes first. Only the user who created the tenant sees it. It waits through a time signed out that the
+  // user did not choose (an expiry, a check of the session given up for the login page), so signing in again as
+  // that user shows it; a sign-out here, or another user's session, drops it.
+  const [created, setCreated] = React.useState<readonly CreatedEntry[]>([]);
+  const nextCreatedKey = React.useRef(0);
+  const userId = session?.user_id ?? null;
+  const [createdFor, setCreatedFor] = React.useState(userId);
+  if (createdFor !== userId) {
+    setCreatedFor(userId);
+    // Another user is signed in now: what the last one created is not for them.
+    if (userId !== null) setCreated((queue) => queue.filter((entry) => entry.userId === userId));
+  }
+  const queueCreated = React.useCallback((createdBy: number, tenant: CreatedTenant) => {
+    nextCreatedKey.current += 1;
+    const key = nextCreatedKey.current;
+    setCreated((queue) => [...queue, { key, userId: createdBy, tenant }]);
+  }, []);
+
+  if (checking) {
+    // Another tab signed in or out, or the server found the cookie is another user's: nothing of the old session
+    // stays on screen, polls or acts with the new cookie.
+    return (
+      <main className="login-wrap">
+        {checkError ? (
+          <div className="banner error" role="alert">
+            {checkError}
+            <button className="text-button banner-action" onClick={retryCheck} type="button">
+              Retry
+            </button>
+            <button className="text-button banner-action" onClick={abandonCheck} type="button">
+              Sign in
+            </button>
+          </div>
+        ) : (
+          <div className="banner" role="status">
+            Your session changed in another tab. Checking who is signed in…
+          </div>
+        )}
+      </main>
+    );
+  }
   if (!session) {
     return <LoginPage onLogin={signIn} notice={expired ? 'Your session expired. Sign in again.' : null} />;
   }
+  const shown = created.find((entry) => entry.userId === session.user_id);
   return (
-    <Dashboard
-      session={session}
-      signingOut={signingOut}
-      signOutError={signOutError}
-      onDismissSignOutError={dismissSignOutError}
-      onSignOut={() => void signOut()}
-    />
+    <>
+      {/* Keyed by the session: one changed in another tab starts over in the new user's own tenant. */}
+      <Workspace
+        key={sessionKey}
+        session={session}
+        signingOut={signingOut}
+        signOutError={signOutError}
+        onCreated={(tenant) => queueCreated(session.user_id, tenant)}
+        onDismissSignOutError={dismissSignOutError}
+        onSignOut={() => {
+          // Only what was queued before the user chose to sign out goes: an answer that comes in later is for
+          // whoever is signed in by then, if it is the user who created the tenant.
+          const queuedBefore = nextCreatedKey.current;
+          void signOut().then((ended) => {
+            if (ended) setCreated((queue) => queue.filter((entry) => entry.key > queuedBefore));
+          });
+        }}
+      />
+      {shown ? <TenantCreatedDialog key={shown.key} created={shown.tenant} onClose={() => setCreated((queue) => queue.filter((entry) => entry.key !== shown.key))} /> : null}
+    </>
   );
 }
 
-/** Everything behind the login: top bar, summary cards and the page router. Unmounting it stops all polling. */
-function Dashboard({
+/** Where a signed-in user works: Control Panel, or a tenant (null: their own) starting on one of its pages. */
+type Place = { kind: 'control' } | { kind: 'tenant'; tenantId: number | null; view: DashboardView };
+
+/** How often the picker's tenant list is read again, so a tenant created or renamed elsewhere shows up (as Control Panel's own list does). */
+const TENANT_POLL_MS = 15000;
+
+const HOME: Place = { kind: 'tenant', tenantId: null, view: 'monitoring' };
+
+/** A view filter (#view-N) belongs to the tenant it was opened in, so it goes when the tenant does. */
+function dropViewHash() {
+  if (window.location.hash) window.history.replaceState(null, '', window.location.pathname + window.location.search);
+}
+
+/**
+ * Everything behind the login. A global user picks the tenant to work in, or Control Panel (ADR-0018); every
+ * request then names that tenant. Each choice mounts its page afresh, keyed by the tenant, so nothing from one
+ * tenant (its data, polling, filters, open dialogs or a late answer) stays on screen in another.
+ */
+function Workspace({
   session,
   signingOut,
   signOutError,
+  onCreated,
   onDismissSignOutError,
   onSignOut,
 }: {
   session: SessionInfo;
   signingOut: boolean;
   signOutError: string | null;
+  onCreated: (tenant: CreatedTenant) => void;
   onDismissSignOutError: () => void;
   onSignOut: () => void;
 }) {
-  const [view, setView] = React.useState<DashboardView>('monitoring');
+  const [place, setPlace] = React.useState<Place>(HOME);
+  // Starts in the user's own tenant, as `place` does (another tab may have changed the session under an old one).
+  React.useEffect(() => setActingTenant(null), []);
+  const switcher = canSwitchTenant(session);
+  const { data: tenants, error: tenantsError, refresh: refreshTenants } = usePolling(fetchTenants, { enabled: switcher, intervalMs: TENANT_POLL_MS });
+
+  const go = (next: Place) => {
+    // The user's own tenant is named by no header at all.
+    const target = next.kind === 'tenant' && next.tenantId !== session.tenant_id ? next.tenantId : null;
+    setActingTenant(target);
+    dropViewHash();
+    setPlace(next.kind === 'tenant' ? { ...next, tenantId: target } : next);
+  };
+  const pickerValue = place.kind === 'control' ? CONTROL_PANEL : String(place.tenantId ?? session.tenant_id);
+  const picker = switcher ? (
+    <TenantPicker
+      controlPanel={canUseControlPanel(session)}
+      onChoose={(value) => go(value === CONTROL_PANEL ? { kind: 'control' } : { kind: 'tenant', tenantId: Number(value), view: 'monitoring' })}
+      ownTenantId={session.tenant_id}
+      tenants={tenants}
+      value={pickerValue}
+    />
+  ) : null;
+  const chrome: Chrome = {
+    session,
+    signingOut,
+    signOutError,
+    onDismissSignOutError,
+    onSignOut,
+    picker,
+    // Only a list that never loaded is a problem to act on: after that, a failed poll keeps the last good one.
+    tenantsError: tenants === null ? tenantsError : null,
+    onRefreshTenants: () => {
+      if (switcher) void refreshTenants();
+    },
+  };
+
+  if (place.kind === 'control') {
+    return (
+      <ControlPanelPage
+        key={CONTROL_PANEL}
+        chrome={chrome}
+        onCreated={(name, login, answer) => onCreated(createdTenant(name, login, answer))}
+        onOpen={(tenantId, view) => go({ kind: 'tenant', tenantId, view })}
+        onTenantsChanged={() => void refreshTenants()}
+      />
+    );
+  }
+  const workingIn = place.tenantId === null ? null : (tenants?.find((tenant) => tenant.tenant_id === place.tenantId)?.name ?? `tenant ${place.tenantId}`);
+  return <Dashboard key={`tenant-${place.tenantId ?? 'own'}`} chrome={chrome} initialView={place.view} session={sessionInTenant(session, place.tenantId)} workingIn={workingIn} />;
+}
+
+/**
+ * One tenant's dashboard: top bar, summary cards and the page router. Unmounting it stops all polling.
+ * `session` is as `sessionInTenant` gives it for the tenant shown; `workingIn` names that tenant when it is not
+ * the user's own.
+ */
+function Dashboard({ chrome, initialView, session, workingIn }: { chrome: Chrome; initialView: DashboardView; session: SessionInfo; workingIn: string | null }) {
+  const [view, setView] = React.useState<DashboardView>(initialView);
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set());
   const [configAgentId, setConfigAgentId] = React.useState<string | null>(null);
 
@@ -83,34 +241,30 @@ function Dashboard({
 
   return (
     <ActionFailureContext.Provider value={failureState}>
-      <header className="topbar">
-        <div className="logo">
-          <span className="logo-dot" />
-          THEWATCHER
+      <TopBar
+        chrome={chrome}
+        nav={
+          <nav className="nav-tabs" aria-label="Dashboard views">
+            {NAV_ITEMS.map((item) => {
+              if (item.requiresOperator && !operator) return null;
+              if (item.requiresSettings && !canViewSettings(session)) return null;
+              const label = item.view === 'views' ? `Views${customViews.length > 0 ? ` (${customViews.length})` : ''}` : item.label;
+              return <NavTab key={item.view} view={view} target={item.view} setView={changeView} label={label} />;
+            })}
+          </nav>
+        }
+        onRefresh={() => {
+          retry();
+          chrome.onRefreshTenants();
+        }}
+        refreshLabel="Refresh dashboard"
+        syncedAt={loadedAt}
+      />
+      {workingIn ? (
+        <div aria-label="Working tenant" className="banner tenant-banner" role="status">
+          Working in tenant <strong>{workingIn}</strong> as a global {levelLabel(session.level).toLowerCase()}: what you change here changes in that tenant.
         </div>
-        <nav className="nav-tabs" aria-label="Dashboard views">
-          {NAV_ITEMS.map((item) => {
-            if (item.requiresOperator && !operator) return null;
-            if (item.requiresSettings && !canViewSettings(session)) return null;
-            const label = item.view === 'views' ? `Views${customViews.length > 0 ? ` (${customViews.length})` : ''}` : item.label;
-            return <NavTab key={item.view} view={view} target={item.view} setView={changeView} label={label} />;
-          })}
-        </nav>
-        <div className="topbar-meta">
-          <span>
-            <strong>{loadedAt ? loadedAt.toUTCString().replace('GMT', 'UTC') : 'Not synced'}</strong>
-          </span>
-          <span>
-            {session.login} <strong>{levelLabel(session.level)}</strong>
-          </span>
-          <button className="icon-button" onClick={retry} aria-label="Refresh dashboard">
-            <RefreshCw size={14} />
-          </button>
-          <button className="icon-button" disabled={signingOut} onClick={onSignOut} aria-label="Log out">
-            <LogOut size={14} />
-          </button>
-        </div>
-      </header>
+      ) : null}
 
       <section className="summary">
         <SummaryCard label="Healthy" value={count(counts.green)} color="green" />
@@ -124,13 +278,8 @@ function Dashboard({
       {/* A failed refresh with older data on screen is flagged; with no data yet it replaces the page below. */}
       {error && loadedAt ? <LoadFailed what="dashboard data" message={error} stale onRetry={retry} /> : null}
       <ActionErrorBanner onDismiss={() => clearFailure()} />
-      {signOutError ? (
-        <div className="banner error" role="alert">
-          {signOutError}
-          <button className="text-button banner-action" disabled={signingOut} onClick={onSignOut} type="button">Try again</button>
-          <button className="text-button banner-action" onClick={onDismissSignOutError} type="button">Dismiss</button>
-        </div>
-      ) : null}
+      <SignOutError chrome={chrome} />
+      <TenantListError chrome={chrome} />
 
       {unloaded && error ? <LoadFailed what="dashboard data" message={error} onRetry={retry} /> : null}
       {unloaded && !error && loading ? <div className="banner">Loading dashboard data...</div> : null}

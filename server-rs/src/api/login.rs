@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::access::{GLOBAL_TENANT_ID, login_key};
 use crate::initial_password;
 use crate::json;
+use crate::session_token::public_session_id;
 use crate::sodium;
 use crate::store::{DEFAULT_ADMIN_PASSWORD, INITIAL_ADMIN_PASSWORD_HASH_SETTING, SessionRecord};
 use crate::validation::{self, limits};
@@ -131,10 +132,12 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // - ADR-0016: the first password of a new database's built-in admin, while
     //   the account still has the hash it was created with. Any new password
     //   gets a new salt, so this holds whichever route changed it.
+    // - ADR-0018: a password someone else chose, such as a new tenant's first
+    //   admin's, until the account's own user sets one.
     let published = password == DEFAULT_ADMIN_PASSWORD;
     let initial = api.store().get_setting(INITIAL_ADMIN_PASSWORD_HASH_SETTING, "")?;
     let first_password = !initial.is_empty() && initial == user.password_hash;
-    if new_password.is_none() && (published || first_password) {
+    if new_password.is_none() && (published || first_password || user.password_change_required) {
         api.audit("login", "password_change_required", &user.login, &remote, "");
         // Already audited; the post-routing step must not add a
         // permission_denied line for the same 403.
@@ -153,6 +156,7 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
         user_id: user.user_id,
         login: user.login.clone(),
         tenant_id: user.tenant_id,
+        user_tenant_id: user.tenant_id,
         global: user.tenant_id == GLOBAL_TENANT_ID,
         level: user.level,
         created_at: now,
@@ -200,19 +204,21 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
             session.token
         ),
     );
-    res.set_json(&session_to_json(&session));
+    res.set_json(&session_to_json(&session)?);
     Ok(())
 }
 
-/// Who is signed in: the login, the level, the tenant and whether it is the
-/// global one.
-fn session_to_json(session: &SessionRecord) -> Value {
-    json!({
+/// Who is signed in: the login, the level, the user's own tenant (whichever
+/// tenant the request named) and whether it is the global one.
+fn session_to_json(session: &SessionRecord) -> Result<Value, ApiError> {
+    Ok(json!({
+        "session_id": public_session_id(&session.token)?,
+        "user_id": session.user_id,
         "login": session.login,
         "level": session.level.name(),
-        "tenant_id": session.tenant_id,
+        "tenant_id": session.user_tenant_id,
         "global": session.global,
-    })
+    }))
 }
 
 fn logout(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
@@ -238,9 +244,9 @@ fn logout(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 }
 
 fn session(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
-    let session = api
-        .current_session(req)?
-        .ok_or_else(|| ApiError::unauthorized("authentication required"))?;
-    res.set_json(&session_to_json(&session));
+    // The user's own, whatever tenant the request names: the tenant header is
+    // not read, so a stale or unknown tenant in it cannot hide who is signed in.
+    let session = api.require_signed_in(req)?;
+    res.set_json(&session_to_json(&session)?);
     Ok(())
 }

@@ -1,0 +1,386 @@
+{
+  "plan_id": "T20",
+  "title": "Multi-tenant phase 2",
+  "description": "Phase 2 of ADRs 0018-0023 on top of phase 1 (T19, PR 214). Ships in 0.13.0 with phase 1: the database records a schema version, and a phase-1-only database is refused. Four stacked PRs, each with its server, dashboard, tests and docs. Control Panel lists every agent and user, and changes are made by opening the record in its tenant. Tenant settings are changed by the tenant's operators and admins, with non-global webhooks kept off internal addresses. Decided by the owner on 2026-12-11.",
+  "status": "in_progress",
+  "iteration": 1,
+  "acceptance_criteria": [
+    "four PRs open, each stacked on the one before, CI green",
+    "docs, CHANGELOG [0.13.0] and ADRs updated with each part"
+  ],
+  "open_questions": [],
+  "tasks": [
+    {
+      "id": "T20.1",
+      "title": "Tenant switching, tenant lifecycle and Control Panel",
+      "description": "ADR-0018: the X-TheWatcher-Tenant header, creating tenants with a first admin, renaming, suspending, deleting, and Control Panel's tenants and server-wide lists. Branch claude/tenant-switching-control-panel, on main since PR 214 was squash-merged as 9c4e551.",
+      "status": "complete",
+      "is_leaf": false,
+      "dependencies": [],
+      "acceptance_criteria": [
+        "every leaf complete",
+        "PR open, CI green"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": []
+      },
+      "implementation_notes": "Decomposed below.",
+      "subtasks": [
+        {
+          "id": "T20.1.1",
+          "title": "Schema version and the forced password change",
+          "description": "Record the schema version in the settings table and refuse a database without it; add users.password_change_required.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [],
+          "acceptance_criteria": [
+            "A phase-1-only database (tenants table, no schema_version setting) is refused at startup and left untouched, on SQLite and PostgreSQL.",
+            "A new database stores schema_version = 2 in the same transaction as the bootstrap.",
+            "users.password_change_required exists; sign-in answers password_change_required for such a user, and a password change clears it."
+          ],
+          "tests": {
+            "unit": [
+              "schema version check: missing, older, current, newer"
+            ],
+            "integration": [
+              "store_tenants.rs: a phase-1 database is refused and untouched (SQLite file; PostgreSQL schema)",
+              "login_default_password.rs-style test: a user with the flag must change the password at first sign-in, and the flag clears"
+            ]
+          },
+          "implementation_notes": "server-rs/src/store/sqlite/schema.rs and store/postgres/schema.rs: extend the earlier-DB refusal (agents/users but no tenants) with 'tenants but no schema_version setting'. Put SCHEMA_VERSION in store/mod.rs. In api/login.rs, line 135 compares INITIAL_ADMIN_PASSWORD_HASH_SETTING; add `|| user.password_change_required`. The change path at line 171 clears the flag inside the same write. ADR-0023 gains a bullet saying the database records its schema version.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.1.2",
+          "title": "Tenant store operations",
+          "description": "Create a tenant with its groups and its first admin in one transaction; rename, suspend, resume and delete; list every agent and user with their tenant.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.1.1"
+          ],
+          "acceptance_criteria": [
+            "create_tenant_with_admin(name, login, hash, now) -> tenant id and user id, or a refusal for a taken name or login, with nothing written",
+            "suspend and delete refuse the global tenant (BUILT_IN_TENANT); delete refuses a tenant that is not suspended or still has agents (TENANT_IN_USE)",
+            "delete removes users, groups, memberships, sessions, views, silences, windows and runbooks in one transaction",
+            "get_session returns None for a user of a suspended tenant",
+            "SQLite and PostgreSQL agree (store_scenarios!)"
+          ],
+          "tests": {
+            "unit": [
+              "refusal code constants are distinct from the user refusals"
+            ],
+            "integration": [
+              "store_tenants.rs: create with admin; taken name or login writes nothing; rename to a taken name refused; suspend ends sessions; resume restores sign-in; delete refused while active or with agents; delete cascades; global tenant cannot be suspended or deleted",
+              "PostgreSQL: a delete racing an agent upsert into the tenant leaves either the tenant with its agent or neither"
+            ]
+          },
+          "implementation_notes": "store/mod.rs store_interface!: add create_tenant_with_admin, rename_tenant, set_tenant_suspended, delete_tenant, list_all_agents, list_all_users (TenantRecord gains agent_count and user_count for Control Panel). SQLite: one IMMEDIATE transaction each. PostgreSQL: lock the tenants row FOR UPDATE before counting its agents, and agent upserts take FOR KEY SHARE on the tenant row, so a delete cannot race a new agent. get_session's join adds `AND NOT tenants.suspended`.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.1.3",
+          "title": "The tenant a request acts in",
+          "description": "Resolve the X-TheWatcher-Tenant header once, in Api::current_session: a global user acts in the named tenant at their own level; anyone else naming another tenant gets 403.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.1.2"
+          ],
+          "acceptance_criteria": [
+            "no header: the user's own tenant, as before",
+            "a global user naming tenant B: session.tenant_id = B, session.user_tenant_id = 1, level unchanged; a suspended B is allowed",
+            "a non-global user naming any other tenant: 403 before any existence check; an unknown tenant named by a global user: 404; a malformed value: 400",
+            "self-service routes (own password, logout, session) ignore the header",
+            "audit lines name the tenant acted in when it is not the user's own"
+          ],
+          "tests": {
+            "unit": [
+              "header parsing: empty, non-numeric, negative, overflow, own tenant"
+            ],
+            "integration": [
+              "api_authorization_matrix.rs: run every route a fourth time as each global level with the header naming tenant B, expecting tenant B's scoped answers; a tenant B user naming tenant A gets 403 on every route",
+              "api_tenant_header.rs: the cases above, and a global viewer still cannot change tenant B"
+            ]
+          },
+          "implementation_notes": "SessionRecord gains user_tenant_id (the user's own tenant); tenant_id becomes the tenant acted in, which every phase 1 route already scopes by. The global-only checks (settings, reports, tenants) must use `session.global && session.user_tenant_id == GLOBAL_TENANT_ID` rather than tenant_id. api/auth.rs current_session applies the header. users.rs password and the /api/session route read user_tenant_id. Api::audit gains an optional tenant: add Api::audit_as(session, ...) that appends tenant=<id> when tenant_id != user_tenant_id. Check whether the server sends Access-Control-Allow-Headers anywhere; the dashboard is same-origin, so no preflight is expected.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.1.4",
+          "title": "Tenant routes and Control Panel lists",
+          "description": "REST routes for tenants and the server-wide lists, all for global admins except GET /api/tenants.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.1.3"
+          ],
+          "acceptance_criteria": [
+            "GET /api/tenants: global users get every tenant (id, name, suspended, agent_count, user_count); others get only their own",
+            "POST /api/tenants {name, admin_login}: 201 with tenant_id and the generated admin_password, shown only in this answer",
+            "PUT /api/tenants/:id {name}; POST /api/tenants/:id/suspend and /resume; DELETE /api/tenants/:id: 409 for the global tenant, for an active tenant and for one with agents",
+            "GET /api/control/agents and /api/control/users list every tenant's records with tenant_id and tenant_name",
+            "suspending removes the tenant's agent keys from ZAP (existing connections stop at their next frame); resuming adds back the approved agents' keys",
+            "a non-global admin gets 403 on every route but GET /api/tenants"
+          ],
+          "tests": {
+            "unit": [
+              "tenant name validation: empty, too long, NUL, surrounding spaces"
+            ],
+            "integration": [
+              "api_tenants.rs: each route at each level; the password is never logged or audited; create, then sign in as the new admin and be asked to change the password",
+              "integration_server_tenants.rs: an enrolled agent of a suspended tenant is refused at its next frame and accepted again after resume"
+            ]
+          },
+          "implementation_notes": "New server-rs/src/api/tenants.rs registered in api/mod.rs routes. Password generation: initial_password::generate(). ZAP: ApiServer holds the ZapHandler; use remove_key / add_key with keys from store.list_agents(tenant). docs/api.md, docs/authorization.md (level table rows), CHANGELOG. Done: src/api/tenants.rs (routes), Api::require_global_level (auth.rs), validation::check_tenant_name, render::tenant_to_json; approval refuses an agent of a suspended tenant (agents.rs); server::bind_approved_agent_keys skips suspended tenants at startup. Tests: tests/api_tenants.rs (16), matrix rows for every tenant and control route.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.1.5",
+          "title": "Dashboard: tenant picker and Control Panel",
+          "description": "A tenant dropdown left of the date and time for global users, with Control Panel first for global admins; a Control Panel page with tenants, all agents and all users.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.1.4"
+          ],
+          "acceptance_criteria": [
+            "the picker lists tenants by name; choosing one sends X-TheWatcher-Tenant on every request and resets polling, filters and the open view",
+            "Control Panel: create (shows the admin password once with a copy button), rename, suspend, resume, delete (enabled only when suspended with no agents)",
+            "the all-agents and all-users tables show the tenant and an 'Open in tenant' action",
+            "non-global users see no picker; global viewers and operators see tenants but not Control Panel"
+          ],
+          "tests": {
+            "unit": [
+              "api.ts adds the header only when a tenant other than the user's own is chosen; a response for the previous tenant is discarded"
+            ],
+            "integration": [
+              "App.ux.test.tsx: switching tenant clears the agent list before the new one arrives; Control Panel flows against fakeApi"
+            ]
+          },
+          "implementation_notes": "dashboard/src/api.ts request() at line 92: module-level chosenTenantId, bumped together with the session generation (line 50) so stale responses are dropped. App.tsx renders the top bar and clock. New pages/ControlPanelPage.tsx; permissions.ts gains canUseControlPanel. testing/fakeApi.ts gains tenants and the header. docs/dashboard.md. Done: the acting tenant is api.ts module state (actingTenantId, setActingTenant), cleared by markSessionChanged; requests for the session, tenants and Control Panel pass ownTenant and never carry the header. App.tsx Workspace holds the Place (Control Panel or a tenant and view) and keys Dashboard by tenant, so a switch remounts it and drops its data, polling and #view-N. components/TopBar.tsx holds TopBar and TenantPicker. permissions.ts: canSwitchTenant, canUseControlPanel, sessionInTenant. Checked against a real server in the browser: create (password shown once), open, suspend, delete; that check found the top bar overflowing a 1024px window (already 1151px wide before the picker) and plural-less confirm wording, both fixed (styles.css flex-wrap; counted() in ControlPanelPage.tsx with test assertions).",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.1.6",
+          "title": "Verify part 1 and open its PR",
+          "description": "fmt, clippy (with and without postgres-bundled), cargo test --workspace, dashboard lint/build/test; commit; ask before pushing; open the PR against main (PR 214 is merged).",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.1.5"
+          ],
+          "acceptance_criteria": [
+            "all checks green locally",
+            "PR open on claude/tenant-switching-control-panel with base main"
+          ],
+          "tests": {
+            "unit": [],
+            "integration": []
+          },
+          "implementation_notes": "Same commands as T19.11. 2026-12-11: PR 212 was squash-merged into main and PR 214 retargeted to main. PR 214 merged main (957c93c), fixed its CI (00b5e3b: agent e2e login field; FreeBSD removal-test race) and its review findings (0bb5009). Part 1 was set aside in stash 9d60d86, restacked on 0bb5009, and its schema-version transaction merged with PR 214's rule that a refused database is not written to: existing_schema() judges the file before the pragmas and again inside the transaction. PR 214 then took the views-owner rule (01032cb) and a docs fix (1a87e75), and was squash-merged as 9c4e551, whose tree is 1a87e75's, so part 1 moved onto main with no file changed; its checks on 01032cb plus the docs-only 1a87e75 stand.",
+          "subtasks": [],
+          "open_questions": []
+        }
+      ],
+      "open_questions": []
+    },
+    {
+      "id": "T20.2",
+      "title": "Per-tenant enrollment tokens",
+      "description": "ADR-0021: one token per tenant in the database, looked up by libsodium generic hash; the global tenant's first token generated with the database; ENROLLMENT_TOKEN removed from the server config and --init-config (a config that still sets it logs a warning that names where the token is now); a suspended tenant's token enrolls nothing; pending enrollments per tenant, 1,000 each; tenant admins view, copy and regenerate the token in the dashboard. Packaging: the server smoke tests read the token from the API instead of the server config; the agent installers do not change.",
+      "status": "pending",
+      "is_leaf": false,
+      "dependencies": [
+        "T20.1"
+      ],
+      "acceptance_criteria": [
+        "decomposed when T20.1 is complete"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": []
+      },
+      "implementation_notes": "server-rs/src/config.rs (ENROLLMENT_TOKEN at lines 55, 280, 599, 682), cli.rs --init-config, the enrollment handler under server-rs/src/server/, scripts/release/smoke-service.sh line 72, scripts/check_init_config.py, docs/installation.md upgrade steps (agents set up again with the global tenant's token).",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T20.3",
+      "title": "Per-tenant settings",
+      "description": "ADR-0018: alert webhook, report settings and report webhook, escalation timeout and offline timeout per tenant, changed by the tenant's operators and admins; retention stays server-wide and moves to Control Panel (global admins). The alert pipeline, report generator and offline detection read their tenant's settings. A non-global tenant's webhooks may not resolve to a loopback, private or link-local address, checked at send time against the resolved address (new ADR-0024).",
+      "status": "pending",
+      "is_leaf": false,
+      "dependencies": [
+        "T20.2"
+      ],
+      "acceptance_criteria": [
+        "decomposed when T20.2 is complete"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": []
+      },
+      "implementation_notes": "server-rs/src/api/settings.rs (keys at lines 48-49, ranges at 141-142), webhook.rs, notification_worker.rs, report_generator.rs, offline_alerts.rs, retention.rs.",
+      "subtasks": [],
+      "open_questions": []
+    },
+    {
+      "id": "T20.4",
+      "title": "Groups tab",
+      "description": "ADR-0019: one group at a time; the left panel lists the tenant's users outside the group, the right its members; a click moves one user with POST or DELETE /api/groups/:id/members. A viewer-only user cannot be removed from viewer.",
+      "status": "pending",
+      "is_leaf": false,
+      "dependencies": [
+        "T20.3"
+      ],
+      "acceptance_criteria": [
+        "decomposed when T20.3 is complete"
+      ],
+      "tests": {
+        "unit": [],
+        "integration": []
+      },
+      "implementation_notes": "dashboard/src/api.ts already has addGroupMember and removeGroupMember (lines 166-173).",
+      "subtasks": [],
+      "open_questions": []
+    }
+  ],
+  "dag": {
+    "nodes": [
+      {
+        "id": "T20.1",
+        "label": "Tenant switching, tenant lifecycle and Control Panel",
+        "status": "complete",
+        "is_leaf": false
+      },
+      {
+        "id": "T20.1.1",
+        "label": "Schema version and the forced password change",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T20.1.2",
+        "label": "Tenant store operations",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T20.1.3",
+        "label": "The tenant a request acts in",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T20.1.4",
+        "label": "Tenant routes and Control Panel lists",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T20.1.5",
+        "label": "Dashboard: tenant picker and Control Panel",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T20.1.6",
+        "label": "Verify part 1 and open its PR",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T20.2",
+        "label": "Per-tenant enrollment tokens",
+        "status": "pending",
+        "is_leaf": false
+      },
+      {
+        "id": "T20.3",
+        "label": "Per-tenant settings",
+        "status": "pending",
+        "is_leaf": false
+      },
+      {
+        "id": "T20.4",
+        "label": "Groups tab",
+        "status": "pending",
+        "is_leaf": false
+      }
+    ],
+    "edges": [
+      {
+        "from": "T20.1.1",
+        "to": "T20.1",
+        "label": "part of"
+      },
+      {
+        "from": "T20.1.2",
+        "to": "T20.1",
+        "label": "part of"
+      },
+      {
+        "from": "T20.1.1",
+        "to": "T20.1.2"
+      },
+      {
+        "from": "T20.1.3",
+        "to": "T20.1",
+        "label": "part of"
+      },
+      {
+        "from": "T20.1.2",
+        "to": "T20.1.3"
+      },
+      {
+        "from": "T20.1.4",
+        "to": "T20.1",
+        "label": "part of"
+      },
+      {
+        "from": "T20.1.3",
+        "to": "T20.1.4"
+      },
+      {
+        "from": "T20.1.5",
+        "to": "T20.1",
+        "label": "part of"
+      },
+      {
+        "from": "T20.1.4",
+        "to": "T20.1.5"
+      },
+      {
+        "from": "T20.1.6",
+        "to": "T20.1",
+        "label": "part of"
+      },
+      {
+        "from": "T20.1.5",
+        "to": "T20.1.6"
+      },
+      {
+        "from": "T20.1",
+        "to": "T20.2",
+        "label": "stacked PR"
+      },
+      {
+        "from": "T20.2",
+        "to": "T20.3",
+        "label": "stacked PR"
+      },
+      {
+        "from": "T20.3",
+        "to": "T20.4",
+        "label": "stacked PR"
+      }
+    ]
+  }
+}

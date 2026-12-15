@@ -25,13 +25,11 @@ pub(super) fn register(routes: &mut Routes) {
 }
 
 /// Settings are the whole server's, so only operators and admins of the
-/// global tenant reach them (ADR-0018); returns whether the session is an
-/// admin, who alone sees webhook URLs unmasked and changes them.
+/// global tenant reach them, while acting in it: a global user viewing another
+/// tenant sees what that tenant's users see (ADR-0018). Returns whether the
+/// session is an admin, who alone sees webhook URLs unmasked and changes them.
 fn require_global_role(api: &Api, req: &Request) -> Result<bool, ApiError> {
-    let session = api.require_level(req, Level::Operator)?;
-    if !session.global {
-        return Err(ApiError::forbidden("permission denied"));
-    }
+    let session = api.require_global_level(req, Level::Operator)?;
     Ok(session.level == Level::Admin)
 }
 

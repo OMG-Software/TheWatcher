@@ -3,6 +3,7 @@
 //! `enqueue_simple_command` of `server/api.cpp`).
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use thewatcher::commands::{CommandMessage, CommandType};
 
@@ -15,6 +16,9 @@ use crate::sodium;
 pub struct PendingCommand {
     pub agent_id: String,
     pub cmd: CommandMessage,
+    /// How many suspensions the server had made when the command was queued
+    /// (see [`Api::suspended_since`]).
+    pub queued_after_suspensions: u64,
 }
 
 /// Decides whether an agent can receive a command right now.
@@ -31,24 +35,72 @@ impl Api {
         drained
     }
 
-    /// True when a command sent to `agent_id` now can be delivered: the
-    /// installed connectivity check, or the persisted `connected` flag.
+    /// True when a command sent to `agent_id` now can be delivered: its
+    /// tenant is not suspended, and the installed connectivity check, or the
+    /// persisted `connected` flag, says the server holds a connection to it.
     pub fn agent_reachable(&self, agent_id: &str) -> Result<bool, ApiError> {
+        Ok(!self.agent_tenant_suspended(agent_id)? && self.agent_connected(agent_id)?)
+    }
+
+    /// Whether the server holds a connection to `agent_id`.
+    fn agent_connected(&self, agent_id: &str) -> Result<bool, ApiError> {
         if let Some(check) = read_hook(&self.connectivity_check) {
             return Ok(check(agent_id));
         }
         Ok(self.store.get_agent(agent_id)?.is_some_and(|agent| agent.connected))
     }
 
+    /// Whether `agent_id`'s tenant is suspended (ADR-0018), a tenant that is
+    /// gone counting as suspended. The server cuts such an agent off, though it
+    /// may still hold its connection until the agent's next frame. False for an
+    /// agent that is not stored.
+    fn agent_tenant_suspended(&self, agent_id: &str) -> Result<bool, ApiError> {
+        Ok(match self.store.get_agent(agent_id)? {
+            Some(agent) => self.store.tenant_suspended(agent.tenant_id)?.unwrap_or(true),
+            None => false,
+        })
+    }
+
     /// Command admission (#54): call first in every route that queues a
     /// command, before anything is changed or queued. Answers 409 when the
-    /// agent cannot receive commands.
+    /// agent cannot receive commands: it is not connected, or its tenant is
+    /// suspended.
     pub fn admit_command(&self, agent_id: &str) -> Result<(), ApiError> {
-        if self.agent_reachable(agent_id)? {
+        if self.agent_tenant_suspended(agent_id)? {
+            Err(ApiError::conflict(
+                "the agent's tenant is suspended; command not queued",
+            ))
+        } else if self.agent_connected(agent_id)? {
             Ok(())
         } else {
             Err(ApiError::conflict("agent is offline; command not queued"))
         }
+    }
+
+    /// Counts a suspension of `tenant_id`. Called under the exclusive
+    /// suspension gate, with the flag stored.
+    pub(crate) fn count_suspension(&self, tenant_id: i64) {
+        let count = self.suspensions.fetch_add(1, Ordering::SeqCst) + 1;
+        locked(&self.last_suspension).insert(tenant_id, count);
+    }
+
+    /// Whether `tenant_id` was suspended after a command was queued with
+    /// `queued_after_suspensions`, though it may be resumed already: such a
+    /// command was admitted for the tenant as it was before the suspension,
+    /// and is never sent.
+    pub fn suspended_since(&self, tenant_id: i64, queued_after_suspensions: u64) -> bool {
+        locked(&self.last_suspension)
+            .get(&tenant_id)
+            .is_some_and(|count| *count > queued_after_suspensions)
+    }
+
+    /// Takes the queued commands for any of `agent_ids` out of the queue
+    /// without sending them, and returns how many there were.
+    pub(crate) fn drop_queued_commands(&self, agent_ids: &std::collections::HashSet<&str>) -> usize {
+        let mut queue = locked(&self.cmd_queue);
+        let before = queue.len();
+        queue.retain(|pending| !agent_ids.contains(pending.agent_id.as_str()));
+        before - queue.len()
     }
 
     /// Queues `cmd` for `agent_id`. The command id must already be set.
@@ -56,6 +108,7 @@ impl Api {
         locked(&self.cmd_queue).push_back(PendingCommand {
             agent_id: agent_id.to_string(),
             cmd,
+            queued_after_suspensions: self.suspensions.load(Ordering::SeqCst),
         });
     }
 

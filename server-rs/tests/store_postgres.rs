@@ -25,8 +25,9 @@ use thewatcher_server::session_token::hash_session_token;
 use thewatcher_server::store::postgres::PostgresStore;
 use thewatcher_server::store::postgres::raii::Connection;
 use thewatcher_server::store::{
-    AgentConfigUpdate, AgentRecord, AlertCursor, AlertQuery, AlertRecord, Backend, EARLIER_DATABASE, LAST_ADMIN,
-    LogMatchRecord, MetricsRow, PasswordChangeStatus, SessionRecord, Store, StoreError, Synchronized, WallClock,
+    AgentConfigUpdate, AgentRecord, AlertCursor, AlertQuery, AlertRecord, Backend, EARLIER_DATABASE, GroupRecord,
+    LAST_ADMIN, LogMatchRecord, MetricsRow, NEWER_SCHEMA, OLDER_SCHEMA, PasswordChangeStatus, SCHEMA_VERSION,
+    SCHEMA_VERSION_SETTING, SessionRecord, Store, StoreError, Synchronized, TENANT_IN_USE, WallClock,
 };
 
 /// A PostgreSQL test needs a schema of its own; without a server it skips.
@@ -381,6 +382,81 @@ fn given_a_schema_an_earlier_release_made_when_a_store_is_opened_then_it_is_refu
         );
     }
     assert_eq!(query_scalar(&format!("SELECT count(*) FROM {n}.users")), "1");
+}
+
+#[test]
+fn given_a_schema_an_earlier_build_of_this_release_made_when_a_store_is_opened_then_it_is_refused_and_nothing_is_created()
+ {
+    let schema = schema_or_skip!();
+    // GIVEN a schema with tenants and settings but no schema version, as the
+    // first multi-tenant builds made it
+    let n = schema.name();
+    run_sql(&format!(
+        "CREATE TABLE {n}.tenants (tenant_id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL UNIQUE, \
+         is_global BOOLEAN NOT NULL, suspended BOOLEAN NOT NULL, created_at BIGINT NOT NULL)"
+    ))
+    .unwrap();
+    run_sql(&format!(
+        "CREATE TABLE {n}.server_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    ))
+    .unwrap();
+    run_sql(&format!(
+        "INSERT INTO {n}.tenants(name,is_global,suspended,created_at) VALUES('Global',TRUE,FALSE,0)"
+    ))
+    .unwrap();
+
+    // WHEN a store is opened on it
+    let error = match PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password) {
+        Ok(_) => panic!("a schema without a version must be refused"),
+        Err(error) => error.to_string(),
+    };
+
+    // THEN it is refused with the message that says what to do
+    assert_eq!(error, OLDER_SCHEMA);
+    // AND nothing was created beside its tables, and no version was written
+    for table in ["groups", "users", "sessions", "agents"] {
+        assert_eq!(
+            query_scalar(&format!(
+                "SELECT count(*) FROM information_schema.tables WHERE table_schema='{n}' AND table_name='{table}'"
+            )),
+            "0",
+            "table {table}"
+        );
+    }
+    assert_eq!(
+        query_scalar(&format!(
+            "SELECT count(*) FROM {n}.server_settings WHERE key='{SCHEMA_VERSION_SETTING}'"
+        )),
+        "0"
+    );
+}
+
+#[test]
+fn given_a_schema_a_newer_release_made_when_a_store_is_opened_then_it_is_refused() {
+    let schema = schema_or_skip!();
+    // GIVEN a schema whose version is newer than this build's
+    drop(PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password).expect("create the schema"));
+    let n = schema.name();
+    let newer = SCHEMA_VERSION + 1;
+    run_sql(&format!(
+        "UPDATE {n}.server_settings SET value='{newer}' WHERE key='{SCHEMA_VERSION_SETTING}'"
+    ))
+    .unwrap();
+
+    // WHEN a store is opened on it
+    let error = match PostgresStore::connect(&schema.dsn(), &crate::support::initial_admin_password) {
+        Ok(_) => panic!("a newer release's schema must be refused"),
+        Err(error) => error.to_string(),
+    };
+
+    // THEN it is refused, and the newer version is left as it was
+    assert_eq!(error, NEWER_SCHEMA);
+    assert_eq!(
+        query_scalar(&format!(
+            "SELECT value FROM {n}.server_settings WHERE key='{SCHEMA_VERSION_SETTING}'"
+        )),
+        newer.to_string()
+    );
 }
 
 #[test]
@@ -1594,6 +1670,43 @@ fn given_a_held_admin_group_lock_when_an_admin_is_disabled_then_the_disable_wait
     assert!(store.get_user(one).unwrap().expect("user").disabled);
 }
 
+#[test]
+fn given_an_agent_being_added_to_a_suspended_tenant_when_the_tenant_is_deleted_then_the_delete_waits_and_is_refused() {
+    let schema = schema_or_skip!();
+    // GIVEN a suspended tenant with no agents
+    let (store, waiter_pid) = open_shared(&schema);
+    let tenant = store
+        .create_tenant(&format!("doomed-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    assert_eq!(store.set_tenant_suspended(tenant, true).unwrap(), 1);
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut delete: BackgroundCall<Result<i32, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(&schema);
+    let mut observer = side_connection(&schema);
+    let holder_pid = holder.backend_pid();
+
+    // WHEN another transaction is adding an agent to it while the tenant is deleted
+    run(&mut holder, "BEGIN");
+    run(
+        &mut holder,
+        &format!("INSERT INTO agents(agent_id, tenant_id) VALUES('late-agent-{tenant}', {tenant})"),
+    );
+    {
+        let store = Arc::clone(&store);
+        delete.start(move || store.delete_tenant(tenant));
+    }
+    let blocked = wait_until_blocked_by(&mut observer, waiter_pid, holder_pid) && delete.running();
+    run(&mut holder, "COMMIT");
+    let result = delete.get().unwrap();
+
+    // THEN the delete waited for the agent, then refused, and the tenant and its agent remain
+    assert!(blocked);
+    assert_eq!(result, TENANT_IN_USE);
+    assert!(store.get_tenant(tenant).unwrap().is_some());
+    assert!(store.get_agent(&format!("late-agent-{tenant}")).unwrap().is_some());
+}
+
 // ── Self-service password change and enable (#145) ───────────────────────────
 
 /// A user with two sessions: the caller's (`keep`) and another (`other`).
@@ -2453,4 +2566,178 @@ fn given_either_bytea_output_setting_when_bytes_are_read_then_they_are_decoded_t
         );
         assert!(res.bytea(0, 1).unwrap().is_empty(), "bytea_output={output}");
     }
+}
+
+// ── Tenant suspension and deletion against sign-ins and memberships ─────────
+
+#[test]
+fn given_a_suspension_in_flight_when_a_user_of_the_tenant_signs_in_changing_its_password_then_it_waits_and_changes_nothing()
+ {
+    let schema = schema_or_skip!();
+    // GIVEN a user of a tenant
+    let (store, waiter_pid) = open_shared(&schema);
+    let tenant = store
+        .create_tenant(&format!("pausing-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    let old_hash = format!("old-{}", unique_suffix());
+    let user_id = store
+        .create_user(
+            tenant,
+            &format!("pausing-{}@test.example", unique_suffix()),
+            &old_hash,
+            Level::Admin,
+        )
+        .unwrap()
+        .expect("a free login");
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut change: BackgroundCall<Result<Option<i32>, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(&schema);
+    let mut observer = side_connection(&schema);
+    let holder_pid = holder.backend_pid();
+
+    // WHEN the tenant is being suspended while the user signs in with its password and a new one
+    run(&mut holder, "BEGIN");
+    run(
+        &mut holder,
+        &format!("UPDATE tenants SET suspended=TRUE WHERE tenant_id={tenant}"),
+    );
+    {
+        let store = Arc::clone(&store);
+        let session = make_session(user_id, &format!("pausing-token-{}", unique_suffix()), FAR_FUTURE_MS);
+        let old_hash = old_hash.clone();
+        change.start(move || store.update_user_password_if_current_and_create_session(&session, &old_hash, "new-hash"));
+    }
+    let blocked = wait_until_blocked_by(&mut observer, waiter_pid, holder_pid) && change.running();
+    run(&mut holder, "COMMIT");
+    let result = change.get().unwrap();
+
+    // THEN the sign-in waited for the suspension, then changed nothing and started no session
+    assert!(blocked);
+    assert_eq!(result, None);
+    assert_eq!(store.get_user(user_id).unwrap().unwrap().password_hash, old_hash);
+}
+
+/// What became of a membership change that raced a real tenant deletion: see
+/// [`race_with_tenant_deletion`].
+struct DeletionRace {
+    /// The deletion locked the tenant's groups and then waited for its first
+    /// user, which a side connection held.
+    deletion_waited: bool,
+    /// The change then waited for the deletion.
+    change_waited: bool,
+    deleted: Result<i32, StoreError>,
+    changed: Result<i32, StoreError>,
+}
+
+/// Runs the real `delete_tenant` of a suspended tenant against a membership
+/// change of one of its users, `target`, a user of `target_level`, at the one
+/// point where lock order decides whether the two deadlock: the deletion holds
+/// every group of the tenant and has not yet locked `target`. A side
+/// connection holds the tenant's first user (a viewer made before `target`,
+/// so the deletion, which locks users in id order, waits there first) until
+/// `change` is waiting for the deletion, then lets it go. A change that held
+/// `target` before a group the deletion holds deadlocks with it here, and
+/// PostgreSQL aborts one of them.
+fn race_with_tenant_deletion(
+    schema: &TestSchema,
+    target_level: Level,
+    change: impl FnOnce(&Synchronized<PostgresStore>, i64, &[GroupRecord], i64) -> Result<i32, StoreError> + Send + 'static,
+) -> DeletionRace {
+    let (store, deletion_pid) = open_shared(schema);
+    let (changer, change_pid) = open_shared(schema);
+    let tenant = store
+        .create_tenant(&format!("closing-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    let new_user = |level: Level| {
+        store
+            .create_user(
+                tenant,
+                &format!("closing-{}@test.example", unique_suffix()),
+                "hash",
+                level,
+            )
+            .unwrap()
+            .expect("a free login")
+    };
+    let first_user = new_user(Level::Viewer);
+    let target = new_user(target_level);
+    assert!(first_user < target, "the deletion locks the held user first");
+    assert_eq!(store.set_tenant_suspended(tenant, true).unwrap(), 1);
+    let groups = store.list_groups(tenant).unwrap();
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut deletion: BackgroundCall<Result<i32, StoreError>> = BackgroundCall::new();
+    let mut changing: BackgroundCall<Result<i32, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(schema);
+    let mut observer = side_connection(schema);
+    let holder_pid = holder.backend_pid();
+
+    run(&mut holder, "BEGIN");
+    run(
+        &mut holder,
+        &format!("SELECT 1 FROM users WHERE user_id={first_user} FOR UPDATE"),
+    );
+    {
+        let store = Arc::clone(&store);
+        deletion.start(move || store.delete_tenant(tenant));
+    }
+    let deletion_waited = wait_until_blocked_by(&mut observer, deletion_pid, holder_pid) && deletion.running();
+    {
+        let changer = Arc::clone(&changer);
+        changing.start(move || change(&changer, tenant, &groups, target));
+    }
+    let change_waited = wait_until_blocked_by(&mut observer, change_pid, deletion_pid) && changing.running();
+    run(&mut holder, "ROLLBACK");
+    DeletionRace {
+        deletion_waited,
+        change_waited,
+        deleted: deletion.get(),
+        changed: changing.get(),
+    }
+}
+
+fn group_id_of(groups: &[GroupRecord], level: Level) -> i64 {
+    groups
+        .iter()
+        .find(|group| group.level == level)
+        .expect("the tenant's group")
+        .group_id
+}
+
+#[test]
+fn given_a_tenant_deletion_holding_the_groups_when_a_member_is_added_to_one_then_the_add_waits_and_neither_deadlocks() {
+    let schema = schema_or_skip!();
+    // GIVEN a suspended tenant with a viewer
+    // WHEN the tenant is deleted, and the viewer is added to the operator group while the deletion holds the
+    // tenant's groups and has not yet locked the viewer
+    let race = race_with_tenant_deletion(&schema, Level::Viewer, |store, tenant, groups, user_id| {
+        store.add_group_member(tenant, group_id_of(groups, Level::Operator), user_id)
+    });
+
+    // THEN the add waited for the deletion before it held the user, so the deletion went through without a
+    // deadlock, and the add then found nothing to add to
+    assert!(race.deletion_waited);
+    assert!(race.change_waited);
+    assert_eq!(race.deleted.unwrap(), 1, "the deletion deadlocked with the add");
+    assert_eq!(race.changed.unwrap(), 0, "the add deadlocked with the deletion");
+}
+
+#[test]
+fn given_a_tenant_deletion_holding_the_groups_when_a_users_last_group_is_removed_then_the_removal_waits_and_neither_deadlocks()
+ {
+    let schema = schema_or_skip!();
+    // GIVEN a suspended tenant with an operator whose only group is the operator group
+    // WHEN the tenant is deleted, and the operator is taken out of its only group (which puts it in the viewer
+    // group) while the deletion holds the tenant's groups and has not yet locked the operator
+    let race = race_with_tenant_deletion(&schema, Level::Operator, |store, tenant, groups, user_id| {
+        store.remove_group_member(tenant, group_id_of(groups, Level::Operator), user_id)
+    });
+
+    // THEN the removal waited for the deletion before it held the user, so the deletion went through without a
+    // deadlock, and the removal then found nothing to take away
+    assert!(race.deletion_waited);
+    assert!(race.change_waited);
+    assert_eq!(race.deleted.unwrap(), 1, "the deletion deadlocked with the removal");
+    assert_eq!(race.changed.unwrap(), 0, "the removal deadlocked with the deletion");
 }

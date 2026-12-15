@@ -75,6 +75,17 @@ pub fn parse_session_identity(user_id: &str) -> Option<SessionIdentity> {
 struct Binding {
     agent_id: String,
     generation: u64,
+    /// Held while the agent's tenant is suspended (ADR-0018): the key is not
+    /// accepted, but its generation is kept, so the agent's open sessions are
+    /// current again once the tenant is resumed.
+    held: bool,
+}
+
+impl Binding {
+    /// Whether the key is accepted: approved and not held.
+    fn accepted(&self) -> bool {
+        !self.held
+    }
 }
 
 #[derive(Debug)]
@@ -139,12 +150,20 @@ impl ZapHandler {
     /// Registers an approved key. `agent_id` becomes the authenticated
     /// identity for peers using this key; an empty `agent_id` leaves the key
     /// approved but without a bound identity.
+    ///
+    /// Binding the agent its key is already bound to keeps the generation, so
+    /// its live sessions stay valid: a second approve changes nothing, and a
+    /// key held for a suspended tenant is accepted again when it is resumed.
     pub fn add_key(&self, z85_key: &str, agent_id: &str) {
         let mut keys = self.inner.keys.write().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = keys.approved.get(z85_key)
+        if let Some(existing) = keys.approved.get_mut(z85_key)
             && existing.agent_id == agent_id
         {
-            return; // same binding again (for example a second approve): live sessions stay valid
+            if existing.held {
+                existing.held = false;
+                log::debug!("ZAP key released bound_agent_id={agent_id}");
+            }
+            return;
         }
         // A fresh approval gets a fresh generation, so a session opened before
         // the key was removed (agent deleted, then approved again with the same
@@ -156,6 +175,7 @@ impl ZapHandler {
             Binding {
                 agent_id: agent_id.to_string(),
                 generation,
+                held: false,
             },
         );
         log::debug!(
@@ -187,29 +207,52 @@ impl ZapHandler {
         bound
     }
 
+    /// Stops accepting `z85_key` while its agent's tenant is suspended, only
+    /// while it is bound to `agent_id`, and says whether it was. Unlike
+    /// [`ZapHandler::remove_key_bound_to`], the binding and its generation are
+    /// kept: new handshakes are refused and open sessions' frames are dropped
+    /// until [`ZapHandler::add_key`] binds the same agent again, which makes
+    /// those sessions current again. Deleting the agent removes the held key,
+    /// so a later approval still gets a new generation (#183).
+    pub fn hold_key_bound_to(&self, z85_key: &str, agent_id: &str) -> bool {
+        let mut keys = self.inner.keys.write().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match keys.approved.get_mut(z85_key) {
+            Some(binding) if binding.agent_id == agent_id => {
+                binding.held = true;
+                log::debug!("ZAP key held bound_agent_id={agent_id}");
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the key is approved and not held.
     pub fn has_key(&self, z85_key: &str) -> bool {
         let keys = self.inner.keys.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        keys.approved.contains_key(z85_key)
+        keys.approved.get(z85_key).is_some_and(Binding::accepted)
     }
 
     /// The agent_id bound to an approved key, or `None` when the key is
-    /// unknown or was added without an identity.
+    /// unknown, held, or was added without an identity.
     pub fn user_id_for_key(&self, z85_key: &str) -> Option<String> {
         let keys = self.inner.keys.read().unwrap_or_else(|poisoned| poisoned.into_inner());
         keys.approved
             .get(z85_key)
-            .filter(|binding| !binding.agent_id.is_empty())
+            .filter(|binding| binding.accepted() && !binding.agent_id.is_empty())
             .map(|binding| binding.agent_id.clone())
     }
 
     /// The approval generation of an approved key: it changes whenever the
     /// key is approved afresh (added after being removed, or for another
     /// agent_id) and stays the same when the same binding is added again.
-    /// `None` when the key is not approved. Sessions opened under an older
-    /// generation are stale (#183).
+    /// `None` when the key is not approved or is held. Sessions opened under
+    /// an older generation are stale (#183).
     pub fn generation_for_key(&self, z85_key: &str) -> Option<u64> {
         let keys = self.inner.keys.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-        keys.approved.get(z85_key).map(|binding| binding.generation)
+        keys.approved
+            .get(z85_key)
+            .filter(|binding| binding.accepted())
+            .map(|binding| binding.generation)
     }
 
     /// Asks the thread to stop and waits for it. Harmless when already stopped.
@@ -253,7 +296,8 @@ impl Inner {
             raw.copy_from_slice(&parts[6]);
             let z85 = z85_encode(&raw);
             let keys = self.keys.read().unwrap_or_else(|poisoned| poisoned.into_inner());
-            let binding = keys.approved.get(&z85);
+            // A held key (its tenant is suspended) is refused like an unknown one.
+            let binding = keys.approved.get(&z85).filter(|binding| binding.accepted());
             verdict.allow = binding.is_some();
             // Issue #144: the identity names the key too, so the server can
             // tell a session of a replaced key from the current one.

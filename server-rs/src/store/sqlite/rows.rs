@@ -58,7 +58,7 @@ fn int32(row: &Row<'_>, idx: usize) -> Result<i32> {
     Ok(int(row, idx)? as i32)
 }
 
-fn flag(row: &Row<'_>, idx: usize) -> Result<bool> {
+pub(super) fn flag(row: &Row<'_>, idx: usize) -> Result<bool> {
     Ok(int32(row, idx)? != 0)
 }
 
@@ -151,7 +151,11 @@ fn level(row: &Row<'_>, idx: usize) -> Result<Level> {
 }
 
 /// `tenant_id,name,is_global,suspended,created_at`.
-pub(super) const TENANT_COLUMNS: &str = "tenant_id,name,is_global,suspended,created_at";
+/// The columns of `row_to_tenant`, read `FROM tenants`, with the tenant's
+/// agent and user counts.
+pub(super) const TENANT_COLUMNS: &str = "tenant_id,name,is_global,suspended,created_at,\
+    (SELECT COUNT(*) FROM agents a WHERE a.tenant_id=tenants.tenant_id),\
+    (SELECT COUNT(*) FROM users u WHERE u.tenant_id=tenants.tenant_id)";
 
 pub(super) fn row_to_tenant(row: &Row<'_>) -> Result<TenantRecord> {
     Ok(TenantRecord {
@@ -160,6 +164,8 @@ pub(super) fn row_to_tenant(row: &Row<'_>) -> Result<TenantRecord> {
         is_global: flag(row, 2)?,
         suspended: flag(row, 3)?,
         created_at: int(row, 4)?,
+        agent_count: int(row, 5)?,
+        user_count: int(row, 6)?,
     })
 }
 
@@ -174,7 +180,7 @@ pub(super) fn row_to_group(row: &Row<'_>) -> Result<GroupRecord> {
 
 /// A user and the highest of their groups (viewer when they have none, which
 /// the store never leaves them with), read by `row_to_user` from `users u`.
-pub(super) const USER_SELECT: &str = "SELECT u.user_id,u.tenant_id,u.login,u.password_hash,COALESCE((SELECT MAX(g.level) FROM user_groups ug JOIN groups g ON g.group_id=ug.group_id WHERE ug.user_id=u.user_id),1),u.built_in,u.disabled FROM users u";
+pub(super) const USER_SELECT: &str = "SELECT u.user_id,u.tenant_id,u.login,u.password_hash,COALESCE((SELECT MAX(g.level) FROM user_groups ug JOIN groups g ON g.group_id=ug.group_id WHERE ug.user_id=u.user_id),1),u.built_in,u.disabled,u.password_change_required FROM users u";
 
 pub(super) fn row_to_user(row: &Row<'_>) -> Result<UserRecord> {
     Ok(UserRecord {
@@ -185,6 +191,7 @@ pub(super) fn row_to_user(row: &Row<'_>) -> Result<UserRecord> {
         level: level(row, 4)?,
         built_in: flag(row, 5)?,
         disabled: flag(row, 6)?,
+        password_change_required: flag(row, 7)?,
     })
 }
 
@@ -195,6 +202,7 @@ pub(super) fn row_to_session(row: &Row<'_>) -> Result<SessionRecord> {
         user_id: int(row, 1)?,
         login: text(row, 2)?,
         tenant_id: int(row, 3)?,
+        user_tenant_id: int(row, 3)?,
         global: flag(row, 4)?,
         level: level(row, 5)?,
         created_at: int(row, 6)?,

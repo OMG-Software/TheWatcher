@@ -105,6 +105,74 @@ fn given_a_key_bound_to_an_agent_when_it_is_removed_for_that_agent_then_it_is_go
 }
 
 #[test]
+fn given_a_key_bound_to_an_agent_when_it_is_held_for_that_agent_then_it_is_no_longer_accepted() {
+    // GIVEN a key bound to agent-alpha
+    let (_ctx, zap) = handler();
+    zap.add_key(KEY_A, "agent-alpha");
+
+    // WHEN it is held as agent-alpha's key, as a suspension of its tenant does
+    let held = zap.hold_key_bound_to(KEY_A, "agent-alpha");
+
+    // THEN it was held, and nothing accepts it: no identity and no current generation
+    assert!(held);
+    assert!(!zap.has_key(KEY_A));
+    assert_eq!(zap.user_id_for_key(KEY_A), None);
+    assert_eq!(zap.generation_for_key(KEY_A), None);
+}
+
+#[test]
+fn given_a_key_bound_to_one_agent_when_it_is_held_for_another_then_it_stays_accepted() {
+    // GIVEN a key bound to agent-alpha
+    let (_ctx, zap) = handler();
+    zap.add_key(KEY_A, "agent-alpha");
+    let before = zap.generation_for_key(KEY_A);
+
+    // WHEN it is held as the key of agent-beta, a record that shares it
+    let held = zap.hold_key_bound_to(KEY_A, "agent-beta");
+
+    // THEN nothing is held: agent-alpha keeps its key and its generation
+    assert!(!held);
+    assert_eq!(zap.user_id_for_key(KEY_A), Some("agent-alpha".to_string()));
+    assert_eq!(zap.generation_for_key(KEY_A), before);
+}
+
+#[test]
+fn given_a_held_key_when_its_agent_is_bound_again_then_it_gets_back_the_generation_it_had() {
+    // GIVEN a key bound to agent-alpha, then held
+    let (_ctx, zap) = handler();
+    zap.add_key(KEY_A, "agent-alpha");
+    let before = zap.generation_for_key(KEY_A);
+    assert!(zap.hold_key_bound_to(KEY_A, "agent-alpha"));
+
+    // WHEN agent-alpha is bound to it again, as a resume of its tenant does
+    zap.add_key(KEY_A, "agent-alpha");
+
+    // THEN it is accepted with the generation it had, so a session opened before the hold is current again
+    assert!(before.is_some());
+    assert_eq!(zap.user_id_for_key(KEY_A), Some("agent-alpha".to_string()));
+    assert_eq!(zap.generation_for_key(KEY_A), before);
+}
+
+#[test]
+fn given_a_held_key_when_its_agent_is_deleted_and_approved_again_then_it_gets_a_new_generation() {
+    // GIVEN a key bound to agent-alpha, then held
+    let (_ctx, zap) = handler();
+    zap.add_key(KEY_A, "agent-alpha");
+    let before = zap.generation_for_key(KEY_A);
+    assert!(zap.hold_key_bound_to(KEY_A, "agent-alpha"));
+
+    // WHEN agent-alpha is deleted, which removes its key, and is approved again with it
+    let removed = zap.remove_key_bound_to(KEY_A, "agent-alpha");
+    zap.add_key(KEY_A, "agent-alpha");
+
+    // THEN the held key was removed, and the new approval has a new generation (#183)
+    assert!(removed);
+    assert!(before.is_some());
+    assert!(zap.generation_for_key(KEY_A).is_some());
+    assert_ne!(zap.generation_for_key(KEY_A), before);
+}
+
+#[test]
 fn given_a_bound_key_when_removed_then_the_binding_disappears() {
     // GIVEN a key bound to agent-alpha
     let (_ctx, zap) = handler();
@@ -272,6 +340,23 @@ fn given_a_peer_with_an_unapproved_key_when_it_connects_then_nothing_is_delivere
     let _dealer = world.connect_dealer(&world.stranger_keys);
 
     // THEN nothing is delivered
+    assert!(world.router.recv_msg(0).is_err());
+}
+
+#[test]
+fn given_an_approved_key_held_before_a_new_peer_connects_when_it_connects_then_the_handshake_is_refused() {
+    // GIVEN a CURVE ROUTER served by a ZapHandler with one approved agent key
+    let world = CurveWorld::new();
+
+    // WHEN the key is held, as a suspension of the agent's tenant does, before a new peer connects with it
+    assert!(
+        world
+            .zap
+            .hold_key_bound_to(&world.agent_keys.public_key_z85, "agent-alpha")
+    );
+    let _dealer = world.connect_dealer(&world.agent_keys);
+
+    // THEN the handshake is refused
     assert!(world.router.recv_msg(0).is_err());
 }
 

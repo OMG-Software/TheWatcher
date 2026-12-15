@@ -646,6 +646,29 @@ fn given_a_global_admin_adding_a_group_member_when_it_is_demoted_while_it_waits_
     );
 }
 
+// ── Tenants ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn given_a_global_admin_renaming_a_tenant_when_it_is_demoted_while_it_waits_then_the_name_is_unchanged() {
+    // GIVEN a global admin's rename of a tenant, waiting for the change lock
+    let race = Revocation::new();
+    let global_admin = race.global_admin;
+    let tenant = race.tenant;
+
+    // WHEN the admin is demoted before the rename gets the lock
+    let status = race.send_then_revoke(
+        "PUT",
+        format!("/api/tenants/{tenant}"),
+        "gadmin",
+        json!({ "name": "Renamed late" }),
+        |race| race.leave_group(GLOBAL_TENANT_ID, Level::Admin, global_admin),
+    );
+
+    // THEN the level is checked again under the lock: 403, and the tenant keeps its name
+    assert_eq!(status, 403);
+    assert_eq!(race.store().get_tenant(tenant).unwrap().unwrap().name, "t");
+}
+
 #[test]
 fn given_the_operator_fixture_when_it_is_built_then_the_operator_reaches_the_agent() {
     // GIVEN the fixture

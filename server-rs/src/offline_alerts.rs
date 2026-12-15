@@ -1,7 +1,7 @@
 //! The offline rule and the "agent has gone offline" alert (port of
 //! `server/offline_alerts.{hpp,cpp}`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -201,16 +201,32 @@ impl OfflineAlerts {
     }
 
     /// Marks approved, connected agents silent for longer than their timeout as
-    /// offline (agents in maintenance are skipped) and returns their ids.
-    /// Does nothing when detection is disabled.
+    /// offline and returns their ids. Agents in maintenance are skipped, and so
+    /// are agents of a suspended tenant (ADR-0018): the data plane drops their
+    /// frames on purpose, so their silence is no loss, and the resume restarts
+    /// their timeout. Does nothing when detection is disabled.
     pub fn mark_silent_agents_offline(&self, now_ms: i64) -> StoreResult<Vec<String>> {
         let mut gone = Vec::new();
         if !self.detection_enabled()? {
             return Ok(gone);
         }
 
+        // One read per tenant, not per agent. A tenant that is gone counts as
+        // suspended, as in the data plane.
+        let mut suspended: HashMap<i64, bool> = HashMap::new();
         for agent in self.store.list_approved_agents()? {
             if !agent.connected || agent.maintenance || agent.last_seen <= 0 {
+                continue;
+            }
+            let tenant_suspended = match suspended.get(&agent.tenant_id) {
+                Some(known) => *known,
+                None => {
+                    let read = self.store.tenant_suspended(agent.tenant_id)?.unwrap_or(true);
+                    suspended.insert(agent.tenant_id, read);
+                    read
+                }
+            };
+            if tenant_suspended {
                 continue;
             }
             let timeout_s = self.timeout_seconds_for(agent.heartbeat_interval)?;
@@ -224,7 +240,7 @@ impl OfflineAlerts {
 
     /// Marks silent agents offline, then raises a Heartbeat alert for each
     /// approved, disconnected agent that has none open, except
-    /// operator-disconnected ones. Returns the number raised. Does nothing when
+    /// operator-disconnected ones and those of a suspended tenant. Returns the number raised. Does nothing when
     /// offline detection is disabled.
     pub fn raise_for_offline_agents(&self, now_ms: i64) -> StoreResult<i32> {
         if !self.detection_enabled()? {

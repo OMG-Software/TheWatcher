@@ -49,6 +49,29 @@ use crate::store::{Store, StoreResult, make_store};
 use crate::zap::ZapHandler;
 use startup_signal::StartupSignal;
 
+/// Binds the key of every approved agent in ZAP so agents reconnect after a
+/// server restart without being approved again, and returns how many were
+/// bound. SEC-04: each key is bound to its agent_id so ZAP can report the
+/// authenticated identity of every CURVE peer. A suspended tenant's agents
+/// stay out until it is resumed (ADR-0018).
+pub fn bind_approved_agent_keys(store: &dyn Store, zap: &ZapHandler) -> StoreResult<usize> {
+    let suspended: HashSet<i64> = store
+        .list_tenants()?
+        .into_iter()
+        .filter(|tenant| tenant.suspended)
+        .map(|tenant| tenant.tenant_id)
+        .collect();
+    let mut bound = 0;
+    for agent in store.list_agents()? {
+        if agent.approved && !agent.curve_public_key_z85.is_empty() && !suspended.contains(&agent.tenant_id) {
+            zap.add_key(&agent.curve_public_key_z85, &agent.agent_id);
+            log::debug!("Loaded approved agent key into ZAP id={}", agent.agent_id);
+            bound += 1;
+        }
+    }
+    Ok(bound)
+}
+
 /// Wall-clock milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
     crate::api::now_ms()
@@ -228,16 +251,8 @@ impl Server {
         // #43: built once the pipeline exists; the engine routes its alerts through it.
         let status_engine = StatusEngine::with_pipeline(Arc::clone(&store), Arc::clone(&alerts));
 
-        // Pre-load all already-approved agents into the ZAP key set so they can
-        // reconnect after a server restart without needing re-approval. SEC-04:
-        // each key is bound to its agent_id so ZAP can report the authenticated
-        // identity for every CURVE peer.
-        for agent in store.list_agents()? {
-            if agent.approved {
-                zap.add_key(&agent.curve_public_key_z85, &agent.agent_id);
-                log::debug!("Loaded approved agent key into ZAP id={}", agent.agent_id);
-            }
-        }
+        let bound = bind_approved_agent_keys(&*store, &zap)?;
+        log::debug!("Loaded {bound} approved agent keys into ZAP");
 
         Ok(Self {
             config,
@@ -456,7 +471,16 @@ impl Server {
     /// The once-a-second work: offline scan and route expiry, escalation,
     /// maintenance, command eviction and the scheduled report.
     fn tick(&self, state: &mut LoopState, router: &zmq::Socket, now: i64) -> anyhow::Result<()> {
-        let scanned = Self::scan_offline_agents(state, now);
+        // The whole scan, from reading the agents to raising their alerts, is
+        // one step for a suspension or resume (Api::suspension_gate): it never
+        // reads an agent from before a resume restarted its timeout with the
+        // tenant's flag from after it, and never alerts on an agent whose
+        // tenant was suspended after it was read. The scan waits for no lock
+        // of the API, and queues the alerts' webhooks rather than sending them.
+        let scanned = {
+            let _suspension_gate = self.api.api().suspension_gate();
+            Self::scan_offline_agents(state, now)
+        };
         // Routes expire whether or not offline detection is on, and whether
         // or not the scan worked: the API refuses commands for an agent with
         // no route, and a silent agent's route is dead whether or not its

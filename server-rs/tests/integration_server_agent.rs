@@ -20,6 +20,12 @@ use thewatcher::stop::StopSource;
 use thewatcher_agent::enrollment::EnrollTimings;
 use thewatcher_agent::runtime::{Agent, AgentTimings};
 
+/// How long a queued DISCONNECT is given to be recorded. It goes out on the
+/// server loop's next pass, and the real agent, which collects metrics every
+/// second, acknowledges it between collections: on a busy Windows runner that
+/// took longer than 5 s (PR 215). `eventually` returns as soon as it holds.
+const DISCONNECT_WAIT: Duration = Duration::from_secs(15);
+
 /// Stops the agent before it is dropped (and so joined), even when an assertion fails.
 struct AgentGuard(Agent);
 
@@ -174,11 +180,14 @@ fn disconnected_agent() -> Lifecycle {
 
 #[test]
 fn given_a_connected_real_agent_when_a_disconnect_is_queued_then_the_server_records_the_agent_as_disconnected() {
+    // GIVEN a connected real agent
+    // WHEN a DISCONNECT is queued for it
     let life = disconnected_agent();
 
+    // THEN the server records it as disconnected once the agent acknowledges it
     assert!(eventually(
         || find_agent(&life.fx.client, &life.agent_id).is_some_and(|agent| agent["connected"] == false),
-        Duration::from_secs(5),
+        DISCONNECT_WAIT,
         Duration::from_millis(100)
     ));
 }
