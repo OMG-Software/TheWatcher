@@ -460,9 +460,17 @@ fn given_a_session_header_that_is_not_a_session_id_when_a_request_carries_it_the
     let w = world();
     let upper = session_id_of("g-admin").to_uppercase();
     let short = &session_id_of("g-admin")[..31];
+    let not_hex = "g".repeat(32);
     // WHEN a request names a session that is not a session id
-    for value in ["admin", "1", short, upper.as_str(), &"g".repeat(32)] {
-        // THEN it is refused as malformed
-        assert_eq!(send_as(&w, "GET", "/api/agents", "g-admin", value), 400, "{value:?}");
+    let cases = [
+        ("a word", "admin"),
+        ("a number", "1"),
+        ("one digit short", short),
+        ("capitals", upper.as_str()),
+        ("not hex", not_hex.as_str()),
+    ];
+    for (case, value) in cases {
+        // THEN it is refused as malformed (the message names the case, not the value: it holds a session id)
+        assert_eq!(send_as(&w, "GET", "/api/agents", "g-admin", value), 400, "{case}");
     }
 }
