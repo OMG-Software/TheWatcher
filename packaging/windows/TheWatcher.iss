@@ -616,6 +616,11 @@ begin
       Args := Args + ' --enrollment-token ' + QuoteArgument(AgentToken);
     RunChecked(Exe, Args, 'create the agent config');
     AgentConfigCreatedNow := True;
+    // The server refuses every new agent without its tenant's token (ADR-0021): say why this
+    // one will never appear as pending.
+    if AgentToken = '' then
+      PostInstallNote := 'No enrollment token was given, so this agent cannot enroll.' + #13#10 +
+                         'Add ENROLLMENT_TOKEN=YOUR_TOKEN, the enrollment token of the agent''s tenant (its admins see it on the dashboard''s Agents page), to ' + Conf + ' and restart the TheWatcherAgent service.';
   end;
 
   RegisterService('TheWatcherAgent', Exe, Conf);

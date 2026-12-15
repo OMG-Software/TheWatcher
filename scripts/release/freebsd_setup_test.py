@@ -426,6 +426,13 @@ class GivenAnAgentPackageOnFreeBSD(HostCase):
         )
         self.assertEqual(self.host.rc("thewatcher_agent_enable"), "YES")
         self.assertTrue(self.host.called("service thewatcher_agent start"), self.host.calls())
+        self.assertNotIn("no ENROLLMENT_TOKEN", result.stderr)
+
+    def test_when_there_is_no_token_then_the_setup_warns_that_the_agent_cannot_enroll(self):
+        result = self.host.run("agent", "setup", THEWATCHER_SERVER="monitor.example.internal")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("warning: no ENROLLMENT_TOKEN was given, so this agent cannot enroll", result.stderr)
+        self.assertIn("TheWatcherAgent.conf", result.stderr)
 
     def test_when_the_agent_runs_then_it_has_its_own_user(self):
         self.host.run("agent", "setup", THEWATCHER_SERVER="monitor.example.internal")

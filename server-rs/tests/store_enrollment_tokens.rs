@@ -8,7 +8,9 @@ use support::store_backend::{db_path, store_scenarios};
 use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::sodium::generic_hash_hex;
 use thewatcher_server::store::sqlite::SqliteStore;
-use thewatcher_server::store::{AgentRecord, EnrollmentTenant, NewTenant, OLDER_SCHEMA, SCHEMA_VERSION_SETTING, Store};
+use thewatcher_server::store::{
+    AgentRecord, EnrollmentTenant, NewTenant, OLDER_SCHEMA, PendingWrite, SCHEMA_VERSION_SETTING, Store,
+};
 
 fn new_tenant(store: &dyn Store, name: &str) -> i64 {
     store
@@ -57,26 +59,89 @@ store_scenarios! {
 
         // WHEN a pending agent of Acme is stored with that token
         // THEN it is stored
-        assert!(store.upsert_pending_agent(&pending("with-current", acme), &token).unwrap());
+        assert_eq!(
+            store.upsert_pending_agent(&pending("with-current", acme), &token).unwrap(),
+            PendingWrite::Stored
+        );
         assert!(store.get_agent("with-current").unwrap().is_some());
 
         // WHEN one is stored with another tenant's token
         // THEN nothing is stored
         let global = token_of(store, GLOBAL_TENANT_ID);
-        assert!(!store.upsert_pending_agent(&pending("with-other", acme), &global).unwrap());
+        assert_eq!(
+            store.upsert_pending_agent(&pending("with-other", acme), &global).unwrap(),
+            PendingWrite::TokenChanged
+        );
         assert!(store.get_agent("with-other").unwrap().is_none());
 
         // WHEN Acme's token is replaced after a request looked the old one up, and its agent is stored with it
         let new = store.replace_enrollment_token(acme, 2).unwrap().expect("Acme exists").token;
         // THEN nothing is stored
-        assert!(!store.upsert_pending_agent(&pending("with-old", acme), &token).unwrap());
+        assert_eq!(
+            store.upsert_pending_agent(&pending("with-old", acme), &token).unwrap(),
+            PendingWrite::TokenChanged
+        );
         assert!(store.get_agent("with-old").unwrap().is_none());
 
         // WHEN Acme is suspended and an agent is stored with its current token
         assert_eq!(store.set_tenant_suspended(acme, true).unwrap(), 1);
         // THEN nothing is stored
-        assert!(!store.upsert_pending_agent(&pending("while-suspended", acme), &new).unwrap());
+        assert_eq!(
+            store.upsert_pending_agent(&pending("while-suspended", acme), &new).unwrap(),
+            PendingWrite::TokenChanged
+        );
         assert!(store.get_agent("while-suspended").unwrap().is_none());
+    }
+
+    given_stored_agents_when_a_pending_write_meets_them_then_only_a_pending_record_of_its_tenant_with_its_key_is_updated(store) {
+        // GIVEN tenant Acme with a pending agent holding key K, a pending agent with no key yet, an approved and a
+        // rejected agent, and a pending agent of the global tenant
+        let acme = new_tenant(store, "Acme");
+        let token = token_of(store, acme);
+        let keyed = |agent_id: &str, tenant_id: i64, key: &str, hostname: &str| AgentRecord {
+            curve_public_key_z85: key.to_string(),
+            hostname: hostname.to_string(),
+            last_seen: 7,
+            ..pending(agent_id, tenant_id)
+        };
+        store.upsert_agent(&keyed("pending", acme, "K", "old")).unwrap();
+        store.upsert_agent(&keyed("keyless", acme, "", "old")).unwrap();
+        add_agent(store, acme, "approved", true, false);
+        add_agent(store, acme, "rejected", false, true);
+        store.upsert_agent(&keyed("global-pending", GLOBAL_TENANT_ID, "K", "old")).unwrap();
+
+        // WHEN Acme's pending agent asks again with its key
+        // THEN its record is updated
+        assert_eq!(
+            store.upsert_pending_agent(&keyed("pending", acme, "K", "new"), &token).unwrap(),
+            PendingWrite::Stored
+        );
+        assert_eq!(store.get_agent("pending").unwrap().unwrap().hostname, "new");
+
+        // WHEN the keyless pending agent asks with a key
+        // THEN its record takes the key
+        assert_eq!(
+            store.upsert_pending_agent(&keyed("keyless", acme, "K2", "new"), &token).unwrap(),
+            PendingWrite::Stored
+        );
+        assert_eq!(store.get_agent("keyless").unwrap().unwrap().curve_public_key_z85, "K2");
+
+        // WHEN a write meets a pending record holding another key, an approved record, a rejected record, or
+        // another tenant's record
+        // THEN nothing is written, and each record is as it was (SEC-06, ADR-0021)
+        for agent_id in ["pending", "approved", "rejected", "global-pending"] {
+            let before = store.get_agent(agent_id).unwrap().unwrap();
+            assert_eq!(
+                store.upsert_pending_agent(&keyed(agent_id, acme, "OTHER", "attacker"), &token).unwrap(),
+                PendingWrite::RecordChanged,
+                "{agent_id}"
+            );
+            let after = store.get_agent(agent_id).unwrap().unwrap();
+            assert_eq!(after.tenant_id, before.tenant_id, "{agent_id}");
+            assert_eq!(after.curve_public_key_z85, before.curve_public_key_z85, "{agent_id}");
+            assert_eq!(after.hostname, before.hostname, "{agent_id}");
+            assert_eq!(after.last_seen, before.last_seen, "{agent_id}");
+        }
     }
 
     given_a_new_database_when_the_global_tenants_token_is_read_then_it_is_a_48_character_hex_token_that_finds_the_global_tenant(store) {

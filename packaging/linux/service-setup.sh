@@ -250,6 +250,11 @@ create_config() {
     else
         "${binary}" --init-config --config "${conf}" --server-host "${THEWATCHER_SERVER}" ||
             die "could not create ${config_dir}/${config_name}"
+        # The server refuses every new agent without its tenant's token
+        # (ADR-0021), so say why this one will never appear as pending.
+        warn "no ENROLLMENT_TOKEN was given, so this agent cannot enroll. Add ENROLLMENT_TOKEN=YOUR_TOKEN," \
+            "the enrollment token of the agent's tenant (its admins see it on the dashboard's Agents page)," \
+            "to ${config_dir}/${config_name} and restart the agent"
     fi
 }
 

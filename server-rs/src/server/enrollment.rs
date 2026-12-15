@@ -17,7 +17,7 @@ use super::data_plane::peer_address_of;
 use super::{LoopState, Server, now_ms};
 use crate::agent_id::is_valid_agent_id;
 use crate::peer_address::parse_peer_ip;
-use crate::store::AgentRecord;
+use crate::store::{AgentRecord, PendingWrite};
 
 const MAX_HOSTNAME_LEN: usize = 255;
 const MAX_PLATFORM_LEN: usize = 64;
@@ -32,6 +32,10 @@ const INVALID_TOKEN: &str = "invalid enrollment token";
 /// An approved agent of a suspended tenant: not "rejected", which the agent
 /// treats as final, so it keeps asking and is approved again once resumed.
 const TENANT_SUSPENDED: &str = "this agent's tenant is suspended; waiting for it to be resumed";
+/// The agent's record changed between the request's read and its write, on
+/// this server or another sharing the database. Not "rejected": the agent asks
+/// again, and the next request is answered from the record as it now is.
+const RECORD_CHANGED: &str = "this agent's record changed while its request was handled; try again";
 /// A pending or rejected agent asking with another tenant's token.
 const OTHER_TENANT: &str = "this agent is enrolled in another tenant; an administrator must delete it there before it can enroll with this token";
 /// H-1 + SEC-05: per-agent and per-source rate limiting. Both maps are pruned
@@ -311,8 +315,9 @@ impl Server {
                 if !peer_ip.is_empty() {
                     existing.ip_address.clone_from(&peer_ip);
                 }
-                if !self.store.upsert_pending_agent(&existing, &request.enrollment_token)? {
-                    return Self::send_token_changed(enroll, agent_id, tenant_id);
+                let written = self.store.upsert_pending_agent(&existing, &request.enrollment_token)?;
+                if written != PendingWrite::Stored {
+                    return Self::send_not_written(enroll, written, agent_id, tenant_id);
                 }
             }
         } else {
@@ -356,8 +361,9 @@ impl Server {
                 last_seen: first_seen,
                 ..AgentRecord::default()
             };
-            if !self.store.upsert_pending_agent(&record, &request.enrollment_token)? {
-                return Self::send_token_changed(enroll, agent_id, tenant_id);
+            let written = self.store.upsert_pending_agent(&record, &request.enrollment_token)?;
+            if written != PendingWrite::Stored {
+                return Self::send_not_written(enroll, written, agent_id, tenant_id);
             }
             super::notice(&format!(
                 "New agent: {agent_id} ({}/{}) in tenant_id={tenant_id} - pending approval",
@@ -394,10 +400,25 @@ impl Server {
         Ok(())
     }
 
-    /// Answers a request whose token was replaced, or whose tenant was
-    /// suspended, after the token was looked up (ADR-0021): as any token that
-    /// finds no tenant is answered. The store wrote nothing.
-    fn send_token_changed(enroll: &zmq::Socket, agent_id: &str, tenant_id: i64) -> anyhow::Result<()> {
+    /// Answers a request whose pending record the store did not write
+    /// (ADR-0021). A token replaced, or a tenant suspended, after the token
+    /// was looked up is answered as any token that finds no tenant. A record
+    /// that changed after the request read it (another tenant's now, approved,
+    /// rejected or holding another key) is answered with [`RECORD_CHANGED`],
+    /// and the agent's next request is answered from the record as it is.
+    fn send_not_written(
+        enroll: &zmq::Socket,
+        written: PendingWrite,
+        agent_id: &str,
+        tenant_id: i64,
+    ) -> anyhow::Result<()> {
+        if written == PendingWrite::RecordChanged {
+            log::warn!(
+                "Enrollment not stored: the record of agent_id={agent_id} changed while it enrolled in \
+                 tenant_id={tenant_id}"
+            );
+            return Self::send_enroll_error(enroll, RECORD_CHANGED);
+        }
         log::warn!(
             "Enrollment rejected: the token of tenant_id={tenant_id} was replaced, or the tenant suspended, while \
              agent_id={agent_id} enrolled"

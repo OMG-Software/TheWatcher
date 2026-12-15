@@ -66,7 +66,7 @@ working document for audit, design review, and regression testing.
   the ZAP-authenticated identity is bound to the CURVE key: an approved agent
   cannot submit frames, ACK commands, or fetch config under another agent's
   id, and command ACKs are accepted only from the agent a command targeted.
-- Enrollment spoofing is limited by manual approval, server-key pinning, an
+- Enrollment spoofing is limited by manual approval, server-key pinning,
   the per-tenant enrollment token, strict field validation, and an
   immutable first-seen public key for pending records. First approval still
   relies on administrator judgment.

@@ -26,7 +26,7 @@ use thewatcher_server::store::postgres::PostgresStore;
 use thewatcher_server::store::postgres::raii::Connection;
 use thewatcher_server::store::{
     AgentConfigUpdate, AgentRecord, AlertCursor, AlertQuery, AlertRecord, Backend, EARLIER_DATABASE, LAST_ADMIN,
-    LogMatchRecord, MetricsRow, NEWER_SCHEMA, OLDER_SCHEMA, PasswordChangeStatus, SCHEMA_VERSION,
+    LogMatchRecord, MetricsRow, NEWER_SCHEMA, OLDER_SCHEMA, PasswordChangeStatus, PendingWrite, SCHEMA_VERSION,
     SCHEMA_VERSION_SETTING, SessionRecord, Store, StoreError, Synchronized, TENANT_IN_USE, WallClock,
 };
 
@@ -2764,7 +2764,7 @@ fn given_a_token_being_replaced_when_a_pending_agent_is_stored_with_the_old_one_
         .token;
     let agent_id = format!("rotating-agent-{}", unique_suffix());
     // Declared before the side connections so they close (and release the lock) first if an assertion fails.
-    let mut stored: BackgroundCall<Result<bool, StoreError>> = BackgroundCall::new();
+    let mut stored: BackgroundCall<Result<PendingWrite, StoreError>> = BackgroundCall::new();
     let mut holder = side_connection(&schema);
     let mut observer = side_connection(&schema);
     let holder_pid = holder.backend_pid();
@@ -2792,6 +2792,63 @@ fn given_a_token_being_replaced_when_a_pending_agent_is_stored_with_the_old_one_
 
     // THEN the store waited for the regenerate, then found the token replaced and stored nothing
     assert!(blocked);
-    assert!(!result.unwrap());
+    assert_eq!(result.unwrap(), PendingWrite::TokenChanged);
     assert!(store.get_agent(&agent_id).unwrap().is_none());
+}
+
+#[test]
+fn given_another_server_storing_the_same_new_agent_in_another_tenant_when_a_pending_agent_is_stored_then_it_waits_and_stores_nothing()
+ {
+    let schema = schema_or_skip!();
+    // GIVEN tenant Acme and its token
+    let (store, waiter_pid) = open_shared(&schema);
+    let acme = store
+        .create_tenant(&format!("racing-{}", unique_suffix()), 1)
+        .unwrap()
+        .expect("a free name");
+    let token = store
+        .get_enrollment_token(acme)
+        .unwrap()
+        .expect("every tenant has a token")
+        .token;
+    let agent_id = format!("racing-agent-{}", unique_suffix());
+    // Declared before the side connections so they close (and release the lock) first if an assertion fails.
+    let mut stored: BackgroundCall<Result<PendingWrite, StoreError>> = BackgroundCall::new();
+    let mut holder = side_connection(&schema);
+    let mut observer = side_connection(&schema);
+    let holder_pid = holder.backend_pid();
+
+    // WHEN another server has inserted the agent, pending in the global tenant with key K, but not committed, this
+    // server stores it for Acme with key ATTACKER after reading no record, and the other server then commits
+    run(&mut holder, "BEGIN");
+    run(&mut holder, "SET LOCAL lock_timeout = '5s'");
+    run(
+        &mut holder,
+        &format!(
+            "INSERT INTO agents(agent_id,tenant_id,curve_public_key_z85,hostname) \
+             VALUES('{agent_id}',{GLOBAL_TENANT_ID},'K','first')"
+        ),
+    );
+    {
+        let store = Arc::clone(&store);
+        let record = AgentRecord {
+            agent_id: agent_id.clone(),
+            tenant_id: acme,
+            curve_public_key_z85: "ATTACKER".to_string(),
+            hostname: "second".to_string(),
+            ..AgentRecord::default()
+        };
+        stored.start(move || store.upsert_pending_agent(&record, &token));
+    }
+    let blocked = wait_until_blocked_by(&mut observer, waiter_pid, holder_pid) && stored.running();
+    run(&mut holder, "COMMIT");
+    let result = stored.get();
+
+    // THEN the store waited for the other insert, then found the record another tenant's and wrote nothing
+    assert!(blocked);
+    assert_eq!(result.unwrap(), PendingWrite::RecordChanged);
+    let agent = store.get_agent(&agent_id).unwrap().expect("the other server's record");
+    assert_eq!(agent.tenant_id, GLOBAL_TENANT_ID);
+    assert_eq!(agent.curve_public_key_z85, "K");
+    assert_eq!(agent.hostname, "first");
 }

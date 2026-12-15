@@ -326,6 +326,20 @@ pub struct EnrollmentTenant {
     pub suspended: bool,
 }
 
+/// What [`Store::upsert_pending_agent`] did with a pending record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingWrite {
+    /// The record was written.
+    Stored,
+    /// The token is no longer the tenant's, or the tenant is suspended.
+    /// Nothing was written.
+    TokenChanged,
+    /// The agent's stored record is no longer a pending record that this one
+    /// may update: it belongs to another tenant, was approved or rejected, or
+    /// holds another public key. Nothing was written.
+    RecordChanged,
+}
+
 /// The hash an enrollment token is stored and looked up by: libsodium's
 /// generic hash, in hex.
 pub fn enrollment_token_hash(token: &str) -> StoreResult<String> {
@@ -704,8 +718,15 @@ store_interface! {
     /// in one transaction that first checks that `token` is still the token
     /// of `rec.tenant_id` and that the tenant is not suspended (ADR-0021). A
     /// token replaced, or a tenant suspended, after the request looked the
-    /// token up therefore stores nothing: false, with nothing written.
-    fn upsert_pending_agent(&self, rec: &AgentRecord, token: &str) -> StoreResult<bool>;
+    /// token up therefore stores nothing: [`PendingWrite::TokenChanged`].
+    ///
+    /// An existing record is updated only while it is still a pending record
+    /// of `rec.tenant_id` with no key or `rec`'s key, checked in the same
+    /// statement as the write: a record never changes tenant, and a pending
+    /// key is fixed from first sight (SEC-06), even when another server
+    /// sharing the database wrote the record after this request read it.
+    /// Otherwise nothing is written: [`PendingWrite::RecordChanged`].
+    fn upsert_pending_agent(&self, rec: &AgentRecord, token: &str) -> StoreResult<PendingWrite>;
     /// 1 renamed (or already so named), 0 unknown tenant, [`NAME_TAKEN`].
     fn rename_tenant(&self, tenant_id: i64, name: &str) -> StoreResult<i32>;
     /// Suspends or resumes a tenant: 1 done, 0 unknown, [`BUILT_IN_TENANT`]

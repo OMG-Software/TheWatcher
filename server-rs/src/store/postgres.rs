@@ -29,9 +29,9 @@ use crate::store::{
     AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, BUILT_IN_TENANT, Backend,
     EnrollmentTenant, EnrollmentToken, ExistingSchema, GroupRecord, IndicatorStatusRow, InitialAdminPassword,
     LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, NAME_TAKEN, NewTenant, ONLY_GROUP, OUT_OF_SCOPE,
-    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, SessionRecord,
-    SilenceRecord, StatusHistoryRow, StoreError, StoreResult, TENANT_IN_USE, TenantRecord, UNSET_DATABASE, UserRecord,
-    ViewRecord, WallClock, enrollment_token_hash, new_enrollment_token,
+    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, PendingWrite, RunbookRecord,
+    SessionRecord, SilenceRecord, StatusHistoryRow, StoreError, StoreResult, TENANT_IN_USE, TenantRecord,
+    UNSET_DATABASE, UserRecord, ViewRecord, WallClock, enrollment_token_hash, new_enrollment_token,
 };
 use crate::view_config::remove_agent_from_view_config;
 use raii::{Connection, PgResult, StatementHook, Transaction};
@@ -702,13 +702,22 @@ impl Drop for PostgresStore {
     }
 }
 
+/// Limits a pending write's update to a record that is still a pending record of the same tenant, with
+/// no key or the same key (`Backend::upsert_pending_agent`). Otherwise the update changes no row.
+const PENDING_ONLY: &str = "
+    WHERE agents.tenant_id=EXCLUDED.tenant_id AND NOT agents.approved AND NOT agents.rejected
+      AND (agents.curve_public_key_z85='' OR agents.curve_public_key_z85=EXCLUDED.curve_public_key_z85)";
+
 /// Inserts or updates the agent record `rec`: the body of `Backend::upsert_agent`, on `conn`, so a
-/// transaction can run it too (`Backend::upsert_pending_agent`).
-fn upsert_agent_on(conn: &mut Connection, rec: &AgentRecord) -> StoreResult<()> {
+/// transaction can run it too (`Backend::upsert_pending_agent`). With `pending_only`, an existing record
+/// is updated only as [`PENDING_ONLY`] allows. The number of rows written: 0 or 1.
+fn upsert_agent_on(conn: &mut Connection, rec: &AgentRecord, pending_only: bool) -> StoreResult<i32> {
     let cfg_json = json::dump(&rec.collector_config.to_json());
-    conn.exec_params(
+    let guard = if pending_only { PENDING_ONLY } else { "" };
+    let res = conn.exec_params(
         "upsert_agent",
-        r"
+        &format!(
+            r"
     INSERT INTO agents(agent_id,hostname,platform,curve_public_key_z85,approved,rejected,connected,
         maintenance,maintenance_reason,maintenance_until,collection_interval,process_limit,
         first_seen,last_seen,cpu_warning_pct_of_avg,cpu_degraded_pct_of_avg,cpu_critical_pct_of_avg,
@@ -733,8 +742,9 @@ fn upsert_agent_on(conn: &mut Connection, rec: &AgentRecord) -> StoreResult<()> 
         heartbeat_interval=EXCLUDED.heartbeat_interval,
         runbook_markdown=EXCLUDED.runbook_markdown,
         ip_address=CASE WHEN EXCLUDED.ip_address<>'' THEN EXCLUDED.ip_address ELSE agents.ip_address END,
-        last_seen=EXCLUDED.last_seen;
-",
+        last_seen=EXCLUDED.last_seen{guard};
+"
+        ),
         params![
             rec.agent_id,
             rec.hostname,
@@ -770,14 +780,14 @@ fn upsert_agent_on(conn: &mut Connection, rec: &AgentRecord) -> StoreResult<()> 
             rec.tenant_id,
         ],
     )?;
-    Ok(())
+    Ok(res.affected())
 }
 
 impl Backend for PostgresStore {
     // ── Agents ──────────────────────────────────────────────────────────────
 
     fn upsert_agent(&mut self, rec: &AgentRecord) -> StoreResult<()> {
-        upsert_agent_on(&mut self.conn, rec)
+        upsert_agent_on(&mut self.conn, rec, false).map(|_| ())
     }
 
     fn get_agent(&mut self, agent_id: &str) -> StoreResult<Option<AgentRecord>> {
@@ -1176,7 +1186,7 @@ impl Backend for PostgresStore {
         Ok((res.rows() > 0).then_some(EnrollmentToken { token, created_at }))
     }
 
-    fn upsert_pending_agent(&mut self, rec: &AgentRecord, token: &str) -> StoreResult<bool> {
+    fn upsert_pending_agent(&mut self, rec: &AgentRecord, token: &str) -> StoreResult<PendingWrite> {
         let token_hash = enrollment_token_hash(token)?;
         let mut tx = Transaction::begin(&mut self.conn)?;
         // FOR SHARE conflicts with the UPDATE that replaces the token or
@@ -1188,11 +1198,15 @@ impl Backend for PostgresStore {
             params![rec.tenant_id, token_hash],
         )?;
         if current.rows() == 0 {
-            return Ok(false);
+            return Ok(PendingWrite::TokenChanged);
         }
-        upsert_agent_on(&mut tx, rec)?;
+        // ON CONFLICT DO UPDATE locks the agent's row, so the guard reads the
+        // record as committed, not as this request saw it before.
+        if upsert_agent_on(&mut tx, rec, true)? == 0 {
+            return Ok(PendingWrite::RecordChanged);
+        }
         tx.commit()?;
-        Ok(true)
+        Ok(PendingWrite::Stored)
     }
 
     fn find_enrollment_tenant(&mut self, token: &str) -> StoreResult<Option<EnrollmentTenant>> {

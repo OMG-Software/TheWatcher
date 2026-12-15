@@ -28,9 +28,9 @@ use super::{
     AgentConfigUpdate, AgentRecord, AlertQuery, AlertRecord, BUILT_IN_ADMIN, BUILT_IN_TENANT, Backend,
     EnrollmentTenant, EnrollmentToken, ExistingSchema, GroupRecord, IndicatorStatusRow, InitialAdminPassword,
     LAST_ADMIN, LogMatchRecord, MaintenanceWindowRecord, MetricsRow, NAME_TAKEN, NewTenant, ONLY_GROUP, OUT_OF_SCOPE,
-    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, RunbookRecord, SessionRecord,
-    SilenceRecord, StatusHistoryRow, StoreError, StoreResult, TENANT_IN_USE, TenantRecord, UNSET_DATABASE, UserRecord,
-    ViewRecord, WallClock, enrollment_token_hash, new_enrollment_token,
+    PRUNE_BATCH_ROWS, PasswordChangeResult, PasswordChangeStatus, PendingStatusRecord, PendingWrite, RunbookRecord,
+    SessionRecord, SilenceRecord, StatusHistoryRow, StoreError, StoreResult, TENANT_IN_USE, TenantRecord,
+    UNSET_DATABASE, UserRecord, ViewRecord, WallClock, enrollment_token_hash, new_enrollment_token,
 };
 use crate::access::{Level, login_key};
 use crate::indicators;
@@ -522,9 +522,16 @@ impl SqliteStore {
     }
 }
 
+/// Limits a pending write's update to a record that is still a pending record of the same tenant, with
+/// no key or the same key (`Backend::upsert_pending_agent`). Otherwise the update changes no row.
+const PENDING_ONLY: &str = "
+    WHERE agents.tenant_id=excluded.tenant_id AND agents.approved=0 AND agents.rejected=0
+      AND (agents.curve_public_key_z85='' OR agents.curve_public_key_z85=excluded.curve_public_key_z85)";
+
 /// Inserts or updates the agent record `rec`: the body of `Backend::upsert_agent`, on `conn`, so a
-/// transaction can run it too (`Backend::upsert_pending_agent`).
-fn upsert_agent_on(conn: &Connection, rec: &AgentRecord) -> StoreResult<()> {
+/// transaction can run it too (`Backend::upsert_pending_agent`). With `pending_only`, an existing record
+/// is updated only as [`PENDING_ONLY`] allows. The number of rows written: 0 or 1.
+fn upsert_agent_on(conn: &Connection, rec: &AgentRecord, pending_only: bool) -> StoreResult<usize> {
     log::trace!(
         "Upserting agent id={} approved={} rejected={} connected={} maintenance={} interval={} process_limit={}",
         rec.agent_id,
@@ -535,7 +542,9 @@ fn upsert_agent_on(conn: &Connection, rec: &AgentRecord) -> StoreResult<()> {
         rec.collection_interval,
         rec.process_limit
     );
-    let sql = "
+    let guard = if pending_only { PENDING_ONLY } else { "" };
+    let sql = format!(
+        "
     INSERT INTO agents(agent_id,hostname,platform,curve_public_key_z85,approved,rejected,connected,maintenance,maintenance_reason,maintenance_until,collection_interval,process_limit,first_seen,last_seen,cpu_warning_pct_of_avg,cpu_degraded_pct_of_avg,cpu_critical_pct_of_avg,memory_warning_pct_of_avg,memory_degraded_pct_of_avg,memory_critical_pct_of_avg,disk_warning_pct_of_avg,disk_degraded_pct_of_avg,disk_critical_pct_of_avg,network_warning_pct_of_avg,network_degraded_pct_of_avg,network_critical_pct_of_avg,collector_config_json,description,heartbeat_interval,runbook_markdown,ip_address,tenant_id)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
     -- tenant_id is set once, when the agent enrolls (ADR-0021).
@@ -554,11 +563,12 @@ fn upsert_agent_on(conn: &Connection, rec: &AgentRecord) -> StoreResult<()> {
         runbook_markdown=excluded.runbook_markdown,
         -- An update that carries no address keeps the last known one.
         ip_address=CASE WHEN excluded.ip_address<>'' THEN excluded.ip_address ELSE agents.ip_address END,
-        last_seen=excluded.last_seen;
-";
+        last_seen=excluded.last_seen{guard};
+"
+    );
     run(
         conn,
-        sql,
+        &sql,
         params![
             rec.agent_id,
             rec.hostname,
@@ -595,12 +605,11 @@ fn upsert_agent_on(conn: &Connection, rec: &AgentRecord) -> StoreResult<()> {
         ],
         "step upsert_agent",
     )
-    .map(|_| ())
 }
 
 impl Backend for SqliteStore {
     fn upsert_agent(&mut self, rec: &AgentRecord) -> StoreResult<()> {
-        upsert_agent_on(&self.conn, rec)
+        upsert_agent_on(&self.conn, rec, false).map(|_| ())
     }
 
     fn get_agent(&mut self, agent_id: &str) -> StoreResult<Option<AgentRecord>> {
@@ -975,7 +984,7 @@ impl Backend for SqliteStore {
         Ok((changed > 0).then_some(EnrollmentToken { token, created_at }))
     }
 
-    fn upsert_pending_agent(&mut self, rec: &AgentRecord, token: &str) -> StoreResult<bool> {
+    fn upsert_pending_agent(&mut self, rec: &AgentRecord, token: &str) -> StoreResult<PendingWrite> {
         let token_hash = enrollment_token_hash(token)?;
         // An immediate transaction: no replacement or suspension can commit
         // between the check and the write.
@@ -988,10 +997,12 @@ impl Backend for SqliteStore {
                 |_| Ok(()),
             )?;
             if current.is_none() {
-                return Ok((false, false));
+                return Ok((PendingWrite::TokenChanged, false));
             }
-            upsert_agent_on(c, rec)?;
-            Ok((true, true))
+            if upsert_agent_on(c, rec, true)? == 0 {
+                return Ok((PendingWrite::RecordChanged, false));
+            }
+            Ok((PendingWrite::Stored, true))
         })
     }
 

@@ -527,7 +527,6 @@ export async function deleteRunbook(runbookId: number): Promise<void> {
   await mutateJson<{ ok: boolean }>(`/api/runbooks/${runbookId}`, { method: 'DELETE' });
 }
 
-/** Every tenant for a global user, their own for anyone else. Always asked in the user's own tenant. */
 /** The acting tenant's enrollment token; admins only (ADR-0021). */
 export async function fetchEnrollmentToken(signal?: AbortSignal): Promise<EnrollmentToken> {
   return fetchJson<EnrollmentToken>('/api/enrollment-token', false, signal);
@@ -538,6 +537,7 @@ export async function regenerateEnrollmentToken(): Promise<EnrollmentToken> {
   return mutateJson<EnrollmentToken>('/api/enrollment-token', { method: 'POST' });
 }
 
+/** Every tenant for a global user, their own for anyone else. Always asked in the user's own tenant. */
 export async function fetchTenants(signal?: AbortSignal): Promise<TenantRecord[]> {
   return request<TenantRecord[]>('/api/tenants', {}, false, signal, true);
 }
