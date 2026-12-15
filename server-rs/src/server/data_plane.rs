@@ -350,10 +350,14 @@ impl Server {
         };
         let encoded = proto::encode_frame(&response);
         // SEC-04: reply to the peer's real routing identity, not to the
-        // agent_id claimed in the request payload.
-        router.send(&identity_msg[..], zmq::SNDMORE)?;
-        router.send(&[][..], zmq::SNDMORE)?;
-        router.send(&encoded[..], 0)?;
+        // agent_id claimed in the request payload. Without waiting, as for a
+        // command: the frame's handler holds the suspension gate, so an agent
+        // that does not read its replies must not stall the loop, and with it
+        // a suspension and every API change. A reply that does not fit is
+        // dropped; the agent asks again at its next config poll.
+        if !send_to_peer(router, &identity_msg[..], &encoded)? {
+            log::warn!("Config update not delivered (send queue full) agent_id={agent_id}");
+        }
         Ok(())
     }
 

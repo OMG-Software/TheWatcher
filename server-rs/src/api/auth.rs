@@ -122,7 +122,9 @@ impl Api {
         if !session.global {
             return Err(ApiError::forbidden("permission denied"));
         }
-        if self.store.get_tenant(tenant_id)?.is_none() {
+        // One read by primary key: get_tenant counts the tenant's agents and
+        // users, and this runs on every request made in another tenant.
+        if self.store.tenant_suspended(tenant_id)?.is_none() {
             return Err(ApiError::not_found("tenant not found"));
         }
         session.tenant_id = tenant_id;

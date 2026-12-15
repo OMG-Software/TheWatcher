@@ -37,9 +37,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   keys at all, which refuses them as well), dropping every frame they send,
   with CURVE or without, and sending them no command: a command to one of
   them is refused with `409`, and one queued before the suspension is never
-  sent; and refuses approvals of its agents. Resuming accepts the keys again,
-  and an agent's connection kept open through the suspension delivers again
-  without reconnecting. Only a suspended tenant with
+  sent; and refuses approvals of its agents. Its agents' silence raises no
+  offline alert while it lasts. Resuming accepts the keys again, an agent's
+  connection kept open through the suspension delivers again without
+  reconnecting, and the agents still counted as connected get a full offline
+  timeout from the resume before they can count as offline. Only a suspended tenant with
   no agents is deleted, and the global tenant is never suspended or deleted.
   Audited as `tenant_create`, `tenant_rename`, `tenant_suspend`,
   `tenant_resume` and `tenant_delete`.

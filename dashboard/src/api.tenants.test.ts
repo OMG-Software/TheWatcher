@@ -14,6 +14,7 @@ import {
   fetchSession,
   fetchTenants,
   markSessionChanged,
+  onSessionChangedElsewhere,
   renameTenant,
   SessionChangedError,
   resumeTenant,
@@ -185,5 +186,40 @@ describe('GIVEN an action that sends several requests', () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect((fetchMock.mock.calls[0][1] as RequestInit).headers).toMatchObject({ 'X-TheWatcher-Tenant': '7' });
+  });
+});
+
+describe('GIVEN dashboard tabs that share the session cookie', () => {
+  it('WHEN another tab changes the session between the steps of an action THEN the later steps are not sent, and this tab is told', async () => {
+    const fetchMock = stubFetch();
+    setActingTenant(7);
+    const tenant = captureActingTenant();
+    await acknowledgeAlert(5, '', tenant);
+    const told = new Promise<void>((resolve) => {
+      const stop = onSessionChangedElsewhere(() => {
+        stop();
+        resolve();
+      });
+    });
+
+    const otherTab = new BroadcastChannel('thewatcher-session');
+    otherTab.postMessage('changed'); // signed out there, and someone else signed in
+    await told;
+    otherTab.close();
+
+    await expect(archiveAlert(5, tenant)).rejects.toBeInstanceOf(SessionChangedError);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('WHEN this tab changes the session THEN the other tabs are told', async () => {
+    const otherTab = new BroadcastChannel('thewatcher-session');
+    const heard = new Promise<unknown>((resolve) => {
+      otherTab.addEventListener('message', (event) => resolve((event as MessageEvent).data));
+    });
+
+    markSessionChanged();
+
+    await expect(heard).resolves.toBe('changed');
+    otherTab.close();
   });
 });

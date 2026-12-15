@@ -1,5 +1,5 @@
 import React from 'react';
-import { ApiError, errorMessage, fetchSession, logout, markSessionChanged, onUnauthorized } from '../api';
+import { ApiError, errorMessage, fetchSession, logout, markSessionChanged, onSessionChangedElsewhere, onUnauthorized } from '../api';
 import type { SessionInfo } from '../models';
 
 /**
@@ -10,6 +10,9 @@ import type { SessionInfo } from '../models';
  * was already gone and counts as signed out; any other failure leaves the session active and sets
  * `signOutError`, because the server-side session (and its cookie) may still be valid and a reload
  * would restore it. Call `signOut()` again to retry.
+ *
+ * When another tab signs in or out, the session is read again, as on page load. `sessionKey` changes with every
+ * change of session, here or in another tab, so what is keyed by it starts over for the session now in force.
  */
 export function useSession() {
   const [session, setSession] = React.useState<SessionInfo | null>(null);
@@ -19,13 +22,41 @@ export function useSession() {
   const activeRef = React.useRef(false); // true while signed in, so late 401s after a deliberate logout are ignored
   const signingOutRef = React.useRef(false); // synchronous guard so two clicks send one request
   const generationRef = React.useRef(0); // bumped on every session change, so a slow startup probe cannot overwrite a newer one
+  const [sessionKey, setSessionKey] = React.useState(0);
 
   // Every change of session also tells the API client, so a 401 from a request that started
   // under the old session cannot end the new one.
   const changeSession = React.useCallback(() => {
     generationRef.current++;
+    setSessionKey((key) => key + 1);
     markSessionChanged();
   }, []);
+
+  // Another tab changed the cookie: read the session it left, without telling the other tabs again.
+  React.useEffect(
+    () =>
+      onSessionChangedElsewhere(() => {
+        generationRef.current++;
+        const generation = generationRef.current;
+        void fetchSession()
+          .then((restored) => {
+            if (generation !== generationRef.current) return;
+            activeRef.current = true;
+            setSessionKey((key) => key + 1);
+            setSignOutError(null);
+            setSession(restored);
+          })
+          .catch(() => {
+            if (generation !== generationRef.current) return;
+            activeRef.current = false;
+            setSessionKey((key) => key + 1);
+            setExpired(false);
+            setSignOutError(null);
+            setSession(null);
+          });
+      }),
+    [],
+  );
 
   React.useEffect(() => {
     const generation = generationRef.current;
@@ -94,5 +125,5 @@ export function useSession() {
 
   const dismissSignOutError = React.useCallback(() => setSignOutError(null), []);
 
-  return { session, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError };
+  return { session, sessionKey, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError };
 }

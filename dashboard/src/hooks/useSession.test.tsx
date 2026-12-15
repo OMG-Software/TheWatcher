@@ -1,4 +1,4 @@
-import { act, renderHook } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SessionInfo } from '../models';
 import { deferred } from '../testing/fakeApi';
@@ -167,5 +167,39 @@ describe('GIVEN a session that ends while sign-out is running', () => {
 
     expect(result.current.session).toBeNull();
     expect(result.current.signOutError).toBeNull();
+  });
+});
+
+describe('GIVEN a signed-in tab and another tab of the dashboard', () => {
+  function announceFromOtherTab() {
+    const otherTab = new BroadcastChannel('thewatcher-session');
+    otherTab.postMessage('changed');
+    otherTab.close();
+  }
+
+  it('WHEN someone else signs in there THEN this tab reads the session again, and its key changes so the workspace starts over', async () => {
+    vi.mocked(api.fetchSession).mockResolvedValue(alice);
+    const { result } = renderHook(() => useSession());
+    await act(async () => undefined);
+    const before = result.current.sessionKey;
+
+    vi.mocked(api.fetchSession).mockResolvedValue(bob);
+    announceFromOtherTab();
+
+    await waitFor(() => expect(result.current.session).toEqual(bob));
+    expect(result.current.sessionKey).not.toBe(before);
+    expect(result.current.expired).toBe(false);
+  });
+
+  it('WHEN the user signs out there THEN this tab is signed out too, and not told its session expired', async () => {
+    vi.mocked(api.fetchSession).mockResolvedValue(alice);
+    const { result } = renderHook(() => useSession());
+    await act(async () => undefined);
+
+    vi.mocked(api.fetchSession).mockRejectedValue(new api.ApiError(401, 'not signed in'));
+    announceFromOtherTab();
+
+    await waitFor(() => expect(result.current.session).toBeNull());
+    expect(result.current.expired).toBe(false);
   });
 });

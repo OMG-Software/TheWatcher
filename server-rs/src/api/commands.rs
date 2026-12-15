@@ -73,6 +73,15 @@ impl Api {
         }
     }
 
+    /// Takes the queued commands for any of `agent_ids` out of the queue
+    /// without sending them, and returns how many there were.
+    pub(crate) fn drop_queued_commands(&self, agent_ids: &std::collections::HashSet<&str>) -> usize {
+        let mut queue = locked(&self.cmd_queue);
+        let before = queue.len();
+        queue.retain(|pending| !agent_ids.contains(pending.agent_id.as_str()));
+        before - queue.len()
+    }
+
     /// Queues `cmd` for `agent_id`. The command id must already be set.
     pub fn enqueue_command(&self, agent_id: &str, cmd: CommandMessage) {
         locked(&self.cmd_queue).push_back(PendingCommand {

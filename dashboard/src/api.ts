@@ -95,13 +95,39 @@ export function captureActingTenant(): ActingTenant {
   return { tenantId: actingTenantId, sessionGeneration };
 }
 
+// The session cookie is shared by every tab of the dashboard, so a sign-in or sign-out in one changes the
+// session the others send. Each tab tells the others through this channel (absent where the browser has none).
+const SESSION_CHANNEL = 'thewatcher-session';
+const sessionChangedElsewhereListeners = new Set<() => void>();
+const sessionChannel: BroadcastChannel | null = typeof BroadcastChannel === 'undefined' ? null : new BroadcastChannel(SESSION_CHANNEL);
+// Node's channel (the tests) would otherwise keep the process alive; browsers have no unref.
+(sessionChannel as { unref?: () => void } | null)?.unref?.();
+sessionChannel?.addEventListener('message', () => {
+  // Another tab changed the session: what this tab captured belongs to the old one. The tenant stays until the
+  // listeners have read the new session and started over, so the tab never shows one tenant and acts in another.
+  sessionGeneration++;
+  sessionChangedElsewhereListeners.forEach((listener) => listener());
+});
+
 /**
  * Tells the client the session changed; a 401 from a request that started before this is ignored, and the
- * tenant chosen under the old session is dropped, so the next user starts in their own.
+ * tenant chosen under the old session is dropped, so the next user starts in their own. The other tabs are told
+ * too (`onSessionChangedElsewhere`).
  */
 export function markSessionChanged(): void {
   sessionGeneration++;
   actingTenantId = null;
+  sessionChannel?.postMessage('changed');
+}
+
+/**
+ * Registers a callback for "another tab changed the session" (signed in, signed out, or saw it expire): the
+ * cookie this tab sends may now belong to someone else. Actions captured before it are already refused
+ * (`SessionChangedError`). Returns the unsubscribe function.
+ */
+export function onSessionChangedElsewhere(listener: () => void): () => void {
+  sessionChangedElsewhereListeners.add(listener);
+  return () => sessionChangedElsewhereListeners.delete(listener);
 }
 
 /** Registers a callback for "the session is no longer valid"; returns the unsubscribe function. */

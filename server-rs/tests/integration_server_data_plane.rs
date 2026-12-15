@@ -111,24 +111,27 @@ impl DataPlaneFixture {
     /// there for [`WINDOW`], so what `during` sent reaches the server loop
     /// before the flag is stored.
     fn suspend_with_window(&self, tenant_id: i64, during: impl FnOnce()) {
-        let (entered, in_window) = mpsc::channel();
-        let (acted, done) = mpsc::channel();
-        let (entered, done) = (Mutex::new(entered), Mutex::new(done));
+        // The hook tells the test it is in the window, then waits until the test has acted in it.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (acted_tx, acted_rx) = mpsc::channel();
+        let (entered_tx, acted_rx) = (Mutex::new(entered_tx), Mutex::new(acted_rx));
         let id = tenant_id.to_string();
         let api = self.0.runner.server.api();
         api.set_change_window_test_hook(Some(Arc::new(move |route: &str, changed: &str| {
             if route == "suspend_tenant" && changed == id {
-                let _ = entered.lock().expect("entered").send(());
-                let _ = done.lock().expect("done").recv_timeout(WAIT);
+                let _ = entered_tx.lock().expect("entered").send(());
+                let _ = acted_rx.lock().expect("acted").recv_timeout(WAIT);
                 thread::sleep(WINDOW);
             }
         })));
         let client = &self.0.client;
         thread::scope(|scope| {
             let suspension = scope.spawn(|| post_ok(client, &format!("/api/tenants/{tenant_id}/suspend")));
-            in_window.recv_timeout(WAIT).expect("the suspension reaches its window");
+            entered_rx
+                .recv_timeout(WAIT)
+                .expect("the suspension reaches its window");
             during();
-            let _ = acted.send(());
+            let _ = acted_tx.send(());
             assert!(
                 suspension.join().expect("the suspension returns"),
                 "the tenant is suspended"

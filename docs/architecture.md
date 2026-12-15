@@ -173,6 +173,11 @@ offline and then raises their `Heartbeat` alerts through `AlertPipeline`:
 - The saved setting overrides the config value in both directions: a saved
   value of 0 or less disables offline detection, and a saved positive value
   enables it even when `OFFLINE_AFTER_SECONDS` is 0 in the config.
+- Agents of a suspended tenant are left out of both steps (ADR-0018): the
+  data plane drops their frames on purpose, so their silence is no loss. The
+  resume restarts the timeout of those still counted as connected (it sets
+  their `last_seen` to the resume), so they have a full timeout to deliver
+  again before the scan counts them offline and alerts.
 - The same per-agent timeout expires an agent's learned command route when it
   has sent no frame for that long. With offline detection off, routes still
   expire, after three heartbeat intervals (the floor of the rule above), so
@@ -452,7 +457,11 @@ action taken in another tenant.
   follow the same rule: command admission (`Api::admit_command`) answers 409
   for an agent of a suspended tenant even while the server still holds its
   connection, maintenance sends it no PAUSE, and `dispatch_commands` drops a
-  command queued before the suspension and forgets the route. The loop holds
+  command queued before the suspension and forgets the route; the suspension
+  itself takes the tenant's commands still in the queue out of it, so a resume
+  that follows at once cannot send them. A `CONFIG_REQUEST` is answered
+  without waiting, as a command is sent, so an agent that does not read its
+  replies cannot keep the loop, and so the suspension gate, held. The loop holds
   the suspension gate (`Api::suspension_gate`, shared) from reading a frame's
   or command's tenant to the last thing it does with it, and the suspend and
   resume routes take it exclusively while they store the flag and move the

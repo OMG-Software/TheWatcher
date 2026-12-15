@@ -13,7 +13,7 @@
 //! releases the keys, and the agents' open connections deliver again; the
 //! users' sessions stay ended.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -165,11 +165,15 @@ fn set_suspended(api: &Api, req: &Request, res: &mut Response, suspended: bool) 
     let (_change_guard, session) = api.change_lock_authorized(|| api.require_global_level(req, Level::Admin))?;
     // Read before the flag changes: once the store has committed it, nothing
     // that can fail is left, so the keys always end up as the flag says.
-    let agents: Vec<AgentRecord> = api
+    let tenant_agents: Vec<AgentRecord> = api
         .store()
         .list_approved_agents()?
         .into_iter()
-        .filter(|agent| agent.tenant_id == tenant_id && !agent.curve_public_key_z85.is_empty())
+        .filter(|agent| agent.tenant_id == tenant_id)
+        .collect();
+    let keyed: Vec<&AgentRecord> = tenant_agents
+        .iter()
+        .filter(|agent| !agent.curve_public_key_z85.is_empty())
         .collect();
     // Exclusive while the flag is stored and the keys follow it: a frame or
     // command the data plane is handling as the tenant's goes through first,
@@ -179,8 +183,20 @@ fn set_suspended(api: &Api, req: &Request, res: &mut Response, suspended: bool) 
         if suspended { "suspend_tenant" } else { "resume_tenant" },
         &tenant_id.to_string(),
     );
+    if !suspended {
+        // The offline sweep leaves a suspended tenant's agents alone, and
+        // their last frame is as old as the suspension. Restart the timeout
+        // of those that still count as connected, so they have a full one to
+        // deliver again before they count as offline and alert. Before the
+        // flag, as it can fail: the tenant then stays suspended, and a
+        // retried resume touches them again.
+        let now = now_ms();
+        for agent in tenant_agents.iter().filter(|agent| agent.connected) {
+            api.store().touch_agent(&agent.agent_id, now, true, "")?;
+        }
+    }
     check_tenant_result(api.store().set_tenant_suspended(tenant_id, suspended)?)?;
-    for agent in &agents {
+    for agent in &keyed {
         // Only the agent the key is bound to owns it. Held, not removed: the
         // agent's open sessions keep their generation, so they deliver again
         // once the tenant is resumed, without a new handshake. The data plane
@@ -192,13 +208,22 @@ fn set_suspended(api: &Api, req: &Request, res: &mut Response, suspended: bool) 
             api.zap().add_key(&agent.curve_public_key_z85, &agent.agent_id);
         }
     }
+    if suspended {
+        // A command queued for one of its agents and not yet sent is dropped
+        // now, so a resume that follows quickly does not send it after all.
+        let ids: HashSet<&str> = tenant_agents.iter().map(|agent| agent.agent_id.as_str()).collect();
+        let dropped = api.drop_queued_commands(&ids);
+        if dropped > 0 {
+            log::info!("Dropped {dropped} queued command(s) of suspended tenant_id={tenant_id}");
+        }
+    }
     drop(suspension_guard);
     let (event, done) = if suspended {
         ("tenant_suspend", "Suspended")
     } else {
         ("tenant_resume", "Resumed")
     };
-    log::info!("{done} tenant tenant_id={tenant_id} agent_keys={}", agents.len());
+    log::info!("{done} tenant tenant_id={tenant_id} agent_keys={}", keyed.len());
     api.audit_as(
         &session,
         event,

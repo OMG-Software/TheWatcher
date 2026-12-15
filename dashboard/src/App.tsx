@@ -43,12 +43,14 @@ import { NAV_ITEMS, levelLabel, colorLabel, type DashboardView } from './uiLogic
 
 /** Session gate: the login page until signed in, then the dashboard. */
 export function App() {
-  const { session, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError } = useSession();
+  const { session, sessionKey, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError } = useSession();
   if (!session) {
     return <LoginPage onLogin={signIn} notice={expired ? 'Your session expired. Sign in again.' : null} />;
   }
   return (
+    // Keyed by the session: one changed in another tab starts over in the new user's own tenant.
     <Workspace
+      key={sessionKey}
       session={session}
       signingOut={signingOut}
       signOutError={signOutError}
@@ -90,6 +92,8 @@ function Workspace({
   onSignOut: () => void;
 }) {
   const [place, setPlace] = React.useState<Place>(HOME);
+  // Starts in the user's own tenant, as `place` does (another tab may have changed the session under an old one).
+  React.useEffect(() => setActingTenant(null), []);
   const switcher = canSwitchTenant(session);
   const { data: tenants, error: tenantsError, refresh: refreshTenants } = usePolling(fetchTenants, { enabled: switcher, intervalMs: TENANT_POLL_MS });
   // A new tenant's first admin password is shown once. The answer arrives here, in what stays mounted whichever
