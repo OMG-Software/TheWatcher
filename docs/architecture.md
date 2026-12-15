@@ -459,7 +459,11 @@ action taken in another tenant.
   connection, maintenance sends it no PAUSE, and `dispatch_commands` drops a
   command queued before the suspension and forgets the route; the suspension
   itself takes the tenant's commands still in the queue out of it, so a resume
-  that follows at once cannot send them. A `CONFIG_REQUEST` is answered
+  that follows at once cannot send them. Each queued command also records how
+  many suspensions the server had made when it was queued, and each tenant
+  the count at its latest one (`Api::suspended_since`), so a command the loop
+  had already taken from the queue is dropped even if its tenant is resumed
+  before the loop gets to it. A `CONFIG_REQUEST` is answered
   without waiting, as a command is sent, so an agent that does not read its
   replies cannot keep the loop, and so the suspension gate, held. The loop holds
   the suspension gate (`Api::suspension_gate`, shared) from reading a frame's

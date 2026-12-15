@@ -19,6 +19,7 @@ import {
   SessionChangedError,
   resumeTenant,
   setActingTenant,
+  setSessionUser,
   suspendTenant,
   updateSettings,
 } from './api';
@@ -31,6 +32,7 @@ function stubFetch(body: unknown = { ok: true }) {
 
 afterEach(() => {
   setActingTenant(null);
+  setSessionUser(null);
   vi.unstubAllGlobals();
 });
 
@@ -221,5 +223,28 @@ describe('GIVEN dashboard tabs that share the session cookie', () => {
 
     await expect(heard).resolves.toBe('changed');
     otherTab.close();
+  });
+});
+
+describe('GIVEN an action captured while a user is signed in', () => {
+  it('WHEN its steps are sent THEN each names the user it was made for, and a single request names no one', async () => {
+    const fetchMock = stubFetch();
+    setSessionUser(5);
+    const tenant = captureActingTenant();
+
+    await acknowledgeAlert(5, '', tenant);
+    await archiveAlert(5, tenant);
+    await approveAgent('agent-1');
+
+    const named = fetchMock.mock.calls.map(([, init]) => ((init as RequestInit).headers as Record<string, string> | undefined)?.['X-TheWatcher-Session-User'] ?? null);
+    expect(named).toEqual(['5', '5', null]);
+  });
+
+  it('WHEN the server finds the cookie is another user\'s now (412) THEN the step fails as a changed session, before this tab has heard of it', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 412, statusText: 'Precondition Failed', json: async () => ({ error: 'the session belongs to another user now' }) }));
+    setSessionUser(5);
+    const tenant = captureActingTenant();
+
+    await expect(archiveAlert(5, tenant)).rejects.toBeInstanceOf(SessionChangedError);
   });
 });

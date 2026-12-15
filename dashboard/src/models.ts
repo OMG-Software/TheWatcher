@@ -170,6 +170,8 @@ export interface UserRecord {
 }
 
 export interface SessionInfo {
+  /** The signed-in user's id: what a multi-step action names in every step (`ActingTenant`). */
+  user_id: number;
   login: string;
   level: UserLevel;
   /** The user's own tenant. */

@@ -76,7 +76,7 @@ mod write_timeout;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::Duration;
 
@@ -140,6 +140,10 @@ pub struct Api {
     change_mutex: Mutex<()>,
     /// See [`Api::suspension_gate`].
     suspension_rwlock: RwLock<()>,
+    /// Suspensions made since the server started, and the count at each
+    /// tenant's latest (see [`Api::suspended_since`]).
+    suspensions: AtomicU64,
+    last_suspension: Mutex<HashMap<i64, u64>>,
     login: Mutex<LoginState>,
     login_lockout_ms: i64,
     login_ip_window_ms: i64,
@@ -214,6 +218,8 @@ impl Api {
             cmd_queue: Mutex::new(std::collections::VecDeque::new()),
             change_mutex: Mutex::new(()),
             suspension_rwlock: RwLock::new(()),
+            suspensions: AtomicU64::new(0),
+            last_suspension: Mutex::new(HashMap::new()),
             login: Mutex::new(LoginState::default()),
             login_lockout_ms,
             login_ip_window_ms,

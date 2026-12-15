@@ -11,8 +11,8 @@ vi.mock('../api', async (importOriginal) => ({
 }));
 
 const api = await import('../api');
-const alice: SessionInfo = { login: 'alice@example.com', level: 'admin', tenant_id: 1, global: true };
-const bob: SessionInfo = { login: 'bob@example.com', level: 'viewer', tenant_id: 1, global: true };
+const alice: SessionInfo = { user_id: 2, login: 'alice@example.com', level: 'admin', tenant_id: 1, global: true };
+const bob: SessionInfo = { user_id: 3, login: 'bob@example.com', level: 'viewer', tenant_id: 1, global: true };
 
 afterEach(() => vi.clearAllMocks());
 
@@ -177,16 +177,21 @@ describe('GIVEN a signed-in tab and another tab of the dashboard', () => {
     otherTab.close();
   }
 
-  it('WHEN someone else signs in there THEN this tab reads the session again, and its key changes so the workspace starts over', async () => {
+  it('WHEN someone else signs in there THEN this tab is checking at once, then reads the new session, and its key changes so the workspace starts over', async () => {
     vi.mocked(api.fetchSession).mockResolvedValue(alice);
     const { result } = renderHook(() => useSession());
     await act(async () => undefined);
     const before = result.current.sessionKey;
+    expect(result.current.checking).toBe(false);
 
-    vi.mocked(api.fetchSession).mockResolvedValue(bob);
+    const probe = deferred<SessionInfo>();
+    vi.mocked(api.fetchSession).mockReturnValue(probe.promise);
     announceFromOtherTab();
 
-    await waitFor(() => expect(result.current.session).toEqual(bob));
+    await waitFor(() => expect(result.current.checking).toBe(true));
+    await act(async () => probe.resolve(bob));
+    expect(result.current.checking).toBe(false);
+    expect(result.current.session).toEqual(bob);
     expect(result.current.sessionKey).not.toBe(before);
     expect(result.current.expired).toBe(false);
   });

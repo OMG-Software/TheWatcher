@@ -16,6 +16,8 @@ const HOUR_MS: i64 = 3_600_000;
 struct World {
     fx: ApiFixture,
     other: i64,
+    viewer_id: i64,
+    admin_id: i64,
 }
 
 fn world() -> World {
@@ -23,10 +25,15 @@ fn world() -> World {
     let other = fx.add_tenant("Other");
     fx.add_agent_in(GLOBAL_TENANT_ID, "global-agent", true);
     fx.add_agent_in(other, "other-agent", true);
-    fx.add_user("g-viewer", Level::Viewer);
-    fx.add_user("g-admin", Level::Admin);
+    let viewer_id = fx.add_user("g-viewer", Level::Viewer);
+    let admin_id = fx.add_user("g-admin", Level::Admin);
     fx.add_user_in(other, "o-admin", Level::Admin);
-    World { fx, other }
+    World {
+        fx,
+        other,
+        viewer_id,
+        admin_id,
+    }
 }
 
 /// A password the test knows, made at run time: a test account's, never a
@@ -349,4 +356,67 @@ fn given_a_tenant_admin_naming_another_tenant_when_it_resets_another_users_passw
     );
     // THEN only its own password ignores the header: this is refused like any other named tenant
     assert_eq!(reply.status, 403, "{:?}", reply.body);
+}
+
+// ── The session user header ──────────────────────────────────────────────────
+
+/// Sends a request with `as_user`'s session cookie and `session_user` as the
+/// session user header's raw value; returns the status (0: no answer).
+fn send_as(w: &World, method: &str, path: &str, as_user: &str, session_user: &str) -> u16 {
+    let cookie = format!("tw_session=token-{as_user}");
+    let headers = [("Cookie", cookie.as_str()), ("X-TheWatcher-Session-User", session_user)];
+    w.fx.client
+        .send(method, path, &headers, Some(("application/json", b"{}")))
+        .map_or(0, |reply| reply.status)
+}
+
+#[test]
+fn given_a_signed_in_user_when_their_session_is_read_then_it_gives_their_user_id() {
+    // GIVEN a global viewer
+    let w = world();
+    let viewer = w.viewer_id;
+    // WHEN they read their session
+    let session = w.fx.request("GET", "/api/session", "g-viewer", None);
+    // THEN it names their user id, the value an action's steps send back
+    assert_eq!(session.status, 200);
+    assert_eq!(session.body["user_id"], viewer);
+}
+
+#[test]
+fn given_a_step_made_for_the_user_whose_session_it_carries_when_it_is_sent_then_it_goes_through() {
+    // GIVEN a global admin
+    let w = world();
+    let admin = w.admin_id.to_string();
+    // WHEN a step made for them deletes an agent with their session
+    let status = send_as(&w, "DELETE", "/api/agents/global-agent", "g-admin", &admin);
+    // THEN it is done
+    assert_eq!(status, 200);
+    assert!(w.fx.store.get_agent("global-agent").unwrap().is_none());
+}
+
+#[test]
+fn given_a_step_made_for_one_user_when_the_session_cookie_now_belongs_to_another_then_it_is_refused_with_412_and_nothing_changes()
+ {
+    // GIVEN a step of an action started by the global viewer, and a cookie that is now the global admin's (another
+    // tab signed in as the admin meanwhile)
+    let w = world();
+    let viewer = w.viewer_id.to_string();
+    // WHEN the step goes out with the admin's session
+    let deleted = send_as(&w, "DELETE", "/api/agents/global-agent", "g-admin", &viewer);
+    let read = send_as(&w, "GET", "/api/agents", "g-admin", &viewer);
+    // THEN neither is answered as the admin, and the agent is still there
+    assert_eq!(deleted, 412);
+    assert_eq!(read, 412);
+    assert!(w.fx.store.get_agent("global-agent").unwrap().is_some());
+}
+
+#[test]
+fn given_a_session_user_header_that_is_not_a_user_id_when_a_request_carries_it_then_it_is_400() {
+    // GIVEN a global admin
+    let w = world();
+    // WHEN a request names a user that is not an id
+    for value in ["admin", "-1", "0", "1a"] {
+        // THEN it is refused as malformed
+        assert_eq!(send_as(&w, "GET", "/api/agents", "g-admin", value), 400, "{value:?}");
+    }
 }

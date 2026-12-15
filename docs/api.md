@@ -83,8 +83,16 @@ it. The session does not keep the choice: every request names its tenant.
 - Changes made in another tenant are audited with ` tenant=<id>` at the end of
   the line (see [logging](logging.md)).
 
-A loopback dashboard on another port may send the header: the preflight
-answer allows `Content-Type, X-TheWatcher-Tenant`.
+A request may also name, in `X-TheWatcher-Session-User`, the user it was made
+for: the `user_id` of `GET /api/session`. The dashboard sends it with every
+step of an action that takes several requests, because the session cookie is
+shared by all its tabs and another tab may have signed in as someone else
+since the action started. A request whose session belongs to another user is
+refused with `412`, and nothing is done; a value that is not a user id is
+`400`. A request without the header is not checked.
+
+A loopback dashboard on another port may send the headers: the preflight
+answer allows `Content-Type, X-TheWatcher-Tenant, X-TheWatcher-Session-User`.
 
 ### Requests and responses
 
@@ -198,9 +206,9 @@ dashboard pages with the cursor.
 
 | Route | Level | Request | Response and errors |
 | --- | --- | --- | --- |
-| `POST /api/login` | none | `{login, password, new_password?}` | `200 {login, level, tenant_id, global}` and the session cookie; the login is found without regard to capitals, and the throttle counts by its lower-cased form; with `new_password`, the password is replaced and the account's other sessions end, in the same transaction. `400` bad body, over-long credentials, or a `new_password` that is not a [new password](#authentication) (fewer than 15 characters, over 256 bytes, the default password, or the password it replaces); `401` invalid credentials; `403 {error, password_change_required: true}` the password is the generated first one or the default one and `new_password` is missing; `429` throttled. |
+| `POST /api/login` | none | `{login, password, new_password?}` | `200 {user_id, login, level, tenant_id, global}` and the session cookie; the login is found without regard to capitals, and the throttle counts by its lower-cased form; with `new_password`, the password is replaced and the account's other sessions end, in the same transaction. `400` bad body, over-long credentials, or a `new_password` that is not a [new password](#authentication) (fewer than 15 characters, over 256 bytes, the default password, or the password it replaces); `401` invalid credentials; `403 {error, password_change_required: true}` the password is the generated first one or the default one and `new_password` is missing; `429` throttled. |
 | `POST /api/logout` | none | none | `200 {ok}`; clears the cookie. |
-| `GET /api/session` | session | none | `200 {login, level, tenant_id, global}`: `level` is `viewer`, `operator` or `admin`, read again on every request; `tenant_id` is the user's own tenant, whichever tenant the request names; `global` is true for the global tenant. |
+| `GET /api/session` | session | none | `200 {user_id, login, level, tenant_id, global}`: `user_id` is the value `X-TheWatcher-Session-User` takes; `level` is `viewer`, `operator` or `admin`, read again on every request; `tenant_id` is the user's own tenant, whichever tenant the request names; `global` is true for the global tenant. |
 
 ## Groups and users
 

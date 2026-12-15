@@ -209,8 +209,11 @@ fn set_suspended(api: &Api, req: &Request, res: &mut Response, suspended: bool) 
         }
     }
     if suspended {
-        // A command queued for one of its agents and not yet sent is dropped
-        // now, so a resume that follows quickly does not send it after all.
+        // A command queued for one of its agents before now is never sent:
+        // one still in the queue goes now, and one the loop has taken out of
+        // it already is dropped at dispatch, even after a resume (the
+        // suspension count it was queued under is older than this one).
+        api.count_suspension(tenant_id);
         let ids: HashSet<&str> = tenant_agents.iter().map(|agent| agent.agent_id.as_str()).collect();
         let dropped = api.drop_queued_commands(&ids);
         if dropped > 0 {

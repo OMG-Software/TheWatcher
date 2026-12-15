@@ -3,6 +3,7 @@
 //! `enqueue_simple_command` of `server/api.cpp`).
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use thewatcher::commands::{CommandMessage, CommandType};
 
@@ -15,6 +16,9 @@ use crate::sodium;
 pub struct PendingCommand {
     pub agent_id: String,
     pub cmd: CommandMessage,
+    /// How many suspensions the server had made when the command was queued
+    /// (see [`Api::suspended_since`]).
+    pub queued_after_suspensions: u64,
 }
 
 /// Decides whether an agent can receive a command right now.
@@ -73,6 +77,23 @@ impl Api {
         }
     }
 
+    /// Counts a suspension of `tenant_id`. Called under the exclusive
+    /// suspension gate, with the flag stored.
+    pub(crate) fn count_suspension(&self, tenant_id: i64) {
+        let count = self.suspensions.fetch_add(1, Ordering::SeqCst) + 1;
+        locked(&self.last_suspension).insert(tenant_id, count);
+    }
+
+    /// Whether `tenant_id` was suspended after a command was queued with
+    /// `queued_after_suspensions`, though it may be resumed already: such a
+    /// command was admitted for the tenant as it was before the suspension,
+    /// and is never sent.
+    pub fn suspended_since(&self, tenant_id: i64, queued_after_suspensions: u64) -> bool {
+        locked(&self.last_suspension)
+            .get(&tenant_id)
+            .is_some_and(|count| *count > queued_after_suspensions)
+    }
+
     /// Takes the queued commands for any of `agent_ids` out of the queue
     /// without sending them, and returns how many there were.
     pub(crate) fn drop_queued_commands(&self, agent_ids: &std::collections::HashSet<&str>) -> usize {
@@ -87,6 +108,7 @@ impl Api {
         locked(&self.cmd_queue).push_back(PendingCommand {
             agent_id: agent_id.to_string(),
             cmd,
+            queued_after_suspensions: self.suspensions.load(Ordering::SeqCst),
         });
     }
 

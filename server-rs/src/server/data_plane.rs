@@ -452,11 +452,19 @@ impl Server {
 
     // ── Command dispatch ──────────────────────────────────────────────────────
 
-    /// Whether `agent_id`'s tenant is suspended, a tenant that is gone
-    /// counting as suspended. False for an agent that is not stored.
-    fn agent_tenant_suspended(&self, agent_id: &str) -> anyhow::Result<bool> {
+    /// Whether a command queued for `agent_id` must not be sent because of
+    /// its tenant: suspended now (a tenant that is gone counts as suspended),
+    /// or suspended since the command was queued, though resumed already.
+    /// False for an agent that is not stored.
+    fn command_cut_off(&self, agent_id: &str, queued_after_suspensions: u64) -> anyhow::Result<bool> {
         Ok(match self.store.get_agent(agent_id)? {
-            Some(agent) => self.store.tenant_suspended(agent.tenant_id)?.unwrap_or(true),
+            Some(agent) => {
+                self.store.tenant_suspended(agent.tenant_id)?.unwrap_or(true)
+                    || self
+                        .api
+                        .api()
+                        .suspended_since(agent.tenant_id, queued_after_suspensions)
+            }
             None => false,
         })
     }
@@ -490,7 +498,7 @@ impl Server {
             // frame of the agent is dropped. A failed read sends nothing. The
             // gate is held to the send, so a suspension stored meanwhile waits.
             let _suspension_gate = self.api.api().suspension_gate();
-            match self.agent_tenant_suspended(&agent_id) {
+            match self.command_cut_off(&agent_id, pending.queued_after_suspensions) {
                 Ok(false) => {}
                 Ok(true) => {
                     log::warn!(

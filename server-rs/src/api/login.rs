@@ -211,6 +211,7 @@ fn login(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 /// tenant the request named) and whether it is the global one.
 fn session_to_json(session: &SessionRecord) -> Value {
     json!({
+        "user_id": session.user_id,
         "login": session.login,
         "level": session.level.name(),
         "tenant_id": session.user_tenant_id,

@@ -8,7 +8,7 @@
 //! one that belongs to another tenant is refused with 403.
 
 use crate::access::GLOBAL_TENANT_ID;
-use crate::access::{Level, TENANT_HEADER, parse_tenant_header};
+use crate::access::{Level, SESSION_USER_HEADER, TENANT_HEADER, parse_tenant_header};
 use crate::store::{
     BUILT_IN_ADMIN, BUILT_IN_TENANT, LAST_ADMIN, NAME_TAKEN, ONLY_GROUP, OUT_OF_SCOPE, SessionRecord, TENANT_IN_USE,
     UserRecord, ViewRecord,
@@ -60,6 +60,24 @@ pub fn named_tenant(request: &Request) -> Result<Option<i64>, ApiError> {
         .ok_or_else(|| ApiError::bad_request(format!("{TENANT_HEADER} must be a tenant id")))
 }
 
+/// Refuses a request whose session user header names another user than the
+/// session's: the cookie changed under a multi-step action (another tab
+/// signed in), and the step must not go out as whoever is signed in now. No
+/// header: nothing to check. 400 for a value that is not a user id, 412 for
+/// another user.
+fn check_session_user(request: &Request, session: &SessionRecord) -> Result<(), ApiError> {
+    let value = request.header(SESSION_USER_HEADER);
+    if value.is_empty() {
+        return Ok(());
+    }
+    let user_id = parse_tenant_header(value)
+        .ok_or_else(|| ApiError::bad_request(format!("{SESSION_USER_HEADER} must be a user id")))?;
+    if user_id != session.user_id {
+        return Err(ApiError::new(412, "the session belongs to another user now"));
+    }
+    Ok(())
+}
+
 /// Whether the session may edit or delete the view: its owner may, at any
 /// level, and so may an operator or admin of the tenant when the view is
 /// public (ADR-0019). A viewer can no longer create a view, but one made while
@@ -81,7 +99,9 @@ impl Api {
     }
 
     /// The live session of the request's `tw_session` cookie, in the user's
-    /// own tenant whatever the request names.
+    /// own tenant whatever the request names. Errors: 400 for a session user
+    /// header that is not a user id, 412 when it names another user than the
+    /// session's (see [`SESSION_USER_HEADER`]).
     pub fn signed_in_user(&self, request: &Request) -> Result<Option<SessionRecord>, ApiError> {
         let token = request.cookie("tw_session");
         if token.is_empty() {
@@ -91,7 +111,11 @@ impl Api {
         // Read the clock again: the purge may have waited (for another writer
         // or the store's lock), and a session that expired meanwhile must be
         // refused.
-        Ok(self.store.get_session(&token, now_ms())?)
+        let session = self.store.get_session(&token, now_ms())?;
+        if let Some(session) = &session {
+            check_session_user(request, session)?;
+        }
+        Ok(session)
     }
 
     /// The signed-in user in their own tenant, whatever tenant the request

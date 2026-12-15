@@ -439,6 +439,39 @@ fn given_commands_queued_for_agents_of_two_tenants_when_one_tenant_is_suspended_
 }
 
 #[test]
+fn given_commands_the_loop_has_taken_from_the_queue_when_their_tenant_is_suspended_and_resumed_before_they_are_sent_then_they_count_as_cut_off()
+ {
+    // GIVEN commands for an agent of tenant Other and for a global agent, taken from the queue by the server loop
+    // and not sent yet
+    let w = world();
+    w.fx.add_agent_in(GLOBAL_TENANT_ID, "global-agent", true);
+    let api = w.fx.api.api();
+    api.enqueue_simple_command("other-agent", CommandType::GetStatus)
+        .unwrap();
+    api.enqueue_simple_command("global-agent", CommandType::GetStatus)
+        .unwrap();
+    let taken = w.fx.api.drain_commands();
+
+    // WHEN tenant Other is suspended and resumed before the loop sends them, and a command is queued after
+    let suspend = format!("/api/tenants/{}/suspend", w.other);
+    let resume = format!("/api/tenants/{}/resume", w.other);
+    assert_eq!(w.fx.request("POST", &suspend, "g-admin", None).status, 200);
+    assert_eq!(w.fx.request("POST", &resume, "g-admin", None).status, 200);
+    api.enqueue_simple_command("other-agent", CommandType::GetStatus)
+        .unwrap();
+    let after = w.fx.api.drain_commands();
+
+    // THEN the one for Other's agent was suspended since it was queued, so the dispatcher drops it though the
+    // tenant is active again; the global agent's and the one queued after the resume are not
+    let since = |command: &thewatcher_server::api::PendingCommand, tenant: i64| {
+        api.suspended_since(tenant, command.queued_after_suspensions)
+    };
+    assert!(since(&taken[0], w.other));
+    assert!(!since(&taken[1], GLOBAL_TENANT_ID));
+    assert!(!since(&after[0], w.other));
+}
+
+#[test]
 fn given_agents_that_cannot_be_read_when_a_tenant_is_suspended_then_it_fails_before_anything_changes() {
     // GIVEN a tenant with an approved agent, on a store whose agents can no longer be read
     let faulty = FaultySqlite::new();

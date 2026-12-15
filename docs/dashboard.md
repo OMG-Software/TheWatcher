@@ -570,6 +570,17 @@ tenant is being worked in and that changes apply there. The user's own level
 applies; Settings appears only in the global tenant. The choice lives in the
 tab's memory only: another tab keeps its own, a reload returns to the user's
 own tenant, and any change of session (sign-in, sign-out, expiry) drops it.
+
+The session cookie is shared by every tab, so a sign-in or sign-out in one
+tab is told to the others on a `BroadcastChannel` (`thewatcher-session`).
+Another tab then takes its workspace down at once, says it is checking who is
+signed in, reads `GET /api/session` again and starts over in that user's own
+tenant (or on the login page). An action that takes several requests
+(acknowledge then archive, a bulk change in batches) captures its tenant and
+session when it starts: once the tab knows the session changed, no further
+step is sent, and every step names the user it was made for
+(`X-TheWatcher-Session-User`), so the server refuses one that goes out before
+the tab knows, or in a browser without `BroadcastChannel`.
 Requests for the session, the tenants and Control Panel never name a tenant.
 An action that sends several requests (**Acknowledge & Archive**, the bulk
 alert actions and their batches) captures the tenant when it starts

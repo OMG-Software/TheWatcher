@@ -43,7 +43,17 @@ import { NAV_ITEMS, levelLabel, colorLabel, type DashboardView } from './uiLogic
 
 /** Session gate: the login page until signed in, then the dashboard. */
 export function App() {
-  const { session, sessionKey, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError } = useSession();
+  const { session, sessionKey, checking, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError } = useSession();
+  if (checking) {
+    // Another tab signed in or out: nothing of the old session stays on screen, polls or acts with the new cookie.
+    return (
+      <main className="login-wrap">
+        <div className="banner" role="status">
+          Your session changed in another tab. Checking who is signed in…
+        </div>
+      </main>
+    );
+  }
   if (!session) {
     return <LoginPage onLogin={signIn} notice={expired ? 'Your session expired. Sign in again.' : null} />;
   }
