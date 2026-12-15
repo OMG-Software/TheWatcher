@@ -452,7 +452,14 @@ action taken in another tenant.
   follow the same rule: command admission (`Api::admit_command`) answers 409
   for an agent of a suspended tenant even while the server still holds its
   connection, maintenance sends it no PAUSE, and `dispatch_commands` drops a
-  command queued before the suspension and forgets the route.
+  command queued before the suspension and forgets the route. The loop holds
+  the suspension gate (`Api::suspension_gate`, shared) from reading a frame's
+  or command's tenant to the last thing it does with it, and the suspend and
+  resume routes take it exclusively while they store the flag and move the
+  keys, so a frame or command read as active is done with before the
+  suspension is stored, and nothing of the tenant is stored or sent after it.
+  The loop never waits for the change lock while it holds the gate, so the
+  two cannot deadlock.
   `server::bind_approved_agent_keys` skips the keys at startup, so after a
   restart they are not held but absent until the resume binds them.
 - An agent's tenant is written when its record is created and never by

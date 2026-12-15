@@ -171,6 +171,14 @@ fn set_suspended(api: &Api, req: &Request, res: &mut Response, suspended: bool) 
         .into_iter()
         .filter(|agent| agent.tenant_id == tenant_id && !agent.curve_public_key_z85.is_empty())
         .collect();
+    // Exclusive while the flag is stored and the keys follow it: a frame or
+    // command the data plane is handling as the tenant's goes through first,
+    // and every later one reads the new flag (Api::suspension_gate).
+    let suspension_guard = api.suspension_change();
+    api.change_window(
+        if suspended { "suspend_tenant" } else { "resume_tenant" },
+        &tenant_id.to_string(),
+    );
     check_tenant_result(api.store().set_tenant_suspended(tenant_id, suspended)?)?;
     for agent in &agents {
         // Only the agent the key is bound to owns it. Held, not removed: the
@@ -184,6 +192,7 @@ fn set_suspended(api: &Api, req: &Request, res: &mut Response, suspended: bool) 
             api.zap().add_key(&agent.curve_public_key_z85, &agent.agent_id);
         }
     }
+    drop(suspension_guard);
     let (event, done) = if suspended {
         ("tenant_suspend", "Suspended")
     } else {
