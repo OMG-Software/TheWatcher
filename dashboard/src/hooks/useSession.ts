@@ -150,8 +150,10 @@ export function useSession() {
     [changeSession, setSession],
   );
 
-  const signOut = React.useCallback(async (): Promise<void> => {
-    if (signingOutRef.current) return;
+  // Resolves true once the server has ended the session this sign-out was for, even when another change of
+  // session overtook it here; false when it was refused or already under way.
+  const signOut = React.useCallback(async (): Promise<boolean> => {
+    if (signingOutRef.current) return false;
     signingOutRef.current = true;
     const generation = generationRef.current;
     const rechecks = rechecksRef.current;
@@ -161,11 +163,11 @@ export function useSession() {
       await logout();
     } catch (err) {
       // Something else (a 401 elsewhere, a new sign-in) already changed the session: nothing left to report.
-      if (generation !== generationRef.current) return;
+      if (generation !== generationRef.current) return false;
       // 401: the server no longer knows the session, which is what signing out wants.
       if (!(err instanceof ApiError && err.status === 401)) {
         setSignOutError(`Sign out failed, and your session is still active: ${errorMessage(err, 'the server could not be reached')}.`);
-        return;
+        return false;
       }
     } finally {
       signingOutRef.current = false;
@@ -176,12 +178,13 @@ export function useSession() {
       // may have found the session this sign-out has just ended. Read it again now: the login page if no one is
       // signed in, or whoever signed in since.
       if (rechecksRef.current !== rechecks) recheck();
-      return;
+      return true;
     }
     changeSession();
     activeRef.current = false;
     setExpired(false);
     setSession(null);
+    return true;
   }, [changeSession, recheck, setSession]);
 
   const dismissSignOutError = React.useCallback(() => setSignOutError(null), []);

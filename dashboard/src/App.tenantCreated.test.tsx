@@ -2,7 +2,7 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { setActingTenant } from './api';
-import { FakeApi, deferred, ok, type FakeReply } from './testing/fakeApi';
+import { FakeApi, deferred, fail, ok, type FakeReply } from './testing/fakeApi';
 
 const tenant = (tenantId: number, name: string, global = false) => ({
   tenant_id: tenantId,
@@ -33,6 +33,15 @@ function startCreate(name = 'Beta', login = 'boss@beta.test') {
   fireEvent.change(screen.getByLabelText('Tenant name'), { target: { value: name } });
   fireEvent.change(screen.getByLabelText('First admin email'), { target: { value: login } });
   fireEvent.click(screen.getByRole('button', { name: 'Create Tenant' }));
+}
+
+/** Signs in from the login page as user `userId`, answered by the fake server. */
+async function signInAs(api: FakeApi, userId: number) {
+  const session = { session_id: 'c3'.repeat(16), user_id: userId, login: 'tester', level: 'admin', tenant_id: 1, global: true };
+  api.on('POST /api/login', ok(session)).on('GET /api/session', ok(session));
+  fireEvent.change(await screen.findByLabelText('Email'), { target: { value: 'tester' } });
+  fireEvent.change(screen.getByLabelText('Password'), { target: { value: 'a-long-enough-password' } });
+  fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
 }
 
 const baseApi = () => new FakeApi('admin').on('GET /api/tenants', ok([tenant(1, 'Global', true), tenant(2, 'Acme')]));
@@ -105,6 +114,69 @@ describe('GIVEN a tenant that is slow to create', () => {
 
     expect(screen.queryByText(PASSWORD)).toBeNull();
     expect(screen.queryByRole('dialog', { name: 'Tenant created' })).toBeNull();
+  });
+
+  it('WHEN a check of the session fails meanwhile and the user gives up for the login page THEN signing in again as them shows the password', async () => {
+    const slow = deferred<FakeReply>();
+    const api = baseApi().on('POST /api/tenants', () => slow.promise);
+    await openControlPanel(api);
+    startCreate();
+    await waitFor(() => expect(api.count('POST /api/tenants')).toBe(1));
+
+    api.on('GET /api/session', fail(500, 'session store down'));
+    const otherTab = new BroadcastChannel('thewatcher-session');
+    otherTab.postMessage('changed');
+    otherTab.close();
+    await screen.findByText(/Could not check who is signed in/);
+    slow.resolve(created);
+    await waitFor(() => expect(api.count('POST /api/tenants')).toBe(1));
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+
+    await signInAs(api, 2);
+
+    const dialog = await screen.findByRole('dialog', { name: 'Tenant created' });
+    expect(within(dialog).getByText(PASSWORD)).toBeInTheDocument();
+  });
+
+  it('WHEN the password is on screen and the user signs out THEN it is gone when they sign in again', async () => {
+    const api = baseApi().on('POST /api/tenants', created).on('POST /api/logout', ok());
+    await openControlPanel(api);
+    startCreate();
+    await screen.findByRole('dialog', { name: 'Tenant created' });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Log out' }));
+    await screen.findByLabelText('Password');
+    await signInAs(api, 2);
+    await screen.findByRole('navigation', { name: 'Dashboard views' });
+
+    expect(screen.queryByText(PASSWORD)).toBeNull();
+  });
+
+  it('WHEN the user signs out while another tab\'s change is being checked THEN the password is gone when they sign in again', async () => {
+    const signingOut = deferred<FakeReply>();
+    const api = baseApi().on('POST /api/tenants', created).on('POST /api/logout', () => signingOut.promise);
+    await openControlPanel(api);
+    startCreate();
+    await screen.findByRole('dialog', { name: 'Tenant created' });
+
+    // the user signs out; before the server answers, another tab's change makes this tab read the session, which
+    // still finds them
+    fireEvent.click(screen.getByRole('button', { name: 'Log out' }));
+    await waitFor(() => expect(api.count('POST /api/logout')).toBe(1));
+    const otherTab = new BroadcastChannel('thewatcher-session');
+    otherTab.postMessage('changed');
+    otherTab.close();
+    await waitFor(() => expect(api.count('GET /api/session')).toBe(2));
+    await screen.findByRole('navigation', { name: 'Dashboard views' });
+
+    // the sign-out then ends the session
+    api.on('GET /api/session', fail(401, 'authentication required'));
+    signingOut.resolve(ok());
+    await screen.findByLabelText('Password');
+    await signInAs(api, 2);
+    await screen.findByRole('navigation', { name: 'Dashboard views' });
+
+    expect(screen.queryByText(PASSWORD)).toBeNull();
   });
 
   it('WHEN the user leaves Control Panel for their own tenant before it finishes THEN the password shows there', async () => {
