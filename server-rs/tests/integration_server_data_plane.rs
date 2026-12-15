@@ -26,10 +26,6 @@ use thewatcher_server::store::AgentRecord;
 
 const WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
-/// How long a suspension stays in its window after the test acted in it: long
-/// enough for the server loop, which polls every 100 ms, to reach what the
-/// test sent and handle it, were nothing to make it wait.
-const WINDOW: Duration = Duration::from_millis(500);
 
 struct DataPlaneFixture(ServerFixture);
 
@@ -107,11 +103,11 @@ impl DataPlaneFixture {
 
     /// Suspends tenant `tenant_id` through the API, and runs `during` inside
     /// the suspension: after its checks, holding the change lock and the
-    /// suspension gate, before the flag is stored. The suspension then stays
-    /// there for [`WINDOW`], so what `during` sent reaches the server loop
-    /// before the flag is stored.
+    /// suspension gate, before the flag is stored. The suspension stays there
+    /// until the server loop is waiting at the gate with what `during` sent,
+    /// which it asserts, so the loop has read it before the flag is stored.
     fn suspend_with_window(&self, tenant_id: i64, during: impl FnOnce()) {
-        // The hook tells the test it is in the window, then waits until the test has acted in it.
+        // The hook tells the test it is in the window, then waits until the test has seen the loop reach the gate.
         let (entered_tx, entered_rx) = mpsc::channel();
         let (acted_tx, acted_rx) = mpsc::channel();
         let (entered_tx, acted_rx) = (Mutex::new(entered_tx), Mutex::new(acted_rx));
@@ -121,7 +117,6 @@ impl DataPlaneFixture {
             if route == "suspend_tenant" && changed == id {
                 let _ = entered_tx.lock().expect("entered").send(());
                 let _ = acted_rx.lock().expect("acted").recv_timeout(WAIT);
-                thread::sleep(WINDOW);
             }
         })));
         let client = &self.0.client;
@@ -131,10 +126,15 @@ impl DataPlaneFixture {
                 .recv_timeout(WAIT)
                 .expect("the suspension reaches its window");
             during();
+            let reached = eventually(|| api.suspension_gate_waiters() == 1, WAIT, POLL);
             let _ = acted_tx.send(());
             assert!(
                 suspension.join().expect("the suspension returns"),
                 "the tenant is suspended"
+            );
+            assert!(
+                reached,
+                "the server loop waits at the suspension gate with what was sent"
             );
         });
         api.set_change_window_test_hook(None);

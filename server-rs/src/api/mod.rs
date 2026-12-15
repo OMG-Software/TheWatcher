@@ -76,7 +76,7 @@ mod write_timeout;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 use std::time::Duration;
 
@@ -140,6 +140,8 @@ pub struct Api {
     change_mutex: Mutex<()>,
     /// See [`Api::suspension_gate`].
     suspension_rwlock: RwLock<()>,
+    /// Threads waiting for the suspension gate (see [`Api::suspension_gate_waiters`]).
+    suspension_waiters: AtomicUsize,
     /// Suspensions made since the server started, and the count at each
     /// tenant's latest (see [`Api::suspended_since`]).
     suspensions: AtomicU64,
@@ -218,6 +220,7 @@ impl Api {
             cmd_queue: Mutex::new(std::collections::VecDeque::new()),
             change_mutex: Mutex::new(()),
             suspension_rwlock: RwLock::new(()),
+            suspension_waiters: AtomicUsize::new(0),
             suspensions: AtomicU64::new(0),
             last_suspension: Mutex::new(HashMap::new()),
             login: Mutex::new(LoginState::default()),
@@ -297,7 +300,22 @@ impl Api {
     /// change lock while holding it, so the suspension route, which holds the
     /// change lock, cannot deadlock with it.
     pub(crate) fn suspension_gate(&self) -> RwLockReadGuard<'_, ()> {
-        self.suspension_rwlock.read().unwrap_or_else(PoisonError::into_inner)
+        match self.suspension_rwlock.try_read() {
+            Ok(guard) => return guard,
+            Err(TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        self.suspension_waiters.fetch_add(1, Ordering::SeqCst);
+        let guard = self.suspension_rwlock.read().unwrap_or_else(PoisonError::into_inner);
+        self.suspension_waiters.fetch_sub(1, Ordering::SeqCst);
+        guard
+    }
+
+    /// How many threads are waiting for the suspension gate now: the server
+    /// loop, while a suspension or resume holds it. Lets a test see that the
+    /// loop has reached the gate with a frame or command in hand.
+    pub fn suspension_gate_waiters(&self) -> usize {
+        self.suspension_waiters.load(Ordering::SeqCst)
     }
 
     /// The suspension gate, exclusive: see [`Api::suspension_gate`].
