@@ -1,5 +1,5 @@
 import React from 'react';
-import { ApiError, errorMessage, fetchSession, logout, markSessionChanged, onSessionChangedElsewhere, onUnauthorized, setSessionUser } from '../api';
+import { ApiError, errorMessage, fetchSession, logout, markSessionChanged, onSessionChangedElsewhere, onUnauthorized, setSessionId } from '../api';
 import type { SessionInfo } from '../models';
 
 /** How long the check that follows another tab's change of session may take, body included, before it counts as failed. */
@@ -51,10 +51,10 @@ export function useSession() {
   const [checking, setChecking] = React.useState(false);
   const [checkError, setCheckError] = React.useState<string | null>(null);
 
-  // The API client names this user in every request from now on. Told here, not in an effect, so the first
+  // The API client names this session in every request from now on. Told here, not in an effect, so the first
   // requests of the workspace mounted for a new session, whose effects run before this hook's, name the new user.
   const setSession = React.useCallback((next: SessionInfo | null) => {
-    setSessionUser(next?.user_id ?? null);
+    setSessionId(next?.session_id ?? null);
     setSessionState(next);
   }, []);
 

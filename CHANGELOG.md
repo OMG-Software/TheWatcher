@@ -23,14 +23,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   says whether it exists; a value that is not a tenant id is `400`. Your own
   password and `GET /api/session` do not read the header, so they stay yours
   whatever it holds, and the server settings answer only in the global
-  tenant. A request may name the user it was made for in
-  `X-TheWatcher-Session-User` (the `user_id` that `POST /api/login` and
-  `GET /api/session` now answer), and is refused with `412` when its session
-  belongs to another user (sign-in and sign-out do not check it): the
-  dashboard sends it with every request made while signed in,
-  so none goes out as someone who signed in from another tab since, and a
-  `412` makes the tab read the session again as if the other tab had said
-  so.
+  tenant. A request may name the session it was made under in
+  `X-TheWatcher-Session` (the `session_id` that `POST /api/login` and
+  `GET /api/session` now answer, with `user_id`), and is refused with `412`
+  when the cookie now holds another session, even the same user's (sign-in
+  and sign-out do not check it): the dashboard sends it with every request
+  made while signed in, so none goes out under a session signed in from
+  another tab since, and a `412` makes the tab read the session again as if
+  the other tab had said so.
 - Tenants through the API: `GET /api/tenants` (every tenant with its agent and
   user counts for a global user, their own for anyone else), and for global
   admins `POST /api/tenants {name, admin_login}`, which creates the tenant, its

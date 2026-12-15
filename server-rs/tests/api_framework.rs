@@ -86,7 +86,7 @@ fn given_a_preflight_from_a_loopback_dashboard_when_sent_then_the_cors_headers_a
     assert_eq!(reply.header("Access-Control-Allow-Credentials"), "true");
     assert_eq!(
         reply.header("Access-Control-Allow-Headers"),
-        "Content-Type, X-TheWatcher-Tenant, X-TheWatcher-Session-User"
+        "Content-Type, X-TheWatcher-Tenant, X-TheWatcher-Session"
     );
     assert_eq!(
         reply.header("Access-Control-Allow-Methods"),

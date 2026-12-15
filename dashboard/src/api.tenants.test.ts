@@ -20,10 +20,12 @@ import {
   SessionChangedError,
   resumeTenant,
   setActingTenant,
-  setSessionUser,
+  setSessionId,
   suspendTenant,
   updateSettings,
 } from './api';
+
+const SESSION = 'ab'.repeat(16);
 
 function stubFetch(body: unknown = { ok: true }) {
   const fetchMock = vi.fn().mockResolvedValue({ ok: true, json: async () => body });
@@ -33,7 +35,7 @@ function stubFetch(body: unknown = { ok: true }) {
 
 afterEach(() => {
   setActingTenant(null);
-  setSessionUser(null);
+  setSessionId(null);
   vi.unstubAllGlobals();
 });
 
@@ -228,9 +230,9 @@ describe('GIVEN dashboard tabs that share the session cookie', () => {
 });
 
 describe('GIVEN an action captured while a user is signed in', () => {
-  it('WHEN its steps and other requests are sent THEN each names the user it was made for, and the session reads, sign-in and sign-out name no one', async () => {
+  it('WHEN its steps and other requests are sent THEN each names the session it was made under, and the session reads, sign-in and sign-out name no one', async () => {
     const fetchMock = stubFetch();
-    setSessionUser(5);
+    setSessionId(SESSION);
     const tenant = captureActingTenant();
 
     await acknowledgeAlert(5, '', tenant);
@@ -240,21 +242,42 @@ describe('GIVEN an action captured while a user is signed in', () => {
     await fetchSession();
     await logout();
 
-    const named = fetchMock.mock.calls.map(([, init]) => ((init as RequestInit).headers as Record<string, string> | undefined)?.['X-TheWatcher-Session-User'] ?? null);
-    expect(named).toEqual(['5', '5', '5', '5', null, null]);
+    const named = fetchMock.mock.calls.map(([, init]) => ((init as RequestInit).headers as Record<string, string> | undefined)?.['X-TheWatcher-Session'] ?? null);
+    expect(named).toEqual([SESSION, SESSION, SESSION, SESSION, null, null]);
   });
 
-  it('WHEN the server finds the cookie is another user\'s now (412) THEN the step fails as a changed session, before this tab has heard of it', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 412, statusText: 'Precondition Failed', json: async () => ({ error: 'the session belongs to another user now' }) }));
-    setSessionUser(5);
+  it('WHEN the server finds the cookie holds another session now (412), even the same user\'s THEN the step fails as a changed session, before this tab has heard of it', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 412, statusText: 'Precondition Failed', json: async () => ({ error: 'the session changed since this request was made' }) }));
+    setSessionId(SESSION);
     const tenant = captureActingTenant();
 
     await expect(archiveAlert(5, tenant)).rejects.toBeInstanceOf(SessionChangedError);
   });
 
+  it('WHEN the tab switches tenant and learns of a new session meanwhile THEN a captured step still names the session and tenant it was captured under, and the server refuses it with 412 when that session is gone', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, json: async () => ({ ok: true }) })
+      .mockResolvedValueOnce({ ok: false, status: 412, statusText: 'Precondition Failed', json: async () => ({ error: 'the session changed since this request was made' }) });
+    vi.stubGlobal('fetch', fetchMock);
+    setSessionId(SESSION);
+    setActingTenant(7);
+    const tenant = captureActingTenant();
+    await acknowledgeAlert(5, '', tenant);
+
+    // the same user signed in again from another tab: a new session, and this tab has moved to another tenant
+    setActingTenant(8);
+    setSessionId('cd'.repeat(16));
+    await expect(archiveAlert(5, tenant)).rejects.toBeInstanceOf(SessionChangedError);
+
+    const sent = fetchMock.mock.calls.map(([, init]) => (init as RequestInit).headers as Record<string, string>);
+    expect(sent.map((headers) => headers['X-TheWatcher-Session'])).toEqual([SESSION, SESSION]);
+    expect(sent.map((headers) => headers['X-TheWatcher-Tenant'])).toEqual(['7', '7']);
+  });
+
   it('WHEN a single request is refused with 412 THEN the tab reads the session again, drops its tenant and refuses what it captured', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 412, statusText: 'Precondition Failed', json: async () => ({ error: 'the session belongs to another user now' }) }));
-    setSessionUser(5);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: false, status: 412, statusText: 'Precondition Failed', json: async () => ({ error: 'the session changed since this request was made' }) }));
+    setSessionId(SESSION);
     setActingTenant(7);
     const captured = captureActingTenant();
     const rechecks = vi.fn();

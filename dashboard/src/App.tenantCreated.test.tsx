@@ -81,7 +81,7 @@ describe('GIVEN a tenant that is slow to create', () => {
     await screen.findByText(/Checking who is signed in/);
     slow.resolve(created);
     await waitFor(() => expect(api.count('POST /api/tenants')).toBe(1));
-    checked.resolve(ok({ user_id: 2, login: 'tester', level: 'admin', tenant_id: 1, global: true }));
+    checked.resolve(ok({ session_id: 'f1'.repeat(16), user_id: 2, login: 'tester', level: 'admin', tenant_id: 1, global: true }));
 
     const dialog = await screen.findByRole('dialog', { name: 'Tenant created' });
     expect(within(dialog).getByText(PASSWORD)).toBeInTheDocument();
@@ -94,7 +94,7 @@ describe('GIVEN a tenant that is slow to create', () => {
     startCreate();
     await waitFor(() => expect(api.count('POST /api/tenants')).toBe(1));
 
-    api.on('GET /api/session', ok({ user_id: 7, login: 'someone-else', level: 'admin', tenant_id: 1, global: true }));
+    api.on('GET /api/session', ok({ session_id: 'e7'.repeat(16), user_id: 7, login: 'someone-else', level: 'admin', tenant_id: 1, global: true }));
     const otherTab = new BroadcastChannel('thewatcher-session');
     otherTab.postMessage('changed');
     otherTab.close();

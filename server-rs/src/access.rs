@@ -23,13 +23,14 @@ pub const GLOBAL_TENANT_NAME: &str = "Global";
 /// global tenant may name another one.
 pub const TENANT_HEADER: &str = "X-TheWatcher-Tenant";
 
-/// The request header that names the user a request was made for: the
-/// dashboard sends it with every step of an action it started under one
-/// session, and the server refuses the request with `412` when the session
-/// cookie now belongs to another user (another tab signed in since). The
-/// value is the user's id, as `GET /api/session` gives it, in the form of
-/// [`parse_tenant_header`]. A request without it is not checked.
-pub const SESSION_USER_HEADER: &str = "X-TheWatcher-Session-User";
+/// The request header that names the session a request was made under: the
+/// dashboard sends it with every request it makes while signed in, and the
+/// server refuses the request with `412` when the session cookie now holds
+/// another session (another tab signed out, or signed in, since: even as the
+/// same user). The value is the session's public id, as `GET /api/session`
+/// gives it (`session_token::public_session_id`). A request without it is not
+/// checked.
+pub const SESSION_HEADER: &str = "X-TheWatcher-Session";
 
 /// The tenant id the tenant header holds: decimal digits only, above zero.
 /// None for anything else, a sign or spaces included.

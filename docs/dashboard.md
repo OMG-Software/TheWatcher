@@ -579,9 +579,9 @@ tenant (or on the login page). An action that takes several requests
 (acknowledge then archive, a bulk change in batches) captures its tenant and
 session when it starts: once the tab knows the session changed, no further
 step is sent. Every request made while signed in, and every step of such an
-action, names the user it was made for (`X-TheWatcher-Session-User`), so the
+action, names the session it was made under (`X-TheWatcher-Session`), so the
 server refuses one that goes out before the tab knows, or in a browser without
-`BroadcastChannel`; the `412` then makes the tab read the session again, as
+`BroadcastChannel`, even when the same user signed in again; the `412` then makes the tab read the session again, as
 the channel would have. That read gives up after ten seconds: the tab then
 says it could not check who is signed in, with **Retry** and **Sign in**, and
 still shows nothing of the old session. A sign-out in this tab that a read

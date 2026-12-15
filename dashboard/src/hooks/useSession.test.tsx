@@ -11,8 +11,8 @@ vi.mock('../api', async (importOriginal) => ({
 }));
 
 const api = await import('../api');
-const alice: SessionInfo = { user_id: 2, login: 'alice@example.com', level: 'admin', tenant_id: 1, global: true };
-const bob: SessionInfo = { user_id: 3, login: 'bob@example.com', level: 'viewer', tenant_id: 1, global: true };
+const alice: SessionInfo = { session_id: 'a1'.repeat(16), user_id: 2, login: 'alice@example.com', level: 'admin', tenant_id: 1, global: true };
+const bob: SessionInfo = { session_id: 'b2'.repeat(16), user_id: 3, login: 'bob@example.com', level: 'viewer', tenant_id: 1, global: true };
 
 afterEach(() => vi.clearAllMocks());
 

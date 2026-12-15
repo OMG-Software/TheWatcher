@@ -170,7 +170,9 @@ export interface UserRecord {
 }
 
 export interface SessionInfo {
-  /** The signed-in user's id: what a multi-step action names in every step (`ActingTenant`). */
+  /** The session's public id: what every request made under it names (`SESSION_HEADER`). It changes with every sign-in, even of the same user. */
+  session_id: string;
+  /** The signed-in user's id. */
   user_id: number;
   login: string;
   level: UserLevel;

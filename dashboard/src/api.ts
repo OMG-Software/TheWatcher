@@ -44,8 +44,8 @@ export class ApiError extends Error {
 /**
  * A step of an action that started under another session (the user signed out, or the session ended, and
  * someone signed in since, in this tab or another). It is not sent once this tab knows; one that goes out before
- * it does names the user it was made for, and the server refuses it (412) when the session cookie is now another
- * user's. Either way it cannot act as whoever is signed in now.
+ * it does names the session it was made under, and the server refuses it (412) when the session cookie now holds
+ * another one. Either way it cannot act under whatever session is signed in now.
  */
 export class SessionChangedError extends Error {
   constructor() {
@@ -72,18 +72,18 @@ let sessionGeneration = 0;
 export const TENANT_HEADER = 'X-TheWatcher-Tenant';
 
 /**
- * The request header that names the user a request was made for: every request made while signed in sends it
- * (a captured action's steps, the user it captured), so the server refuses one whose cookie is now another
- * user's (see `ActingTenant`).
+ * The request header that names the session a request was made under: every request made while signed in sends
+ * it (a captured action's steps, the session they were captured under), so the server refuses one whose cookie
+ * now holds another session, even the same user's (see `ActingTenant`).
  */
-export const SESSION_USER_HEADER = 'X-TheWatcher-Session-User';
+export const SESSION_HEADER = 'X-TheWatcher-Session';
 
-// The signed-in user's id, as the session gave it: null while no one is signed in.
-let sessionUserId: number | null = null;
+// The signed-in session's public id, as the server gave it: null while no one is signed in.
+let sessionId: string | null = null;
 
-/** Tells the client who is signed in (null: no one): the requests made from now on name this user. */
-export function setSessionUser(userId: number | null): void {
-  sessionUserId = userId;
+/** Tells the client which session is signed in (null: none): the requests made from now on name it. */
+export function setSessionId(id: string | null): void {
+  sessionId = id;
 }
 
 // The tenant this tab works in, named in every request: null for the user's own. It lives in this
@@ -99,21 +99,21 @@ export function setActingTenant(tenantId: number | null): void {
  * Where an action started: the tenant and the session. An action that sends several requests in a row
  * (acknowledge, then archive; a bulk change in batches) captures it once and passes it to each, so all of them
  * reach the tenant the user chose it in even if the tab switches tenant while it is under way, and none is sent
- * once the session has changed (`SessionChangedError`): a step must not go out as a user who signed in since.
+ * once the session has changed (`SessionChangedError`): a step must not go out under a session signed in since.
  * The session cookie is shared by every tab, so this tab may learn of a change made in another one late, or (with
- * no `BroadcastChannel`) never: each step therefore also names the user it was made for, and the server refuses it
- * when the cookie is now another user's. A request given none acts in the tab's current tenant, which is right for
+ * no `BroadcastChannel`) never: each step therefore also names the session it was made under, and the server
+ * refuses it when the cookie now holds another one, whoever signed in. A request given none acts in the tab's current tenant, which is right for
  * a single request.
  */
 export interface ActingTenant {
   readonly tenantId: number | null;
   readonly sessionGeneration: number;
-  readonly userId: number | null;
+  readonly sessionId: string | null;
 }
 
 /** The tenant this tab acts in right now, and the session, to hold for a whole action (see `ActingTenant`). */
 export function captureActingTenant(): ActingTenant {
-  return { tenantId: actingTenantId, sessionGeneration, userId: sessionUserId };
+  return { tenantId: actingTenantId, sessionGeneration, sessionId };
 }
 
 // The session cookie is shared by every tab of the dashboard, so a sign-in or sign-out in one changes the
@@ -147,8 +147,9 @@ export function markSessionChanged(): void {
 
 /**
  * Registers a callback for "another tab changed the session" (signed in, signed out, or saw it expire), or "the
- * server refused a request with 412" (the cookie is another user's, and this tab may never have been told, as in
- * a browser without `BroadcastChannel`): the cookie this tab sends may now belong to someone else. Actions captured before it are already refused
+ * server refused a request with 412" (the cookie holds another session, and this tab may never have been told, as
+ * in a browser without `BroadcastChannel`): the cookie this tab sends may now belong to someone else, or be a new
+ * session of the same user. Actions captured before it are already refused
  * (`SessionChangedError`). Returns the unsubscribe function.
  */
 export function onSessionChangedElsewhere(listener: () => void): () => void {
@@ -200,13 +201,13 @@ async function request<T>(path: string, init: RequestInit, signedOutIsNormal = f
   const named: Record<string, string> = {};
   if (tenantId !== null) named[TENANT_HEADER] = String(tenantId);
   // Not for the session reads, sign-in and sign-out, whose answer is who is signed in now.
-  const userId = signedOutIsNormal ? null : acting ? acting.userId : sessionUserId;
-  if (userId !== null) named[SESSION_USER_HEADER] = String(userId);
+  const madeUnder = signedOutIsNormal ? null : acting ? acting.sessionId : sessionId;
+  if (madeUnder !== null) named[SESSION_HEADER] = madeUnder;
   const sent = Object.keys(named).length === 0 ? init : { ...init, headers: { ...(init.headers as Record<string, string> | undefined), ...named } };
   const response = await fetch(`${API_BASE}${path}`, { ...sent, credentials: 'include', ...(signal ? { signal } : {}) });
-  // The cookie is another user's now (another tab signed in): the server did nothing. Unless this tab already
+  // The cookie holds another session now (another tab signed out or in): the server did nothing. Unless this tab already
   // knows, it learns it here, as from the channel, and reads the session again.
-  if (response.status === 412 && userId !== null) {
+  if (response.status === 412 && madeUnder !== null) {
     if (generation === sessionGeneration) sessionChangedElsewhere();
     throw new SessionChangedError();
   }

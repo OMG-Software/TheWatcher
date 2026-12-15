@@ -8,7 +8,8 @@
 //! one that belongs to another tenant is refused with 403.
 
 use crate::access::GLOBAL_TENANT_ID;
-use crate::access::{Level, SESSION_USER_HEADER, TENANT_HEADER, parse_tenant_header};
+use crate::access::{Level, SESSION_HEADER, TENANT_HEADER, parse_tenant_header};
+use crate::session_token::{PUBLIC_SESSION_ID_LEN, public_session_id};
 use crate::store::{
     BUILT_IN_ADMIN, BUILT_IN_TENANT, LAST_ADMIN, NAME_TAKEN, ONLY_GROUP, OUT_OF_SCOPE, SessionRecord, TENANT_IN_USE,
     UserRecord, ViewRecord,
@@ -65,15 +66,18 @@ pub fn named_tenant(request: &Request) -> Result<Option<i64>, ApiError> {
 /// signed in), and the step must not go out as whoever is signed in now. No
 /// header: nothing to check. 400 for a value that is not a user id, 412 for
 /// another user.
-fn check_session_user(request: &Request, session: &SessionRecord) -> Result<(), ApiError> {
-    let value = request.header(SESSION_USER_HEADER);
+fn check_session_header(request: &Request, session: &SessionRecord) -> Result<(), ApiError> {
+    let value = request.header(SESSION_HEADER);
     if value.is_empty() {
         return Ok(());
     }
-    let user_id = parse_tenant_header(value)
-        .ok_or_else(|| ApiError::bad_request(format!("{SESSION_USER_HEADER} must be a user id")))?;
-    if user_id != session.user_id {
-        return Err(ApiError::new(412, "the session belongs to another user now"));
+    let well_formed =
+        value.len() == PUBLIC_SESSION_ID_LEN && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !well_formed {
+        return Err(ApiError::bad_request(format!("{SESSION_HEADER} must be a session id")));
+    }
+    if value != public_session_id(&session.token)? {
+        return Err(ApiError::new(412, "the session changed since this request was made"));
     }
     Ok(())
 }
@@ -99,9 +103,9 @@ impl Api {
     }
 
     /// The live session of the request's `tw_session` cookie, in the user's
-    /// own tenant whatever the request names. Errors: 400 for a session user
-    /// header that is not a user id, 412 when it names another user than the
-    /// session's (see [`SESSION_USER_HEADER`]).
+    /// own tenant whatever the request names. Errors: 400 for a session
+    /// header that is not a session id, 412 when it names another session
+    /// than the cookie's (see [`SESSION_HEADER`]).
     pub fn signed_in_user(&self, request: &Request) -> Result<Option<SessionRecord>, ApiError> {
         let token = request.cookie("tw_session");
         if token.is_empty() {
@@ -113,7 +117,7 @@ impl Api {
         // refused.
         let session = self.store.get_session(&token, now_ms())?;
         if let Some(session) = &session {
-            check_session_user(request, session)?;
+            check_session_header(request, session)?;
         }
         Ok(session)
     }

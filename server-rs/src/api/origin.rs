@@ -2,7 +2,7 @@
 //! cross-origin requests (`allows_browser_origin`, `apply_browser_origin_headers`
 //! and `rejects_unsafe_browser_origin` of `server/api.cpp`).
 
-use crate::access::{SESSION_USER_HEADER, TENANT_HEADER};
+use crate::access::{SESSION_HEADER, TENANT_HEADER};
 use std::net::Ipv4Addr;
 
 use super::request::Request;
@@ -193,7 +193,7 @@ pub(crate) fn apply_browser_origin_headers(request: &Request, response: &mut Res
     // the session user header, the user an action's step was made for.
     response.set_header(
         "Access-Control-Allow-Headers",
-        &format!("Content-Type, {TENANT_HEADER}, {SESSION_USER_HEADER}"),
+        &format!("Content-Type, {TENANT_HEADER}, {SESSION_HEADER}"),
     );
     response.set_header("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS");
     response.set_header("Vary", "Origin");
