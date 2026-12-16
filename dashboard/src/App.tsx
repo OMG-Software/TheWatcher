@@ -175,6 +175,11 @@ function Workspace({
   const [place, setPlace] = React.useState<Place>(HOME);
   // Starts in the user's own tenant, as `place` does (another tab may have changed the session under an old one).
   React.useEffect(() => setActingTenant(null), []);
+  // A session read again in place (the user took themself out of admin) may no longer open Control Panel, which was
+  // picked while that read was under way: the user's own tenant takes its place. Control Panel names no tenant, so
+  // the API client already acts in the user's own one.
+  if (place.kind === 'control' && !canUseControlPanel(session)) setPlace(HOME);
+  const shown = place.kind === 'control' && !canUseControlPanel(session) ? HOME : place;
   const switcher = canSwitchTenant(session);
   const { data: tenants, error: tenantsError, refresh: refreshTenants } = usePolling(fetchTenants, { enabled: switcher, intervalMs: TENANT_POLL_MS });
 
@@ -185,7 +190,7 @@ function Workspace({
     dropViewHash();
     setPlace(next.kind === 'tenant' ? { ...next, tenantId: target } : next);
   };
-  const pickerValue = place.kind === 'control' ? CONTROL_PANEL : String(place.tenantId ?? session.tenant_id);
+  const pickerValue = shown.kind === 'control' ? CONTROL_PANEL : String(shown.tenantId ?? session.tenant_id);
   const picker = switcher ? (
     <TenantPicker
       controlPanel={canUseControlPanel(session)}
@@ -209,7 +214,7 @@ function Workspace({
     },
   };
 
-  if (place.kind === 'control') {
+  if (shown.kind === 'control') {
     return (
       <ControlPanelPage
         key={CONTROL_PANEL}
@@ -220,14 +225,14 @@ function Workspace({
       />
     );
   }
-  const workingIn = place.tenantId === null ? null : (tenants?.find((tenant) => tenant.tenant_id === place.tenantId)?.name ?? `tenant ${place.tenantId}`);
+  const workingIn = shown.tenantId === null ? null : (tenants?.find((tenant) => tenant.tenant_id === shown.tenantId)?.name ?? `tenant ${shown.tenantId}`);
   return (
     <Dashboard
-      key={`tenant-${place.tenantId ?? 'own'}`}
+      key={`tenant-${shown.tenantId ?? 'own'}`}
       chrome={chrome}
-      initialView={place.view}
+      initialView={shown.view}
       onOwnLevelChanged={onOwnLevelChanged}
-      session={sessionInTenant(session, place.tenantId)}
+      session={sessionInTenant(session, shown.tenantId)}
       workingIn={workingIn}
     />
   );

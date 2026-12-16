@@ -108,11 +108,18 @@ export function GroupsPage({
             </>
           }
           onCancel={() => setLeavingAdmin(null)}
-          onConfirm={async () => {
+          onConfirm={() => {
             const { group: leftGroup, user } = leavingAdmin;
-            const done = await runAction(leaveKey, () => removeGroupMember(leftGroup.group_id, user.user_id), { inline: true });
-            if (done) onOwnLevelChanged();
-            return done;
+            // The session is read again as soon as the server has made the change, not after the dashboard's refresh,
+            // which may wait on a slow section. A refusal throws before it and stays on the dialog.
+            return runAction(
+              leaveKey,
+              async () => {
+                await removeGroupMember(leftGroup.group_id, user.user_id);
+                onOwnLevelChanged();
+              },
+              { inline: true },
+            );
           }}
           title="Leave the admin group"
         />

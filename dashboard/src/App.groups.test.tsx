@@ -194,16 +194,32 @@ describe('GIVEN the Groups tab', () => {
 });
 
 describe('GIVEN an admin taking themself out of Admin', () => {
-  function selfTenant() {
+  /** tester (2) is in operator and admin; `global` puts the tenant at id 1 as the global one. */
+  function selfTenant(global = false) {
     const tenant = new Tenant([
       { user_id: 2, login: 'tester', group_ids: [2, 3] },
       { user_id: 3, login: 'erin@example.test', group_ids: [3] },
     ]);
-    const api = tenant.install(new FakeApi('admin', false));
-    api.on('GET /api/session', () =>
-      ok({ session_id: 'f0'.repeat(16), user_id: 2, login: 'tester', level: tenant.user(2).level, tenant_id: 1, global: false }),
-    );
-    return { tenant, api };
+    const api = tenant.install(new FakeApi('admin', global));
+    const sessionReply = () => ok({ session_id: 'f0'.repeat(16), user_id: 2, login: 'tester', level: tenant.user(2).level, tenant_id: 1, global });
+    api.on('GET /api/session', sessionReply);
+    return { tenant, api, sessionReply };
+  }
+
+  /** A reply held back until the test lets it go. */
+  function held<T>() {
+    let release: (value: T) => void = () => undefined;
+    const promise = new Promise<T>((resolve) => {
+      release = resolve;
+    });
+    return { promise, release };
+  }
+
+  async function leaveAdmin() {
+    pickGroup('Admin');
+    fireEvent.click(await panel(/^In Admin/).findByRole('button', { name: 'Remove tester from Admin' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Leave the admin group' });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Leave Admin' }));
   }
 
   it('WHEN they cancel THEN nothing is sent', async () => {
@@ -235,6 +251,40 @@ describe('GIVEN an admin taking themself out of Admin', () => {
     expect(api.count('GET /api/session')).toBe(sessionReads + 1);
     expect(within(nav).getByRole('button', { name: 'Monitoring' })).toHaveAttribute('aria-current', 'page');
     expect(within(nav).getByRole('button', { name: 'Settings' })).toBeInTheDocument();
+  });
+
+  it('WHEN the dashboard refresh after the change hangs THEN the session is still read again and the admin-only tabs go', async () => {
+    const { tenant, api } = selfTenant();
+    // Once tester has left admin, one section of the refresh never answers.
+    api.on('GET /api/views', () => (tenant.user(2).level === 'admin' ? ok([]) : new Promise<never>(() => undefined)));
+    await openGroups(api);
+
+    await leaveAdmin();
+
+    const nav = screen.getByRole('navigation', { name: 'Dashboard views' });
+    await waitFor(() => expect(within(nav).queryByRole('button', { name: 'Groups' })).toBeNull());
+    expect(tenant.user(2).group_ids).toEqual([2]);
+  });
+
+  it('WHEN a global admin picks Control Panel before their session is read again THEN their own tenant replaces it once it is', async () => {
+    const { tenant, api, sessionReply } = selfTenant(true);
+    api.on('GET /api/tenants', ok([{ tenant_id: 1, name: 'Global', global: true, suspended: false, created_at: 1, agent_count: 0, user_count: 2 }]));
+    const answer = held<ReturnType<typeof sessionReply>>();
+    api.on('GET /api/session', () => (tenant.user(2).level === 'admin' ? sessionReply() : answer.promise));
+    await openGroups(api);
+
+    await leaveAdmin();
+    await waitFor(() => expect(tenant.user(2).group_ids).toEqual([2]));
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    fireEvent.change(screen.getByRole('combobox', { name: 'Tenant' }), { target: { value: 'control' } });
+    expect(await screen.findByRole('button', { name: 'Refresh Control Panel' })).toBeInTheDocument();
+
+    answer.release(sessionReply());
+
+    const nav = await screen.findByRole('navigation', { name: 'Dashboard views' });
+    expect(screen.queryByRole('button', { name: 'Refresh Control Panel' })).toBeNull();
+    expect(within(nav).getByRole('button', { name: 'Monitoring' })).toHaveAttribute('aria-current', 'page');
+    expect(within(nav).queryByRole('button', { name: 'Groups' })).toBeNull();
   });
 });
 
