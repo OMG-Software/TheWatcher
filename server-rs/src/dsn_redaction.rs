@@ -29,13 +29,23 @@ fn redact_uri(dsn: &str) -> String {
     // libpq ends the user info at the first '@' that comes before any '/', so
     // a password holding an unencoded '?' (`user:s3cr?t@db`) is still a
     // password. An '@' in a query with no user info before it
-    // (`db?application_name=a@b`) reads the same way; masking too much there
-    // is harmless, and the query scan below does not depend on it.
-    if let Some(first_at) = out[authority_start..]
+    // (`db?application_name=x:y@b`) reads the same way to libpq, but it is not
+    // a password: it is taken for user info only when a ':' comes before the
+    // first '?' (`user:s3cr?t@db`) or no '=' comes before it, as a query
+    // parameter would bring (`t?w:pw@db`). The query scan below does not
+    // depend on this either way.
+    let user_info_end = out[authority_start..]
         .find(['@', '/'])
         .map(|end| authority_start + end)
         .filter(|&end| out.as_bytes()[end] == b'@')
-    {
+        .filter(|&end| {
+            let before = &out[authority_start..end];
+            let colon_before_query = before
+                .find(':')
+                .is_some_and(|colon| before.find('?').is_none_or(|query| colon < query));
+            colon_before_query || !before.contains('=')
+        });
+    if let Some(first_at) = user_info_end {
         // An unencoded '@' in the password (`user:p@ss@db`) makes libpq read
         // a broken host, yet what the operator typed is still a secret: mask
         // through the last '@' before the host's '/' or '?'.
@@ -278,6 +288,24 @@ mod tests {
         let out = redact_dsn(&uri_for("s3cr?t", &format!("db?{query}")));
         // THEN both are hidden
         assert_eq!(out, "postgresql://tw:***@db?password=***");
+    }
+
+    #[test]
+    fn given_a_colon_and_at_sign_in_a_query_value_and_no_user_info_when_redacted_then_the_query_is_kept() {
+        // GIVEN a URI with no user info whose query value holds a ':' and an '@'
+        // WHEN redacted
+        let out = redact_dsn("postgresql://db?application_name=x:y@b&sslmode=require");
+        // THEN nothing is masked: there is no password in it
+        assert_eq!(out, "postgresql://db?application_name=x:y@b&sslmode=require");
+    }
+
+    #[test]
+    fn given_a_question_mark_in_the_user_name_and_a_password_when_redacted_then_the_password_is_hidden() {
+        // GIVEN user info whose name holds a '?' before the password
+        // WHEN redacted
+        let out = redact_dsn(&format!("postgresql://t?w:{}@db/tw", "pw"));
+        // THEN the password is hidden
+        assert_eq!(out, "postgresql://t?w:***@db/tw");
     }
 
     #[test]

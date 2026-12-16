@@ -130,6 +130,25 @@ fn given_an_offline_agent_in_maintenance_when_it_is_resumed_then_maintenance_end
 }
 
 #[test]
+fn given_a_resume_owed_and_already_queued_when_the_data_plane_tries_again_then_no_second_resume_is_queued() {
+    // GIVEN an online agent owed a RESUME that is queued but not yet dispatched
+    let fx = admin_with_agent("a1");
+    queued(&fx);
+    fx.api.api().owe_resume_from_loop("a1").unwrap();
+
+    // WHEN the data plane tries to send what is owed on each of the agent's next frames
+    let retries: Vec<_> = (0..3)
+        .map(|_| fx.api.api().try_queue_owed_resume("a1").unwrap())
+        .collect();
+
+    // THEN only the first RESUME is queued, and it is still owed until acknowledged
+    assert!(retries.iter().all(Option::is_none));
+    let types: Vec<u8> = queued(&fx).iter().map(|command| command.cmd.command_type).collect();
+    assert_eq!(types, vec![CommandType::Resume as u8]);
+    assert!(fx.api.api().resume_owed("a1"));
+}
+
+#[test]
 fn given_a_resume_owed_when_the_agent_is_paused_again_then_nothing_is_owed_and_only_pause_is_queued() {
     // GIVEN an agent owed a RESUME that is back online
     let fx = admin_with_agent("a1");

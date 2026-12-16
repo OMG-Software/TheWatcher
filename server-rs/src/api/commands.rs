@@ -132,8 +132,9 @@ impl Api {
     /// cannot follow a PAUSE an operator queued after the maintenance ended:
     /// the agent's stored maintenance is read again there, and an agent in
     /// maintenance again (or gone) is owed nothing. `None` when nothing was
-    /// queued, including when the lock is busy with an API change: the debt
-    /// stays, and the data plane tries again on the agent's next frame.
+    /// queued, including when the lock is busy with an API change (the debt
+    /// stays, and the data plane tries again on the agent's next frame) and
+    /// when a RESUME for the agent is still waiting to be dispatched.
     pub fn try_queue_owed_resume(&self, agent_id: &str) -> Result<Option<String>, ApiError> {
         let Some(_change_guard) = self.try_change_lock() else {
             return Ok(None);
@@ -144,6 +145,12 @@ impl Api {
         let in_maintenance = self.store().get_agent(agent_id)?.is_none_or(|agent| agent.maintenance);
         if in_maintenance {
             self.settle_resume(agent_id);
+            return Ok(None);
+        }
+        let already_queued = locked(&self.cmd_queue)
+            .iter()
+            .any(|pending| pending.agent_id == agent_id && pending.cmd.command_type == CommandType::Resume as u8);
+        if already_queued {
             return Ok(None);
         }
         Ok(Some(self.enqueue_simple_command(agent_id, CommandType::Resume)?))
