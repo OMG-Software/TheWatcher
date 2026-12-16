@@ -422,7 +422,7 @@
       "id": "T20.3",
       "title": "Per-tenant settings",
       "description": "ADR-0018: alert webhook, report settings and report webhook, escalation timeout and offline timeout per tenant, changed by the tenant's operators and admins; retention stays server-wide and moves to Control Panel (global admins). The alert pipeline, report generator and offline detection read their tenant's settings. A non-global tenant's webhooks may not resolve to a loopback, private or link-local address, checked at send time against the resolved address (new ADR-0024).",
-      "status": "in_progress",
+      "status": "complete",
       "is_leaf": false,
       "dependencies": [
         "T20.2"
@@ -563,7 +563,7 @@
           "id": "T20.3.6",
           "title": "Verify part 3 and open its PR",
           "description": "fmt, clippy (with and without postgres-bundled), cargo test --workspace, dashboard lint/build/test; commit; ask before pushing; open the PR against main.",
-          "status": "in_progress",
+          "status": "complete",
           "is_leaf": true,
           "dependencies": [
             "T20.3.5"
@@ -576,7 +576,7 @@
             "unit": [],
             "integration": []
           },
-          "implementation_notes": "",
+          "implementation_notes": "All local checks passed (2,338 Rust tests, 440 dashboard tests; PostgreSQL tests run in CI). PR #218 opened against main.",
           "subtasks": [],
           "open_questions": []
         }
