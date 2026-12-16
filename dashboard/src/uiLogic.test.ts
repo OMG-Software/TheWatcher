@@ -12,6 +12,7 @@ describe('GIVEN dashboard navigation rules', () => {
       'Runbooks',
       'Agents',
       'Users',
+      'Groups',
       'Settings',
     ]);
     expect(NAV_ITEMS.map((item) => item.view)).not.toContain('pending');

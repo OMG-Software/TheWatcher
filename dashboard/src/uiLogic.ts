@@ -5,6 +5,7 @@ export type DashboardView =
   | 'agents'
   | 'alerts'
   | 'users'
+  | 'groups'
   | 'maintenance'
   | 'silences'
   | 'runbooks'
@@ -17,6 +18,8 @@ export interface NavItem {
   requiresOperator?: boolean;
   /** Settings: the tenant's operators and admins (`canViewSettings`). */
   requiresSettings?: boolean;
+  /** Groups: the tenant's admins (`canManageUsers`), who are the only ones to change membership. */
+  requiresAdmin?: boolean;
 }
 
 export const NAV_ITEMS: NavItem[] = [
@@ -28,6 +31,7 @@ export const NAV_ITEMS: NavItem[] = [
   { view: 'runbooks', label: 'Runbooks', requiresOperator: true },
   { view: 'agents', label: 'Agents' },
   { view: 'users', label: 'Users' },
+  { view: 'groups', label: 'Groups', requiresAdmin: true },
   { view: 'settings', label: 'Settings', requiresSettings: true },
 ];
 

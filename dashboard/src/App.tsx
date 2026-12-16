@@ -18,6 +18,7 @@ import { useSession } from './hooks/useSession';
 import { AgentsPage } from './pages/AgentsPage';
 import { AlertsPage } from './pages/AlertsPage';
 import { ControlPanelPage } from './pages/ControlPanelPage';
+import { GroupsPage } from './pages/GroupsPage';
 import { LoginPage } from './pages/LoginPage';
 import { MaintenancePage } from './pages/MaintenancePage';
 import { MonitoringPage } from './pages/MonitoringPage';
@@ -32,6 +33,7 @@ import {
   canDeleteAgents,
   canEditWebhooks,
   canManageEnrollmentToken,
+  canManageUsers,
   canOperate,
   canSwitchTenant,
   canUseControlPanel,
@@ -40,7 +42,7 @@ import {
   sessionInTenant,
 } from './permissions';
 import { summaryCounts, toDisplayAlerts } from './status';
-import { NAV_ITEMS, levelLabel, colorLabel, type DashboardView } from './uiLogic';
+import { NAV_ITEMS, levelLabel, colorLabel, type DashboardView, type NavItem } from './uiLogic';
 
 /** A new tenant's first admin password, waiting for its dialog, and the user who created the tenant. */
 interface CreatedEntry {
@@ -51,7 +53,7 @@ interface CreatedEntry {
 
 /** Session gate: the login page until signed in, then the dashboard. */
 export function App() {
-  const { session, sessionKey, checking, checkError, retryCheck, abandonCheck, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError } =
+  const { session, sessionKey, checking, checkError, checkNote, retryCheck, abandonCheck, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError, reloadSession } =
     useSession();
   // A new tenant's first admin password is shown once. The answer arrives here, in what stays mounted whichever
   // page the user is on and while the session is checked again after another tab's change, so leaving Control
@@ -92,7 +94,7 @@ export function App() {
           </div>
         ) : (
           <div className="banner" role="status">
-            Your session changed in another tab. Checking who is signed in…
+            {checkNote}
           </div>
         )}
       </main>
@@ -112,6 +114,7 @@ export function App() {
         signOutError={signOutError}
         onCreated={(tenant) => queueCreated(session.user_id, tenant)}
         onDismissSignOutError={dismissSignOutError}
+        onOwnLevelChanged={reloadSession}
         onSignOut={() => {
           // Only what was queued before the user chose to sign out goes: an answer that comes in later is for
           // whoever is signed in by then, if it is the user who created the tenant.
@@ -124,6 +127,14 @@ export function App() {
       {shown ? <TenantCreatedDialog key={shown.key} created={shown.tenant} onClose={() => setCreated((queue) => queue.filter((entry) => entry.key !== shown.key))} /> : null}
     </>
   );
+}
+
+/** Whether the session's level, in the tenant shown, opens the page of a nav item. */
+function navItemAllowed(item: NavItem, session: SessionInfo): boolean {
+  if (item.requiresOperator && !canOperate(session.level)) return false;
+  if (item.requiresSettings && !canViewSettings(session)) return false;
+  if (item.requiresAdmin && !canManageUsers(session.level)) return false;
+  return true;
 }
 
 /** Where a signed-in user works: Control Panel, or a tenant (null: their own) starting on one of its pages. */
@@ -150,6 +161,7 @@ function Workspace({
   signOutError,
   onCreated,
   onDismissSignOutError,
+  onOwnLevelChanged,
   onSignOut,
 }: {
   session: SessionInfo;
@@ -157,11 +169,17 @@ function Workspace({
   signOutError: string | null;
   onCreated: (tenant: CreatedTenant) => void;
   onDismissSignOutError: () => void;
+  onOwnLevelChanged: () => void;
   onSignOut: () => void;
 }) {
   const [place, setPlace] = React.useState<Place>(HOME);
   // Starts in the user's own tenant, as `place` does (another tab may have changed the session under an old one).
   React.useEffect(() => setActingTenant(null), []);
+  // A session read again in place (the user took themself out of admin) may no longer open Control Panel, which was
+  // picked while that read was under way: the user's own tenant takes its place. Control Panel names no tenant, so
+  // the API client already acts in the user's own one.
+  if (place.kind === 'control' && !canUseControlPanel(session)) setPlace(HOME);
+  const shown = place.kind === 'control' && !canUseControlPanel(session) ? HOME : place;
   const switcher = canSwitchTenant(session);
   const { data: tenants, error: tenantsError, refresh: refreshTenants } = usePolling(fetchTenants, { enabled: switcher, intervalMs: TENANT_POLL_MS });
 
@@ -172,7 +190,7 @@ function Workspace({
     dropViewHash();
     setPlace(next.kind === 'tenant' ? { ...next, tenantId: target } : next);
   };
-  const pickerValue = place.kind === 'control' ? CONTROL_PANEL : String(place.tenantId ?? session.tenant_id);
+  const pickerValue = shown.kind === 'control' ? CONTROL_PANEL : String(shown.tenantId ?? session.tenant_id);
   const picker = switcher ? (
     <TenantPicker
       controlPanel={canUseControlPanel(session)}
@@ -196,7 +214,7 @@ function Workspace({
     },
   };
 
-  if (place.kind === 'control') {
+  if (shown.kind === 'control') {
     return (
       <ControlPanelPage
         key={CONTROL_PANEL}
@@ -207,8 +225,17 @@ function Workspace({
       />
     );
   }
-  const workingIn = place.tenantId === null ? null : (tenants?.find((tenant) => tenant.tenant_id === place.tenantId)?.name ?? `tenant ${place.tenantId}`);
-  return <Dashboard key={`tenant-${place.tenantId ?? 'own'}`} chrome={chrome} initialView={place.view} session={sessionInTenant(session, place.tenantId)} workingIn={workingIn} />;
+  const workingIn = shown.tenantId === null ? null : (tenants?.find((tenant) => tenant.tenant_id === shown.tenantId)?.name ?? `tenant ${shown.tenantId}`);
+  return (
+    <Dashboard
+      key={`tenant-${shown.tenantId ?? 'own'}`}
+      chrome={chrome}
+      initialView={shown.view}
+      onOwnLevelChanged={onOwnLevelChanged}
+      session={sessionInTenant(session, shown.tenantId)}
+      workingIn={workingIn}
+    />
+  );
 }
 
 /**
@@ -216,8 +243,22 @@ function Workspace({
  * `session` is as `sessionInTenant` gives it for the tenant shown; `workingIn` names that tenant when it is not
  * the user's own.
  */
-function Dashboard({ chrome, initialView, session, workingIn }: { chrome: Chrome; initialView: DashboardView; session: SessionInfo; workingIn: string | null }) {
-  const [view, setView] = React.useState<DashboardView>(initialView);
+function Dashboard({
+  chrome,
+  initialView,
+  onOwnLevelChanged,
+  session,
+  workingIn,
+}: {
+  chrome: Chrome;
+  initialView: DashboardView;
+  onOwnLevelChanged: () => void;
+  session: SessionInfo;
+  workingIn: string | null;
+}) {
+  const [chosenView, setView] = React.useState<DashboardView>(initialView);
+  // A page the session's level no longer opens (the user took themself out of admin) gives way to Monitoring.
+  const view = NAV_ITEMS.some((item) => item.view === chosenView && !navItemAllowed(item, session)) ? 'monitoring' : chosenView;
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set());
   const [configAgentId, setConfigAgentId] = React.useState<string | null>(null);
 
@@ -247,8 +288,7 @@ function Dashboard({ chrome, initialView, session, workingIn }: { chrome: Chrome
         nav={
           <nav className="nav-tabs" aria-label="Dashboard views">
             {NAV_ITEMS.map((item) => {
-              if (item.requiresOperator && !operator) return null;
-              if (item.requiresSettings && !canViewSettings(session)) return null;
+              if (!navItemAllowed(item, session)) return null;
               const label = item.view === 'views' ? `Views${customViews.length > 0 ? ` (${customViews.length})` : ''}` : item.label;
               return <NavTab key={item.view} view={view} target={item.view} setView={changeView} label={label} />;
             })}
@@ -399,6 +439,15 @@ function Dashboard({ chrome, initialView, session, workingIn }: { chrome: Chrome
           {sectionErrors.users ? <LoadFailed what="users" message={sectionErrors.users} onRetry={retry} /> : null}
           {sectionErrors.groups ? <LoadFailed what="groups" message={sectionErrors.groups} onRetry={retry} /> : null}
           <UsersPage isBusy={isBusy} groups={groups} runAction={runAction} session={session} users={users} />
+        </>
+      ) : null}
+      {!unloaded && view === 'groups' ? (
+        <>
+          {sectionErrors.users ? <LoadFailed what="users" message={sectionErrors.users} onRetry={retry} /> : null}
+          {sectionErrors.groups ? <LoadFailed what="groups" message={sectionErrors.groups} onRetry={retry} /> : null}
+          {sectionErrors.users || sectionErrors.groups ? null : (
+            <GroupsPage groups={groups} isBusy={isBusy} onOwnLevelChanged={onOwnLevelChanged} runAction={runAction} session={session} users={users} />
+          )}
         </>
       ) : null}
       {view === 'settings' ? <SettingsPage canEditWebhooks={canEditWebhooks(session)} runAction={runAction} tenantName={workingIn} /> : null}

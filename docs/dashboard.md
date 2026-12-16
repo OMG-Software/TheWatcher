@@ -43,14 +43,15 @@ Current capabilities:
 dashboard/src/main.tsx          entry point: mounts <App/>
 dashboard/src/App.tsx           app shell: session gate, the tenant worked in, summary cards, page routing
 dashboard/src/pages/            one file per page (Monitoring, Views, Agents, Alerts,
-                                Silences, Maintenance, Users, Runbooks, Settings, Login,
-                                Control Panel)
+                                Silences, Maintenance, Users, Groups, Runbooks, Settings,
+                                Login, Control Panel)
 dashboard/src/components/       shared components and modals (TopBar and TenantPicker, Modal,
                                 ActionButton, StatusDot, AgentConfigModal, AcknowledgeModal,
                                 RunbookModal, ...)
 dashboard/src/hooks/            usePolling, useDashboardData, useRunAction, useSession, useActiveView
 dashboard/src/testing/          fake REST server and native-dialog model for UI tests
 dashboard/src/permissions.ts    level helpers: canOperate, canManageUsers, canViewSettings, ...
+dashboard/src/groupMembership.ts  the Groups tab's panels and the removals it does not offer
 dashboard/src/api.ts            REST client
 dashboard/src/models.ts         API row types
 dashboard/src/status.ts         health classification and view models
@@ -69,7 +70,7 @@ there, so Control Panel's controls are not offered inside it.
 | `canSwitchTenant(session)` | users of the global tenant: they get the tenant picker |
 | `canUseControlPanel(session)` | admins of the global tenant |
 | `canOperate(level)` | operators and admins |
-| `canManageUsers(level)`, `canDeleteAgents(level)`, `canChangeLogMonitors(level)`, `canWriteGenericRunbooks(level)` | admins |
+| `canManageUsers(level)`, `canDeleteAgents(level)`, `canChangeLogMonitors(level)`, `canWriteGenericRunbooks(level)` | admins (`canManageUsers` also opens the Groups tab) |
 | `canViewSettings(session)` | operators and admins, in whichever tenant is shown |
 | `canEditWebhooks(session)` | admins, in whichever tenant is shown |
 | `canManageAccount(level, user)` | admins, for any user of the tenant but the built-in one |
@@ -425,11 +426,9 @@ user of the tenant but the built-in one. Operators and viewers see the list
 read-only. A login already taken, in any tenant and whatever its capitals, is
 refused with 409 and shown on the form.
 
-A user's level is the highest of their groups. Group membership is changed
-through `POST /api/groups/:id/members` and `DELETE /api/groups/:id/members/:user_id`;
-the Groups tab that edits it, one group at a time, comes in a later release
-([ADR-0019](adr/0019-permissions-come-from-three-built-in-groups-in-each-tenant.md)).
-Disabling or deleting the tenant's last enabled admin is refused with 409.
+A user's level is the highest of their groups. Admins change who is in which
+group in the Groups tab (below). Disabling or deleting the tenant's last
+enabled admin is refused with 409.
 
 The Password button opens a change-password form. Every level sees it on its
 own row; only an admin sees it on other users' rows, because the API
@@ -459,9 +458,56 @@ Levels, in the user's own tenant:
 
 | Level | Scope |
 | --- | --- |
-| `admin` | Everything an operator can do, plus users, deleting agents, generic runbooks and log watches. |
+| `admin` | Everything an operator can do, plus users and their groups, deleting agents, generic runbooks and log watches. |
 | `operator` | Operational access: agents, enrollment, alerts, silences, maintenance, agent runbooks and views; the tenant's Settings, with webhook URLs masked. |
 | `viewer` | Read-only access. |
+
+### Groups
+
+The Groups tab is shown to the tenant's admins, and to global admins working
+in the tenant; operators and viewers see each user's groups on the Users page
+([ADR-0019](adr/0019-permissions-come-from-three-built-in-groups-in-each-tenant.md)).
+It shows one of the tenant's three groups at a time, Viewer first; the buttons
+beside the title pick Viewer, Operator or Admin. The left panel lists the
+tenant's users who are not in the group and the right panel its members, each
+sorted by login with the user's level and whether the account is disabled.
+
+Clicking a user on the left adds them to the group (`POST
+/api/groups/:id/members`), and clicking one on the right takes them out
+(`DELETE /api/groups/:id/members/:user_id`). Each click changes that one user
+with one request, and the panels then show the tenant as the refresh reads it,
+so two admins changing the same group at once do not undo each other's
+changes. A user being moved is disabled until the refresh is done.
+
+The tab does not offer a removal the server refuses with 409, and says why on
+the user's row. Such a row is marked `aria-disabled` rather than disabled, so
+it stays in the tab order, and a screen reader reads the reason with it, as it
+reads each row's level and whether the account is disabled:
+
+- viewer, when it is the user's only group (add them to another group first,
+  or disable the account to end their access);
+- the built-in admin `thewatcher`, from admin;
+- the tenant's last enabled admin, from admin (a disabled admin can be
+  removed).
+
+A member whose only group is operator or admin is marked: removing them puts
+them in viewer. A refusal the server still sends, for example because another
+admin changed the group meanwhile, is shown in the page's error banner and
+moves no one.
+
+Taking yourself out of admin asks first, because you cannot give the rights
+back yourself: another admin of the tenant, or a global admin, has to. In the
+global tenant the dialog says that you lose global admin, which is Control
+Panel and admin rights in every tenant, and that only another global admin can
+give it back. Once the server has made the change, the dashboard reads your
+session again (`GET /api/session`) and shows what your new level allows; the
+Groups tab goes and the dashboard returns to Monitoring. If that read fails or
+takes more than ten seconds, the dashboard no longer knows your level, so it
+takes the workspace down and says it could not check who is signed in, with
+**Retry** and **Sign in**, as after a change of session in another tab. If
+the read finds someone else signed in (another tab signed in and this one has
+not heard yet), it is handled as that change of session: the workspace goes
+down and starts over for whoever is signed in now.
 
 ### Views
 
@@ -660,8 +706,8 @@ one query). |
 | `GET /api/pending-enrollments` | The tenant's pending enrollment records (with `ip_address`); shown to operators and admins. |
 | `GET /api/enrollment-token`, `POST /api/enrollment-token` | The tenant's enrollment token and `created_at` (admins), and regenerating it; shown in the Enrollment token panel. |
 | `GET /api/metrics` | Latest metrics snapshot per agent. |
-| `GET /api/groups` | List the tenant's three groups (names for the Users page). |
-| `POST /api/groups/:id/members`, `DELETE /api/groups/:id/members/:user_id` | Put a user in a group or take them out of one (`addGroupMember`, `removeGroupMember` in `api.ts`; no page uses them yet). |
+| `GET /api/groups` | List the tenant's three groups (names for the Users page, and the Groups tab). |
+| `POST /api/groups/:id/members`, `DELETE /api/groups/:id/members/:user_id` | Put a user in a group or take them out of one (`addGroupMember`, `removeGroupMember` in `api.ts`): the Groups tab, one user per click. |
 | `GET /api/users` | List the tenant's users with their level and group ids. |
 | `POST /api/users` | Create a user: `login`, `password` and a starting `group`. |
 | `PUT /api/users/:id/disable`, `PUT /api/users/:id/enable`, `DELETE /api/users/:id` | Disable, re-enable or delete a user. |

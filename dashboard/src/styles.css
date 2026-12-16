@@ -1908,3 +1908,82 @@ label.check-control span {
 .check-control input[type='checkbox'] {
   margin: 0;
 }
+
+/* The Groups tab: the tenant's users outside the group on the left, its members on the right. */
+.group-picker {
+  margin-bottom: 8px;
+}
+
+.groups-hint {
+  margin: 0 0 12px;
+}
+
+.group-panels {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.group-list {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.group-member {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg3);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.group-member:hover:not([aria-disabled='true']) {
+  border-color: var(--border2);
+  background: oklch(0.62 0.16 240 / 0.12);
+}
+
+.group-member[aria-disabled='true'] {
+  cursor: not-allowed;
+  opacity: 0.6;
+}
+
+.group-member.is-disabled .group-member-login {
+  color: var(--muted);
+}
+
+.group-member-name {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 2px;
+}
+
+.group-member-login {
+  overflow-wrap: anywhere;
+}
+
+.group-member-detail {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.group-member-note {
+  margin: 4px 0 0;
+}
+
+@media (max-width: 760px) {
+  .group-panels {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

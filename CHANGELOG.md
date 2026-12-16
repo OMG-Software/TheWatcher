@@ -112,6 +112,16 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   `DELETE /api/groups/:id/members/:user_id` put a user in one of their
   tenant's groups and take them out of one (admin). Both are audited
   (`group_member_add`, `group_member_remove`).
+- The dashboard has a Groups tab for the tenant's admins
+  ([ADR-0019](docs/adr/0019-permissions-come-from-three-built-in-groups-in-each-tenant.md)).
+  It shows one group at a time: the tenant's users outside it on the left and
+  its members on the right. A click on a user moves them, with one request
+  for that one user, so two admins changing the same group do not undo each
+  other's changes. The tab does not offer what the server refuses (viewer
+  from a user with no other group, the built-in admin or the tenant's last
+  enabled admin out of admin) and says why on the user's row, and it says
+  when removing a user's only group puts them in viewer. Taking yourself out
+  of admin asks first, and the dashboard then shows your new level.
 - Log monitors can read the systemd journal on Linux and Windows Event Log
   channels, as well as files. A monitor has a `source` (`file`, `journal` or
   `eventlog`); a journal monitor names a unit and reads what `journalctl -u`
@@ -234,6 +244,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The dashboard's top bar no longer makes the page scroll sideways on a
   window narrower than the bar's contents (about 1150 pixels): the user's side
   of the bar wraps onto a second row under the page tabs.
+
+### Security
+
+- The dashboard's build now uses semver 6.3.2 in place of 6.3.1, which had
+  a regular-expression denial of service in range parsing
+  (GHSA-rfgr-cjwv-66j6). It reaches the build through Babel, which the
+  dashboard's React plugin for Vite uses; the served dashboard never ran it.
 
 ## [0.12.0] - 2026-12-08
 
