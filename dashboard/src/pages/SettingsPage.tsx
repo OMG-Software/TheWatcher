@@ -8,13 +8,19 @@ import type { RunAction } from '../hooks/useRunAction';
 import type { TenantSettings } from '../models';
 
 /**
- * What a save sends: the fields the form edits, and the two webhook URLs only for someone who may change them.
- * Nothing else the server answers with goes back (`webhooks_masked`, or a key an older server still reports).
+ * What a save sends: only the fields the user changed, and the two webhook URLs only for someone who may change them.
+ * A field left alone is never sent back, so a save cannot pin a value the tenant never chose (an unsaved
+ * `offline_after_seconds` follows the server config, whatever GET shows) or undo a change another user made since
+ * this page loaded.
  */
-function toSave(settings: TenantSettings, withWebhooks: boolean): Partial<TenantSettings> {
-  const { offline_after_seconds, escalation_timeout_seconds, reports_enabled, reports_schedule, reports_hour, reports_day_of_week } = settings;
-  const sent = { offline_after_seconds, escalation_timeout_seconds, reports_enabled, reports_schedule, reports_hour, reports_day_of_week };
-  return withWebhooks ? { ...sent, webhook_url: settings.webhook_url, reports_webhook_url: settings.reports_webhook_url } : sent;
+function toSave(edits: Partial<TenantSettings>, withWebhooks: boolean): Partial<TenantSettings> {
+  const sent = { ...edits };
+  delete sent.webhooks_masked;
+  if (!withWebhooks) {
+    delete sent.webhook_url;
+    delete sent.reports_webhook_url;
+  }
+  return sent;
 }
 
 /**
@@ -60,8 +66,10 @@ export function SettingsPage({
           className="settings-form"
           onSubmit={(event) => {
             event.preventDefault();
+            const sent = toSave(edits, webhooksEditable);
+            if (Object.keys(sent).length === 0) return; // nothing changed: nothing to save
             setSaving(true);
-            void runAction('settings:save', () => updateSettings(toSave(draft, webhooksEditable)), { inline: true })
+            void runAction('settings:save', () => updateSettings(sent), { inline: true })
               .then(async (ok) => {
                 if (!ok) return; // keep the edits so the user can fix and retry
                 // Drop the edits only once the reload shows the saved values; if the reload failed,

@@ -259,13 +259,12 @@ describe('GIVEN webhook URLs on the settings page', () => {
     expect(webhook).toHaveAttribute('readonly');
     expect(screen.getByText(/only be changed by an admin/)).toBeInTheDocument();
 
+    fireEvent.change(screen.getByLabelText('Offline after (seconds)'), { target: { value: '150' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
 
     await waitFor(() => expect(api.count('PUT /api/settings')).toBe(1));
     const body = api.calls.find((call) => call.method === 'PUT')?.body as Record<string, unknown>;
-    expect(body).not.toHaveProperty('webhook_url');
-    expect(body).not.toHaveProperty('reports_webhook_url');
-    expect(body.offline_after_seconds).toBe(120);
+    expect(body).toEqual({ offline_after_seconds: 150 });
   });
 
   it('WHEN a global admin saves THEN the real URL is editable and sent', async () => {
@@ -275,11 +274,13 @@ describe('GIVEN webhook URLs on the settings page', () => {
 
     const webhook = await screen.findByLabelText('Webhook URL');
     expect(webhook).not.toHaveAttribute('readonly');
+    expect(webhook).toHaveValue('https://hooks.slack.com/services/secret');
 
+    fireEvent.change(webhook, { target: { value: 'https://hooks.slack.com/services/new' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
 
     await waitFor(() => expect(api.count('PUT /api/settings')).toBe(1));
-    expect((api.calls.find((call) => call.method === 'PUT')?.body as Record<string, unknown>).webhook_url).toBe('https://hooks.slack.com/services/secret');
+    expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ webhook_url: 'https://hooks.slack.com/services/new' });
   });
 });
 

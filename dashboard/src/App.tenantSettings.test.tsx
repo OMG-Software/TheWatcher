@@ -93,6 +93,46 @@ describe('GIVEN a user of a tenant that is not the global one', () => {
     expect(sent).not.toHaveProperty('reports_webhook_url');
   });
 
+  it('WHEN a tenant admin only turns reports on THEN the save sends that field alone, so the offline timeout stays unsaved', async () => {
+    // An unsaved offline_after_seconds follows the server's OFFLINE_AFTER_SECONDS, while GET shows 60: sending
+    // the shown value back would pin the tenant to 60 seconds without anyone choosing it.
+    const api = apiFor('admin', false);
+    await openDashboard(api);
+    goTo('Settings');
+
+    fireEvent.click(await screen.findByLabelText('Enable digest reports'));
+    fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    await waitFor(() => expect(api.settings.get(1)?.reports_enabled).toBe(true));
+    expect(callsTo(api, 'PUT /api/settings').map((call) => call.body)).toEqual([{ reports_enabled: true }]);
+  });
+
+  it('WHEN another user changed a setting after the page loaded THEN saving a different field does not undo it', async () => {
+    const api = apiFor('admin', false);
+    await openDashboard(api);
+    goTo('Settings');
+    const hour = await screen.findByLabelText('Hour (UTC, 0–23)');
+
+    // Another admin saves a new escalation timeout while this page still shows the old one.
+    api.settings.set(1, { ...(api.settings.get(1) ?? tenantSettings()), escalation_timeout_seconds: 900 });
+    fireEvent.change(hour, { target: { value: '6' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
+
+    await waitFor(() => expect(api.settings.get(1)?.reports_hour).toBe(6));
+    expect(api.settings.get(1)?.escalation_timeout_seconds).toBe(900);
+  });
+
+  it('WHEN nothing was changed THEN Save Settings sends nothing', async () => {
+    const api = apiFor('admin', false);
+    await openDashboard(api);
+    goTo('Settings');
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Save Settings' }));
+
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(api.count('PUT /api/settings')).toBe(0);
+  });
+
   it('WHEN a tenant operator sends the report THEN it is sent for its tenant', async () => {
     const api = apiFor('operator', false);
     await openDashboard(api);

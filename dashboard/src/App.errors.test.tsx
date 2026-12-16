@@ -325,7 +325,7 @@ describe('GIVEN settings where only one field was edited', () => {
     expect(screen.getByLabelText('Webhook URL')).toHaveValue('https://hooks.example.com/a');
   });
 
-  it('WHEN a field is edited and saved THEN the unedited fields are sent with their server values', async () => {
+  it('WHEN a field is edited and saved THEN only that field is sent, and the unedited ones keep their server values', async () => {
     const api = new FakeApi('admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', ok());
     await openDashboard(api);
     goTo('Settings');
@@ -334,7 +334,7 @@ describe('GIVEN settings where only one field was edited', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
 
     await waitFor(() => expect(api.count('PUT /api/settings')).toBe(1));
-    expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ ...settings, offline_after_seconds: 90 });
+    expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ offline_after_seconds: 90 });
   });
 });
 

@@ -164,7 +164,8 @@ describe('GIVEN the settings page', () => {
     fireEvent.change(await screen.findByLabelText('Offline after (seconds)'), { target: { value: '90' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
 
-    await waitFor(() => expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ ...settings, offline_after_seconds: 90 }));
+    // Only the field that changed: the others are never sent back over what the server holds.
+    await waitFor(() => expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ offline_after_seconds: 90 }));
   });
 
   it('WHEN a save fails THEN the edited values stay in the form with the server message', async () => {
