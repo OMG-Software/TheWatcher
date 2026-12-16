@@ -606,13 +606,29 @@ impl StatusEngine {
             return Ok((raw, false));
         }
 
-        let target = status_to_string(raw);
+        // Every reading worse than `previous` counts towards one confirmation,
+        // whatever its level: readings that alternate between Amber and Red
+        // are still consecutive bad readings. The run confirms the least
+        // severe level it saw, the one every reading in it reached.
         let pending = self.store.get_pending_status(agent_id, indicator)?;
-        let count = match pending {
-            // Saturates: a stored count at i32::MAX stays there.
-            Some(pending) if pending.target_status == target => pending.count.saturating_add(1),
-            _ => 1,
+        let (count, confirmed) = match pending {
+            Some(pending) => {
+                let pending_target = status_from_string(&pending.target_status);
+                if is_worse_status(previous, pending_target) {
+                    let least = if (pending_target as i32) < (raw as i32) {
+                        pending_target
+                    } else {
+                        raw
+                    };
+                    // Saturates: a stored count at i32::MAX stays there.
+                    (pending.count.saturating_add(1), least)
+                } else {
+                    (1, raw)
+                }
+            }
+            None => (1, raw),
         };
+        let target = status_to_string(confirmed);
         if count < required {
             self.store.set_pending_status(agent_id, indicator, target, count)?;
             log::debug!(
@@ -629,7 +645,7 @@ impl StatusEngine {
             ));
         }
 
-        Ok((raw, true))
+        Ok((confirmed, true))
     }
 
     fn compute_metric_mean(
@@ -801,7 +817,10 @@ impl StatusEngine {
             created_at: timestamp_ms,
         };
 
-        if previous_row.is_some() && is_worse_status(previous, next) {
+        // No history reads as Grey, so a first status that is already a
+        // problem (a new agent's full disk, a watched process already down)
+        // is a worsening and alerts like any other.
+        if is_worse_status(previous, next) {
             // Maintenance, silences, runbook and webhook are applied by the
             // pipeline, which stores the history row with the alert: if the
             // alert cannot be stored, neither is the transition, and the next

@@ -13,13 +13,17 @@
 //!  - a group that is itself repeated (`*`, `+`, `{n,}` or `{n,m}` with m > 1)
 //!    and contains a quantifier or an alternation, e.g. `(a+)+`, `(\w+\s?)*`;
 //!  - two unbounded quantifiers in a row on the same atom or on `.`, e.g.
-//!    `.*.*`, `a*a*`, `\d+\d+` (their matches overlap);
+//!    `.*.*`, `a*a*`, `\d+\d+` (their matches overlap). "In a row" looks
+//!    through group boundaries (`(.*)(.*)`), optional atoms (`.*x?.*`) and
+//!    zero-width atoms (`.*\b.*`, `.*(?=x).*`), which do not separate them;
 //!  - more than [`MAX_UNBOUNDED_QUANTIFIERS`] unbounded quantifiers in one pattern;
 //!  - groups nested deeper than [`MAX_GROUP_DEPTH`] (stack use of `std::regex`
 //!    grows with nesting, issue #140).
 //!
 //! The check is purely structural and deliberately conservative. It works on
 //! bytes, exactly like the C++ one, so a multi-byte character is several atoms.
+//! Bracket expressions are read as `std::regex` reads them, including POSIX
+//! classes such as `[[:alpha:]]`.
 
 pub const MAX_GROUP_DEPTH: usize = 16;
 pub const MAX_UNBOUNDED_QUANTIFIERS: usize = 3;
@@ -33,6 +37,8 @@ struct Quantifier {
     repeats: bool,
     /// It has no upper limit (`*`, `+`, `{n,}`).
     unbounded: bool,
+    /// It can match the atom zero times (`*`, `?`, `{0,…}`).
+    optional: bool,
     /// Bytes used, including a lazy `?`.
     length: usize,
 }
@@ -52,16 +58,18 @@ fn read_number(pattern: &[u8], j: &mut usize) -> Option<u64> {
 /// valid `{n}`, `{n,}` or `{n,m}` is not a quantifier.
 fn parse_quantifier(pattern: &[u8], i: usize) -> Quantifier {
     let mut q = match pattern.get(i) {
-        Some(b'*' | b'+') => Quantifier {
+        Some(&ch @ (b'*' | b'+')) => Quantifier {
             present: true,
             repeats: true,
             unbounded: true,
+            optional: ch == b'*',
             length: 1,
         },
         Some(b'?') => Quantifier {
             present: true,
             repeats: false,
             unbounded: false,
+            optional: true,
             length: 1,
         },
         Some(b'{') => {
@@ -85,6 +93,7 @@ fn parse_quantifier(pattern: &[u8], i: usize) -> Quantifier {
                 present: true,
                 repeats: unbounded || high > 1,
                 unbounded,
+                optional: low == 0,
                 length: j - i + 1,
             }
         }
@@ -97,16 +106,65 @@ fn parse_quantifier(pattern: &[u8], i: usize) -> Quantifier {
     q
 }
 
+/// Texts of the unbounded atoms that can end right before a position, with
+/// nothing consumed in between. An atom with an unbounded quantifier that
+/// overlaps one of them backtracks against it.
+type Tails<'a> = Vec<&'a [u8]>;
+
+fn add_tail<'a>(tails: &mut Tails<'a>, text: &'a [u8]) {
+    if !tails.contains(&text) {
+        tails.push(text);
+    }
+}
+
+/// Two unbounded atoms overlap when they are the same atom or one is `.`.
+fn overlaps(a: &[u8], b: &[u8]) -> bool {
+    a == b || a == b"." || b == b"."
+}
+
+/// Atoms that match an empty string at a position: anchors and word boundaries.
+fn is_zero_width(text: &[u8]) -> bool {
+    matches!(text, b"^" | b"$" | b"\\b" | b"\\B")
+}
+
+/// Length of the bracket expression that starts at `pattern[i]` (a `[`). As in
+/// ECMAScript `std::regex`, it ends at the first unescaped `]`, except that a
+/// POSIX class `[:name:]`, `[.x.]` or `[=x=]` inside it is read whole.
+fn bracket_length(pattern: &[u8], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < pattern.len() && pattern[j] != b']' {
+        j += match (pattern[j], pattern.get(j + 1)) {
+            (b'\\', Some(_)) => 2,
+            (b'[', Some(&delimiter @ (b':' | b'.' | b'='))) => {
+                // Skip to the closing "delimiter]", or to the end if there is none.
+                let body = j + 2;
+                pattern[body..]
+                    .windows(2)
+                    .position(|pair| pair == [delimiter, b']'])
+                    .map_or(pattern.len() - j, |offset| offset + 4)
+            }
+            _ => 1,
+        };
+    }
+    (j + 1).min(pattern.len()) - i
+}
+
 /// One open group (the bottom frame is the whole pattern).
 #[derive(Default)]
 struct Frame<'a> {
     start: usize,
+    /// A look-ahead `(?=…)` or `(?!…)`: it matches without consuming.
+    look_ahead: bool,
     /// A quantifier occurs somewhere inside.
     has_quantifier: bool,
     /// A `|` occurs somewhere inside.
     has_alternation: bool,
-    /// Text of the previous atom if it had an unbounded quantifier, else empty.
-    previous_unbounded: &'a [u8],
+    /// The tails in front of the group, where each branch starts.
+    entry: Tails<'a>,
+    /// The tails at the end of the branches already closed by `|`.
+    branch_tails: Tails<'a>,
+    /// The tails at the current position.
+    tails: Tails<'a>,
 }
 
 struct Checker<'a> {
@@ -121,7 +179,15 @@ impl<'a> Checker<'a> {
     }
 
     /// Registers one atom (`text`) with its quantifier in the current group.
-    fn note_atom(&mut self, text: &'a [u8], q: &Quantifier) -> Result<(), String> {
+    /// `inner_tails` are the tails at the end of the atom's own contents: empty
+    /// for a single character or class, the group's for a group.
+    fn note_atom(
+        &mut self,
+        text: &'a [u8],
+        q: &Quantifier,
+        zero_width: bool,
+        inner_tails: Tails<'a>,
+    ) -> Result<(), String> {
         if q.present {
             self.top().has_quantifier = true;
         }
@@ -132,12 +198,27 @@ impl<'a> Checker<'a> {
                     "pattern has more than {MAX_UNBOUNDED_QUANTIFIERS} unbounded quantifiers (*, + or {{n,}})"
                 ));
             }
-            let previous = self.top().previous_unbounded;
-            if !previous.is_empty() && (previous == text || previous == b"." || text == b".") {
+            if self.top().tails.iter().any(|previous| overlaps(previous, text)) {
                 return Err("pattern repeats overlapping atoms back to back (for example \".*.*\")".to_string());
             }
         }
-        self.top().previous_unbounded = if q.unbounded { text } else { &[] };
+        // A zero-width atom consumes nothing, so what came before it still
+        // touches what comes after.
+        if zero_width {
+            return Ok(());
+        }
+        let top = self.top();
+        let mut next = inner_tails;
+        // An atom that may be skipped leaves the earlier tails in place.
+        if q.optional {
+            for &previous in &top.tails {
+                add_tail(&mut next, previous);
+            }
+        }
+        if q.unbounded {
+            add_tail(&mut next, text);
+        }
+        top.tails = next;
         Ok(())
     }
 
@@ -146,16 +227,25 @@ impl<'a> Checker<'a> {
         while i < pattern.len() {
             let ch = pattern[i];
             if ch == b'|' {
+                // The next branch starts where the group started.
                 let top = self.top();
                 top.has_alternation = true;
-                top.previous_unbounded = &[];
+                let ended = std::mem::replace(&mut top.tails, top.entry.clone());
+                for tail in ended {
+                    add_tail(&mut top.branch_tails, tail);
+                }
                 i += 1;
             } else if ch == b'(' {
                 if self.frames.len() > MAX_GROUP_DEPTH {
                     return Err(format!("pattern nests groups deeper than {MAX_GROUP_DEPTH} levels"));
                 }
+                let entry = self.top().tails.clone();
+                let look_ahead = pattern.get(i + 1) == Some(&b'?') && matches!(pattern.get(i + 2), Some(b'=' | b'!'));
                 self.frames.push(Frame {
                     start: i,
+                    look_ahead,
+                    tails: entry.clone(),
+                    entry,
                     ..Frame::default()
                 });
                 i += 1;
@@ -178,7 +268,12 @@ impl<'a> Checker<'a> {
                 let top = self.top();
                 top.has_quantifier |= closed.has_quantifier;
                 top.has_alternation |= closed.has_alternation;
-                self.note_atom(&pattern[closed.start..i], &q)?;
+                // The group can end at the end of any of its branches.
+                let mut inner_tails = closed.branch_tails;
+                for tail in closed.tails {
+                    add_tail(&mut inner_tails, tail);
+                }
+                self.note_atom(&pattern[closed.start..i], &q, closed.look_ahead, inner_tails)?;
                 i += q.length;
             } else {
                 let mut length = 1;
@@ -189,19 +284,11 @@ impl<'a> Checker<'a> {
                     }
                     length = 2;
                 } else if ch == b'[' {
-                    // ECMAScript: the class ends at the first unescaped "]".
-                    let mut j = i + 1;
-                    while j < pattern.len() && pattern[j] != b']' {
-                        j += if pattern[j] == b'\\' && j + 1 < pattern.len() {
-                            2
-                        } else {
-                            1
-                        };
-                    }
-                    length = (j + 1).min(pattern.len()) - i;
+                    length = bracket_length(pattern, i);
                 }
+                let text = &pattern[i..i + length];
                 let q = parse_quantifier(pattern, i + length);
-                self.note_atom(&pattern[i..i + length], &q)?;
+                self.note_atom(text, &q, is_zero_width(text), Tails::new())?;
                 i += length + q.length;
             }
         }

@@ -353,18 +353,34 @@ void Agent::io_loop(std::stop_token st)
 
         if (items[0].revents & ZMQ_POLLIN)
         {
-            zmq::message_t delim, payload;
-            if (!thewatcher::zmqutil::retry_on_eintr([&] {
-                    return dealer_.recv(delim, zmq::recv_flags::dontwait);
-                }))
-                continue;
-            if (!thewatcher::zmqutil::retry_on_eintr([&] {
-                    return dealer_.recv(payload, zmq::recv_flags::none);
-                }))
+            // A ZeroMQ message arrives whole, so every part of it is readable
+            // without waiting. Each part is read with dontwait: a blocking read
+            // after a one-part message would wait for the next message, which
+            // never comes, and hold the IO thread (and shutdown) for good.
+            // Only [empty delimiter, payload] is a server frame, as in the
+            // Rust agent.
+            std::vector<zmq::message_t> parts;
+            bool incomplete = false;
+            do
             {
-                LOG_WARNING("Agent failed to receive a complete server frame");
+                zmq::message_t part;
+                if (!thewatcher::zmqutil::retry_on_eintr([&] {
+                        return dealer_.recv(part, zmq::recv_flags::dontwait);
+                    }))
+                {
+                    incomplete = true;
+                    break;
+                }
+                parts.push_back(std::move(part));
+            } while (parts.back().more());
+            if (parts.empty())
+                continue;
+            if (incomplete || parts.size() != 2 || parts[0].size() != 0)
+            {
+                LOGF_WARNING("Agent dropped a malformed server message parts=%zu", parts.size());
                 continue;
             }
+            const zmq::message_t& payload = parts[1];
             try
             {
                 handle_frame(proto::decode_frame(payload.data(), payload.size()));
@@ -413,8 +429,11 @@ void Agent::wake_heartbeat()
     heartbeat_cv_.notify_all();
 }
 
-// Collects one snapshot, queues it, then polls the log files and queues any
-// LOG_MATCH frames. Collection thread only.
+// Collects one snapshot, polls the log files, and queues any LOG_MATCH frames
+// and then the snapshot. Collection thread only. The snapshot goes last: the
+// bulk queue drops its oldest frame when full and the IO thread drains it only
+// between polls, so a burst of matches queued after the snapshot would push
+// this interval's metrics out.
 void Agent::collect_and_send(CollectorSet& collectors)
 {
     LOG_TRACE("Collecting system metrics snapshot");
@@ -425,13 +444,21 @@ void Agent::collect_and_send(CollectorSet& collectors)
         c.update(metrics);
     });
     log_metrics_summary("Collected metrics", config_.agent_id, metrics);
-    enqueue(proto::FrameType::METRICS, proto::pack(metrics), FramePriority::Bulk);
 
+    const std::size_t dropped_before = outbox_.dropped();
     collectors.log().tick();
     for (const auto& m : collectors.log().take_matches())
     {
         enqueue(proto::FrameType::LOG_MATCH, proto::pack(m), FramePriority::Bulk);
         LOGF_DEBUG("Queued LOG_MATCH frame indicator=%s path=%s", m.indicator_name.c_str(), m.path.c_str());
+    }
+    enqueue(proto::FrameType::METRICS, proto::pack(metrics), FramePriority::Bulk);
+
+    const std::size_t dropped = outbox_.dropped() - dropped_before;
+    if (dropped > 0)
+    {
+        LOGF_WARNING("Outbox full: dropped %zu queued frame(s) while queueing this interval's metrics and log matches",
+                     dropped);
     }
 }
 

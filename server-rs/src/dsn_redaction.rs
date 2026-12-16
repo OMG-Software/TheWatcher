@@ -26,7 +26,10 @@ pub fn redact_dsn(dsn: &str) -> String {
 fn redact_uri(dsn: &str) -> String {
     let mut out = dsn.to_string();
     let authority_start = out.find("://").map_or(0, |at| at + 3);
-    let authority_end = out[authority_start..].find(['/', '?']).map(|end| authority_start + end);
+    // libpq looks for the user info's '@' up to the first '/' only, so a
+    // password holding an unencoded '?' (`user:s3cr?t@db`) is still a password
+    // and must be masked; ending the authority at '?' would miss it.
+    let authority_end = out[authority_start..].find('/').map(|end| authority_start + end);
     let search_end = authority_end.unwrap_or(out.len());
     if let Some(at) = out[..search_end].rfind('@')
         && at >= authority_start
@@ -210,6 +213,19 @@ mod tests {
             assert!(!out.contains("secret") && !out.contains("sec ret"), "{dsn} -> {out}");
             assert!(out.to_ascii_lowercase().contains("password=***"), "{dsn} -> {out}");
         }
+    }
+
+    #[test]
+    fn given_a_uri_password_with_an_unencoded_question_mark_when_redacted_then_the_whole_password_is_hidden() {
+        // GIVEN URI DSNs whose user-info password holds a '?' (libpq reads the
+        // user info up to the '@' before the first '/', so this is the password)
+        // WHEN redacted
+        // THEN no part of it is left
+        assert_eq!(redact_dsn("postgresql://tw:s3cr?t@db/tw"), "postgresql://tw:***@db/tw");
+        assert_eq!(
+            redact_dsn("postgresql://tw:s3cr?t@db?sslmode=require"),
+            "postgresql://tw:***@db?sslmode=require"
+        );
     }
 
     #[test]

@@ -97,6 +97,15 @@ pub fn canonical(name: &str) -> String {
     }
 }
 
+/// True when `name` is, or is a per-item name of, an indicator the server
+/// raises itself ("cpu", "disk:/", "Heartbeat", in any case). A log monitor
+/// may not use such a name: its alerts would be taken for the built-in ones,
+/// so a log match called "Heartbeat" would stop offline alerts, and one called
+/// "cpu" would be de-duplicated against and silenced with the CPU alert.
+pub fn is_built_in(name: &str) -> bool {
+    canonical_kind(kind_of(name)).is_some()
+}
+
 /// Names a silence rule may be stored under to suppress an alert on
 /// `indicator`: the exact name, its kind (so "disk" silences "disk:/"), and
 /// the spellings older dashboards stored ("heartbeat", "processes"). "*" is
@@ -127,6 +136,29 @@ mod tests {
         assert_eq!(make(DISK, "/"), "disk:/");
         assert_eq!(make(NETWORK, "eth0"), "network:eth0");
         assert_eq!(make(PROCESS, "nginx"), "process:nginx");
+    }
+
+    #[test]
+    fn given_indicator_names_when_checked_for_a_built_in_kind_then_only_the_servers_own_kinds_match() {
+        // GIVEN names of built-in indicators, in any case and per item, and log-style names
+        // WHEN checked
+        // THEN only the built-in kinds match
+        for name in [
+            "cpu",
+            "CPU",
+            "memory",
+            "disk:/",
+            "network:eth0",
+            "process:nginx",
+            "Heartbeat",
+            "heartbeat",
+            "processes",
+        ] {
+            assert!(is_built_in(name), "{name}");
+        }
+        for name in ["log:error", "app-errors", "cpu-errors", "syslog", ""] {
+            assert!(!is_built_in(name), "{name}");
+        }
     }
 
     #[test]

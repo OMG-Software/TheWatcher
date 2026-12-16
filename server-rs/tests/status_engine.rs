@@ -163,6 +163,88 @@ fn given_two_readings_required_when_two_consecutive_high_readings_arrive_then_re
 }
 
 #[test]
+fn given_three_readings_required_when_readings_alternate_between_red_and_amber_then_amber_is_confirmed_and_alerted() {
+    // GIVEN an approved agent requiring three CPU readings, with a green baseline
+    let mut h = Harness::new("agent-alternating");
+    h.configure(|config| config.cpu_readings = 3);
+    h.record(&metrics_with_cpu(10.0), 1000);
+
+    // WHEN three consecutive bad readings alternate between red and amber
+    h.record(&metrics_with_cpu(96.0), 2000);
+    h.record(&metrics_with_cpu(91.0), 3000);
+    assert_eq!(h.status("cpu").as_deref(), Some("green"));
+    h.record(&metrics_with_cpu(96.0), 4000);
+
+    // THEN the least severe level every reading reached is confirmed and alerted
+    assert_eq!(h.status("cpu").as_deref(), Some("amber"));
+    let alerts = h.unacknowledged();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(
+        (alerts[0].old_status.as_str(), alerts[0].new_status.as_str()),
+        ("green", "amber")
+    );
+    assert!(
+        h.store
+            .get_pending_status("agent-alternating", "cpu")
+            .expect("pending")
+            .is_none()
+    );
+}
+
+#[test]
+fn given_three_readings_required_when_a_green_reading_interrupts_the_bad_ones_then_nothing_is_confirmed() {
+    // GIVEN an approved agent requiring three CPU readings, with a green baseline
+    let mut h = Harness::new("agent-interrupted");
+    h.configure(|config| config.cpu_readings = 3);
+    h.record(&metrics_with_cpu(10.0), 1000);
+
+    // WHEN a green reading falls between bad ones
+    h.record(&metrics_with_cpu(96.0), 2000);
+    h.record(&metrics_with_cpu(91.0), 3000);
+    h.record(&metrics_with_cpu(10.0), 4000);
+    h.record(&metrics_with_cpu(96.0), 5000);
+
+    // THEN the count starts again and nothing is confirmed yet
+    assert_eq!(h.status("cpu").as_deref(), Some("green"));
+    assert!(h.unacknowledged().is_empty());
+}
+
+#[test]
+fn given_no_status_history_when_the_first_reading_is_already_red_then_an_alert_is_raised() {
+    // GIVEN an approved agent with no status history yet
+    let mut h = Harness::new("agent-first-red");
+
+    // WHEN its very first CPU reading is already past the critical threshold
+    h.record(&metrics_with_cpu(96.0), 1000);
+
+    // THEN the problem is alerted, as a worsening from Grey (no data)
+    assert_eq!(h.status("cpu").as_deref(), Some("red"));
+    let alerts: Vec<_> = h
+        .unacknowledged()
+        .into_iter()
+        .filter(|a| a.indicator == "cpu")
+        .collect();
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(
+        (alerts[0].old_status.as_str(), alerts[0].new_status.as_str()),
+        ("grey", "red")
+    );
+}
+
+#[test]
+fn given_no_status_history_when_the_first_reading_is_green_then_no_alert_is_raised() {
+    // GIVEN an approved agent with no status history yet
+    let mut h = Harness::new("agent-first-green");
+
+    // WHEN its first reading is healthy
+    h.record(&metrics_with_cpu(10.0), 1000);
+
+    // THEN the initial status is stored without an alert
+    assert_eq!(h.status("cpu").as_deref(), Some("green"));
+    assert!(h.unacknowledged().is_empty());
+}
+
+#[test]
 fn given_disk_and_network_configuration_when_metrics_cross_the_thresholds_then_history_identifies_the_disk_and_interface()
  {
     // GIVEN an approved agent with configured disk and network checks

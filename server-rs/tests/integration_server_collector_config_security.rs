@@ -95,6 +95,35 @@ fn given_an_approved_agent_when_the_admin_submits_an_invalid_log_severity_then_i
 }
 
 #[test]
+fn given_an_approved_agent_when_the_admin_names_a_log_monitor_after_a_built_in_indicator_then_it_is_rejected_with_400()
+{
+    let fx = with_approved_agent("cfg-sec-agent");
+
+    // A log alert under a built-in name would be taken for that alert: one
+    // called "Heartbeat" would stop the agent's offline alerts.
+    for reserved in [
+        "Heartbeat",
+        "heartbeat",
+        "cpu",
+        "memory",
+        "disk:/",
+        "network:eth0",
+        "process:nginx",
+    ] {
+        let mut entry = valid_log_entry();
+        entry["indicator_name"] = json!(reserved);
+        let reply = post_collector_config(&fx, "cfg-sec-agent", json!([entry]), 1);
+
+        assert_eq!(reply.status, 400, "{reserved}");
+        assert!(
+            reply.text().contains("built-in indicator"),
+            "{reserved}: {}",
+            reply.text()
+        );
+    }
+}
+
+#[test]
 fn given_an_approved_agent_when_the_admin_submits_an_oversized_log_pattern_then_it_is_rejected_with_400() {
     let fx = with_approved_agent("cfg-sec-agent");
     let mut entry = valid_log_entry();
@@ -107,7 +136,16 @@ fn given_an_approved_agent_when_the_admin_submits_patterns_that_backtrack_or_use
  {
     let fx = with_approved_agent("cfg-sec-agent");
 
-    for bad in ["(a+)+$", "(a|aa)*c", r"(\w+\s?)*$", ".*.*.*z", r"(a)\1"] {
+    for bad in [
+        "(a+)+$",
+        "(a|aa)*c",
+        r"(\w+\s?)*$",
+        ".*.*.*z",
+        r"(a)\1",
+        "(.*)(.*)(.*)z",
+        ".*x?.*z",
+        "[[:alpha:]]+[[:alpha:]]+x",
+    ] {
         // WHEN the admin submits the pattern
         let mut entry = valid_log_entry();
         entry["pattern"] = json!(bad);

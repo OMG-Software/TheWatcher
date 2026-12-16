@@ -105,7 +105,19 @@ export function AgentsPage({
                         disabled={!operator || descValue === agent.description}
                         icon={<Check size={14} />}
                         label="Set"
-                        onClick={() => runAction(`${agent.id}:desc`, () => setAgentDescription(agent.id, descValue))}
+                        onClick={() =>
+                          // Once saved (and refreshed) the server's value is shown again, so a later change made
+                          // elsewhere is not hidden behind this draft. A draft edited during the save is kept.
+                          void runAction(`${agent.id}:desc`, () => setAgentDescription(agent.id, descValue)).then((saved) => {
+                            if (!saved) return;
+                            setDescDrafts((current) => {
+                              if (current[agent.id] !== descValue) return current;
+                              const next = { ...current };
+                              delete next[agent.id];
+                              return next;
+                            });
+                          })
+                        }
                       />
                     </div>
                   </td>

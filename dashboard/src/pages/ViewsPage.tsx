@@ -47,9 +47,9 @@ export function ViewsPage({
 
   // Mirrors the server rule: the owner edits and deletes their view at any level (a viewer may own one
   // made while they were an operator); an operator or admin also edits and deletes a public view of the
-  // tenant. Only an operator or admin may make a private view public.
-  const canEdit = (v: ViewRecord) =>
-    v.owner_login.toLowerCase() === session.login.toLowerCase() || (operator && v.is_public);
+  // tenant. Only an operator or admin may make a private view public. Ownership is the user id, as on
+  // the server: a login can be reused by a later account.
+  const canEdit = (v: ViewRecord) => v.owner_user_id === session.user_id || (operator && v.is_public);
 
   return (
     <main className="table-wrap management-wrap">

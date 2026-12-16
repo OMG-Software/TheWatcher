@@ -32,13 +32,60 @@ describe('GIVEN an agent opened in the configure modal', () => {
       agentWith({
         metrics: {
           disks: [{ mount_point: '/data', device: '/dev/sdb1' }],
-          networks: [{ interface_name: 'eth0' }, { interface_name: 'lo' }],
+          networks: [{ interface_name: 'eth0', is_up: true }, { interface_name: 'lo', is_up: true }],
         },
       }),
     );
 
     expect(draft.collector_config.disks.map((d) => [d.mount_point, d.enabled])).toEqual([['/data', true]]);
     expect(draft.collector_config.networks.map((n) => [n.interface_name, n.enabled])).toEqual([['eth0', true]]);
+  });
+
+  it('WHEN no interfaces are configured THEN down, loopback and pseudo interfaces are offered disabled, as the server leaves them unchecked', () => {
+    const draft = buildCollectorDraft(
+      agentWith({
+        metrics: {
+          disks: [],
+          networks: [
+            { interface_name: 'eth0', is_up: true },
+            { interface_name: 'docker0', is_up: false },
+            { interface_name: 'lo0', is_up: true, is_loopback: true },
+            { interface_name: 'Teredo Tunneling Pseudo-Interface', is_up: true },
+          ],
+        },
+      }),
+    );
+
+    expect(draft.collector_config.networks.map((n) => [n.interface_name, n.enabled])).toEqual([
+      ['eth0', true],
+      ['docker0', false],
+      ['lo0', false],
+      ['Teredo Tunneling Pseudo-Interface', false],
+    ]);
+  });
+
+  it('WHEN some disks and interfaces are already configured THEN newly reported ones are offered disabled, as the server does not check them', () => {
+    const draft = buildCollectorDraft(
+      agentWith({
+        collectorConfig: {
+          disks: [{ mount_point: '/', device: 'sda1', enabled: true, thresholds: { warning_percent: 80, degraded_percent: 90, critical_percent: 95 } }],
+          networks: [{ interface_name: 'eth0', enabled: true, thresholds: { warning_mbps: 100, degraded_mbps: 200, critical_mbps: 300 } }],
+        },
+        metrics: {
+          disks: [{ mount_point: '/', device: 'sda1' }, { mount_point: '/data', device: 'sdb1' }],
+          networks: [{ interface_name: 'eth0', is_up: true }, { interface_name: 'eth1', is_up: true }],
+        },
+      }),
+    );
+
+    expect(draft.collector_config.disks.map((d) => [d.mount_point, d.enabled])).toEqual([
+      ['/', true],
+      ['/data', false],
+    ]);
+    expect(draft.collector_config.networks.map((n) => [n.interface_name, n.enabled])).toEqual([
+      ['eth0', true],
+      ['eth1', false],
+    ]);
   });
 
   it('WHEN editing the draft THEN the agent snapshot is not mutated', () => {

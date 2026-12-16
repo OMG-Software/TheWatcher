@@ -89,7 +89,7 @@ export function SettingsPage({
                   {(id) => (
                     <input
                       id={id}
-                      placeholder="https://hooks.example.com/…"
+                      placeholder="http://hooks.example.com/…"
                       readOnly={!webhooksEditable}
                       type={webhooksEditable ? 'url' : 'text'}
                       value={draft.webhook_url}
@@ -150,7 +150,7 @@ export function SettingsPage({
                   {(id) => (
                     <input
                       id={id}
-                      placeholder="https://hooks.example.com/…"
+                      placeholder="http://hooks.example.com/…"
                       readOnly={!webhooksEditable}
                       type={webhooksEditable ? 'url' : 'text'}
                       value={draft.reports_webhook_url}

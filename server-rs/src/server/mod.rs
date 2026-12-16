@@ -584,8 +584,21 @@ impl Server {
             report.in_flight = false;
             if result.success {
                 report.failures = 0;
-                self.store
-                    .set_tenant_settings(result.tenant_id, &[("reports.last_sent_ms", &now.to_string())])?;
+                // Logged, not returned: the drained results of the other
+                // tenants must still clear their in-flight flags, or their
+                // digests stop until a restart.
+                if let Err(error) = self
+                    .store
+                    .set_tenant_settings(result.tenant_id, &[("reports.last_sent_ms", &now.to_string())])
+                {
+                    // Without the record the digest looks due again; wait
+                    // before sending it once more rather than every tick.
+                    report.next_attempt_ms = now + report_retry_delay_ms(1);
+                    log::error!(
+                        "Reports: cannot record the digest of tenant {} as sent: {error}",
+                        result.tenant_id
+                    );
+                }
                 log::info!(
                     "Reports: digest delivered tenant={} status={}",
                     result.tenant_id,

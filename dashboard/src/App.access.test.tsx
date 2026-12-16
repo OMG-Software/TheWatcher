@@ -7,7 +7,8 @@ import { FakeApi, agentRecord, fail, ok } from './testing/fakeApi';
 const view = (viewId: number, name: string, owner = 'someone-else', isPublic = false) => ({
   view_id: viewId,
   name,
-  owner_user_id: 9,
+  // The fake session is user 2, login 'tester'.
+  owner_user_id: owner === 'tester' ? 2 : 9,
   owner_login: owner,
   is_public: isPublic,
   agent_ids: [],
@@ -117,6 +118,15 @@ describe('GIVEN views in the tenant', () => {
     expect(within(await row('shared-view')).getByRole('button', { name: 'Edit' })).toBeInTheDocument();
     expect(within(await row('mine')).getByRole('button', { name: 'Edit' })).toBeInTheDocument();
     expect(within(await row('private-view')).queryByRole('button', { name: 'Edit' })).toBeNull();
+  });
+
+  it('WHEN a private view belongs to an earlier account with the same login THEN it cannot be edited, as the server judges by user id', async () => {
+    const api = apiFor('operator', false).on('GET /api/views', ok([{ ...view(4, 'old-account-view', 'TESTER'), owner_user_id: 7 }]));
+    await openDashboard(api);
+    goTo('Views');
+
+    const row = (await screen.findByText('old-account-view')).closest('tr') as HTMLElement;
+    expect(within(row).queryByRole('button', { name: 'Edit' })).toBeNull();
   });
 
   it('WHEN a viewer opens the views page THEN they can edit and delete their own views, public or not, and no one else\'s', async () => {

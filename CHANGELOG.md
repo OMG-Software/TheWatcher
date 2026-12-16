@@ -244,9 +244,55 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The dashboard's top bar no longer makes the page scroll sideways on a
   window narrower than the bar's contents (about 1150 pixels): the user's side
   of the bar wraps onto a second row under the page tabs.
+- Readings that alternate between two bad levels (say CPU at 96%, 91%, 96%
+  with three readings required) now confirm the least severe of them. Before,
+  each change of level started the count again, so the indicator could stay
+  Green with no alert for as long as the readings kept alternating.
+- A first status that is already a problem (a new agent's full disk, a
+  watched process already down) raises an alert, as a worsening from Grey.
+  With the default of one reading it used to be stored without one.
+- One tenant's scheduled-digest bookkeeping failing no longer stops the other
+  tenants' digests until a restart.
+- A PostgreSQL URI whose password holds an unencoded `?` has the password
+  masked in debug logs too.
+- Deleting a user deletes their private views, which nobody else could see,
+  change or delete. Public views stay with the tenant.
+- PostgreSQL lists agents with the same last-seen (or first-seen) time in
+  byte order of their ids, as SQLite does, and locks the views it rewrites
+  when an agent is deleted.
+- A log monitor may no longer use a built-in indicator's name (`cpu`,
+  `disk:/`, `Heartbeat` and so on): its alerts were taken for the built-in
+  ones, so one called `Heartbeat` stopped the agent's offline alerts.
+- Both agents queue an interval's metrics after its log matches, so a burst
+  of matches can no longer push the metrics frame out of the bulk queue, and
+  they log when frames are dropped.
+- The C++ agent keeps its CURVE keys one pair when the config holds only one
+  of them, as the Rust agent does, and drops a malformed server message
+  instead of waiting, with no way to stop, for a part that never comes.
+- The dashboard's Configure dialog offers unconfigured disks and interfaces
+  enabled only when the server already checks them, so saving an unrelated
+  change no longer starts checking a down interface (and alerting Red).
+- Bulk Acknowledge in the dashboard acknowledges only the open alerts of the
+  selection, keeping who acknowledged the others, when, and their note.
+- Smaller dashboard fixes: a saved agent description follows later changes
+  again, Delete is not offered on an all-agents runbook to non-admins, a view
+  is editable by its owner's user id (as the server judges), only rows on
+  screen count towards the live detail rows, and the webhook fields suggest
+  an `http://` URL, which is what the server accepts.
 
 ### Security
 
+- The log-pattern check (#169) now also refuses overlapping unbounded
+  quantifiers that only a group, an optional atom, an anchor or a look-ahead
+  stood between, such as `(.*)(.*)(.*)z`, `.*x?.*z`, `.*\b.*z` and
+  `.*(?=x).*z`. Each of these is as slow as `.*.*.*z` in `std::regex`: over
+  a second on a 200-character line without a match, growing with the fourth
+  power of the length, which holds the C++ agent's collection thread. It
+  also reads POSIX classes such as `[[:alpha:]]` as one atom, so
+  `[[:alpha:]]+[[:alpha:]]+x` is refused like `a+a+x`. The server, the Rust
+  agent and the C++ agent apply the same rule. A saved pattern of this kind
+  is now skipped by the agent with a warning: change it to one without the
+  overlap, for example `ERROR.*disk` in place of `ERROR\s*(.*)disk`.
 - The dashboard's build now uses semver 6.3.2 in place of 6.3.1, which had
   a regular-expression denial of service in range parsing
   (GHSA-rfgr-cjwv-66j6). It reaches the build through Babel, which the

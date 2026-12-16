@@ -104,7 +104,13 @@ Status rules:
 - Blue means maintenance. A transition to Blue never raises an alert.
 - Grey and Blue carry no severity when they are the previous state: leaving
   either for Yellow, Amber or Red is a worsening and alerts (after the
-  configured consecutive readings), leaving them for Green does not.
+  configured consecutive readings), leaving them for Green does not. No
+  history at all counts as Grey, so a first status that is already a problem
+  alerts too.
+- Every consecutive reading worse than the current status counts towards the
+  confirmation, whatever its level; once enough have arrived, the least
+  severe level among them is confirmed. Readings at 96%, 91%, 96% (Red,
+  Amber, Red) with three required confirm Amber.
 - A worsening transition is stored with the alert it raises in one transaction
   (`AlertPipeline::raise_for_transition`); the pipeline's checks only read. If
   the alert cannot be stored, neither is the transition, so the next reading

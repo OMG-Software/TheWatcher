@@ -57,6 +57,19 @@ inline CurveKeyPair generate_curve_keypair()
     return kp;
 }
 
+inline std::array<unsigned char, 32> z85_decode(const std::string& z85);
+
+// The z85 public key that belongs to a z85 CURVE secret key (X25519 base-point
+// multiplication, as ZMQ derives it). Throws for a malformed secret key.
+inline std::string curve_public_key_for_secret(const std::string& secret_key_z85)
+{
+    const auto secret = z85_decode(secret_key_z85);
+    std::array<unsigned char, 32> pk{};
+    if (crypto_scalarmult_base(pk.data(), secret.data()) != 0)
+        throw std::runtime_error("cannot derive a CURVE public key from the secret key");
+    return z85_encode(pk);
+}
+
 // Decode a z85 key to its raw 32-byte representation.
 inline std::array<unsigned char, 32> z85_decode(const std::string& z85)
 {

@@ -162,6 +162,12 @@ pub fn validate_collector_config(config: &CollectorConfig) -> Result<(), ApiErro
         if log.indicator_name.is_empty() || log.indicator_name.len() > 64 {
             return Err(invalid("log indicator_name must be 1-64 characters".to_string()));
         }
+        if crate::indicators::is_built_in(&log.indicator_name) {
+            return Err(invalid(
+                "log indicator_name must not be a built-in indicator (cpu, memory, disk, network, process, Heartbeat)"
+                    .to_string(),
+            ));
+        }
         if !matches!(log.severity.as_str(), "yellow" | "amber" | "red") {
             return Err(invalid("log severity must be yellow, amber, or red".to_string()));
         }

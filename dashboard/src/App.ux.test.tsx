@@ -126,6 +126,22 @@ describe('GIVEN the Alerts page selection (issue #110)', () => {
     expect(api.calls.find((call) => call.path === '/api/alerts/bulk-archive')?.body).toEqual({ alert_ids: [3] });
   });
 
+  it('WHEN acknowledged and open alerts are bulk acknowledged THEN only the open ones are sent, keeping the earlier acknowledgement', async () => {
+    const api = new FakeApi('admin').on(
+      'GET /api/alerts',
+      ok([alertRow(1, 'agent-1'), alertRow(2, 'agent-1', { acknowledged_by: 'alice', acknowledged_at: 5000, note: 'disk swapped' })]),
+    );
+    await openDashboard(api);
+    goTo('Alerts');
+    fireEvent.click(await screen.findByRole('button', { name: 'Select all alerts' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Acknowledge (2)' }));
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Acknowledge' }));
+
+    await waitFor(() => expect(api.count('POST /api/alerts/bulk-ack')).toBe(1));
+    expect(api.calls.find((call) => call.path === '/api/alerts/bulk-ack')?.body).toEqual({ alert_ids: [1], note: '' });
+  });
+
   it('WHEN an agent has only archived alerts THEN it is in the agent filter once archived alerts are shown', async () => {
     const api = new FakeApi('admin')
       .on('GET /api/agents', ok([agentRecord('agent-1', 'web-01'), agentRecord('agent-2', 'db-01')]))

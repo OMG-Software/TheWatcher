@@ -86,9 +86,12 @@ export function AlertsPage({
     let saved = false;
     if (ackTarget === 'bulk') {
       const ids = selectedIds;
+      // An acknowledgement already given keeps its who, when and note: only the open alerts are acknowledged,
+      // though every selected alert is archived when asked.
+      const openIds = displayed.filter((a) => a.acknowledged_at === 0 && selected.has(a.alert_id)).map((a) => a.alert_id);
       saved = await runAction(ackKey, async () => {
         const acting = captureActingTenant(); // both steps go where the user started, even if they switch tenant meanwhile
-        await bulkAcknowledgeAlerts(ids, note, acting);
+        if (openIds.length > 0) await bulkAcknowledgeAlerts(openIds, note, acting);
         if (andArchive) await bulkArchiveAlerts(ids, acting);
       }, { inline: true });
     } else if (ackTarget !== null) {

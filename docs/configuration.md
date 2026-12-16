@@ -250,7 +250,7 @@ Collector fields:
 | `disks` | empty | Per fixed-disk configuration. An empty list means monitor all reported fixed disks with default thresholds. Entries are matched by `mount_point` and displayed as `mount point (device)`. |
 | `networks` | empty | Per-interface configuration. An empty list means monitor all reported non-loopback interfaces. On Windows, reported interfaces are limited to IP Helper adapters that match `ipconfig` output; lower-layer filter, bridge, tunnel, and scheduler devices are ignored. Thresholds are combined receive plus transmit megabits per second. |
 | `processes` | empty | Exact executable names and expected instance counts. Fewer running instances than `expected_count` escalates process health and the alert message names the missing process. |
-| `logs` | empty | Log monitors; only an admin of the agent's tenant may change them. `source` is `file` (the default when absent), `journal` or `eventlog`. A file monitor names its file in `path` and leaves `target` empty; a journal or Event Log monitor names its systemd unit or channel in `target` and leaves `path` empty (`400` otherwise). Each has a `pattern` (1-256 characters, see [Agent Config](#agent-config)), an `indicator_name` (1-64), a `severity` (`yellow`, `amber` or `red`) and `enabled`. The agent reads only what its local allowlists name ([Agent Config](#agent-config)). |
+| `logs` | empty | Log monitors; only an admin of the agent's tenant may change them. `source` is `file` (the default when absent), `journal` or `eventlog`. A file monitor names its file in `path` and leaves `target` empty; a journal or Event Log monitor names its systemd unit or channel in `target` and leaves `path` empty (`400` otherwise). Each has a `pattern` (1-256 characters, see [Agent Config](#agent-config)), an `indicator_name` (1-64 characters, and not the name of a built-in indicator such as `cpu`, `disk:/` or `Heartbeat`, whose alerts it would be mistaken for), a `severity` (`yellow`, `amber` or `red`) and `enabled`. The agent reads only what its local allowlists name ([Agent Config](#agent-config)). |
 
 `heartbeat_interval` is the per-agent heartbeat cadence in seconds. It is
 validated independently from `collection_interval`; valid values are 1 through
@@ -472,8 +472,9 @@ Patterns that can backtrack exponentially are rejected (#169): the server
 answers 400 when a collector config is saved with one, and the agent skips it
 with a warning. Refused are back-references (`\1`, `\k`); a repeated group
 that contains a quantifier or an alternation (`(a+)+`, `(\w+\s?)*`,
-`(a|aa)*`); overlapping unbounded quantifiers back to back (`.*.*`, `a*a*`);
-and more than three unbounded quantifiers (`*`, `+`, `{n,}`) in one pattern.
+`(a|aa)*`); overlapping unbounded quantifiers back to back (`.*.*`, `a*a*`),
+also when only a group, an optional atom, an anchor or a look-ahead stands
+between them (`(.*)(.*)`, `.*x?.*`, `.*\b.*`, `.*(?=x).*`); and more than three unbounded quantifiers (`*`, `+`, `{n,}`) in one pattern.
 Ordinary patterns such as `ERROR.*disk.*full`, `(ERROR|WARN) disk` and
 `\d{4}-\d{2}` are accepted.
 

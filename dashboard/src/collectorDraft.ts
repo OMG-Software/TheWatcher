@@ -1,6 +1,17 @@
 import type { AgentCollectorConfigUpdate, DashboardAgent, DiskMonitorConfig, NetworkInterfaceConfig } from './models';
-import { DEFAULT_ANOMALY_CONFIG, DEFAULT_NETWORK_THRESHOLDS, DEFAULT_PERCENT_THRESHOLDS, collectorConfigWithDefaults } from './status';
+import {
+  DEFAULT_ANOMALY_CONFIG,
+  DEFAULT_NETWORK_THRESHOLDS,
+  DEFAULT_PERCENT_THRESHOLDS,
+  collectorConfigWithDefaults,
+  isDefaultMonitoredNetwork,
+} from './status';
 
+/**
+ * Reported disks and interfaces that are not configured are offered as rows, enabled exactly when the server already
+ * checks them, so saving an unrelated change leaves monitoring as it was. With no entries of a kind the server checks
+ * every disk and every real, connected interface; once entries exist it checks only those.
+ */
 export function buildCollectorDraft(agent: DashboardAgent): AgentCollectorConfigUpdate {
   const config = collectorConfigWithDefaults(agent.collectorConfig);
   const diskByMount = new Map(config.disks.map((disk) => [disk.mount_point, disk]));
@@ -10,7 +21,7 @@ export function buildCollectorDraft(agent: DashboardAgent): AgentCollectorConfig
       .map<DiskMonitorConfig>((disk) => ({
         mount_point: disk.mount_point,
         device: disk.device,
-        enabled: true,
+        enabled: config.disks.length === 0,
         thresholds: { ...DEFAULT_PERCENT_THRESHOLDS },
         anomaly: { ...DEFAULT_ANOMALY_CONFIG },
       })) ?? [];
@@ -20,7 +31,7 @@ export function buildCollectorDraft(agent: DashboardAgent): AgentCollectorConfig
       .filter((network) => network.interface_name !== 'lo' && !networkByName.has(network.interface_name))
       .map<NetworkInterfaceConfig>((network) => ({
         interface_name: network.interface_name,
-        enabled: true,
+        enabled: config.networks.length === 0 && isDefaultMonitoredNetwork(network),
         thresholds: { ...DEFAULT_NETWORK_THRESHOLDS },
         anomaly: { ...DEFAULT_ANOMALY_CONFIG },
       })) ?? [];

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace thewatcher
@@ -23,14 +24,17 @@ namespace thewatcher
 //  - a group that is itself repeated (*, +, {n,} or {n,m} with m > 1) and
 //    contains a quantifier or an alternation, e.g. "(a+)+", "(\w+\s?)*", "(a|aa)*";
 //  - two unbounded quantifiers in a row on the same atom or on ".", e.g.
-//    ".*.*", "a*a*", "\d+\d+" (their matches overlap);
+//    ".*.*", "a*a*", "\d+\d+" (their matches overlap). "In a row" looks
+//    through group boundaries ("(.*)(.*)"), optional atoms (".*x?.*") and
+//    zero-width atoms (".*\b.*", ".*(?=x).*"), which do not separate them;
 //  - more than max_log_pattern_unbounded unbounded quantifiers in one pattern;
 //  - groups nested deeper than max_log_pattern_group_depth (stack use of
 //    std::regex grows with nesting, issue #140).
 // Plain literals, classes, alternation outside a repeated group, bounded
 // repeats such as "\d{4}" and one or two ".*" between literals are accepted.
 // The check is deliberately conservative: it may refuse an unusual but safe
-// pattern, and it never needs to run a regex to decide.
+// pattern, and it never needs to run a regex to decide. Bracket expressions
+// are read as std::regex reads them, including POSIX classes ("[[:alpha:]]").
 constexpr int max_log_pattern_group_depth = 16;
 constexpr int max_log_pattern_unbounded = 3;
 
@@ -42,6 +46,7 @@ namespace log_pattern_detail
         bool present = false;   // a quantifier follows the atom
         bool repeats = false;   // it can match the atom more than once
         bool unbounded = false; // it has no upper limit (*, +, {n,})
+        bool optional = false;  // it can match the atom zero times (*, ?, {0,...})
         std::size_t length = 0; // characters used, including a lazy "?"
     };
 
@@ -55,11 +60,11 @@ namespace log_pattern_detail
         const char ch = pattern[i];
         if (ch == '*' || ch == '+')
         {
-            q = {true, true, true, 1};
+            q = {true, true, true, ch == '*', 1};
         }
         else if (ch == '?')
         {
-            q = {true, false, false, 1};
+            q = {true, false, false, true, 1};
         }
         else if (ch == '{')
         {
@@ -91,7 +96,7 @@ namespace log_pattern_detail
             }
             if (j >= pattern.size() || pattern[j] != '}')
                 return q;
-            q = {true, unbounded || high > 1, unbounded, j - i + 1};
+            q = {true, unbounded || high > 1, unbounded, low == 0, j - i + 1};
         }
         else
         {
@@ -103,13 +108,68 @@ namespace log_pattern_detail
         return q;
     }
 
+    // Texts of the unbounded atoms that can end right before a position, with
+    // nothing consumed in between. An atom with an unbounded quantifier that
+    // overlaps one of them backtracks against it.
+    using Tails = std::vector<std::string>;
+
+    inline void add_tail(Tails& tails, const std::string& text)
+    {
+        if (std::find(tails.begin(), tails.end(), text) == tails.end())
+            tails.push_back(text);
+    }
+
+    // Two unbounded atoms overlap when they are the same atom or one is ".".
+    inline bool overlaps(const std::string& a, const std::string& b)
+    {
+        return a == b || a == "." || b == ".";
+    }
+
+    // Atoms that match an empty string at a position: anchors and word boundaries.
+    inline bool is_zero_width(const std::string& text)
+    {
+        return text == "^" || text == "$" || text == "\\b" || text == "\\B";
+    }
+
+    // Length of the bracket expression that starts at pattern[i] (a "["). As in
+    // ECMAScript std::regex, it ends at the first unescaped "]", except that a
+    // POSIX class [:name:], [.x.] or [=x=] inside it is read whole.
+    inline std::size_t bracket_length(const std::string& pattern, std::size_t i)
+    {
+        std::size_t j = i + 1;
+        while (j < pattern.size() && pattern[j] != ']')
+        {
+            const bool has_next = j + 1 < pattern.size();
+            if (pattern[j] == '\\' && has_next)
+            {
+                j += 2;
+            }
+            else if (pattern[j] == '[' && has_next &&
+                     (pattern[j + 1] == ':' || pattern[j + 1] == '.' || pattern[j + 1] == '='))
+            {
+                // Skip to the closing "delimiter]", or to the end if there is none.
+                const std::string closing{pattern[j + 1], ']'};
+                const auto end = pattern.find(closing, j + 2);
+                j = end == std::string::npos ? pattern.size() : end + 2;
+            }
+            else
+            {
+                ++j;
+            }
+        }
+        return std::min(j + 1, pattern.size()) - i;
+    }
+
     // One open group (the bottom frame is the whole pattern).
     struct Frame
     {
         std::size_t start = 0;
-        bool has_quantifier = false;    // a quantifier occurs somewhere inside
-        bool has_alternation = false;   // a "|" occurs somewhere inside
-        std::string previous_unbounded; // text of the previous atom if it had an unbounded quantifier
+        bool look_ahead = false;      // (?=...) or (?!...): it matches without consuming
+        bool has_quantifier = false;  // a quantifier occurs somewhere inside
+        bool has_alternation = false; // a "|" occurs somewhere inside
+        Tails entry;                  // the tails in front of the group, where each branch starts
+        Tails branch_tails;           // the tails at the end of the branches already closed by "|"
+        Tails tails;                  // the tails at the current position
     };
 
 } // namespace log_pattern_detail
@@ -124,7 +184,10 @@ inline std::string log_pattern_error(const std::string& pattern)
     int unbounded_count = 0;
 
     // Registers one atom (text) with its quantifier in the current group.
-    const auto note_atom = [&](const std::string& text, const Quantifier& q) -> std::string {
+    // inner_tails are the tails at the end of the atom's own contents: empty
+    // for a single character or class, the group's for a group.
+    const auto note_atom = [&](const std::string& text, const Quantifier& q, bool zero_width,
+                               Tails inner_tails) -> std::string {
         Frame& frame = frames.back();
         if (q.present)
             frame.has_quantifier = true;
@@ -133,11 +196,21 @@ inline std::string log_pattern_error(const std::string& pattern)
             if (++unbounded_count > max_log_pattern_unbounded)
                 return "pattern has more than " + std::to_string(max_log_pattern_unbounded) +
                        " unbounded quantifiers (*, + or {n,})";
-            const auto& previous = frame.previous_unbounded;
-            if (!previous.empty() && (previous == text || previous == "." || text == "."))
-                return "pattern repeats overlapping atoms back to back (for example \".*.*\")";
+            for (const auto& previous : frame.tails)
+                if (overlaps(previous, text))
+                    return "pattern repeats overlapping atoms back to back (for example \".*.*\")";
         }
-        frame.previous_unbounded = q.unbounded ? text : std::string{};
+        // A zero-width atom consumes nothing, so what came before it still
+        // touches what comes after.
+        if (zero_width)
+            return {};
+        // An atom that may be skipped leaves the earlier tails in place.
+        if (q.optional)
+            for (const auto& previous : frame.tails)
+                add_tail(inner_tails, previous);
+        if (q.unbounded)
+            add_tail(inner_tails, text);
+        frame.tails = std::move(inner_tails);
         return {};
     };
 
@@ -147,16 +220,25 @@ inline std::string log_pattern_error(const std::string& pattern)
         const char ch = pattern[i];
         if (ch == '|')
         {
-            frames.back().has_alternation = true;
-            frames.back().previous_unbounded.clear();
+            // The next branch starts where the group started.
+            Frame& frame = frames.back();
+            frame.has_alternation = true;
+            for (const auto& tail : frame.tails)
+                add_tail(frame.branch_tails, tail);
+            frame.tails = frame.entry;
             ++i;
         }
         else if (ch == '(')
         {
             if (static_cast<int>(frames.size()) > max_log_pattern_group_depth)
                 return "pattern nests groups deeper than " + std::to_string(max_log_pattern_group_depth) + " levels";
-            frames.emplace_back();
-            frames.back().start = i;
+            Frame opened;
+            opened.start = i;
+            opened.look_ahead =
+                i + 2 < pattern.size() && pattern[i + 1] == '?' && (pattern[i + 2] == '=' || pattern[i + 2] == '!');
+            opened.entry = frames.back().tails;
+            opened.tails = opened.entry;
+            frames.push_back(std::move(opened));
             ++i;
             // Skip the group prefix: (?: (?= (?!
             if (i + 1 < pattern.size() && pattern[i] == '?' &&
@@ -165,7 +247,7 @@ inline std::string log_pattern_error(const std::string& pattern)
         }
         else if (ch == ')' && frames.size() > 1)
         {
-            const Frame closed = frames.back();
+            Frame closed = std::move(frames.back());
             frames.pop_back();
             ++i;
             const auto q = parse_quantifier(pattern, i);
@@ -175,8 +257,12 @@ inline std::string log_pattern_error(const std::string& pattern)
             // Whatever the group contains counts for the enclosing group too.
             frames.back().has_quantifier = frames.back().has_quantifier || closed.has_quantifier;
             frames.back().has_alternation = frames.back().has_alternation || closed.has_alternation;
+            // The group can end at the end of any of its branches.
+            Tails inner_tails = std::move(closed.branch_tails);
+            for (const auto& tail : closed.tails)
+                add_tail(inner_tails, tail);
             const auto text = pattern.substr(closed.start, i - closed.start);
-            if (auto error = note_atom(text, q); !error.empty())
+            if (auto error = note_atom(text, q, closed.look_ahead, std::move(inner_tails)); !error.empty())
                 return error;
             i += q.length;
         }
@@ -192,14 +278,11 @@ inline std::string log_pattern_error(const std::string& pattern)
             }
             else if (ch == '[')
             {
-                // ECMAScript: the class ends at the first unescaped "]".
-                std::size_t j = i + 1;
-                while (j < pattern.size() && pattern[j] != ']')
-                    j += (pattern[j] == '\\' && j + 1 < pattern.size()) ? 2 : 1;
-                length = std::min(j + 1, pattern.size()) - i;
+                length = bracket_length(pattern, i);
             }
+            const auto text = pattern.substr(i, length);
             const auto q = parse_quantifier(pattern, i + length);
-            if (auto error = note_atom(pattern.substr(i, length), q); !error.empty())
+            if (auto error = note_atom(text, q, is_zero_width(text), Tails{}); !error.empty())
                 return error;
             i += length + q.length;
         }

@@ -639,7 +639,10 @@ SCENARIO("Patterns that can backtrack exponentially are rejected (issue #169)")
     GIVEN("patterns with nested or overlapping quantifiers, or back-references")
     {
         for (const std::string bad : {"(a+)+$", "(a|aa)*c", R"((\w+\s?)*$)", "(a*)*b", "(a|a)+", "(ab+)*c", ".*.*.*z",
-                                      "a*a*b", R"(\d+\d+x)", R"((a)\1)", "(?:a+){2,}b", ".*a.*b.*c.*d"})
+                                      "a*a*b", R"(\d+\d+x)", R"((a)\1)", "(?:a+){2,}b", ".*a.*b.*c.*d",
+                                      // Overlaps hidden by groups, optional or zero-width atoms, and POSIX classes.
+                                      "(.*)(.*)(.*)z", "(?:.*)(?:.*)z", ".*x?.*z", R"(.*\b.*z)", ".*(?=x).*z",
+                                      "x*(a*|x*)", "[[:alpha:]]+[[:alpha:]]+x"})
         {
             WHEN("log_pattern_error is asked about " + bad)
             {
@@ -655,7 +658,8 @@ SCENARIO("Patterns that can backtrack exponentially are rejected (issue #169)")
     {
         for (const std::string good :
              {"ERROR", "ERROR.*timeout", "ERROR.*disk.*full", "(ERROR|WARN) disk", R"(\d{4}-\d{2})", R"(^\s*FATAL)",
-              "(ab)*c", "disk [a-z]+ (full|failing)", "ERROR$", "a?b?c?", "x{2,5}y"})
+              "(ab)*c", "disk [a-z]+ (full|failing)", "ERROR$", "a?b?c?", "x{2,5}y", "(ERROR|WARN).*failed", "a+ba+",
+              "[[:digit:]]+ ms"})
         {
             WHEN("log_pattern_error is asked about " + good)
             {
