@@ -462,8 +462,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   - Webhook URLs are masked in log lines, and `PASSWORD=` in a PostgreSQL
     connection string is redacted whatever its case, as is the password of a
     URI whose scheme is in capitals. A URI's password is also hidden when its
-  user name holds an `@`, and a query `password=` whose value holds an `@`
-  is hidden whole.
+  user name holds an `@`, and when the user-info and query passwords run into
+  each other (`tw:pw?password=x@db`) both are hidden.
   - The server does not start when its notification worker thread cannot be
     started, instead of accepting webhooks that would never be sent.
   - A request with more than 200 headers, or a header block larger than

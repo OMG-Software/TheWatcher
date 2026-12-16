@@ -24,68 +24,88 @@ pub fn redact_dsn(dsn: &str) -> String {
 }
 
 fn redact_uri(dsn: &str) -> String {
-    let mut out = dsn.to_string();
-    let authority_start = out.find("://").map_or(0, |at| at + 3);
-    // Query passwords first, on the string as typed, so a user-info
-    // replacement below cannot swallow part of one (`db:5432?password=a@b`).
-    mask_query_passwords(&mut out, authority_start);
+    let authority_start = dsn.find("://").map_or(0, |at| at + 3);
+    // Both kinds of password are found in the DSN as typed before any is
+    // masked, so masking one cannot hide what finds the other: a query
+    // password holding an '@' (`db:5432?password=a@b`), or a user-info
+    // password holding a '?' (`tw:pw?password=x@db`).
+    let mut secrets = query_password_ranges(dsn, authority_start);
+    secrets.extend(user_info_password_range(dsn, authority_start));
+    secrets.sort_unstable();
+    let mut out = String::with_capacity(dsn.len());
+    let mut copied = 0;
+    for (start, end) in secrets {
+        if start < copied {
+            // Overlaps the range masked last: one mask covers both.
+            copied = copied.max(end);
+            continue;
+        }
+        out.push_str(&dsn[copied..start]);
+        out.push_str(MASK);
+        copied = end;
+    }
+    out.push_str(&dsn[copied..]);
+    out
+}
+
+/// The byte range of the password in a URI's user info, if it has one.
+fn user_info_password_range(dsn: &str, authority_start: usize) -> Option<(usize, usize)> {
     // libpq ends the user info at the first '@' that comes before any '/', so
     // a password holding an unencoded '?' (`user:s3cr?t@db`) is still a
     // password. An '@' in a query with no user info before it
     // (`db?application_name=x:y@b`) reads the same way to libpq, but it is not
     // a password: it is taken for user info only when a ':' comes before the
     // first '?' (`user:s3cr?t@db`) or no '=' comes before it, as a query
-    // parameter would bring (`t?w:pw@db`). The query scan below does not
-    // depend on this either way.
-    let user_info_end = out[authority_start..]
+    // parameter would bring (`t?w:pw@db`). The query scan does not depend on
+    // this either way.
+    let first_at = dsn[authority_start..]
         .find(['@', '/'])
         .map(|end| authority_start + end)
-        .filter(|&end| out.as_bytes()[end] == b'@')
+        .filter(|&end| dsn.as_bytes()[end] == b'@')
         .filter(|&end| {
-            let before = &out[authority_start..end];
+            let before = &dsn[authority_start..end];
             let colon_before_query = before
                 .find(':')
                 .is_some_and(|colon| before.find('?').is_none_or(|query| colon < query));
             colon_before_query || !before.contains('=')
-        });
-    if let Some(first_at) = user_info_end {
-        // An unencoded '@' in the password (`user:p@ss@db`) makes libpq read
-        // a broken host, yet what the operator typed is still a secret: mask
-        // through the last '@' before the host's '/' or '?'.
-        let host_end = out[first_at + 1..]
-            .find(['/', '?'])
-            .map_or(out.len(), |end| first_at + 1 + end);
-        let at = out[first_at + 1..host_end]
-            .rfind('@')
-            .map_or(first_at, |end| first_at + 1 + end);
-        // The password starts after the first ':' anywhere before that '@',
-        // also when the user name holds an '@' (`t@w:secret@db`).
-        if let Some(colon) = out[authority_start..at].find(':').map(|c| authority_start + c) {
-            out.replace_range(colon + 1..at, MASK);
-        }
-    }
-    out
+        })?;
+    // An unencoded '@' in the password (`user:p@ss@db`) makes libpq read a
+    // broken host, yet what the operator typed is still a secret: mask
+    // through the last '@' before the host's '/' or '?'.
+    let host_end = dsn[first_at + 1..]
+        .find(['/', '?'])
+        .map_or(dsn.len(), |end| first_at + 1 + end);
+    let at = dsn[first_at + 1..host_end]
+        .rfind('@')
+        .map_or(first_at, |end| first_at + 1 + end);
+    // The password starts after the first ':' anywhere before that '@', also
+    // when the user name holds an '@' (`t@w:secret@db`).
+    let colon = authority_start + dsn[authority_start..at].find(':')?;
+    Some((colon + 1, at))
 }
 
-/// Masks "password=..." after any '?' or '&' from `from` on: wherever the
-/// query really starts (a '?' may sit in the user info, an '@' in the query),
-/// every such parameter is masked, so none depends on where the user info ends.
-fn mask_query_passwords(out: &mut String, from: usize) {
+/// The byte ranges of every "password=..." value after a '?' or '&' from
+/// `from` on: wherever the query really starts (a '?' may sit in the user
+/// info, an '@' in the query), each such parameter is masked, so none depends
+/// on where the user info ends.
+fn query_password_ranges(dsn: &str, from: usize) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
     let mut from = from;
-    while let Some(separator) = out[from..].find(['?', '&']).map(|at| from + at) {
+    while let Some(separator) = dsn[from..].find(['?', '&']).map(|at| from + at) {
         let key = separator + 1;
-        if out[key..]
+        if dsn[key..]
             .get(.."password=".len())
             .is_some_and(|name| name.eq_ignore_ascii_case("password="))
         {
             let value_start = key + "password=".len();
-            let value_end = out[value_start..].find('&').map_or(out.len(), |end| value_start + end);
-            out.replace_range(value_start..value_end, MASK);
-            from = value_start + MASK.len();
+            let value_end = dsn[value_start..].find('&').map_or(dsn.len(), |end| value_start + end);
+            ranges.push((value_start, value_end));
+            from = value_end;
         } else {
             from = key;
         }
     }
+    ranges
 }
 
 fn redact_keyword_value(dsn: &str) -> String {
@@ -326,13 +346,26 @@ mod tests {
     }
 
     #[test]
+    fn given_a_question_mark_in_the_user_info_password_before_an_at_sign_when_redacted_then_neither_password_shows() {
+        // GIVEN a user-info password holding a '?' that reads like the start
+        // of a query password ending at the host's '@'
+        let query = ["password", "hidden"].join("=");
+        // WHEN redacted
+        let out = redact_dsn(&uri_for(&format!("visible?{query}"), "db/tw"));
+        // THEN no part of either is left
+        assert!(!out.contains("visible"), "{out}");
+        assert!(!out.contains("hidden"), "{out}");
+    }
+
+    #[test]
     fn given_an_at_sign_in_a_query_password_after_a_port_when_redacted_then_all_of_it_is_hidden() {
-        // GIVEN a host with a port and a query password holding an '@'
+        // GIVEN a host with a port and a query password holding an '@', which
+        // reads the same as user info `db:5432?password=sec` before host `ret`
         let query = ["password", "sec@ret"].join("=");
         // WHEN redacted
         let out = redact_dsn(&format!("postgresql://db:5432?{query}"));
-        // THEN no part of the password is left
-        assert_eq!(out, "postgresql://db:5432?password=***");
+        // THEN no part of the password is left, whichever reading is meant
+        assert_eq!(out, "postgresql://db:***");
     }
 
     #[test]
