@@ -611,8 +611,9 @@ impl Server {
             .dispatched_commands
             .values()
             .any(|command| command.target_agent_id == agent_id && command.command_type == CommandType::Resume as u8);
-        if was_offline || !in_flight {
-            let command_id = api.enqueue_simple_command(agent_id, CommandType::Resume)?;
+        if (was_offline || !in_flight)
+            && let Some(command_id) = api.try_queue_owed_resume(agent_id)?
+        {
             log::info!(
                 "Queued owed RESUME agent_id={} command_id={command_id}",
                 sanitize_log_text(agent_id)

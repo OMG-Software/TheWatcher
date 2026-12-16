@@ -130,6 +130,54 @@ fn given_an_offline_agent_in_maintenance_when_it_is_resumed_then_maintenance_end
 }
 
 #[test]
+fn given_a_resume_owed_when_the_agent_is_paused_again_then_nothing_is_owed_and_only_pause_is_queued() {
+    // GIVEN an agent owed a RESUME that is back online
+    let fx = admin_with_agent("a1");
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    fx.agents_reachable.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(post(&fx, "/api/agents/a1/resume", json!({})).status, 200);
+    queued(&fx);
+    fx.agents_reachable.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // WHEN an operator pauses it before the RESUME went out, and the server loop then tries to send what is owed
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    let sent = fx.api.api().try_queue_owed_resume("a1").unwrap();
+
+    // THEN no RESUME follows the PAUSE, and nothing is owed any more
+    assert!(sent.is_none());
+    assert!(!fx.api.api().resume_owed("a1"));
+    let types: Vec<u8> = queued(&fx).iter().map(|command| command.cmd.command_type).collect();
+    assert_eq!(types, vec![CommandType::Pause as u8]);
+}
+
+#[test]
+fn given_maintenance_ended_by_the_loop_when_an_agent_is_in_maintenance_again_or_the_lock_is_busy_then_no_resume_is_queued()
+ {
+    // GIVEN an online agent whose timed maintenance the server loop ended
+    let fx = admin_with_agent("a1");
+    queued(&fx);
+
+    // WHEN the loop owes it a RESUME while an API change holds the change lock
+    {
+        let _api_change = fx.api.api().change_lock();
+        fx.api.api().owe_resume_from_loop("a1").unwrap();
+    }
+
+    // THEN nothing is queued yet and the RESUME stays owed
+    assert!(queued(&fx).is_empty());
+    assert!(fx.api.api().resume_owed("a1"));
+
+    // WHEN the agent entered maintenance again before the loop could send it
+    fx.store.enter_agent_maintenance("a1", "mw:patch", 0, 1).unwrap();
+    let sent = fx.api.api().try_queue_owed_resume("a1").unwrap();
+
+    // THEN no RESUME is queued and the debt is settled
+    assert!(sent.is_none());
+    assert!(queued(&fx).is_empty());
+    assert!(!fx.api.api().resume_owed("a1"));
+}
+
+#[test]
 fn given_an_agent_of_a_suspended_tenant_when_it_is_resumed_then_it_is_409_and_maintenance_stays() {
     // GIVEN an agent of tenant A in maintenance, and tenant A suspended
     let fx = ApiFixture::new();

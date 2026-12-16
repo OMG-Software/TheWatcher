@@ -765,7 +765,11 @@ alert fields) is added in that one function.
 and a bounded queue (256 entries) for each tenant with notifications waiting.
 The tenants take turns, one notification each, so a tenant with a backlog or
 a webhook that times out delays another tenant by at most one delivery (with
-its retries) per turn, and never fills its queue. The data plane only
+its retries) per turn, and never fills its queue. All the queues together
+hold at most 4096; when they are full, the tenant with the longest queue gives
+up its oldest notification if that queue is longer than the submitting
+tenant's, and otherwise the new notification is dropped, so a flood makes room
+only at its own expense. The data plane only
 validates the URL (`parse_webhook_url`, unchanged), builds the JSON payload
 and calls `submit`, which never blocks: if the tenant's queue is full the
 notification is dropped, logged with the tenant and the alert id and counted,

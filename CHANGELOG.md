@@ -221,8 +221,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   PAUSE and RESUME with 400 naming the route to use. Sent raw, they changed
   the agent without the maintenance, interval or process limit the dedicated
   routes store, so the dashboard showed a state the agent no longer had.
-- Each tenant now has its own notification queue of 256, and the worker takes
-  the tenants in turn. One tenant's flood of alerts or dead webhook no longer
+- Each tenant now has its own notification queue of 256 (4096 in all; when
+  that is full the longest queue gives way first), and the worker takes the
+  tenants in turn. One tenant's flood of alerts or dead webhook no longer
   fills the queue other tenants' alert webhooks and digests wait in, nor makes
   them wait behind its backlog.
 

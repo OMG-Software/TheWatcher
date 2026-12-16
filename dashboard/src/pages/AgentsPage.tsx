@@ -39,30 +39,45 @@ export function AgentsPage({
   const [descDrafts, setDescDrafts] = React.useState<Record<string, string>>({});
   // Agents whose description save is in flight.
   const [descSaving, setDescSaving] = React.useState<Record<string, boolean>>({});
+  // The description each agent's last successful save stored, until the agent data shows it: until then that data
+  // may predate the save (its refresh failed, or has not come yet).
+  const [descAwaiting, setDescAwaiting] = React.useState<Record<string, string>>({});
   // A draft the agent data now shows as the description has nothing left to keep: it is dropped, so a later change
-  // made elsewhere is not hidden behind it. Until then (a save whose refresh failed, or one still to be refreshed),
-  // the draft stays on screen. While a save is in flight no draft of that agent is dropped: agent data from before
-  // the save can match a draft edited back to the old description, which the save's own refresh would then replace.
+  // made elsewhere is not hidden behind it. Only data known to be fresh may drop it: none while the agent's save is
+  // in flight or its saved value is still awaited, since stale data can match a draft edited back to the old
+  // description, which the fresh data would then replace.
   React.useEffect(() => {
+    const confirmed = agents.filter((agent) => descAwaiting[agent.id] === agent.description).map((agent) => agent.id);
+    if (confirmed.length > 0) {
+      setDescAwaiting((current) => {
+        const next = { ...current };
+        for (const id of confirmed) delete next[id];
+        return next;
+      });
+    }
+    const fresh = (agent: DashboardAgent) =>
+      !descSaving[agent.id] && (descAwaiting[agent.id] === undefined || confirmed.includes(agent.id));
     setDescDrafts((current) => {
-      const settled = agents
-        .filter((agent) => !descSaving[agent.id] && current[agent.id] === agent.description)
-        .map((agent) => agent.id);
+      const settled = agents.filter((agent) => fresh(agent) && current[agent.id] === agent.description).map((agent) => agent.id);
       if (settled.length === 0) return current;
       const next = { ...current };
       for (const id of settled) delete next[id];
       return next;
     });
-  }, [agents, descSaving]);
+  }, [agents, descSaving, descAwaiting]);
   const saveDescription = (agentId: string, description: string) => {
     setDescSaving((current) => ({ ...current, [agentId]: true }));
-    void runAction(`${agentId}:desc`, () => setAgentDescription(agentId, description)).finally(() =>
+    // Both updates in one callback, so they render together: never a moment with the save neither in flight nor
+    // awaited.
+    const settle = (saved: boolean) => {
+      if (saved) setDescAwaiting((current) => ({ ...current, [agentId]: description }));
       setDescSaving((current) => {
         const next = { ...current };
         delete next[agentId];
         return next;
-      }),
-    );
+      });
+    };
+    void runAction(`${agentId}:desc`, () => setAgentDescription(agentId, description)).then(settle, () => settle(false));
   };
   // Delete and entering maintenance ask first; the dialog names the agent.
   const [confirming, setConfirming] = React.useState<{ kind: 'delete' | 'maintenance'; agent: DashboardAgent } | null>(null);

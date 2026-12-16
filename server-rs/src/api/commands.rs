@@ -96,6 +96,10 @@ impl Api {
     /// data plane sends it again while it is owed (see [`Api::resume_owed`])
     /// until the agent acknowledges one. Held in memory only: after a server
     /// restart nothing is owed.
+    ///
+    /// The caller holds the change lock, as the Resume route does, so no
+    /// PAUSE can be queued between the end of maintenance and this RESUME.
+    /// The server loop uses [`Api::owe_resume_from_loop`] instead.
     pub fn owe_resume(&self, agent_id: &str) -> Result<(), ApiError> {
         locked(&self.owed_resumes).insert(agent_id.to_string());
         if self.agent_reachable(agent_id)? {
@@ -106,6 +110,43 @@ impl Api {
             );
         }
         Ok(())
+    }
+
+    /// [`Api::owe_resume`] for the server loop, which ended the maintenance
+    /// outside the change lock and must not wait for it: the RESUME is owed,
+    /// and queued now only through [`Api::try_queue_owed_resume`].
+    pub fn owe_resume_from_loop(&self, agent_id: &str) -> Result<(), ApiError> {
+        locked(&self.owed_resumes).insert(agent_id.to_string());
+        if self.agent_reachable(agent_id)?
+            && let Some(command_id) = self.try_queue_owed_resume(agent_id)?
+        {
+            log::debug!(
+                "Queued RESUME id={command_id} agent={}",
+                thewatcher::text_safety::sanitize_log_text(agent_id)
+            );
+        }
+        Ok(())
+    }
+
+    /// Queues the RESUME `agent_id` is owed, under the change lock, so it
+    /// cannot follow a PAUSE an operator queued after the maintenance ended:
+    /// the agent's stored maintenance is read again there, and an agent in
+    /// maintenance again (or gone) is owed nothing. `None` when nothing was
+    /// queued, including when the lock is busy with an API change: the debt
+    /// stays, and the data plane tries again on the agent's next frame.
+    pub fn try_queue_owed_resume(&self, agent_id: &str) -> Result<Option<String>, ApiError> {
+        let Some(_change_guard) = self.try_change_lock() else {
+            return Ok(None);
+        };
+        if !self.resume_owed(agent_id) {
+            return Ok(None);
+        }
+        let in_maintenance = self.store().get_agent(agent_id)?.is_none_or(|agent| agent.maintenance);
+        if in_maintenance {
+            self.settle_resume(agent_id);
+            return Ok(None);
+        }
+        Ok(Some(self.enqueue_simple_command(agent_id, CommandType::Resume)?))
     }
 
     /// Whether `agent_id` is owed a RESUME (see [`Api::owe_resume`]).

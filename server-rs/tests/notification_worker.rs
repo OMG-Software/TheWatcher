@@ -146,12 +146,18 @@ fn tenant_notification(tenant_id: i64, tag: i64) -> Notification {
 type Delivered = Arc<std::sync::Mutex<Vec<(i64, i64)>>>;
 
 fn recording_worker(capacity: usize) -> (NotificationWorker, Arc<Gate>, Delivered) {
+    recording_worker_with_total(capacity, Options::default().total_capacity)
+}
+
+/// [`recording_worker`] with `total_capacity` for all the queues together.
+fn recording_worker_with_total(capacity: usize, total_capacity: usize) -> (NotificationWorker, Arc<Gate>, Delivered) {
     let release = Arc::new(Gate::default());
     let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (gate, seen) = (Arc::clone(&release), Arc::clone(&delivered));
     let worker = NotificationWorker::with_deliverer(
         Options {
             capacity,
+            total_capacity,
             ..Options::default()
         },
         Box::new(move |notification| {
@@ -212,6 +218,32 @@ fn given_a_backlog_in_one_tenant_when_another_tenant_submits_then_the_tenants_ta
         *delivered.lock().unwrap(),
         vec![(1, 0), (1, 1), (2, 10), (1, 2), (2, 11), (1, 3)]
     );
+}
+
+#[test]
+fn given_all_queues_full_when_tenants_submit_then_only_the_longest_queue_gives_up_room() {
+    // GIVEN a worker busy with tenant 1's first notification, and all queues
+    // (3 together) full: tenant 1 holds two and tenant 2 one
+    let (worker, release, delivered) = recording_worker_with_total(8, 3);
+    assert!(worker.submit(tenant_notification(1, 0)));
+    assert!(eventually(|| delivered.lock().unwrap().len() == 1, LONG, POLL));
+    assert!(worker.submit(tenant_notification(1, 1)));
+    assert!(worker.submit(tenant_notification(1, 2)));
+    assert!(worker.submit(tenant_notification(2, 10)));
+
+    // WHEN tenant 1, holding the longest queue, submits, and then tenant 2 does
+    let longest = worker.submit(tenant_notification(1, 3));
+    let shorter = worker.submit(tenant_notification(2, 11));
+
+    // THEN tenant 1's new one is dropped, while tenant 2's is queued in place
+    // of tenant 1's oldest
+    let (longest_refused, shorter_queued, dropped) = (!longest, shorter, worker.dropped());
+    release.release();
+    assert!(longest_refused);
+    assert!(shorter_queued);
+    assert_eq!(dropped, 2);
+    assert!(eventually(|| worker.pending() == 0, LONG, POLL));
+    assert_eq!(*delivered.lock().unwrap(), vec![(1, 0), (1, 2), (2, 10), (2, 11)]);
 }
 
 fn fast_retries() -> Options {

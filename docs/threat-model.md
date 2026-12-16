@@ -473,7 +473,8 @@ IPv6 literals are parsed before range checks so alternate textual forms of the
 same restricted address are handled consistently.
 
 Webhook delivery runs on a separate worker thread with a bounded queue (256)
-per tenant, taken in turn, so one tenant cannot crowd out another's, and 2 s
+per tenant (4096 in all, the longest queue giving way first), taken in turn,
+so one tenant cannot crowd out another's, and 2 s
 or 5 s timeouts and limited retries. One deadline covers resolving the host
 name, connecting to any of its addresses, sending and reading the answer, so a
 slow resolver or a receiver that answers one byte at a time cannot hold the

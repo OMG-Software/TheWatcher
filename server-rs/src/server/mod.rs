@@ -554,7 +554,7 @@ impl Server {
             // it from the API sends PAUSE), so its end sends RESUME.
             Ok(ended) => {
                 for agent_id in ended {
-                    if let Err(error) = self.api.api().owe_resume(&agent_id) {
+                    if let Err(error) = self.api.api().owe_resume_from_loop(&agent_id) {
                         log::error!(
                             "Cannot send RESUME after maintenance ended agent_id={}: {error}",
                             sanitize_log_text(&agent_id)

@@ -457,6 +457,41 @@ describe('GIVEN the forms above the lists (page alignment)', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Set' })).toBeEnabled());
     expect(screen.getByLabelText(/^Description of /)).toHaveValue('');
   });
+
+  it('WHEN the box is edited back to the old description while saving and the reload fails THEN that edit survives the next poll', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const save = deferred<FakeReply>();
+    let reloads: 'old' | 'fail' | 'saved' = 'old';
+    const api = new FakeApi('admin')
+      .on('POST /api/agents/agent-1/description', () => save.promise)
+      .on('GET /api/agents', () =>
+        reloads === 'fail'
+          ? fail(500, 'database unavailable')
+          : ok([{ ...agentRecord('agent-1', 'web-01'), description: reloads === 'saved' ? 'Front end' : '' }]),
+      );
+    await openDashboard(api);
+    goTo('Agents');
+    fireEvent.change(await screen.findByLabelText(/^Description of /), { target: { value: 'Front end' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/description')).toBe(1));
+
+    // The user changes their mind while saving; the save succeeds but its reload fails, leaving the old data.
+    fireEvent.change(screen.getByLabelText(/^Description of /), { target: { value: '' } });
+    reloads = 'fail';
+    const before = api.count('GET /api/agents');
+    save.resolve(ok({ ok: true }));
+    await waitFor(() => expect(api.count('GET /api/agents')).toBeGreaterThan(before));
+
+    // A later poll brings the saved description.
+    reloads = 'saved';
+    const polled = api.count('GET /api/agents');
+    await vi.advanceTimersByTimeAsync(5500);
+    await waitFor(() => expect(api.count('GET /api/agents')).toBeGreaterThan(polled));
+
+    // The later edit is still in the box, ready to Set.
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Set' })).toBeEnabled());
+    expect(screen.getByLabelText(/^Description of /)).toHaveValue('');
+  });
 });
 
 describe('GIVEN an expanded row (issue #111)', () => {

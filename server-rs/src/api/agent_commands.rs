@@ -253,6 +253,8 @@ fn start_maintenance(api: &Api, req: &Request, res: &mut Response) -> HandlerRes
     // One transaction: a failure leaves the agent out of maintenance with its
     // alerts open, rather than in maintenance with them still showing.
     api.store().enter_agent_maintenance(id, &reason, until, now_ms())?;
+    // In maintenance again, the agent is owed no RESUME from an earlier end.
+    api.settle_resume(id);
     // Maintenance is a server-side state and applies at once. The
     // PAUSE command is only sent to an agent that can receive it (#54).
     if api.agent_reachable(id)? {
@@ -293,6 +295,7 @@ fn simple_command(api: &Api, req: &Request, res: &mut Response, command_type: Co
     let _change_guard = lock_for_command(api, req, id)?;
     if command_type == CommandType::Pause {
         api.store().enter_agent_maintenance(id, "command", 0, now_ms())?;
+        api.settle_resume(id);
     }
     let command_id = api.enqueue_simple_command(id, command_type)?;
     log::debug!(

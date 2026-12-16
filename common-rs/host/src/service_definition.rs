@@ -77,9 +77,12 @@ pub fn quote_windows_argument(value: &str) -> String {
 
 /// `path` made absolute against the current directory, as `--install-service`
 /// stores a `--config` path: the service starts in the system directory, where
-/// a relative path would name another file. Left as given when it cannot be
-/// made absolute (an empty path).
+/// a relative path would name another file. An empty path stays empty, and a
+/// path that cannot be made absolute is left as given.
 pub fn absolute_path_argument(path: &str) -> String {
+    if path.is_empty() {
+        return String::new();
+    }
     std::path::absolute(path).map_or_else(|_| path.to_string(), |absolute| absolute.to_string_lossy().into_owned())
 }
 
