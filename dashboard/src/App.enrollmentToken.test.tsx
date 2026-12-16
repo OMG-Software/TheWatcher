@@ -16,8 +16,10 @@ async function openAgents(api: FakeApi) {
   render(<App />);
   await screen.findByRole('navigation', { name: 'Dashboard views' });
   fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: /^Agents/ }));
-  // The page shows once the dashboard data has loaded; only then is the panel there or not.
+  // The agents page is drawn only once the dashboard data has loaded; its agent's row shows the agents reply has
+  // been read. Only then is the panel there or not, and its token asked for or not.
   await screen.findByRole('heading', { name: 'Agent Management' });
+  await screen.findByLabelText(/^Description of /);
 }
 
 const apiFor = (level: UserLevel, global = true) =>
@@ -146,7 +148,6 @@ describe('GIVEN an operator or a viewer on the Agents page', () => {
     const api = apiFor(level);
     await openAgents(api);
 
-    await screen.findByRole('heading', { name: 'Agent Management' });
     expect(screen.queryByRole('region', { name: 'Enrollment token' })).toBeNull();
     expect(api.count(`GET ${ROUTE}`)).toBe(0);
   });
