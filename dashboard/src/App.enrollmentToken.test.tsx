@@ -16,6 +16,8 @@ async function openAgents(api: FakeApi) {
   render(<App />);
   await screen.findByRole('navigation', { name: 'Dashboard views' });
   fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: /^Agents/ }));
+  // The page shows once the dashboard data has loaded; only then is the panel there or not.
+  await screen.findByRole('heading', { name: 'Agent Management' });
 }
 
 const apiFor = (level: UserLevel, global = true) =>
