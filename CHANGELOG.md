@@ -245,6 +245,13 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   window narrower than the bar's contents (about 1150 pixels): the user's side
   of the bar wraps onto a second row under the page tabs.
 
+### Security
+
+- The dashboard's build now uses semver 6.3.2 in place of 6.3.1, which had
+  a regular-expression denial of service in range parsing
+  (GHSA-rfgr-cjwv-66j6). It reaches the build through Babel, which the
+  dashboard's React plugin for Vite uses; the served dashboard never ran it.
+
 ## [0.12.0] - 2026-12-08
 
 ### Changed
