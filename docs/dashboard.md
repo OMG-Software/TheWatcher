@@ -504,7 +504,10 @@ session again (`GET /api/session`) and shows what your new level allows; the
 Groups tab goes and the dashboard returns to Monitoring. If that read fails or
 takes more than ten seconds, the dashboard no longer knows your level, so it
 takes the workspace down and says it could not check who is signed in, with
-**Retry** and **Sign in**, as after a change of session in another tab.
+**Retry** and **Sign in**, as after a change of session in another tab. If
+the read finds someone else signed in (another tab signed in and this one has
+not heard yet), it is handled as that change of session: the workspace goes
+down and starts over for whoever is signed in now.
 
 ### Views
 

@@ -60,7 +60,9 @@ export function useSession() {
 
   // The API client names this session in every request from now on. Told here, not in an effect, so the first
   // requests of the workspace mounted for a new session, whose effects run before this hook's, name the new user.
+  const sessionIdRef = React.useRef<string | null>(null); // the session on screen, for answers that arrive later
   const setSession = React.useCallback((next: SessionInfo | null) => {
+    sessionIdRef.current = next?.session_id ?? null;
     setSessionId(next?.session_id ?? null);
     setSessionState(next);
   }, []);
@@ -206,19 +208,21 @@ export function useSession() {
   // and keep it in place with the level the server now gives it, so the dashboard stops offering what that level may
   // not do. Nothing starts over. If that read fails or takes longer than `SESSION_CHECK_MS`, the level on screen is
   // no longer known: the workspace goes down for the bounded check above, which says why and offers a retry, rather
-  // than keep offering what the old level allowed. An answer for another session, or one that comes after a change
-  // of session, is left to the checks above.
+  // than keep offering what the old level allowed. An answer for another session means the cookie changed under this
+  // tab (another tab signed in, and its notice was missed or is still on its way): that is read as such a change, with
+  // the old workspace down. An answer that comes after a change of session is left to the checks above.
   const reloadSession = React.useCallback(() => {
     const generation = generationRef.current;
     void fetchSessionWithin(SESSION_CHECK_MS)
       .then((restored) => {
         if (generation !== generationRef.current) return;
-        setSessionState((current) => (current !== null && current.session_id === restored.session_id ? restored : current));
+        if (restored.session_id === sessionIdRef.current) setSession(restored);
+        else startCheck(CHECK_NOTE_ELSEWHERE);
       })
       .catch(() => {
         if (generation === generationRef.current) startCheck(CHECK_NOTE_OWN_GROUPS);
       });
-  }, [startCheck]);
+  }, [setSession, startCheck]);
 
   return {
     session,

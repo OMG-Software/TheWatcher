@@ -330,6 +330,21 @@ describe('GIVEN an admin taking themself out of Admin', () => {
     expect(within(nav).queryByRole('button', { name: 'Groups' })).toBeNull();
     expect(within(nav).getByRole('button', { name: 'Monitoring' })).toHaveAttribute('aria-current', 'page');
   });
+
+  it('WHEN reading their session again finds another user signed in THEN the workspace starts over for that user', async () => {
+    const { tenant, api, sessionReply } = selfTenant();
+    // Once tester has left admin, the cookie is erin's: another tab signed in without this one hearing of it.
+    const erin = () => ok({ session_id: 'e1'.repeat(16), user_id: 3, login: 'erin@example.test', level: 'admin', tenant_id: 1, global: false });
+    api.on('GET /api/session', () => (tenant.user(2).level === 'admin' ? sessionReply() : erin()));
+    await openGroups(api);
+    const sessionReads = api.count('GET /api/session');
+
+    await leaveAdmin();
+
+    await waitFor(() => expect(screen.getByRole('banner')).toHaveTextContent('erin@example.test'));
+    expect(screen.getByRole('banner')).not.toHaveTextContent('tester');
+    expect(api.count('GET /api/session')).toBe(sessionReads + 2);
+  });
 });
 
 describe('GIVEN a global admin working in another tenant', () => {
