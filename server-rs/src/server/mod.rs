@@ -552,8 +552,14 @@ impl Server {
         match state.status_engine.reconcile_maintenance(now) {
             // The agent may have been paused while in maintenance (starting
             // it from the API sends PAUSE), so its end sends RESUME.
-            Ok(ended) => {
-                for agent_id in ended {
+            Ok(pass) => {
+                for (agent_id, error) in &pass.failed {
+                    log::error!(
+                        "Maintenance reconcile failed agent_id={}: {error}",
+                        sanitize_log_text(agent_id)
+                    );
+                }
+                for agent_id in pass.ended {
                     if let Err(error) = self.api.api().owe_resume_from_loop(&agent_id) {
                         log::error!(
                             "Cannot send RESUME after maintenance ended agent_id={}: {error}",

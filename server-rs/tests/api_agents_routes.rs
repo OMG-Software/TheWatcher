@@ -149,6 +149,51 @@ fn given_a_resume_owed_and_already_queued_when_the_data_plane_tries_again_then_n
 }
 
 #[test]
+fn given_a_resume_owed_when_an_older_resume_is_acknowledged_then_the_debt_stays_until_its_own_is() {
+    // GIVEN an agent resumed, paused again and resumed again, so its second
+    // debt is for the second RESUME only
+    let fx = admin_with_agent("a1");
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    assert_eq!(post(&fx, "/api/agents/a1/resume", json!({})).status, 200);
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    assert_eq!(post(&fx, "/api/agents/a1/resume", json!({})).status, 200);
+    let resumes: Vec<String> = queued(&fx)
+        .into_iter()
+        .filter(|command| command.cmd.command_type == CommandType::Resume as u8)
+        .map(|command| command.cmd.command_id)
+        .collect();
+    assert_eq!(resumes.len(), 2);
+
+    // WHEN the first RESUME's ACK arrives late, and then the second's
+    let older = fx.api.api().settle_resume_ack("a1", &resumes[0]);
+    let owed_after_older = fx.api.api().resume_owed("a1");
+    let current = fx.api.api().settle_resume_ack("a1", &resumes[1]);
+
+    // THEN only the second settles the debt
+    assert!(!older);
+    assert!(owed_after_older);
+    assert!(current);
+    assert!(!fx.api.api().resume_owed("a1"));
+}
+
+#[test]
+fn given_a_resume_owed_when_the_agent_is_deleted_then_nothing_is_owed() {
+    // GIVEN an offline agent owed a RESUME
+    let fx = admin_with_agent("a1");
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    fx.agents_reachable.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(post(&fx, "/api/agents/a1/resume", json!({})).status, 200);
+    assert!(fx.api.api().resume_owed("a1"));
+
+    // WHEN it is deleted
+    let deleted = support::api_agents::delete(&fx, "/api/agents/a1");
+
+    // THEN an agent enrolled later under its id is owed nothing
+    assert_eq!(deleted.status, 200, "{}", deleted.text());
+    assert!(!fx.api.api().resume_owed("a1"));
+}
+
+#[test]
 fn given_a_resume_owed_when_the_agent_is_paused_again_then_nothing_is_owed_and_only_pause_is_queued() {
     // GIVEN an agent owed a RESUME that is back online
     let fx = admin_with_agent("a1");
@@ -447,6 +492,43 @@ fn given_a_stored_log_monitor_that_newer_checks_refuse_when_its_config_is_saved_
     });
     let admin = fx.request("POST", "/api/agents/a1/collector_config", "admin", Some(&body));
     assert_eq!(admin.status, 400);
+}
+
+#[test]
+fn given_a_stored_log_monitor_that_newer_checks_refuse_when_it_is_turned_off_then_the_save_is_stored() {
+    // GIVEN an agent whose stored log monitor an older release admitted, with
+    // a pattern the ReDoS check now refuses
+    let fx = ApiFixture::new();
+    fx.store.upsert_agent(&online_agent("a1")).unwrap();
+    fx.add_user("admin", Level::Admin);
+    let mut config = thewatcher::collector_config::CollectorConfig::default();
+    config.logs.push(thewatcher::collector_config::LogMonitorConfig {
+        path: "/var/log/syslog".to_string(),
+        pattern: "(.*)(.*)(.*)z".to_string(),
+        indicator_name: "log_disk".to_string(),
+        severity: "red".to_string(),
+        ..Default::default()
+    });
+    fx.store.set_agent_collector_config("a1", &config).unwrap();
+    let save = |config: &thewatcher::collector_config::CollectorConfig| {
+        let body = json!({
+            "collection_interval": 30,
+            "process_limit": 10,
+            "collector_config": thewatcher_server::json::ToJson::to_json(config),
+        });
+        fx.request("POST", "/api/agents/a1/collector_config", "admin", Some(&body))
+    };
+
+    // WHEN an admin turns it off, and then back on
+    config.logs[0].enabled = false;
+    let off = save(&config);
+    config.logs[0].enabled = true;
+    let on = save(&config);
+
+    // THEN it is stored turned off, and turning it back on is checked and refused
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert!(!fx.store.get_agent("a1").unwrap().unwrap().collector_config.logs[0].enabled);
+    assert_eq!(on.status, 400, "{}", on.body);
 }
 
 #[test]

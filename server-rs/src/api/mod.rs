@@ -138,7 +138,9 @@ pub struct Api {
     connectivity_check: RwLock<Option<ConnectivityCheck>>,
     cmd_queue: Mutex<std::collections::VecDeque<PendingCommand>>,
     /// Agents owed a RESUME (see [`Api::owe_resume`]).
-    owed_resumes: Mutex<std::collections::HashSet<String>>,
+    /// Agents owed a RESUME, each with the ids of the RESUME commands queued
+    /// for this debt: only an ACK of one of them settles it.
+    owed_resumes: Mutex<std::collections::HashMap<String, std::collections::HashSet<String>>>,
     /// See [`Api::change_lock`].
     change_mutex: Mutex<()>,
     /// See [`Api::suspension_gate`].
@@ -221,7 +223,7 @@ impl Api {
             zap,
             connectivity_check: RwLock::new(None),
             cmd_queue: Mutex::new(std::collections::VecDeque::new()),
-            owed_resumes: Mutex::new(std::collections::HashSet::new()),
+            owed_resumes: Mutex::new(std::collections::HashMap::new()),
             change_mutex: Mutex::new(()),
             suspension_rwlock: RwLock::new(()),
             suspension_waiters: AtomicUsize::new(0),

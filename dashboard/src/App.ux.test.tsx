@@ -492,6 +492,31 @@ describe('GIVEN the forms above the lists (page alignment)', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Set' })).toBeEnabled());
     expect(screen.getByLabelText(/^Description of /)).toHaveValue('');
   });
+
+  it('WHEN another operator saves a description right after this one THEN the box shows theirs once the agents load again', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let stored = '';
+    const api = new FakeApi('admin')
+      .on('POST /api/agents/agent-1/description', () => {
+        // Another operator's save lands before this save's reload reads the description.
+        stored = 'Back end';
+        return ok({ ok: true });
+      })
+      .on('GET /api/agents', () => ok([{ ...agentRecord('agent-1', 'web-01'), description: stored }]));
+    await openDashboard(api);
+    goTo('Agents');
+    fireEvent.change(await screen.findByLabelText(/^Description of /), { target: { value: 'Front end' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/description')).toBe(1));
+
+    // A poll after the save brings the other operator's description.
+    const polled = api.count('GET /api/agents');
+    await vi.advanceTimersByTimeAsync(5500);
+    await waitFor(() => expect(api.count('GET /api/agents')).toBeGreaterThan(polled));
+
+    // The unchanged draft no longer hides it.
+    await waitFor(() => expect(screen.getByLabelText(/^Description of /)).toHaveValue('Back end'));
+  });
 });
 
 describe('GIVEN an expanded row (issue #111)', () => {

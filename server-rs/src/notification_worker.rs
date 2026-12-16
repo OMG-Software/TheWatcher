@@ -230,7 +230,10 @@ impl NotificationWorker {
     /// it) when that queue is full, or all the queues are and no tenant has a
     /// longer queue to give up a notification; each drop is logged with the
     /// tenant, the notification's kind and tag (an alert webhook's tag is the
-    /// alert id) and counted in [`dropped`](Self::dropped).
+    /// alert id) and counted in [`dropped`](Self::dropped). A queued
+    /// notification given up for another tenant's also gets a failed
+    /// [`DeliveryResult`] (no attempts), as its producer was told it was
+    /// queued and waits for one.
     pub fn submit(&self, notification: Notification) -> bool {
         {
             let mut state = self.shared.lock();
@@ -252,6 +255,14 @@ impl NotificationWorker {
                                 evicted.tag,
                                 mask_webhook_url(&evicted.url)
                             );
+                            state.results.push(DeliveryResult {
+                                kind: evicted.kind,
+                                tenant_id: evicted.tenant_id,
+                                tag: evicted.tag,
+                                success: false,
+                                http_status: 0,
+                                attempts: 0,
+                            });
                         }
                         None
                     }

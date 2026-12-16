@@ -262,7 +262,7 @@ function Dashboard({
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set());
   const [configAgentId, setConfigAgentId] = React.useState<string | null>(null);
 
-  const { agents, pending, groups, alerts, allAlerts, users, maintenanceWindows, silences, customViews, sectionErrors, loadedAt, error, loading, refresh } = useDashboardData();
+  const { agents, agentsLoad, pending, groups, alerts, allAlerts, users, maintenanceWindows, silences, customViews, sectionErrors, loadedAt, error, loading, refresh } = useDashboardData();
   const { isBusy, runAction, clearFailure, context: failureState } = useRunAction(refresh);
   // The filter is only trusted once the views list is known: not while it is loading or failed.
   const { activeViewId, setActiveViewId, view: activeView, resolved: viewResolved, missingViewId, dismissMissingView } = useActiveView(customViews, loadedAt !== null && !sectionErrors.views);
@@ -392,6 +392,7 @@ function Dashboard({
           {sectionErrors.pending ? <LoadFailed what="pending enrollments" message={sectionErrors.pending} onRetry={retry} /> : null}
           <AgentsPage
             agents={agents}
+            agentsLoad={agentsLoad}
             isBusy={isBusy}
             onConfigure={setConfigAgentId}
             canDelete={canDeleteAgents(session.level)}

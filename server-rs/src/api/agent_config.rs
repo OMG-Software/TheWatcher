@@ -129,10 +129,22 @@ pub fn validate_collector_config(config: &CollectorConfig, stored_logs: &[LogMon
     // SEC-10: log-monitor entries name files, journal units and Event Log
     // channels the agent will read whose contents then surface on the
     // dashboard: validate them strictly.
-    // Each saved monitor excuses one identical monitor, so a second copy of a
-    // saved monitor is new and is checked.
+    // Each saved monitor excuses one identical monitor, or the same monitor
+    // turned off, so a saved monitor that newer checks refuse can still be
+    // turned off in place. A second copy of a saved monitor is new and is
+    // checked, and so is one turned back on.
     let mut unmatched: Vec<&LogMonitorConfig> = stored_logs.iter().collect();
-    let mut is_saved = |log: &LogMonitorConfig| match unmatched.iter().position(|saved| *saved == log) {
+    let same_or_turned_off = |saved: &LogMonitorConfig, log: &LogMonitorConfig| {
+        saved == log
+            || (!log.enabled
+                && *log
+                    == LogMonitorConfig {
+                        enabled: false,
+                        ..saved.clone()
+                    })
+    };
+    let mut is_saved = |log: &LogMonitorConfig| match unmatched.iter().position(|saved| same_or_turned_off(saved, log))
+    {
         Some(at) => {
             unmatched.swap_remove(at);
             true

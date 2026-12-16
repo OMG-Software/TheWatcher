@@ -45,7 +45,9 @@ impl Harness {
 
     /// Runs the maintenance pass and returns the agents it took out of maintenance.
     fn reconcile(&mut self, now_ms: i64) -> Vec<String> {
-        self.engine.reconcile_maintenance(now_ms).expect("reconcile")
+        let pass = self.engine.reconcile_maintenance(now_ms).expect("reconcile");
+        assert!(pass.failed.is_empty(), "{:?}", pass.failed);
+        pass.ended
     }
 
     fn status(&self, agent: &str, indicator: &str) -> Option<String> {
@@ -630,17 +632,56 @@ fn given_marking_indicators_blue_fails_when_maintenance_is_reconciled_then_the_n
         .expect("set maintenance");
     faulty.fail("INSERT", "status_history");
 
-    // WHEN a maintenance pass fails, and the next runs after the database recovers
-    let failed = engine.reconcile_maintenance(2000);
+    // WHEN a maintenance pass fails for it, and the next runs after the database recovers
+    let failed = engine.reconcile_maintenance(2000).expect("reconcile");
     faulty.repair();
-    engine.reconcile_maintenance(3000).expect("reconcile");
+    let retried = engine.reconcile_maintenance(3000).expect("reconcile");
 
     // THEN the second pass marks the indicators blue
-    assert!(failed.is_err());
+    assert_eq!(failed.failed.len(), 1);
+    assert_eq!(failed.failed[0].0, "agent-blue");
+    assert!(retried.failed.is_empty());
     let cpu = faulty
         .store
         .latest_status_for_indicator("agent-blue", "cpu")
         .expect("status")
         .map(|row| row.new_status);
     assert_eq!(cpu.as_deref(), Some("blue"));
+}
+
+#[test]
+fn given_one_agent_fails_when_maintenance_is_reconciled_then_another_agents_exit_is_still_reported() {
+    // GIVEN an agent whose timed maintenance has run out, and another put in
+    // maintenance outside the engine whose blue marking the database refuses
+    let faulty = FaultySqlite::new();
+    insert_approved_agent(faulty.store.as_ref(), "agent-blue");
+    insert_approved_agent(faulty.store.as_ref(), "agent-timed");
+    let mut engine = StatusEngine::new(Arc::clone(&faulty.store));
+    engine
+        .evaluate_metrics("agent-blue", &metrics_with_cpu(10.0), 1000)
+        .expect("evaluate");
+    faulty
+        .store
+        .set_agent_maintenance("agent-blue", true, "api", 0)
+        .expect("set maintenance");
+    faulty
+        .store
+        .set_agent_maintenance("agent-timed", true, "patching", 1500)
+        .expect("set maintenance");
+    faulty.fail("INSERT", "status_history");
+
+    // WHEN the maintenance pass runs
+    let pass = engine.reconcile_maintenance(2000).expect("reconcile");
+
+    // THEN the expired agent's exit is reported, so it is sent RESUME, and
+    // the failing agent is reported apart
+    assert_eq!(pass.ended, vec!["agent-timed".to_string()]);
+    assert_eq!(pass.failed.len(), 1);
+    assert_eq!(pass.failed[0].0, "agent-blue");
+    let timed = faulty
+        .store
+        .get_agent("agent-timed")
+        .expect("agent")
+        .expect("the agent");
+    assert!(!timed.maintenance);
 }

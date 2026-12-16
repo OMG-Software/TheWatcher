@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use support::captured_log::CapturedLog;
-use support::timing::{Gate, eventually};
+use support::timing::{Gate, ReleaseOnDrop, eventually};
 use thewatcher_server::notification_worker::{Notification, NotificationWorker, Options, is_success_status};
 use thewatcher_server::webhook::WebhookTarget;
 
@@ -140,17 +140,22 @@ fn tenant_notification(tenant_id: i64, tag: i64) -> Notification {
     }
 }
 
-/// A worker holding `capacity` per tenant whose deliverer records the
-/// (tenant, tag) of each notification and waits at `gate` on the first one.
 /// The (tenant, tag) of each notification delivered, in order.
 type Delivered = Arc<std::sync::Mutex<Vec<(i64, i64)>>>;
 
-fn recording_worker(capacity: usize) -> (NotificationWorker, Arc<Gate>, Delivered) {
+/// A worker holding `capacity` per tenant whose deliverer records the
+/// (tenant, tag) of each notification and waits at the returned gate on the
+/// first one. Bind the three as `(worker, release, delivered)`: the gate is
+/// then dropped, and released, before the worker joins its thread.
+fn recording_worker(capacity: usize) -> (NotificationWorker, ReleaseOnDrop, Delivered) {
     recording_worker_with_total(capacity, Options::default().total_capacity)
 }
 
 /// [`recording_worker`] with `total_capacity` for all the queues together.
-fn recording_worker_with_total(capacity: usize, total_capacity: usize) -> (NotificationWorker, Arc<Gate>, Delivered) {
+fn recording_worker_with_total(
+    capacity: usize,
+    total_capacity: usize,
+) -> (NotificationWorker, ReleaseOnDrop, Delivered) {
     let release = Arc::new(Gate::default());
     let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
     let (gate, seen) = (Arc::clone(&release), Arc::clone(&delivered));
@@ -173,7 +178,7 @@ fn recording_worker_with_total(capacity: usize, total_capacity: usize) -> (Notif
         }),
     )
     .expect("start the worker");
-    (worker, release, delivered)
+    (worker, ReleaseOnDrop(release), delivered)
 }
 
 #[test]
@@ -244,6 +249,28 @@ fn given_all_queues_full_when_tenants_submit_then_only_the_longest_queue_gives_u
     assert_eq!(dropped, 2);
     assert!(eventually(|| worker.pending() == 0, LONG, POLL));
     assert_eq!(*delivered.lock().unwrap(), vec![(1, 0), (1, 2), (2, 10), (2, 11)]);
+}
+
+#[test]
+fn given_all_queues_full_when_a_queued_notification_is_given_up_then_a_failed_result_is_reported() {
+    // GIVEN a worker busy with tenant 1's first notification, and all queues
+    // (2 together) held by tenant 1
+    let (worker, release, delivered) = recording_worker_with_total(8, 2);
+    assert!(worker.submit(tenant_notification(1, 0)));
+    assert!(eventually(|| delivered.lock().unwrap().len() == 1, LONG, POLL));
+    assert!(worker.submit(tenant_notification(1, 1)));
+    assert!(worker.submit(tenant_notification(1, 2)));
+
+    // WHEN tenant 2 submits, so tenant 1's oldest queued one is given up
+    assert!(worker.submit(tenant_notification(2, 10)));
+
+    // THEN its producer gets a failed result for it, with no attempt made
+    let results = worker.drain_results();
+    release.release();
+    assert_eq!(results.len(), 1);
+    assert_eq!((results[0].tenant_id, results[0].tag), (1, 1));
+    assert!(!results[0].success);
+    assert_eq!(results[0].attempts, 0);
 }
 
 fn fast_retries() -> Options {

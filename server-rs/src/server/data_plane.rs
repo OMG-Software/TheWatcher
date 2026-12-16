@@ -261,7 +261,7 @@ impl Server {
             self.store.archive_heartbeat_alerts_for_agent(agent_id, now_ms())?;
             log::info!("Agent reconnected, archived heartbeat alerts for agent_id={log_id}");
         }
-        self.send_owed_resume(state, agent_id, record.maintenance, was_offline)?;
+        self.send_owed_resume(state, agent_id, was_offline)?;
         log::trace!("Updated last_seen for agent_id={log_id}");
 
         match FrameType::from_u8(frame.frame_type) {
@@ -400,7 +400,7 @@ impl Server {
                         )?;
                     }
                     if ack.success && command.command_type == CommandType::Resume as u8 {
-                        self.api.api().settle_resume(agent_id);
+                        self.api.api().settle_resume_ack(agent_id, &ack.command_id);
                     }
                     state.dispatched_commands.remove(&ack.command_id);
                 }
@@ -592,19 +592,13 @@ impl Server {
     /// frame from it: at once when it comes back from offline, since what was
     /// sent before is lost, and otherwise only when no RESUME of its is
     /// waiting for an ACK. An agent back in maintenance is owed nothing.
-    fn send_owed_resume(
-        &self,
-        state: &LoopState,
-        agent_id: &str,
-        in_maintenance: bool,
-        was_offline: bool,
-    ) -> anyhow::Result<()> {
+    fn send_owed_resume(&self, state: &LoopState, agent_id: &str, was_offline: bool) -> anyhow::Result<()> {
         let api = self.api.api();
+        // This frame's earlier reading of the agent's maintenance may be stale
+        // (an operator's Resume may have ended it since): only the fresh
+        // reading under the change lock, in try_queue_owed_resume, settles
+        // the debt.
         if !api.resume_owed(agent_id) {
-            return Ok(());
-        }
-        if in_maintenance {
-            api.settle_resume(agent_id);
             return Ok(());
         }
         let in_flight = state

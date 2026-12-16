@@ -181,6 +181,8 @@ fn delete_agent(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     // committed is its key taken out of ZAP. A failed delete (rolled back)
     // leaves the agent and its key as they were.
     api.store().delete_agent(id)?;
+    // An agent enrolled later under the same id starts owed nothing.
+    api.settle_resume(id);
     api.change_window("delete_agent", id);
     // Only the agent the key is bound to owns it: a legacy record that shares
     // an approved agent's key is deleted without revoking that agent.

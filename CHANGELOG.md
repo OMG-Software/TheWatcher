@@ -225,7 +225,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   that is full the longest queue gives way first), and the worker takes the
   tenants in turn. One tenant's flood of alerts or dead webhook no longer
   fills the queue other tenants' alert webhooks and digests wait in, nor makes
-  them wait behind its backlog.
+  them wait behind its backlog. A queued digest given up this way is reported
+  as a failed delivery, so it is retried like any other.
 
 ### Removed
 
@@ -276,6 +277,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A log monitor may no longer use a built-in indicator's name (`cpu`,
   `disk:/`, `Heartbeat` and so on): its alerts were taken for the built-in
   ones, so one called `Heartbeat` stopped the agent's offline alerts.
+  A saved log monitor that newer checks refuse is let through when it is sent
+  back unchanged, so other settings can still be saved, and when it is only
+  turned off; turning it back on checks it.
 - A full bulk queue in either agent now drops queued metrics snapshots
   before log matches, and drops a new snapshot rather than a log match: a
   dropped match is never sent again, while the next interval brings new
@@ -292,7 +296,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - Bulk Acknowledge in the dashboard acknowledges only the open alerts of the
   selection, keeping who acknowledged the others, when, and their note.
 - Smaller dashboard fixes: a saved agent description follows later changes
-  again (the box shows what was saved until the agent data shows it too), Delete is not offered on an all-agents runbook to non-admins, a view
+  again (the box shows what was saved until the agents load again after the
+  save), Delete is not offered on an all-agents runbook to non-admins, a view
   is editable by its owner's user id (as the server judges), only rows on
   screen count towards the live detail rows, and the webhook fields suggest
   an `http://` URL, which is what the server accepts.
@@ -304,6 +309,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   dashboard showed it out of maintenance: nothing sent it RESUME. It is now
   sent one, and sent it again until it acknowledges one, including after a
   lost connection. The server holds this in memory, so a restart forgets it.
+  Only an ACK of a RESUME sent for the current maintenance ending settles it,
+  and deleting the agent drops it. One agent's failing step in the
+  maintenance pass no longer stops the pass for the others.
 - "Send report now" (`POST /api/reports/send`) sent a suspended tenant's digest
   when a global admin working in it asked; it answers 409, as the schedule
   skips the tenant.
@@ -453,7 +461,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     threads: while 4 are waiting, a webhook to a host name fails at once.
   - Webhook URLs are masked in log lines, and `PASSWORD=` in a PostgreSQL
     connection string is redacted whatever its case, as is the password of a
-    URI whose scheme is in capitals.
+    URI whose scheme is in capitals. A URI's password is also hidden when its
+  user name holds an `@`, and a query `password=` whose value holds an `@`
+  is hidden whole.
   - The server does not start when its notification worker thread cannot be
     started, instead of accepting webhooks that would never be sent.
   - A request with more than 200 headers, or a header block larger than

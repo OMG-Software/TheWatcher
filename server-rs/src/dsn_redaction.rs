@@ -26,6 +26,9 @@ pub fn redact_dsn(dsn: &str) -> String {
 fn redact_uri(dsn: &str) -> String {
     let mut out = dsn.to_string();
     let authority_start = out.find("://").map_or(0, |at| at + 3);
+    // Query passwords first, on the string as typed, so a user-info
+    // replacement below cannot swallow part of one (`db:5432?password=a@b`).
+    mask_query_passwords(&mut out, authority_start);
     // libpq ends the user info at the first '@' that comes before any '/', so
     // a password holding an unencoded '?' (`user:s3cr?t@db`) is still a
     // password. An '@' in a query with no user info before it
@@ -55,14 +58,20 @@ fn redact_uri(dsn: &str) -> String {
         let at = out[first_at + 1..host_end]
             .rfind('@')
             .map_or(first_at, |end| first_at + 1 + end);
-        if let Some(colon) = out[authority_start..first_at].find(':').map(|c| authority_start + c) {
+        // The password starts after the first ':' anywhere before that '@',
+        // also when the user name holds an '@' (`t@w:secret@db`).
+        if let Some(colon) = out[authority_start..at].find(':').map(|c| authority_start + c) {
             out.replace_range(colon + 1..at, MASK);
         }
     }
-    // "password=..." after any '?' or '&': wherever the query really starts
-    // (a '?' may sit in the user info, an '@' in the query), every such
-    // parameter is masked, so none depends on where the user info ends.
-    let mut from = authority_start;
+    out
+}
+
+/// Masks "password=..." after any '?' or '&' from `from` on: wherever the
+/// query really starts (a '?' may sit in the user info, an '@' in the query),
+/// every such parameter is masked, so none depends on where the user info ends.
+fn mask_query_passwords(out: &mut String, from: usize) {
+    let mut from = from;
     while let Some(separator) = out[from..].find(['?', '&']).map(|at| from + at) {
         let key = separator + 1;
         if out[key..]
@@ -77,7 +86,6 @@ fn redact_uri(dsn: &str) -> String {
             from = key;
         }
     }
-    out
 }
 
 fn redact_keyword_value(dsn: &str) -> String {
@@ -306,6 +314,25 @@ mod tests {
         let out = redact_dsn(&format!("postgresql://t?w:{}@db/tw", "pw"));
         // THEN the password is hidden
         assert_eq!(out, "postgresql://t?w:***@db/tw");
+    }
+
+    #[test]
+    fn given_an_at_sign_in_the_user_name_when_redacted_then_the_password_is_hidden() {
+        // GIVEN user info whose name holds an '@'
+        // WHEN redacted
+        let out = redact_dsn(&format!("postgresql://t@w:{}@db/tw", "hunter2"));
+        // THEN the password is hidden
+        assert_eq!(out, "postgresql://t@w:***@db/tw");
+    }
+
+    #[test]
+    fn given_an_at_sign_in_a_query_password_after_a_port_when_redacted_then_all_of_it_is_hidden() {
+        // GIVEN a host with a port and a query password holding an '@'
+        let query = ["password", "sec@ret"].join("=");
+        // WHEN redacted
+        let out = redact_dsn(&format!("postgresql://db:5432?{query}"));
+        // THEN no part of the password is left
+        assert_eq!(out, "postgresql://db:5432?password=***");
     }
 
     #[test]
