@@ -189,6 +189,21 @@ export function useSession() {
 
   const dismissSignOutError = React.useCallback(() => setSignOutError(null), []);
 
+  // The signed-in user changed their own level here (took themself out of the admin group): read the session again
+  // and keep it in place with the level the server now gives it, so the dashboard stops offering what that level may
+  // not do. Nothing starts over. A failed read changes nothing (the server refuses what the old level no longer
+  // allows), and an answer for another session, or one that comes after a change of session, is left to the checks
+  // above.
+  const reloadSession = React.useCallback(() => {
+    const generation = generationRef.current;
+    void fetchSession()
+      .then((restored) => {
+        if (generation !== generationRef.current) return;
+        setSessionState((current) => (current !== null && current.session_id === restored.session_id ? restored : current));
+      })
+      .catch(() => undefined);
+  }, []);
+
   return {
     session,
     sessionKey,
@@ -202,5 +217,6 @@ export function useSession() {
     signIn,
     signOut,
     dismissSignOutError,
+    reloadSession,
   };
 }

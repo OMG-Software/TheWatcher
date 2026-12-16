@@ -115,7 +115,8 @@ the rule.
   user's first group (`viewer` when left out). A login already taken, in any
   tenant, is a 409. A user's level changes only through group membership:
   `POST /api/groups/:id/members` and `DELETE /api/groups/:id/members/:user_id`,
-  both `admin`.
+  both `admin`. The dashboard's Groups tab makes these calls, one user per
+  click.
 - **Passwords.** Permission is checked before the user is looked up: anyone but
   an admin gets 403 for every id except their own, whether or not it exists.
   An admin sees 404 for an unknown id and 403 for another tenant's user.

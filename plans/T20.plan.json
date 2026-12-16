@@ -3,7 +3,7 @@
   "title": "Multi-tenant phase 2",
   "description": "Phase 2 of ADRs 0018-0023 on top of phase 1 (T19, PR 214). Ships in 0.13.0 with phase 1: the database records a schema version, and a phase-1-only database is refused. Four stacked PRs, each with its server, dashboard, tests and docs. Control Panel lists every agent and user, and changes are made by opening the record in its tenant. Tenant settings are changed by the tenant's operators and admins, with non-global webhooks kept off internal addresses. Decided by the owner on 2026-12-11.",
   "status": "in_progress",
-  "iteration": 2,
+  "iteration": 3,
   "acceptance_criteria": [
     "four PRs open, each stacked on the one before, CI green",
     "docs, CHANGELOG [0.13.0] and ADRs updated with each part"
@@ -587,20 +587,113 @@
       "id": "T20.4",
       "title": "Groups tab",
       "description": "ADR-0019: one group at a time; the left panel lists the tenant's users outside the group, the right its members; a click moves one user with POST or DELETE /api/groups/:id/members. A viewer-only user cannot be removed from viewer.",
-      "status": "pending",
+      "status": "in_progress",
       "is_leaf": false,
       "dependencies": [
         "T20.3"
       ],
       "acceptance_criteria": [
-        "decomposed when T20.3 is complete"
+        "every leaf complete",
+        "an admin moves the tenant's users into and out of one group at a time, one request per click",
+        "PR open, CI green"
       ],
       "tests": {
         "unit": [],
         "integration": []
       },
-      "implementation_notes": "dashboard/src/api.ts already has addGroupMember and removeGroupMember (lines 166-173).",
-      "subtasks": [],
+      "implementation_notes": "The server side shipped with phase 1 (server-rs/src/api/groups.rs, store add_group_member/remove_group_member with their 409s); this part is the dashboard, its tests and docs. dashboard/src/api.ts has addGroupMember and removeGroupMember.",
+      "subtasks": [
+        {
+          "id": "T20.4.1",
+          "title": "Membership rules the page follows",
+          "description": "A pure module groupMembership.ts: the group's members and the tenant's other users, and why a member cannot be removed (viewer is their only group; the built-in admin leaving admin; the tenant's last enabled admin), mirroring the store's ONLY_GROUP, BUILT_IN_ADMIN and LAST_ADMIN refusals so the tab does not offer them.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [],
+          "acceptance_criteria": [
+            "members and non-members split by group_ids, sorted by login",
+            "each refusal the store makes is named before the click"
+          ],
+          "tests": {
+            "unit": [
+              "groupMembership.test.ts"
+            ],
+            "integration": []
+          },
+          "implementation_notes": "dashboard/src/groupMembership.ts. Store rules: server-rs/src/store/sqlite.rs remove_group_member. The server stays the authority: a 409 it still sends is shown on the page.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.4.2",
+          "title": "Dashboard: the Groups tab",
+          "description": "A Groups tab for the tenant's admins (canManageUsers; a global admin working in the tenant too). It picks one group at a time (viewer, operator, admin, as GET /api/groups lists them); the left panel lists the tenant's users outside it, the right its members; a click on a user moves them with addGroupMember or removeGroupMember, one request per click, and the lists come from the refresh after it. A user the tab does not offer to remove says why. Removing yourself from admin asks first, and once done the session is read again so the dashboard shows the new level.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.4.1"
+          ],
+          "acceptance_criteria": [
+            "admins see the tab, operators and viewers do not",
+            "a click sends one POST or DELETE in the tenant shown",
+            "refused moves are not offered and a 409 is shown",
+            "removing yourself from admin asks first and then drops the admin tabs"
+          ],
+          "tests": {
+            "unit": [
+              "groupMembership.test.ts",
+              "uiLogic.test.ts (nav order)"
+            ],
+            "integration": [
+              "App.groups.test.tsx"
+            ]
+          },
+          "implementation_notes": "pages/GroupsPage.tsx, uiLogic.ts (DashboardView 'groups', NavItem requiresAdmin), App.tsx (Dashboard routing and a reloadSession passed down from useSession), hooks/useSession.ts (reloadSession: reads GET /api/session again and keeps the same session in place, with its new level), styles.css. Owner default not asked again: the tab is admin-only, because only admins change membership and the Users page already shows everyone's groups. The tab reuses canManageUsers (NavItem requiresAdmin); a page the level no longer opens gives way to Monitoring (navItemAllowed in App.tsx). Checked by hand against a local server (SQLite): moves, blocked rows and their reasons.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.4.3",
+          "title": "Docs and CHANGELOG",
+          "description": "dashboard.md: a Groups section, the Users section no longer says the tab comes later, the API table row names the page; authorization.md if it names the tab; CHANGELOG [0.13.0].",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.4.2"
+          ],
+          "acceptance_criteria": [
+            "no doc still says the Groups tab comes later"
+          ],
+          "tests": {
+            "unit": [],
+            "integration": []
+          },
+          "implementation_notes": "",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.4.4",
+          "title": "Verify part 4 and open its PR",
+          "description": "fmt, clippy, cargo test --workspace (no Rust change expected), dashboard lint/build/test; commit; open the PR against main.",
+          "status": "in_progress",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.4.3"
+          ],
+          "acceptance_criteria": [
+            "all checks green locally",
+            "PR open with base main"
+          ],
+          "tests": {
+            "unit": [],
+            "integration": []
+          },
+          "implementation_notes": "Dashboard lint, build and 462 tests pass locally (Node 24 container); no Rust file changed, so the Rust checks are left to CI.",
+          "subtasks": [],
+          "open_questions": []
+        }
+      ],
       "open_questions": []
     }
   ],
@@ -657,13 +750,13 @@
       {
         "id": "T20.3",
         "label": "Per-tenant settings",
-        "status": "pending",
+        "status": "complete",
         "is_leaf": false
       },
       {
         "id": "T20.4",
         "label": "Groups tab",
-        "status": "pending",
+        "status": "in_progress",
         "is_leaf": false
       },
       {
@@ -712,6 +805,30 @@
         "id": "T20.2.8",
         "label": "Verify part 2 and open its PR",
         "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T20.4.1",
+        "label": "Membership rules the page follows",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T20.4.2",
+        "label": "Dashboard: the Groups tab",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T20.4.3",
+        "label": "Docs and CHANGELOG",
+        "status": "complete",
+        "is_leaf": true
+      },
+      {
+        "id": "T20.4.4",
+        "label": "Verify part 4 and open its PR",
+        "status": "in_progress",
         "is_leaf": true
       }
     ],
@@ -875,6 +992,18 @@
         "from": "T20.2.7",
         "to": "T20.2.8",
         "label": "needs"
+      },
+      {
+        "from": "T20.4.1",
+        "to": "T20.4.2"
+      },
+      {
+        "from": "T20.4.2",
+        "to": "T20.4.3"
+      },
+      {
+        "from": "T20.4.3",
+        "to": "T20.4.4"
       }
     ]
   }
