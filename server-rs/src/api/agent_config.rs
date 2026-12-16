@@ -4,7 +4,9 @@
 //! [`crate::webhook`], where the logging code can use it too).
 
 use serde_json::{Value, json};
-use thewatcher::collector_config::{CollectorConfig, LogSource, NetworkThresholds, PercentThresholds};
+use thewatcher::collector_config::{
+    CollectorConfig, LogMonitorConfig, LogSource, NetworkThresholds, PercentThresholds,
+};
 use thewatcher::log_target::check_log_target;
 
 use crate::json::{self, ToJson};
@@ -64,15 +66,12 @@ pub fn validate_network_thresholds(thresholds: &NetworkThresholds, label: &str) 
 /// monitor a pattern (<= 256), an indicator name (<= 64) and a severity of
 /// yellow, amber or red.
 ///
-/// A log monitor identical to one in `stored_logs` (the agent's saved config)
-/// is not checked again: it is admitted already, and a check this release
+/// A log monitor identical to one in `stored_logs` (the agent's saved config),
+/// each saved monitor matched once, is not checked again: it is admitted already, and a check this release
 /// added (a pattern refused by the ReDoS check, a built-in indicator name)
 /// must not block a save of unrelated settings, nor an operator who may not
 /// edit log monitors at all. The agent refuses such a pattern itself.
-pub fn validate_collector_config(
-    config: &CollectorConfig,
-    stored_logs: &[thewatcher::collector_config::LogMonitorConfig],
-) -> Result<(), ApiError> {
+pub fn validate_collector_config(config: &CollectorConfig, stored_logs: &[LogMonitorConfig]) -> Result<(), ApiError> {
     validate_percent_thresholds(&config.cpu, "cpu")?;
     validate_percent_thresholds(&config.memory, "memory")?;
     for readings in [
@@ -130,7 +129,17 @@ pub fn validate_collector_config(
     // SEC-10: log-monitor entries name files, journal units and Event Log
     // channels the agent will read whose contents then surface on the
     // dashboard: validate them strictly.
-    for log in config.logs.iter().filter(|log| !stored_logs.contains(log)) {
+    // Each saved monitor excuses one identical monitor, so a second copy of a
+    // saved monitor is new and is checked.
+    let mut unmatched: Vec<&LogMonitorConfig> = stored_logs.iter().collect();
+    let mut is_saved = |log: &LogMonitorConfig| match unmatched.iter().position(|saved| *saved == log) {
+        Some(at) => {
+            unmatched.swap_remove(at);
+            true
+        }
+        None => false,
+    };
+    for log in config.logs.iter().filter(|log| !is_saved(log)) {
         no_nul("log path", &log.path)?;
         no_nul("log pattern", &log.pattern)?;
         no_nul("log indicator_name", &log.indicator_name)?;

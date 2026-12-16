@@ -355,12 +355,21 @@ fn given_a_stored_log_monitor_that_newer_checks_refuse_when_its_config_is_saved_
     });
     let operator = fx.request("POST", "/api/agents/a1/collector_config", "g_op", Some(&body));
 
-    // THEN the save is stored; an admin adding the same monitor anew is still refused
+    // THEN the save is stored; an admin adding a copy of the monitor, or one like it, is still refused
     assert_eq!(operator.status, 200, "{}", operator.body);
     assert_eq!(
         fx.store.get_agent("a1").unwrap().unwrap().collector_config.cpu_readings,
         3
     );
+    let mut copied = config.clone();
+    copied.logs.push(legacy.clone());
+    let body = json!({
+        "collection_interval": 30,
+        "process_limit": 10,
+        "collector_config": thewatcher_server::json::ToJson::to_json(&copied),
+    });
+    let copy = fx.request("POST", "/api/agents/a1/collector_config", "admin", Some(&body));
+    assert_eq!(copy.status, 400, "{}", copy.body);
     let mut renamed = legacy;
     renamed.path = "/var/log/messages".to_string();
     config.logs.push(renamed);

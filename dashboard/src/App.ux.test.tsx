@@ -431,6 +431,32 @@ describe('GIVEN the forms above the lists (page alignment)', () => {
     await waitFor(() => expect(api.count('GET /api/agents')).toBeGreaterThanOrEqual(2));
     expect(screen.getByLabelText(/^Description of /)).toHaveValue('Front end');
   });
+
+  it('WHEN the box is edited back to the old description while the save is in flight THEN that edit is kept', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const save = deferred<FakeReply>();
+    let saved = false;
+    const api = new FakeApi('admin')
+      .on('POST /api/agents/agent-1/description', () => save.promise)
+      .on('GET /api/agents', () => ok([{ ...agentRecord('agent-1', 'web-01'), description: saved ? 'Front end' : '' }]));
+    await openDashboard(api);
+    goTo('Agents');
+    fireEvent.change(await screen.findByLabelText(/^Description of /), { target: { value: 'Front end' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/description')).toBe(1));
+
+    // The user changes their mind while the save is in flight, and a poll brings the old description meanwhile.
+    fireEvent.change(screen.getByLabelText(/^Description of /), { target: { value: '' } });
+    const polledBefore = api.count('GET /api/agents');
+    await vi.advanceTimersByTimeAsync(5500);
+    await waitFor(() => expect(api.count('GET /api/agents')).toBeGreaterThan(polledBefore));
+    saved = true;
+    save.resolve(ok({ ok: true }));
+
+    // Once the save's refresh shows the saved description, the box still holds the later edit, ready to Set.
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Set' })).toBeEnabled());
+    expect(screen.getByLabelText(/^Description of /)).toHaveValue('');
+  });
 });
 
 describe('GIVEN an expanded row (issue #111)', () => {

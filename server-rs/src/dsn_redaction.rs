@@ -28,8 +28,9 @@ fn redact_uri(dsn: &str) -> String {
     let authority_start = out.find("://").map_or(0, |at| at + 3);
     // libpq ends the user info at the first '@' that comes before any '/', so
     // a password holding an unencoded '?' (`user:s3cr?t@db`) is still a
-    // password, while an '@' in the query (`?application_name=a@b`) is not.
-    let mut query_from = authority_start;
+    // password. An '@' in a query with no user info before it
+    // (`db?application_name=a@b`) reads the same way; masking too much there
+    // is harmless, and the query scan below does not depend on it.
     if let Some(first_at) = out[authority_start..]
         .find(['@', '/'])
         .map(|end| authority_start + end)
@@ -46,14 +47,13 @@ fn redact_uri(dsn: &str) -> String {
             .map_or(first_at, |end| first_at + 1 + end);
         if let Some(colon) = out[authority_start..first_at].find(':').map(|c| authority_start + c) {
             out.replace_range(colon + 1..at, MASK);
-            query_from = colon + 1 + MASK.len();
-        } else {
-            query_from = at;
         }
     }
-    // "?password=..." or "&password=..." query parameters, after the user info.
-    let mut pos = out[query_from..].find('?').map(|at| query_from + at);
-    while let Some(separator) = pos {
+    // "password=..." after any '?' or '&': wherever the query really starts
+    // (a '?' may sit in the user info, an '@' in the query), every such
+    // parameter is masked, so none depends on where the user info ends.
+    let mut from = authority_start;
+    while let Some(separator) = out[from..].find(['?', '&']).map(|at| from + at) {
         let key = separator + 1;
         if out[key..]
             .get(.."password=".len())
@@ -62,8 +62,10 @@ fn redact_uri(dsn: &str) -> String {
             let value_start = key + "password=".len();
             let value_end = out[value_start..].find('&').map_or(out.len(), |end| value_start + end);
             out.replace_range(value_start..value_end, MASK);
+            from = value_start + MASK.len();
+        } else {
+            from = key;
         }
-        pos = out[key..].find('&').map(|next| key + next);
     }
     out
 }
@@ -256,6 +258,26 @@ mod tests {
         let out = redact_dsn(&uri_for("pw", &format!("db?{query}")));
         // THEN both passwords are hidden and the host and query are kept
         assert_eq!(out, "postgresql://tw:***@db?application_name=a@b&password=***");
+    }
+
+    #[test]
+    fn given_an_at_sign_in_the_query_and_no_user_info_when_redacted_then_the_query_password_is_hidden() {
+        // GIVEN a URI with no user info whose query holds an '@' before a password parameter
+        let query = ["application_name=a@b", &["password", "hunter2"].join("=")].join("&");
+        // WHEN redacted
+        let out = redact_dsn(&format!("postgresql://db?{query}"));
+        // THEN the password is hidden and the rest kept
+        assert_eq!(out, "postgresql://db?application_name=a@b&password=***");
+    }
+
+    #[test]
+    fn given_a_question_mark_in_the_user_info_password_and_a_query_password_when_redacted_then_both_are_hidden() {
+        // GIVEN a user-info password holding a '?' and a password in the query
+        let query = ["password", "hunter2"].join("=");
+        // WHEN redacted
+        let out = redact_dsn(&uri_for("s3cr?t", &format!("db?{query}")));
+        // THEN both are hidden
+        assert_eq!(out, "postgresql://tw:***@db?password=***");
     }
 
     #[test]

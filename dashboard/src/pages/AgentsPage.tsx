@@ -37,18 +37,33 @@ export function AgentsPage({
   runAction: RunAction;
 }) {
   const [descDrafts, setDescDrafts] = React.useState<Record<string, string>>({});
+  // Agents whose description save is in flight.
+  const [descSaving, setDescSaving] = React.useState<Record<string, boolean>>({});
   // A draft the agent data now shows as the description has nothing left to keep: it is dropped, so a later change
   // made elsewhere is not hidden behind it. Until then (a save whose refresh failed, or one still to be refreshed),
-  // the draft stays on screen; a draft edited during a save differs from what was saved and is kept.
+  // the draft stays on screen. While a save is in flight no draft of that agent is dropped: agent data from before
+  // the save can match a draft edited back to the old description, which the save's own refresh would then replace.
   React.useEffect(() => {
     setDescDrafts((current) => {
-      const settled = agents.filter((agent) => current[agent.id] === agent.description).map((agent) => agent.id);
+      const settled = agents
+        .filter((agent) => !descSaving[agent.id] && current[agent.id] === agent.description)
+        .map((agent) => agent.id);
       if (settled.length === 0) return current;
       const next = { ...current };
       for (const id of settled) delete next[id];
       return next;
     });
-  }, [agents]);
+  }, [agents, descSaving]);
+  const saveDescription = (agentId: string, description: string) => {
+    setDescSaving((current) => ({ ...current, [agentId]: true }));
+    void runAction(`${agentId}:desc`, () => setAgentDescription(agentId, description)).finally(() =>
+      setDescSaving((current) => {
+        const next = { ...current };
+        delete next[agentId];
+        return next;
+      }),
+    );
+  };
   // Delete and entering maintenance ask first; the dialog names the agent.
   const [confirming, setConfirming] = React.useState<{ kind: 'delete' | 'maintenance'; agent: DashboardAgent } | null>(null);
   const now = useNow();
@@ -117,7 +132,7 @@ export function AgentsPage({
                         disabled={!operator || descValue === agent.description}
                         icon={<Check size={14} />}
                         label="Set"
-                        onClick={() => runAction(`${agent.id}:desc`, () => setAgentDescription(agent.id, descValue))}
+                        onClick={() => saveDescription(agent.id, descValue)}
                       />
                     </div>
                   </td>
