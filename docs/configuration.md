@@ -118,7 +118,7 @@ Options:
 | `DB_PATH` | `thewatcher.db` | SQLite database path when `DB_TYPE` is `sqlite`. Relative paths resolve beside the active server config file so server restarts from different working directories keep using the same database. |
 | `DB_TYPE` | `sqlite` | Storage backend: `sqlite` (default) or `postgres`. `postgres` needs a server binary built with PostgreSQL support (the `postgres` cargo feature, which links libpq; the Linux packages have it, the Windows installer does not, and `TheWatcherServer --version` says whether a binary does; see [Build Environment](build-environment.md#postgresql-support-in-the-server)); a binary built without it stops at startup with `Unsupported db_type: postgres`. Any other value is a config error at startup (`must be 'sqlite' or 'postgres'`), and `postgres` with an empty `POSTGRES_DSN` is too. |
 | `POSTGRES_DSN` | empty | libpq connection string (`host=... port=... dbname=... user=... password=... sslmode=require`) or `postgresql://` URI, used when `DB_TYPE` is `postgres`. The store uses the schema selected by `options=-csearch_path=NAME` (default `public`), creates its tables on first start, and reconnects after a dropped connection. Add `connect_timeout=5`. It usually holds a password, so keep the config file owner-only like `SERVER_SECRET_KEY`; the password is redacted wherever the DSN is logged. The server always runs its PostgreSQL work at READ COMMITTED: a `default_transaction_isolation` set in the DSN `options` or on the role or database is overridden for its connections. Ignored when `DB_TYPE` is `sqlite`. |
-| `OFFLINE_AFTER_SECONDS` | `60` | Default offline timeout. Approved connected agents are marked disconnected when `last_seen` is older than the effective timeout `max(base, 3 x the agent's heartbeat interval)`, where base is the `offline_after_seconds` runtime setting if saved in the dashboard, else this value. Must be a number from 0 to 604800; negative values are rejected. `0` disables automatic offline marking (a warning is logged at startup), unless a positive `offline_after_seconds` is saved in the dashboard, which then takes over. |
+| `OFFLINE_AFTER_SECONDS` | `60` | Default offline timeout, for every tenant that has not saved its own `offline_after_seconds`. Approved connected agents are marked disconnected when `last_seen` is older than the effective timeout `max(base, 3 x the agent's heartbeat interval)`, where base is the `offline_after_seconds` runtime setting if saved in the dashboard, else this value. Must be a number from 0 to 604800; negative values are rejected. `0` disables automatic offline marking (a warning is logged at startup), unless a positive `offline_after_seconds` is saved in the dashboard, which then takes over. |
 | `SERVER_PUBLIC_KEY` | generated | Server CURVE public key. Approved enrollment responses include this key and its fingerprint so agents can learn and pin it. |
 | `SERVER_SECRET_KEY` | generated | Server CURVE secret key. Keep this private. |
 | `ENROLLMENT_TOKEN` | retired | No longer a server setting. Each tenant has its own enrollment token in the database ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)): an admin sees it on the dashboard's Agents page, and `TheWatcherServer --print-enrollment-token` prints the global tenant's. A config that still sets this key loads, with a warning, and the value is ignored. |
@@ -160,19 +160,28 @@ the directory ACL. It is then swapped in with
 
 ## Server Database Settings
 
-The server also stores runtime settings in SQLite table `server_settings`.
-These values are changed through API or direct administrative DB updates until
-dedicated dashboard controls exist.
+The server keeps runtime settings in the database, changed through the API and
+the dashboard. Each tenant has its own in table `tenant_settings`
+(ADR-0018), changed by its operators and admins on the dashboard's Settings
+page (`/api/settings`):
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `offline_after_seconds` | `OFFLINE_AFTER_SECONDS` (60) | Base offline timeout in seconds (10-86400), editable in the dashboard Settings. The effective timeout for an agent is `max(this, 3 x heartbeat_interval)`. |
+| `offline_after_seconds` | `OFFLINE_AFTER_SECONDS` (60) | The tenant's base offline timeout in seconds (10-86400). The effective timeout for an agent is `max(this, 3 x heartbeat_interval)`. A tenant that has saved none uses the server config's `OFFLINE_AFTER_SECONDS`. |
+| `escalation_timeout_seconds` | `3600` | The tenant's open alerts older than this are escalated (60-604800). |
+| `notifications.webhook_url` | empty | Optional HTTP webhook URL. The server posts alert JSON when an alert of one of the tenant's agents is generated. `http://` URLs are supported by the current build. Localhost, private, link-local, multicast, documentation, benchmark, IETF protocol assignment (`192.0.0.0/24`), Teredo (`2001::/32`), malformed authority, userinfo, and invalid-port targets are refused when the URL is saved and again before sending. A host name is reached only through the addresses it resolves to outside those ranges; one that resolves only to restricted addresses is not sent to, and a warning names it ([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md), [ADR-0024](adr/0024-every-tenants-webhooks-stay-off-internal-addresses.md)). Delivery runs on a background worker with a 2 second timeout and up to 3 attempts; only a 2xx response counts as delivered. Only an admin of the tenant (or a global admin acting in it) can read or change this URL and `reports.webhook_url` through the API; operators see them masked (`http://host/…`). |
+| `reports.enabled`, `reports.webhook_url`, `reports.schedule`, `reports.hour`, `reports.day_of_week`, `reports.last_sent_ms` | disabled | The tenant's scheduled fleet digest, covering its own agents. See [Scheduled reports](architecture.md#scheduled-reports). |
+
+The retention periods cover the whole server. They are in table
+`server_settings`, changed by global admins in Control Panel
+(`/api/control/settings`):
+
+| Key | Default | Description |
+| --- | --- | --- |
 | `metrics_retention_days` | `30` | Metrics older than this are deleted by the hourly retention job (1-365). |
 | `status_history_retention_days` | `90` | Status history older than this is deleted, except the newest row per indicator (1-3650). |
 | `alerts_retention_days` | `90` | Acknowledged or deleted alerts older than this are deleted; open alerts are kept. Also applies to expired silences and ended maintenance windows (1-3650). |
 | `log_matches_retention_days` | `30` | Log matches older than this are deleted (1-3650). |
-| `notifications.webhook_url` | empty | Optional HTTP webhook URL. The server posts alert JSON when an alert is generated. `http://` URLs are supported by the current build. Localhost, private, link-local, multicast, documentation, benchmark, IETF protocol assignment (`192.0.0.0/24`), Teredo (`2001::/32`), malformed authority, userinfo, and invalid-port targets are rejected before sending. A host name is reached only through the addresses it resolves to outside those ranges; one that resolves only to restricted addresses is not sent to, and a warning names it ([ADR-0015](adr/0015-webhooks-never-reach-restricted-addresses-by-name.md)). Delivery runs on a background worker with a 2 second timeout and up to 3 attempts; only a 2xx response counts as delivered. Only a global admin can read or change this URL and `reports.webhook_url` through the API; global operators see them masked (`https://host/…`). |
-| `reports.enabled`, `reports.webhook_url`, `reports.schedule`, `reports.hour`, `reports.day_of_week`, `reports.last_sent_ms` | disabled | Scheduled fleet digest. See [Scheduled reports](architecture.md#scheduled-reports). |
 
 ## Per-Agent Collector Configuration
 
@@ -333,8 +342,9 @@ headers including `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`,
 Every user belongs to one tenant and sees only that tenant's agents, alerts,
 silences, maintenance windows, runbooks, views and users
 ([ADR-0018](adr/0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md)).
-The global tenant also holds the server-wide settings. In this release every
-enrolled agent joins the global tenant.
+Each tenant keeps its own alert webhook, scheduled reports and timeouts; the
+retention settings are server-wide and only a global admin changes them. In this
+release every enrolled agent joins the global tenant.
 
 Each tenant has three built-in groups, and a user's level is the highest of
 their groups
@@ -342,8 +352,8 @@ their groups
 
 | Group | Permissions in the tenant |
 | --- | --- |
-| `admin` | Everything an operator can do, plus users and their group membership, deleting agents, generic runbooks and log monitors. |
-| `operator` | Agents (commands, settings, thresholds, collector configuration, approving enrollments), alerts, silences, maintenance windows, agent runbooks and views; in the global tenant, the server settings, with webhook URLs masked. |
+| `admin` | Everything an operator can do, plus users and their group membership, deleting agents, generic runbooks, log monitors and the tenant's webhook URLs. |
+| `operator` | Agents (commands, settings, thresholds, collector configuration, approving enrollments), alerts, silences, maintenance windows, agent runbooks and views, and the tenant's settings, with webhook URLs masked. |
 | `viewer` | Read-only access to the tenant's agents, alerts, metrics, views and users. |
 
 A user is always in at least one group: a user taken out of their last group

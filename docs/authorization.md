@@ -25,9 +25,10 @@ status stated there. A new route needs a row in that test and a line here.
   400 and an unknown tenant named by a global user 404
   (`Api::current_session` in `api/auth.rs`).
 - What belongs to the whole server answers only to a global user acting in
-  the global tenant (`Api::require_global_level`): the server settings and
-  reports (operators and admins), and changes to tenants and Control Panel's
-  lists (admins). A global user naming another tenant gets that tenant's
+  the global tenant (`Api::require_global_level`): changes to tenants and
+  Control Panel's lists and retention settings (admins). A tenant's own
+  settings and report are not: they are read and changed in the tenant acted
+  in. A global user naming another tenant gets that tenant's
   answer, 403. Reading the tenants (`GET /api/tenants`) is not one of them:
   anyone signed in reads it, a user of the global tenant getting every tenant
   whichever tenant it names, anyone else only their own.
@@ -53,8 +54,8 @@ request without signing in again.
 
 | Level | Can change things in their tenant |
 |-------|-----------------------------------|
-| `admin` | everything an operator can, plus users and group membership, deleting agents, generic runbooks and the log monitors of an agent's collector configuration |
-| `operator` | agents (commands, settings, thresholds, collector configuration, enrollment), alerts, silences, maintenance windows, agent runbooks, views; the server settings in the global tenant |
+| `admin` | everything an operator can, plus users and group membership, deleting agents, generic runbooks, the log monitors of an agent's collector configuration and the tenant's webhook URLs |
+| `operator` | agents (commands, settings, thresholds, collector configuration, enrollment), alerts, silences, maintenance windows, agent runbooks, views, the tenant's settings and report (webhook URLs: admins only) |
 | `viewer` | nothing; reads the tenant's records |
 
 Membership rules, enforced by the store in the same transaction as the change:
@@ -168,10 +169,16 @@ the rule.
 - **Runbooks.** Operators create and delete runbooks for an agent of their
   tenant. A generic runbook (no agent) applies to every agent of the tenant
   and needs `admin`.
-- **Settings and reports are server-wide** and belong to the global tenant:
-  `operator` or `admin` of the global tenant, 403 for every other tenant.
+- **Settings and reports belong to each tenant** (ADR-0018): its alert
+  webhook, offline and escalation timeouts and scheduled report. Its
+  `operator`s and `admin`s read and change them, and a viewer gets 403; a
+  global operator or admin changes another tenant's by acting in it. The
+  retention periods cover the whole server and are only in Control Panel
+  (`/api/control/settings`, global admins); `PUT /api/settings` refuses them
+  with 400.
   **Webhook URLs are admin-only.** `GET /api/settings` returns the full
-  `webhook_url` and `reports_webhook_url` to an admin. An operator gets them
+  `webhook_url` and `reports_webhook_url` to an admin of the tenant (or a
+  global admin acting in it). An operator gets them
   masked to scheme and host plus `/…` (credentials, path and query dropped;
   an empty URL stays empty) and `webhooks_masked: true`. A `PUT` from an
   operator that carries a webhook field other than its masked form, including
@@ -180,6 +187,10 @@ the rule.
   to guess the secret. The masked form or an omitted field changes nothing,
   and the masked form is never stored over a real URL, for any level (an
   admin compares raw values). Other settings stay writable by operators.
+  Every tenant's webhooks, the global tenant's included, are refused when
+  saved and when sent if they reach a loopback, private or other internal
+  address
+  ([ADR-0024](adr/0024-every-tenants-webhooks-stay-off-internal-addresses.md)).
 
 ## Level x route table
 
@@ -215,7 +226,7 @@ the caller's tenant gets the status in the column, one of another tenant gets
 | `POST /api/agents/:id/` `command`, `set_interval`, `set_process_limit`, `thresholds`, `collector_config`, `maintenance`, `pause`, `resume`, `restart_collectors`, `disconnect`, `get_status`, `description`, `runbook` (scoped) | 401 | 200 | 200 (403 for a log monitor change) | 403 |
 | `GET /api/maintenance-windows`, `GET /api/silences`, `GET /api/indicators` | 401 | 200 | 200 | 200 |
 | `POST /api/maintenance-windows`, `POST /api/silences`, and `DELETE` of either (scoped; `*` allowed) | 401 | 200 | 200 | 403 |
-| `GET /api/settings`, `PUT /api/settings`, `POST /api/reports/send` | 401 | 200 in the global tenant, 403 elsewhere | 200 in the global tenant (webhook URLs masked, read-only), 403 elsewhere | 403 |
+| `GET /api/settings`, `PUT /api/settings`, `POST /api/reports/send` (the acting tenant's) | 401 | 200 | 200 (webhook URLs masked, read-only) | 403 |
 | `GET /api/runbooks` | 401 | 200 | 200 | 200 |
 | `POST /api/runbooks`, `DELETE /api/runbooks/:id` (scoped) | 401 | 200/201 | 200/201 for an agent's runbook, 403 for a generic one | 403 |
 | `GET /api/views`, `GET /api/views/:id` | 401 | visible views | visible views | visible views |
@@ -225,7 +236,7 @@ the caller's tenant gets the status in the column, one of another tenant gets
 | `POST /api/tenants` | 401 | 201 in the global tenant (409 name or login taken), 403 elsewhere | 403 | 403 |
 | `PUT /api/tenants/:id`, `POST /api/tenants/:id/suspend`, `/resume` | 401 | 200 in the global tenant (404 unknown, 409 the global tenant for suspend and resume, 409 name taken for rename), 403 elsewhere | 403 | 403 |
 | `DELETE /api/tenants/:id` | 401 | 200 in the global tenant for a suspended tenant with no agents (404 unknown, 409 otherwise), 403 elsewhere | 403 | 403 |
-| `GET /api/control/agents`, `GET /api/control/users` | 401 | 200 in the global tenant, 403 elsewhere | 403 | 403 |
+| `GET /api/control/agents`, `GET /api/control/users`, `GET /api/control/settings`, `PUT /api/control/settings` | 401 | 200 in the global tenant, 403 elsewhere | 403 | 403 |
 
 Removed in 0.13.0, now 404 as unknown routes: `POST /api/groups` (groups are
 built in), `PUT /api/users/:id` (levels come from group membership) and

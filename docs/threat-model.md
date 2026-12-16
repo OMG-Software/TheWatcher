@@ -19,8 +19,8 @@ working document for audit, design review, and regression testing.
 
 - Admins, operators and viewers of a tenant, whose level comes from the
   tenant's three built-in groups and who act only inside their tenant.
-- Users of the global tenant, which also holds the server-wide settings and
-  the built-in admin `thewatcher`.
+- Users of the global tenant, which also holds the built-in admin
+  `thewatcher`; its admins set the server-wide retention in Control Panel.
 - A user of one tenant trying to read or change another tenant's records.
 - Approved agents with a server-approved CURVE public key.
 - Pending agents on the plaintext enrollment endpoint.
@@ -28,8 +28,9 @@ working document for audit, design review, and regression testing.
   data socket.
 - A malicious browser page trying to drive an authenticated user's dashboard
   session.
-- A compromised admin account attempting to use webhooks to reach internal
-  services from the server host.
+- A compromised admin account, or a tenant admin (a customer, not someone who
+  runs the server), attempting to use webhooks to reach internal services from
+  the server host.
 
 ## Trust Boundaries
 
@@ -56,7 +57,8 @@ working document for audit, design review, and regression testing.
   reports the agent_id each key is bound to; every frame's claimed
   `agent_id` must match that authenticated identity.
 - Server to database: local SQLite or PostgreSQL via configured DSN.
-- Server to outbound webhooks: untrusted URLs stored by global operators/admins.
+- Server to outbound webhooks: untrusted URLs stored by each tenant's admins
+  (ADR-0024).
 
 ## Threats And Mitigations
 
@@ -117,9 +119,11 @@ working document for audit, design review, and regression testing.
   The tenant check for users and group membership runs inside the store's
   write transaction, so a record cannot change hands between the check and
   the write.
-- Only the global tenant's operators and admins, acting in it, change the
-  server settings and send reports, and only its admins create, rename,
-  suspend, resume and delete tenants; everyone else gets 403.
+- Each tenant's settings and report are its own operators' and admins'
+  (webhook URLs its admins'), read and written only in the tenant the request
+  acts in. Only the global tenant's admins, acting in it, change the
+  server-wide retention and create, rename, suspend, resume and delete
+  tenants; everyone else gets 403.
 - The tenant a request acts in comes from the `X-TheWatcher-Tenant` header,
   checked on every request against the user read with the session: only a
   user of the global tenant may name a tenant other than their own, and acts
@@ -454,7 +458,7 @@ working document for audit, design review, and regression testing.
   concurrent requests removing two different admins, on one server or on two
   sharing the database, cannot both pass it. The built-in admin `thewatcher` never
   leaves the global tenant's admin group, so the global tenant, and with it
-  the server settings, always has an admin.
+  Control Panel, always has an admin.
 
 ## Webhook SSRF Controls
 
@@ -474,8 +478,12 @@ slow resolver or a receiver that answers one byte at a time cannot hold the
 worker, and at most 4 lookups the worker stopped waiting for run at once, so a
 resolver that never answers cannot pile up threads. The path is percent-encoded (control characters, CR and LF included)
 and the fragment dropped before it goes on the request line, so a stored URL
-cannot add headers to the request. The URL is validated before a notification
-is queued, so the worker only posts to validated targets. A slow or hostile
+cannot add headers to the request. The URL is validated when it is saved (`400`
+otherwise) and again before a notification is queued, so the worker only
+posts to validated targets. Every tenant's webhooks are held to these checks,
+and none may be given an exception for internal receivers but the global
+tenant's
+([ADR-0024](adr/0024-every-tenants-webhooks-stay-off-internal-addresses.md)). A slow or hostile
 endpoint can no longer stall the data plane; at worst notifications are
 dropped when the queue is full.
 

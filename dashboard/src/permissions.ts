@@ -34,14 +34,20 @@ export function canWriteGenericRunbooks(level: UserLevel): boolean {
   return level === 'admin';
 }
 
-/** Settings and reports belong to the global tenant: a global session at operator level or above. */
-export function canViewSettings(session: Pick<SessionInfo, 'global' | 'level'>): boolean {
-  return session.global && canOperate(session.level);
+/**
+ * Settings and reports belong to each tenant: its operators and admins open them, and so does a global user of
+ * that level working in it. Viewers do not.
+ */
+export function canViewSettings(session: Pick<SessionInfo, 'level'>): boolean {
+  return canOperate(session.level);
 }
 
-/** Only a global admin reads or changes webhook URLs; a global operator sees them masked. */
-export function canEditWebhooks(session: Pick<SessionInfo, 'global' | 'level'>): boolean {
-  return session.global && session.level === 'admin';
+/**
+ * Only an admin reads or changes the tenant's webhook URLs: a tenant admin, or a global admin working in the
+ * tenant. An operator sees them masked.
+ */
+export function canEditWebhooks(session: Pick<SessionInfo, 'level'>): boolean {
+  return session.level === 'admin';
 }
 
 /** A user of the global tenant may work in any tenant, so only they get the tenant picker. */
@@ -56,7 +62,8 @@ export function canUseControlPanel(session: Pick<SessionInfo, 'global' | 'level'
 
 /**
  * The session as the pages see it while working in `tenantId` (null: the user's own tenant). A global user
- * keeps their level there, but another tenant is never the global one, so settings and reports are not offered.
+ * keeps their level there, so they get that tenant's settings and reports as its own users of that level would,
+ * but another tenant is never the global one, so `global` is cleared.
  */
 export function sessionInTenant(session: SessionInfo, tenantId: number | null): SessionInfo {
   return tenantId === null || tenantId === session.tenant_id ? session : { ...session, tenant_id: tenantId, global: false };

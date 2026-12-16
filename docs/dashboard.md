@@ -62,7 +62,7 @@ The session's level, and whether its tenant is the global one, decide which
 controls are shown (the server enforces every permission). The pages get the
 session as `sessionInTenant(session, tenantId)` gives it for the tenant shown:
 a global user keeps their level in another tenant, but `global` is false
-there, so Settings is not offered.
+there, so Control Panel's controls are not offered inside it.
 
 | Helper | True for |
 | --- | --- |
@@ -70,8 +70,8 @@ there, so Settings is not offered.
 | `canUseControlPanel(session)` | admins of the global tenant |
 | `canOperate(level)` | operators and admins |
 | `canManageUsers(level)`, `canDeleteAgents(level)`, `canChangeLogMonitors(level)`, `canWriteGenericRunbooks(level)` | admins |
-| `canViewSettings(session)` | operators and admins of the global tenant, working in it |
-| `canEditWebhooks(session)` | admins of the global tenant, working in it |
+| `canViewSettings(session)` | operators and admins, in whichever tenant is shown |
+| `canEditWebhooks(session)` | admins, in whichever tenant is shown |
 | `canManageAccount(level, user)` | admins, for any user of the tenant but the built-in one |
 | `canChangePassword(level, sessionUserId, userId)` (`passwordForm.ts`) | admins, or the user themselves (the server's rule) |
 
@@ -460,7 +460,7 @@ Levels, in the user's own tenant:
 | Level | Scope |
 | --- | --- |
 | `admin` | Everything an operator can do, plus users, deleting agents, generic runbooks and log watches. |
-| `operator` | Operational access: agents, enrollment, alerts, silences, maintenance, agent runbooks and views; Settings in the global tenant, with webhook URLs masked. |
+| `operator` | Operational access: agents, enrollment, alerts, silences, maintenance, agent runbooks and views; the tenant's Settings, with webhook URLs masked. |
 | `viewer` | Read-only access. |
 
 ### Views
@@ -541,21 +541,25 @@ local time zone.
 
 ### Settings
 
-Visible to global operators and admins only. Edits the webhook URL, offline
-threshold (seconds), escalation timeout (seconds), the retention periods in days
-(metrics 1 to 365; status history, alerts and log matches 1 to 3650) and
-the scheduled digest report (enabled, daily or weekly schedule, day of week,
-report webhook URL). The status history, alerts and log matches retention fields
-are enabled only when the server reports them (servers with the retention
-lifecycle, #174); until the server supports them they are shown disabled and are
-never sent. Save Settings persists them; Send Report Now sends the
-report immediately. The form tracks only the fields the user changed and shows
+Visible to the operators and admins of the tenant shown, and to global
+operators and admins working in it: the settings are that tenant's own
+(ADR-0018), and the page says so. Edits the webhook URL, offline threshold
+(seconds), escalation timeout (seconds) and the scheduled digest report
+(enabled, daily or weekly schedule, day of week, report webhook URL). Save
+Settings persists them; Send Report Now sends the tenant's report
+immediately. The retention periods cover the whole server and are in Control
+Panel. Save sends only the fields the form edits, so a retention value an
+older server still reports is never sent back. The form tracks only the fields the user changed and shows
 every other field from the latest server copy, so a reload (or a change another
 administrator made) is never overridden by values the user did not touch. The
 changed fields stay across a failed save or a failed reload.
 
-Webhook URLs can carry a secret, so only the global admin sees and edits them.
-A global operator sees both URLs masked to scheme and host
+Webhook URLs can carry a secret, so only an admin of the tenant (or a global
+admin working in it) sees and edits them. A URL the server would never send to
+(not plain `http://`, or a loopback, private or other internal host) is
+refused with the server's reason
+([ADR-0024](adr/0024-every-tenants-webhooks-stay-off-internal-addresses.md)).
+An operator sees both URLs masked to scheme and host
 (`https://hooks.slack.com/…`), read-only with a short note, and Save Settings
 leaves the webhook fields out of the request.
 
@@ -575,7 +579,7 @@ dashboard is mounted afresh for it: its data, polling, open dialogs and the
 custom view filter (`#view-N`) of the tenant left behind are dropped, and an
 answer that arrives late from that tenant is never shown. A banner says which
 tenant is being worked in and that changes apply there. The user's own level
-applies; Settings appears only in the global tenant. The choice lives in the
+applies, and Settings shows that tenant's settings. The choice lives in the
 tab's memory only: another tab keeps its own, a reload returns to the user's
 own tenant, and any change of session (sign-in, sign-out, expiry) drops it.
 
@@ -609,6 +613,12 @@ sent are not sent (`SessionChangedError`), so none goes out as the new
 user.
 
 **Control Panel** (global admins) administers the whole server:
+
+- **Retention** sets the server-wide retention periods in days (metrics 1 to
+  365; status history, alerts and log matches 1 to 3650). It loads once, not
+  with the 15-second poll, so the form does not change while it is edited;
+  **Refresh dashboard** reloads it. Save sends only the periods changed, and a
+  failed save or reload keeps the edits.
 
 - **New Tenant** takes a name and the first admin's email address. The
   server generates that admin's password; a dialog shows it once, with a
@@ -644,6 +654,7 @@ The dashboard consumes:
 | `GET /api/tenants` | The tenants for the picker and Control Panel, with agent and user counts (every tenant for a global user). |
 | `POST /api/tenants`, `PUT /api/tenants/:id`, `POST /api/tenants/:id/suspend`, `POST /api/tenants/:id/resume`, `DELETE /api/tenants/:id` | Control Panel's tenant changes; creating answers the first admin's generated password once. |
 | `GET /api/control/agents`, `GET /api/control/users` | Every agent and user on the server with its tenant, for Control Panel. |
+| `GET /api/control/settings`, `PUT /api/control/settings` | The server's retention periods, for Control Panel. |
 | `GET /api/agents` | Approved agent identity, connection, maintenance, settings, timestamps, the `ip_address` the server saw, and `indicator_status` (the status engine's latest status per indicator, the newest row per indicator however long ago it changed, read for all agents in
 one query). |
 | `GET /api/pending-enrollments` | The tenant's pending enrollment records (with `ip_address`); shown to operators and admins. |

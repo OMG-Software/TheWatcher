@@ -89,8 +89,24 @@ pub const EARLIER_DATABASE: &str = "This database was made by a TheWatcher relea
 /// under [`SCHEMA_VERSION_SETTING`]. The first multi-tenant builds wrote no
 /// version: their databases count as version 1 and are refused. Version 2 had
 /// no enrollment tokens (they were in the server config); version 3 keeps one
-/// per tenant (ADR-0021).
-pub const SCHEMA_VERSION: i64 = 3;
+/// per tenant (ADR-0021); version 4 keeps each tenant's settings in
+/// `tenant_settings` (ADR-0018).
+pub const SCHEMA_VERSION: i64 = 4;
+
+/// The keys a tenant keeps for itself in `tenant_settings` (ADR-0018). Every
+/// other setting, retention among them, is the whole server's and lives in
+/// `server_settings`.
+pub const TENANT_SETTING_KEYS: &[&str] = &[
+    "notifications.webhook_url",
+    "escalation_timeout_seconds",
+    "offline_after_seconds",
+    "reports.enabled",
+    "reports.schedule",
+    "reports.hour",
+    "reports.day_of_week",
+    "reports.webhook_url",
+    "reports.last_sent_ms",
+];
 
 /// The `server_settings` key that holds the schema version.
 pub const SCHEMA_VERSION_SETTING: &str = "schema_version";
@@ -893,7 +909,9 @@ store_interface! {
     /// open: neither acknowledged nor deleted. Used to de-duplicate alerts.
     fn has_open_alert(&self, agent_id: &str, indicator: &str, new_status: &str) -> StoreResult<bool>;
     fn archive_heartbeat_alerts_for_agent(&self, agent_id: &str, deleted_at: i64) -> StoreResult<()>;
-    fn escalate_old_alerts(&self, cutoff_ms: i64, now_ms: i64) -> StoreResult<()>;
+    /// Escalates the tenant's open alerts created before `cutoff_ms`: each
+    /// tenant has its own escalation timeout (ADR-0018).
+    fn escalate_old_alerts(&self, tenant_id: i64, cutoff_ms: i64, now_ms: i64) -> StoreResult<()>;
     fn count_metrics_in_window(&self, agent_id: &str, since_ms: i64, until_ms: i64) -> StoreResult<i64>;
     fn create_maintenance_window(&self, rec: &MaintenanceWindowRecord) -> StoreResult<i64>;
     fn list_maintenance_windows(&self, tenant_id: i64) -> StoreResult<Vec<MaintenanceWindowRecord>>;
@@ -905,6 +923,16 @@ store_interface! {
     fn set_setting(&self, key: &str, value: &str) -> StoreResult<()>;
     /// Stores every `(key, value)` pair in one transaction: all of them or none.
     fn set_settings(&self, settings: &[(&str, &str)]) -> StoreResult<()>;
+    /// The tenant's own value for `key` ([`TENANT_SETTING_KEYS`], ADR-0018),
+    /// or `fallback` when it has none (or there is no such tenant).
+    fn get_tenant_setting(&self, tenant_id: i64, key: &str, fallback: &str) -> StoreResult<String>;
+    /// Every tenant's stored value for `key`, by tenant id. A tenant with no
+    /// value is left out.
+    fn list_tenant_setting(&self, key: &str) -> StoreResult<Vec<(i64, String)>>;
+    /// Stores every `(key, value)` pair for the tenant in one transaction:
+    /// all of them or none. `false`, storing nothing, for an unknown tenant.
+    /// Deleting the tenant deletes its settings.
+    fn set_tenant_settings(&self, tenant_id: i64, settings: &[(&str, &str)]) -> StoreResult<bool>;
     fn create_silence(&self, rec: &SilenceRecord) -> StoreResult<i64>;
     fn list_silences(&self, tenant_id: i64) -> StoreResult<Vec<SilenceRecord>>;
     fn get_silence(&self, silence_id: i64) -> StoreResult<Option<SilenceRecord>>;

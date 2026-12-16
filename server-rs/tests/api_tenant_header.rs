@@ -200,16 +200,34 @@ fn given_a_global_admin_viewing_another_tenant_when_it_reads_its_session_then_th
 }
 
 #[test]
-fn given_a_global_admin_viewing_another_tenant_when_it_reads_the_server_settings_then_it_is_refused_as_that_tenant_would_be()
+fn given_a_global_admin_viewing_another_tenant_when_it_reads_the_server_retention_then_it_is_refused_as_that_tenant_would_be()
  {
     // GIVEN a global admin
     let w = world();
+    // WHEN it reads the server's retention while viewing the other tenant, and then without the header
+    let viewing =
+        w.fx.request_in(w.other, "GET", "/api/control/settings", "g-admin", None);
+    let home = w.fx.request("GET", "/api/control/settings", "g-admin", None);
+    // THEN the retention is out of reach in the other tenant, and in reach at home
+    assert_eq!(viewing.status, 403);
+    assert_eq!(home.status, 200);
+}
+
+#[test]
+fn given_a_global_admin_viewing_another_tenant_when_it_reads_the_settings_then_it_gets_that_tenants() {
+    // GIVEN a global admin, and another tenant with its own offline timeout
+    let w = world();
+    w.fx.store
+        .set_tenant_settings(w.other, &[("offline_after_seconds", "900")])
+        .expect("set");
     // WHEN it reads the settings while viewing the other tenant, and then without the header
     let viewing = w.fx.request_in(w.other, "GET", "/api/settings", "g-admin", None);
     let home = w.fx.request("GET", "/api/settings", "g-admin", None);
-    // THEN the settings are out of reach in the other tenant, and in reach at home
-    assert_eq!(viewing.status, 403);
+    // THEN each answer is that tenant's own
+    assert_eq!(viewing.status, 200);
+    assert_eq!(viewing.body["offline_after_seconds"], 900);
     assert_eq!(home.status, 200);
+    assert_eq!(home.body["offline_after_seconds"], 60);
 }
 
 #[test]

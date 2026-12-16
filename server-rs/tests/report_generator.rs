@@ -6,6 +6,7 @@ mod support;
 
 use support::captured_log::CapturedLog;
 use support::engine::memory_store;
+use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::notification_worker::NotificationKind;
 use thewatcher_server::report_generator::{
     ReportSchedule, build_report_json, build_report_notification, load_report_last_sent_ms, load_report_schedule,
@@ -63,7 +64,7 @@ fn given_four_agents_and_three_open_alerts_when_the_report_is_built_then_counts_
     add_alert(store.as_ref(), "online1", "yellow", 3000);
 
     // WHEN the report is built 10 seconds after the oldest alert
-    let report = build_report_json(store.as_ref(), 11_000).expect("report");
+    let report = build_report_json(store.as_ref(), GLOBAL_TENANT_ID, 11_000).expect("report");
 
     // THEN counts, severities and the oldest-alert ranking are reported
     assert_eq!(report["generated_at"], 11_000);
@@ -91,7 +92,7 @@ fn given_an_empty_fleet_when_the_report_is_built_then_it_has_zero_counts_and_an_
     let store = memory_store();
 
     // WHEN the report is built
-    let report = build_report_json(store.as_ref(), 1000).expect("report");
+    let report = build_report_json(store.as_ref(), GLOBAL_TENANT_ID, 1000).expect("report");
 
     // THEN the report has zero counts and an empty ranking
     assert_eq!(report["agents"]["total"], 0);
@@ -115,7 +116,7 @@ fn given_seven_agents_with_alerts_when_the_report_is_built_then_only_the_five_ol
     }
 
     // WHEN the report is built
-    let report = build_report_json(store.as_ref(), 5000).expect("report");
+    let report = build_report_json(store.as_ref(), GLOBAL_TENANT_ID, 5000).expect("report");
 
     // THEN the five oldest are ranked, oldest first
     let top = report["top_agents_by_alert_age"].as_array().expect("an array");
@@ -134,7 +135,7 @@ fn given_no_report_webhook_when_the_notification_is_built_then_there_is_nothing_
     // WHEN the notification is built
     // THEN there is nothing to send
     assert!(
-        build_report_notification(store.as_ref(), 1000)
+        build_report_notification(store.as_ref(), GLOBAL_TENANT_ID, 1000)
             .expect("notification")
             .is_none()
     );
@@ -145,13 +146,13 @@ fn given_a_private_report_webhook_url_when_the_notification_is_built_then_the_se
     // GIVEN a private report webhook URL
     let store = memory_store();
     store
-        .set_setting("reports.webhook_url", "http://127.0.0.1/hook")
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("reports.webhook_url", "http://127.0.0.1/hook")])
         .expect("set");
 
     // WHEN the notification is built
     // THEN the security check refuses it
     assert!(
-        build_report_notification(store.as_ref(), 1000)
+        build_report_notification(store.as_ref(), GLOBAL_TENANT_ID, 1000)
             .expect("notification")
             .is_none()
     );
@@ -163,11 +164,14 @@ fn given_a_valid_report_webhook_url_when_the_notification_is_built_then_it_targe
     // GIVEN a valid report webhook URL
     let store = memory_store();
     store
-        .set_setting("reports.webhook_url", "http://hooks.example.net:8080/digest")
+        .set_tenant_settings(
+            GLOBAL_TENANT_ID,
+            &[("reports.webhook_url", "http://hooks.example.net:8080/digest")],
+        )
         .expect("set");
 
     // WHEN the notification is built
-    let notification = build_report_notification(store.as_ref(), 1234)
+    let notification = build_report_notification(store.as_ref(), GLOBAL_TENANT_ID, 1234)
         .expect("notification")
         .expect("a notification");
 
@@ -192,7 +196,7 @@ fn given_no_schedule_settings_when_the_schedule_is_loaded_then_the_defaults_are_
     let store = memory_store();
 
     // WHEN the schedule is loaded
-    let schedule = load_report_schedule(store.as_ref()).expect("schedule");
+    let schedule = load_report_schedule(store.as_ref(), GLOBAL_TENANT_ID).expect("schedule");
 
     // THEN the defaults are daily at 08:00 UTC
     assert!(!schedule.weekly);
@@ -204,12 +208,18 @@ fn given_no_schedule_settings_when_the_schedule_is_loaded_then_the_defaults_are_
 fn given_weekly_settings_when_the_schedule_is_loaded_then_they_are_used() {
     // GIVEN weekly settings
     let store = memory_store();
-    store.set_setting("reports.schedule", "weekly").expect("set");
-    store.set_setting("reports.hour", "17").expect("set");
-    store.set_setting("reports.day_of_week", "5").expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("reports.schedule", "weekly")])
+        .expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("reports.hour", "17")])
+        .expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("reports.day_of_week", "5")])
+        .expect("set");
 
     // WHEN the schedule is loaded
-    let schedule = load_report_schedule(store.as_ref()).expect("schedule");
+    let schedule = load_report_schedule(store.as_ref(), GLOBAL_TENANT_ID).expect("schedule");
 
     // THEN they are used
     assert!(schedule.weekly);
@@ -221,11 +231,15 @@ fn given_weekly_settings_when_the_schedule_is_loaded_then_they_are_used() {
 fn given_malformed_or_out_of_range_values_when_the_schedule_is_loaded_then_the_defaults_are_used() {
     // GIVEN malformed or out-of-range values
     let store = memory_store();
-    store.set_setting("reports.hour", "banana").expect("set");
-    store.set_setting("reports.day_of_week", "9").expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("reports.hour", "banana")])
+        .expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("reports.day_of_week", "9")])
+        .expect("set");
 
     // WHEN the schedule is loaded
-    let schedule = load_report_schedule(store.as_ref()).expect("schedule");
+    let schedule = load_report_schedule(store.as_ref(), GLOBAL_TENANT_ID).expect("schedule");
 
     // THEN they fall back to the defaults instead of failing
     assert_eq!(schedule.hour, 8);
@@ -236,11 +250,18 @@ fn given_malformed_or_out_of_range_values_when_the_schedule_is_loaded_then_the_d
 fn given_an_hour_of_24_when_the_schedule_is_loaded_then_the_default_hour_is_used() {
     // GIVEN an hour of 24
     let store = memory_store();
-    store.set_setting("reports.hour", "24").expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("reports.hour", "24")])
+        .expect("set");
 
     // WHEN the schedule is loaded
     // THEN the default hour is used
-    assert_eq!(load_report_schedule(store.as_ref()).expect("schedule").hour, 8);
+    assert_eq!(
+        load_report_schedule(store.as_ref(), GLOBAL_TENANT_ID)
+            .expect("schedule")
+            .hour,
+        8
+    );
 }
 
 const DAILY_8: ReportSchedule = ReportSchedule {
@@ -356,9 +377,11 @@ fn given_a_store_with_reports_last_sent_ms_set_when_it_is_read_then_only_a_whole
     let store = memory_store();
     let last_sent = |value: Option<&str>| {
         if let Some(value) = value {
-            store.set_setting("reports.last_sent_ms", value).expect("set");
+            store
+                .set_tenant_settings(GLOBAL_TENANT_ID, &[("reports.last_sent_ms", value)])
+                .expect("set");
         }
-        load_report_last_sent_ms(store.as_ref()).expect("last sent")
+        load_report_last_sent_ms(store.as_ref(), GLOBAL_TENANT_ID).expect("last sent")
     };
 
     // WHEN it is read
@@ -376,14 +399,17 @@ fn given_a_report_url_the_client_refuses_when_the_report_is_built_then_the_warni
     let log = CapturedLog::new();
     let store = memory_store();
     store
-        .set_setting(
-            "reports.webhook_url",
-            "https://reports.example.com/in/secret-token?key=hunter2",
+        .set_tenant_settings(
+            GLOBAL_TENANT_ID,
+            &[(
+                "reports.webhook_url",
+                "https://reports.example.com/in/secret-token?key=hunter2",
+            )],
         )
         .expect("set");
 
     // WHEN the report notification is built
-    let notification = build_report_notification(store.as_ref(), 1000).expect("build");
+    let notification = build_report_notification(store.as_ref(), GLOBAL_TENANT_ID, 1000).expect("build");
 
     // THEN there is none, and the warning keeps the token out of the log (PR #203 review)
     assert!(notification.is_none());
@@ -391,4 +417,102 @@ fn given_a_report_url_the_client_refuses_when_the_report_is_built_then_the_warni
     let text = log.read();
     assert!(text.contains("https://reports.example.com"), "{text}");
     assert!(!text.contains("secret-token") && !text.contains("hunter2"), "{text}");
+}
+
+// ── Each tenant's own digest (ADR-0018) ──────────────────────────────────────
+
+fn add_agent_in(store: &dyn Store, tenant_id: i64, id: &str) {
+    store
+        .upsert_agent(&AgentRecord {
+            agent_id: id.to_string(),
+            tenant_id,
+            hostname: format!("{id}-host"),
+            approved: true,
+            connected: true,
+            last_seen: 1,
+            ..AgentRecord::default()
+        })
+        .expect("insert an agent");
+}
+
+#[test]
+fn given_two_tenants_when_one_tenants_report_is_built_then_it_counts_only_its_agents_and_alerts() {
+    // GIVEN the global tenant with one agent and an alert, and another tenant
+    // with two agents and two alerts
+    let store = memory_store();
+    let other = store.create_tenant("Other", 1).expect("create").expect("a free name");
+    add_agent_in(store.as_ref(), GLOBAL_TENANT_ID, "global-1");
+    add_agent_in(store.as_ref(), other, "other-1");
+    add_agent_in(store.as_ref(), other, "other-2");
+    add_alert(store.as_ref(), "global-1", "red", 1000);
+    add_alert(store.as_ref(), "other-1", "amber", 2000);
+    add_alert(store.as_ref(), "other-2", "yellow", 3000);
+
+    // WHEN each tenant's report is built
+    let global = build_report_json(store.as_ref(), GLOBAL_TENANT_ID, 10_000).expect("report");
+    let other_report = build_report_json(store.as_ref(), other, 10_000).expect("report");
+
+    // THEN each counts only its own agents and alerts
+    assert_eq!(global["agents"]["total"], 1);
+    assert_eq!(global["alerts"]["total"], 1);
+    assert_eq!(global["alerts"]["red"], 1);
+    assert_eq!(global["top_agents_by_alert_age"][0]["agent_id"], "global-1");
+    assert_eq!(other_report["agents"]["total"], 2);
+    assert_eq!(other_report["alerts"]["total"], 2);
+    assert_eq!(other_report["alerts"]["red"], 0);
+    let ids: Vec<&str> = other_report["top_agents_by_alert_age"]
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|entry| entry["agent_id"].as_str().expect("a string"))
+        .collect();
+    assert_eq!(ids, ["other-1", "other-2"]);
+}
+
+#[test]
+fn given_two_tenants_with_their_own_report_settings_when_each_is_read_then_each_has_its_own() {
+    // GIVEN the global tenant on a weekly schedule with a webhook, and another
+    // tenant with no report settings
+    let store = memory_store();
+    let other = store.create_tenant("Other", 1).expect("create").expect("a free name");
+    store
+        .set_tenant_settings(
+            GLOBAL_TENANT_ID,
+            &[
+                ("reports.schedule", "weekly"),
+                ("reports.hour", "17"),
+                ("reports.webhook_url", "http://hooks.example.net/digest"),
+                ("reports.last_sent_ms", "5000"),
+            ],
+        )
+        .expect("set");
+
+    // WHEN each tenant's schedule, last-sent time and notification are read
+    // THEN the global tenant has its own, and the other tenant the defaults and nothing to send
+    assert_eq!(
+        load_report_schedule(store.as_ref(), GLOBAL_TENANT_ID).expect("schedule"),
+        ReportSchedule {
+            weekly: true,
+            hour: 17,
+            day_of_week: 1
+        }
+    );
+    assert_eq!(
+        load_report_schedule(store.as_ref(), other).expect("schedule"),
+        ReportSchedule::default()
+    );
+    assert_eq!(
+        load_report_last_sent_ms(store.as_ref(), GLOBAL_TENANT_ID).expect("last sent"),
+        5000
+    );
+    assert_eq!(load_report_last_sent_ms(store.as_ref(), other).expect("last sent"), 0);
+    let notification = build_report_notification(store.as_ref(), GLOBAL_TENANT_ID, 1000)
+        .expect("build")
+        .expect("a notification");
+    assert_eq!(notification.tenant_id, GLOBAL_TENANT_ID);
+    assert!(
+        build_report_notification(store.as_ref(), other, 1000)
+            .expect("build")
+            .is_none()
+    );
 }

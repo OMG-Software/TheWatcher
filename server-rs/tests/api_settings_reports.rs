@@ -1,11 +1,12 @@
 //! `POST /api/reports/send` (no C++ scenario covers the route beyond the role
 //! table of `api_authorization_matrix_test.cpp`; these pin its permissions and
-//! its answer without reaching the network). The report is a global-tenant
-//! feature: settings and reports belong to the whole server (ADR-0018).
+//! its answer without reaching the network). Each tenant has its own report,
+//! covering its own agents (ADR-0018).
 
 mod support;
 
 use serde_json::json;
+use support::api::GLOBAL_TENANT_ID;
 use support::api_config::AccessWorld;
 use support::http_listener::HttpListener;
 
@@ -17,11 +18,29 @@ fn given_no_report_webhook_when_a_global_tenant_admin_sends_a_report_then_sent_i
     // WHEN a global-tenant admin sends a report
     let res = w.fx.request("POST", "/api/reports/send", "admin", None);
 
-    // THEN nothing was sent, and the generated report is in the answer
+    // THEN nothing was sent, and the generated report is in the answer:
+    // the global tenant's, which has no agents of its own
     assert_eq!(res.status, 200);
     assert_eq!(res.body["sent"], false);
     assert!(res.body["report"].is_object());
-    assert_eq!(res.body["report"]["agents"]["total"], 2);
+    assert_eq!(res.body["report"]["agents"]["total"], 0);
+}
+
+#[test]
+fn given_two_tenants_with_an_agent_each_when_each_sends_a_report_then_each_report_covers_its_own_tenant() {
+    // GIVEN tenants A and B with one agent each
+    let w = AccessWorld::new();
+    w.fx.add_agent_in(w.tenant_b, "agent-b2", true);
+
+    // WHEN tenant A's operator, and the global admin acting in tenant B, send a report
+    let a = w.fx.request("POST", "/api/reports/send", "a_op", None);
+    let b = w.fx.request_in(w.tenant_b, "POST", "/api/reports/send", "admin", None);
+
+    // THEN each report covers its own tenant's agents
+    assert_eq!(a.status, 200);
+    assert_eq!(a.body["report"]["agents"]["total"], 1);
+    assert_eq!(b.status, 200);
+    assert_eq!(b.body["report"]["agents"]["total"], 2);
 }
 
 #[test]
@@ -31,9 +50,12 @@ fn given_a_loopback_report_webhook_when_a_report_is_sent_then_it_is_refused_and_
     let w = AccessWorld::new();
     let listener = HttpListener::start(1, Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
     w.store()
-        .set_setting(
-            "reports.webhook_url",
-            &format!("http://127.0.0.1:{}/hook", listener.port()),
+        .set_tenant_settings(
+            GLOBAL_TENANT_ID,
+            &[(
+                "reports.webhook_url",
+                &format!("http://127.0.0.1:{}/hook", listener.port()),
+            )],
         )
         .unwrap();
 
@@ -47,16 +69,23 @@ fn given_a_loopback_report_webhook_when_a_report_is_sent_then_it_is_refused_and_
 }
 
 #[test]
-fn given_the_users_when_they_send_a_report_then_only_global_tenant_operators_and_admins_may() {
+fn given_the_users_when_they_send_a_report_then_only_operators_and_admins_may() {
     // GIVEN the access world
     let w = AccessWorld::new();
 
     // WHEN each user sends a report
-    // THEN a global viewer and every user of another tenant, whatever their level, is refused with 403
-    for user in ["global_viewer", "a_admin", "a_op", "a_viewer", "b_op"] {
+    // THEN viewers are refused with 403, and operators and admins of any tenant may
+    for user in ["global_viewer", "a_viewer"] {
         let res = w.fx.request("POST", "/api/reports/send", user, None);
         assert_eq!(res.status, 403, "{user}");
         assert_eq!(res.body, json!({ "error": "permission denied" }));
+    }
+    for user in ["admin", "g_op", "a_admin", "a_op", "b_op"] {
+        assert_eq!(
+            w.fx.request("POST", "/api/reports/send", user, None).status,
+            200,
+            "{user}"
+        );
     }
     assert_eq!(w.fx.request("POST", "/api/reports/send", "", None).status, 401);
 }

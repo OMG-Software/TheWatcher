@@ -15,7 +15,7 @@ export interface NavItem {
   view: DashboardView;
   label: string;
   requiresOperator?: boolean;
-  /** Settings: a global session at operator level or above. */
+  /** Settings: the tenant's operators and admins (`canViewSettings`). */
   requiresSettings?: boolean;
 }
 

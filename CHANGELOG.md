@@ -11,9 +11,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   belongs to one tenant, and an alert to its agent's tenant. A user sees and
   changes only their own tenant's records; a request that names another
   tenant's record is answered `403`, an unknown id `404`. The global tenant
-  (id 1, "Global") holds the built-in admin `thewatcher` and is the only one
-  whose operators and admins read and change the server settings
+  (id 1, "Global") holds the built-in admin `thewatcher`
   ([ADR-0018](docs/adr/0018-the-server-is-multi-tenant-with-a-global-tenant-over-the-others.md)).
+- **Each tenant has its own settings** (ADR-0018): its alert webhook, offline
+  timeout, escalation timeout and scheduled report, with its own schedule and
+  report webhook. `GET` and `PUT /api/settings` and `POST /api/reports/send`
+  act in the tenant the request acts in, for its operators and admins (and
+  global operators and admins working in it); webhook URLs stay admin-only,
+  masked for operators. An alert goes to its agent's tenant's webhook, a
+  tenant's digest covers only its own agents and alerts, and each tenant's
+  agents go offline and its alerts escalate by its own timeouts. A tenant
+  that saved no offline timeout uses the server config's
+  `OFFLINE_AFTER_SECONDS`. A suspended tenant's alerts are not escalated and
+  it gets no digest. Changes are audited as `settings_update`, naming the keys
+  but never a URL. The dashboard's Settings page is offered in every tenant to
+  its operators and admins and says which tenant it changes.
+- `GET` and `PUT /api/control/settings` hold the retention periods, which still
+  cover the whole server, for global admins; the dashboard's Control Panel has
+  a Retention form. Changes are audited as `server_settings_update`.
 - **Each tenant enrolls agents with its own token**
   ([ADR-0021](docs/adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
   Every tenant has one token (48 hexadecimal characters) in the database, the
@@ -47,8 +62,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   Anyone else naming a tenant other than their own gets `403`, before anything
   says whether it exists; a value that is not a tenant id is `400`. Your own
   password and `GET /api/session` do not read the header, so they stay yours
-  whatever it holds, and the server settings answer only in the global
-  tenant. A request may name the session it was made under in
+  whatever it holds, and Control Panel answers only in the global tenant. A request may name the session it was made under in
   `X-TheWatcher-Session` (the `session_id` that `POST /api/login` and
   `GET /api/session` now answer, with `user_id`), and is refused with `412`
   when the cookie now holds another session, even the same user's (sign-in
@@ -121,8 +135,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - **A database from an earlier release is refused.** The server starts only
   from an empty database or one 0.13.0 made, and stops with a message that
   says so otherwise, leaving the database untouched. The database now records
-  its schema version, so a database made by an earlier 0.13.0 development
-  build or by a newer release is refused the same way. Point `DB_PATH` at a new
+  its schema version (4: each tenant's settings are in `tenant_settings`), so
+  a database made by an earlier 0.13.0 development build or by a newer
+  release is refused the same way. Point `DB_PATH` at a new
   file, or `POSTGRES_DSN` at an empty schema, sign in as `thewatcher` with the
   new generated password, and enroll the agents again
   ([ADR-0023](docs/adr/0023-the-multi-tenant-release-starts-from-an-empty-database.md)).
@@ -160,10 +175,19 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   ([ADR-0022](docs/adr/0022-tenants-share-the-servers-one-curve-key.md)).
 - An unknown agent id is `404` for every user; a group user used to get
   `403`.
-- `PUT /api/settings` answers `400` with the allowed range for a
-  `status_history_retention_days`, `alerts_retention_days` or
-  `log_matches_retention_days` outside 1 to 3650, as for its other numeric
-  settings. It was a generic `500`, carried over from the C++ server.
+- The retention periods moved from `/api/settings` to
+  `/api/control/settings`, and from the dashboard's Settings page to Control
+  Panel: they cover the whole server, and only global admins change them (a
+  global operator used to). `PUT /api/settings` answers `400` for a retention
+  field, naming the route to use. `PUT /api/control/settings` answers `400`
+  with the allowed range for a period outside it (1 to 365 days for metrics,
+  1 to 3650 for the others); the C++ server answered a generic `500`.
+- `PUT /api/settings` refuses a webhook URL the server would never send to
+  (`400`): one that is not plain `http://`, carries credentials, or names a
+  loopback, private, link-local or other restricted host. Such a URL used to
+  be saved and then skipped at every alert. Every tenant's webhooks are held
+  to this rule, and to ADR-0015's check of the addresses a name resolves to
+  ([ADR-0024](docs/adr/0024-every-tenants-webhooks-stay-off-internal-addresses.md)).
 - Audit log fields hold 256 bytes, up from 128, so a login of the longest
   allowed length is never cut. A longer value is cut to 253 bytes and ends in
   `...`, so a field is never longer than 256 bytes.

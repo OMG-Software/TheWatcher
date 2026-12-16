@@ -113,7 +113,7 @@ answer allows `Content-Type, X-TheWatcher-Tenant, X-TheWatcher-Session`.
   Passwords may; they are only hashed. A path whose id or name decodes to text
   with a NUL character (`%00`) matches no route: `404` with no body.
 - A request that changes several things changes all of them or none: a
-  `PUT /api/settings` with one invalid field stores none of the others, and a
+  `PUT /api/settings` (and `PUT /api/control/settings`) with one invalid field stores none of the others, and a
   user is created together with their first group or not at all.
 - A number that must be an integer (`interval_seconds`, `limit`, the collector
   config intervals, the `settings` fields, `until_ms`, `start_ms`, `end_ms`, each
@@ -332,11 +332,17 @@ when public, visible to everyone in the tenant.
 
 ## Settings and reports
 
+Each tenant has its own settings (ADR-0018): its alert webhook, offline and
+escalation timeouts, and scheduled report. They are read and changed in the
+tenant the request acts in, so a global operator or admin changes another
+tenant's by naming it in `X-TheWatcher-Tenant`. The retention periods cover the
+whole server and are in [Control Panel](#tenants-and-control-panel).
+
 | Route | Level | Request | Response and errors |
 | --- | --- | --- | --- |
-| `GET /api/settings` | global operator | none | `{webhook_url, offline_after_seconds, escalation_timeout_seconds, metrics_retention_days, status_history_retention_days, alerts_retention_days, log_matches_retention_days, reports_enabled, reports_schedule, reports_hour, reports_day_of_week, reports_webhook_url}`. A stored value that is not a number is reported as its default. An operator sees the webhook URLs masked and `webhooks_masked: true`. |
-| `PUT /api/settings` | global operator | any of the fields above | `{ok}`. Each field has its own type: a whole number for the numeric settings, a boolean for `reports_enabled`, a string for `reports_schedule` and the webhook URLs. A field of the wrong type, or a value outside what it allows, is `400`, and then nothing is stored. Allowed: `offline_after_seconds` 10 to 86400, `escalation_timeout_seconds` 60 to 604800, `metrics_retention_days` 1 to 365, `status_history_retention_days`, `alerts_retention_days` and `log_matches_retention_days` 1 to 3650, `reports_schedule` `daily` or `weekly`, `reports_hour` 0 to 23, `reports_day_of_week` 0 to 6, a webhook URL at most 2048 bytes. Only an admin may change a webhook URL (`403` otherwise); the masked form or an omitted field means unchanged. |
-| `POST /api/reports/send` | global operator | none | `{sent, report}`; builds and sends the fleet digest now. |
+| `GET /api/settings` | operator | none | The acting tenant's `{webhook_url, offline_after_seconds, escalation_timeout_seconds, reports_enabled, reports_schedule, reports_hour, reports_day_of_week, reports_webhook_url, webhooks_masked}`. A stored value that is not a number is reported as its default. An operator sees the webhook URLs masked and `webhooks_masked: true`; an admin sees them whole. |
+| `PUT /api/settings` | operator | any of the fields above but `webhooks_masked` | `{ok}`. Each field has its own type: a whole number for the numeric settings, a boolean for `reports_enabled`, a string for `reports_schedule` and the webhook URLs. A field of the wrong type, or a value outside what it allows, is `400`, and then nothing is stored. Allowed: `offline_after_seconds` 10 to 86400, `escalation_timeout_seconds` 60 to 604800, `reports_schedule` `daily` or `weekly`, `reports_hour` 0 to 23, `reports_day_of_week` 0 to 6, a webhook URL empty (off) or a plain `http://` URL at most 2048 bytes whose host is not a loopback, private or other restricted address ([ADR-0024](adr/0024-every-tenants-webhooks-stay-off-internal-addresses.md)). A retention field is `400`: it is a server setting. Only an admin may change a webhook URL (`403` otherwise); the masked form or an omitted field means unchanged. Audited as `settings_update` with the keys changed, never the values. |
+| `POST /api/reports/send` | operator | none | `{sent, report}`; builds the acting tenant's fleet digest and sends it to its report webhook now. |
 
 ## Tenants and Control Panel
 
@@ -352,6 +358,8 @@ there are no cross-tenant action routes.
 | `PUT /api/tenants/:id` | global admin | `{name}` | `{ok}`; renames the tenant, the global one included. `400` as above, `404` unknown tenant, `409` the name is taken. Audited as `tenant_rename`. |
 | `POST /api/tenants/:id/suspend` | global admin | none | `{ok}`; the tenant's users are signed out and cannot sign in, its approved agents are cut off (their keys are held in ZAP, which refuses new connections; a server restarted meanwhile does not load the keys, which refuses them too; the server drops every frame they send, with CURVE or without, and sends them no command: a command route for one of them answers `409`, and a command queued before the suspension is never sent), and its pending agents cannot be approved. `404` unknown tenant, `409` the global tenant. Audited as `tenant_suspend`. |
 | `POST /api/tenants/:id/resume` | global admin | none | `{ok}`; the users may sign in again (their old sessions stay ended) and the approved agents' keys are accepted again; a connection an agent kept open through the suspension delivers again without reconnecting. `404` unknown tenant, `409` the global tenant. Audited as `tenant_resume`. |
-| `DELETE /api/tenants/:id` | global admin | none | `{ok}`; deletes a suspended tenant with no agents, and with it its groups, users, sessions, views, silences, maintenance windows and runbooks. Delete its agents first, in the tenant. `404` unknown tenant, `409` the global tenant, a tenant that is not suspended, or one that still has agents. Audited as `tenant_delete`. |
+| `DELETE /api/tenants/:id` | global admin | none | `{ok}`; deletes a suspended tenant with no agents, and with it its groups, users, sessions, settings, enrollment token, views, silences, maintenance windows and runbooks. Delete its agents first, in the tenant. `404` unknown tenant, `409` the global tenant, a tenant that is not suspended, or one that still has agents. Audited as `tenant_delete`. |
+| `GET /api/control/settings` | global admin | none | The server's retention periods in days: `{metrics_retention_days, status_history_retention_days, alerts_retention_days, log_matches_retention_days}`. A stored value that is not a number is reported as its default. |
+| `PUT /api/control/settings` | global admin | any of the fields above | `{ok}`. Allowed: `metrics_retention_days` 1 to 365, the others 1 to 3650; a value of the wrong type or out of range is `400`, and then nothing is stored. Audited as `server_settings_update` with the keys changed. |
 | `GET /api/control/agents` | global admin | none | Every agent on the server: array of `{agent_id, hostname, platform, ip_address, approved, rejected, connected, maintenance, last_seen, tenant_id, tenant_name}`. |
 | `GET /api/control/users` | global admin | none | Every user on the server by tenant, then login: array of `{user_id, login, level, built_in, disabled, password_change_required, tenant_id, tenant_name}`. |

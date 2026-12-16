@@ -123,7 +123,7 @@ store_scenarios! {
         store.acknowledge_alert(acked_id, "operator1", 1500, "acknowledged").unwrap();
         store.insert_alert(&alert("agent-esc-ack", "memory", "green", "amber", 1000)).unwrap();
         // WHEN escalate_old_alerts is called with a cutoff that covers both alerts
-        store.escalate_old_alerts(5000, 9000).unwrap();
+        store.escalate_old_alerts(GLOBAL_TENANT_ID, 5000, 9000).unwrap();
         // THEN only the unacknowledged alert is escalated
         let alerts = store.list_alerts(false).unwrap();
         let cpu = alerts.iter().find(|a| a.indicator == "cpu").unwrap();

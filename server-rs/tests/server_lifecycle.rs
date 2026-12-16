@@ -11,12 +11,13 @@ use support::background_call::BackgroundCall;
 use support::enrollment_client::{PLACEHOLDER_KEY, enroll, make_enroll_request};
 use support::server_runner::{ServerRunner, make_in_memory_server_config};
 use support::timing::eventually;
+use thewatcher_server::access::GLOBAL_TENANT_ID;
 use thewatcher_server::config::ServerConfig;
 use thewatcher_server::initial_password;
 use thewatcher_server::server::Server;
 use thewatcher_server::server::startup_signal::StartupSignal;
 use thewatcher_server::setting_parse::parse_int_setting;
-use thewatcher_server::store::{SessionRecord, make_store};
+use thewatcher_server::store::{AgentRecord, AlertRecord, SessionRecord, make_store};
 
 /// Server configuration that asks the OS for both ZeroMQ ports.
 fn os_assigned_config() -> ServerConfig {
@@ -200,10 +201,14 @@ fn server_with_corrupt_settings() -> (tempfile::TempDir, ServerRunner) {
     {
         let store = make_store("sqlite", &db_path, &crate::support::initial_admin_password).expect("open the store");
         store
-            .set_setting("escalation_timeout_seconds", "not-a-number")
+            .set_tenant_settings(GLOBAL_TENANT_ID, &[("escalation_timeout_seconds", "not-a-number")])
             .expect("store the setting");
-        store.set_setting("reports.enabled", "true").expect("store the setting");
-        store.set_setting("reports.hour", "eight").expect("store the setting");
+        store
+            .set_tenant_settings(GLOBAL_TENANT_ID, &[("reports.enabled", "true")])
+            .expect("store the setting");
+        store
+            .set_tenant_settings(GLOBAL_TENANT_ID, &[("reports.hour", "eight")])
+            .expect("store the setting");
     }
     let config = ServerConfig {
         db_path,
@@ -376,4 +381,81 @@ fn given_two_servers_with_os_assigned_ports_when_both_have_started_then_each_ans
             "a server did not answer its own enrollment endpoint"
         );
     }
+}
+
+// ── Each tenant's own escalation timeout (ADR-0018) ──────────────────────────
+
+#[test]
+fn given_tenants_with_their_own_escalation_timeouts_when_the_server_ticks_then_only_the_active_tenant_past_its_timeout_escalates()
+ {
+    // GIVEN three tenants, each with an agent and an open alert two minutes old:
+    // the global tenant on the default hour, tenant B on 60 s, and tenant C on
+    // 60 s but suspended
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let db_path = dir.path().join("escalation.db").to_string_lossy().into_owned();
+    let two_minutes_ago = thewatcher_server::server::now_ms() - 120_000;
+    let mut alert_ids = Vec::new();
+    {
+        let store = make_store("sqlite", &db_path, &crate::support::initial_admin_password).expect("open the store");
+        let tenant_b = store.create_tenant("B", 1).expect("create").expect("a free name");
+        let tenant_c = store.create_tenant("C", 1).expect("create").expect("a free name");
+        for tenant in [tenant_b, tenant_c] {
+            store
+                .set_tenant_settings(tenant, &[("escalation_timeout_seconds", "60")])
+                .expect("store the setting");
+        }
+        assert_eq!(store.set_tenant_suspended(tenant_c, true).expect("suspend"), 1);
+        for (tenant_id, agent_id) in [
+            (GLOBAL_TENANT_ID, "agent-global"),
+            (tenant_b, "agent-b"),
+            (tenant_c, "agent-c"),
+        ] {
+            store
+                .upsert_agent(&AgentRecord {
+                    agent_id: agent_id.to_string(),
+                    tenant_id,
+                    approved: true,
+                    ..AgentRecord::default()
+                })
+                .expect("store the agent");
+            let id = store
+                .insert_alert(&AlertRecord {
+                    agent_id: agent_id.to_string(),
+                    indicator: "cpu".to_string(),
+                    old_status: "green".to_string(),
+                    new_status: "red".to_string(),
+                    created_at: two_minutes_ago,
+                    ..AlertRecord::default()
+                })
+                .expect("store the alert");
+            alert_ids.push(id);
+        }
+    }
+    let config = ServerConfig {
+        db_path: db_path.clone(),
+        ..make_in_memory_server_config()
+    };
+    let runner = ServerRunner::new(config);
+    assert!(runner.startup.wait().started);
+    let store = make_store("sqlite", &db_path, &crate::support::initial_admin_password).expect("open the store");
+    let escalated = |alert_id: i64| {
+        store
+            .get_alert(alert_id)
+            .expect("read")
+            .expect("the alert")
+            .escalated_at
+            > 0
+    };
+
+    // WHEN the server's once-a-second checks run
+    // THEN tenant B's alert escalates
+    assert!(eventually(
+        || escalated(alert_ids[1]),
+        Duration::from_secs(5),
+        Duration::from_millis(50)
+    ));
+    // AND the global tenant's (within its hour) and suspended tenant C's do not
+    assert!(!escalated(alert_ids[0]));
+    assert!(!escalated(alert_ids[2]));
+    assert_eq!(runner.error(), None);
 }

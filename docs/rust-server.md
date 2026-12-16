@@ -288,7 +288,7 @@ bug.
   no route (`404`) instead of reaching the store; silence and runbook
   indicators may be 256 bytes, not 64; and a runbook URL whose bracketed host
   is not a valid IPv6 address is refused ([REST API](api.md#requests-and-responses)).
-- **All-or-nothing changes.** `PUT /api/settings` checks every field before it
+- **All-or-nothing changes.** `PUT /api/settings` (and `PUT /api/control/settings`) checks every field before it
   stores any, in one transaction, and a user is created with its group in one
   transaction; the C++ server could keep the first fields of a rejected request
   or a user without its groups. Approving, deleting and configuring agents and

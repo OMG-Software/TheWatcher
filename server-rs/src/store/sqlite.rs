@@ -1875,12 +1875,12 @@ impl Backend for SqliteStore {
         .map(|_| ())
     }
 
-    fn escalate_old_alerts(&mut self, cutoff_ms: i64, now_ms: i64) -> StoreResult<()> {
+    fn escalate_old_alerts(&mut self, tenant_id: i64, cutoff_ms: i64, now_ms: i64) -> StoreResult<()> {
         run(
             &self.conn,
             "UPDATE alerts SET escalated_at=? WHERE deleted_at=0 AND acknowledged_at=0 AND \
-             escalated_at=0 AND created_at<?;",
-            params![now_ms, cutoff_ms],
+             escalated_at=0 AND created_at<? AND agent_id IN (SELECT agent_id FROM agents WHERE tenant_id=?);",
+            params![now_ms, cutoff_ms, tenant_id],
             "step escalate_old_alerts",
         )
         .map(|_| ())
@@ -1980,6 +1980,47 @@ impl Backend for SqliteStore {
             run(&tx, SET_SETTING_SQL, params![key, value], "step set_settings")?;
         }
         tx_commit(tx, "sqlite exec")
+    }
+
+    fn get_tenant_setting(&mut self, tenant_id: i64, key: &str, fallback: &str) -> StoreResult<String> {
+        Ok(first(
+            &self.conn,
+            "SELECT value FROM tenant_settings WHERE tenant_id=? AND key=?;",
+            params![tenant_id, key],
+            "get_tenant_setting",
+            |row| text(row, 0),
+        )?
+        .unwrap_or_else(|| fallback.to_string()))
+    }
+
+    fn list_tenant_setting(&mut self, key: &str) -> StoreResult<Vec<(i64, String)>> {
+        all(
+            &self.conn,
+            "SELECT tenant_id,value FROM tenant_settings WHERE key=? ORDER BY tenant_id;",
+            params![key],
+            "list_tenant_setting",
+            |row| Ok((int(row, 0)?, text(row, 1)?)),
+        )
+    }
+
+    fn set_tenant_settings(&mut self, tenant_id: i64, settings: &[(&str, &str)]) -> StoreResult<bool> {
+        // IMMEDIATE: the tenant cannot be deleted between the check and the
+        // writes.
+        in_tx(&mut self.conn, true, |c| {
+            if tenant_flags(c, tenant_id)?.is_none() {
+                return Ok((false, false));
+            }
+            for &(key, value) in settings {
+                run(
+                    c,
+                    "INSERT INTO tenant_settings(tenant_id,key,value) VALUES(?,?,?) \
+                     ON CONFLICT(tenant_id,key) DO UPDATE SET value=excluded.value;",
+                    params![tenant_id, key, value],
+                    "step set_tenant_settings",
+                )?;
+            }
+            Ok((true, true))
+        })
     }
 
     fn create_silence(&mut self, rec: &SilenceRecord) -> StoreResult<i64> {

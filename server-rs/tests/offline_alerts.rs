@@ -210,7 +210,9 @@ const NOW: i64 = 1_000_000;
 fn given_offline_after_300_saved_and_an_agent_silent_120s_when_checked_with_default_60_then_it_is_still_online() {
     // GIVEN offline_after_seconds=300 set in the store and an agent silent for 120 s
     let store = memory_store();
-    store.set_setting("offline_after_seconds", "300").expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "300")])
+        .expect("set");
     put_agent(store.as_ref(), "agent-quiet", NOW - 120_000, 5, true);
 
     // WHEN the offline check runs with a configured default of 60 s
@@ -227,7 +229,9 @@ fn given_offline_after_300_saved_and_an_agent_silent_120s_when_checked_with_defa
 fn given_offline_after_300_saved_when_the_agent_has_been_silent_301s_then_it_goes_offline() {
     // GIVEN offline_after_seconds=300 set in the store
     let store = memory_store();
-    store.set_setting("offline_after_seconds", "300").expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "300")])
+        .expect("set");
 
     // WHEN the agent has been silent for 301 s
     put_agent(store.as_ref(), "agent-quiet", NOW - 301_000, 5, true);
@@ -293,7 +297,9 @@ fn given_a_saved_non_positive_setting_when_the_offline_check_runs_with_a_positiv
 {
     // GIVEN an agent silent for a long time and offline_after_seconds=0 saved in the store
     let store = memory_store();
-    store.set_setting("offline_after_seconds", "0").expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "0")])
+        .expect("set");
     put_agent(store.as_ref(), "agent-never-off", 1, 5, true);
 
     // WHEN the offline check runs with a positive configured default
@@ -313,9 +319,16 @@ fn given_no_setting_when_the_timeout_is_computed_then_the_configured_default_is_
 
     // WHEN the timeout is computed
     // THEN the configured default is used when no setting is saved
-    assert_eq!(offline_alerts(&store, 60).timeout_seconds_for(5).expect("timeout"), 60);
     assert_eq!(
-        offline_alerts(&store, 60).timeout_seconds_for(60).expect("timeout"),
+        offline_alerts(&store, 60)
+            .timeout_seconds_for(GLOBAL_TENANT_ID, 5)
+            .expect("timeout"),
+        60
+    );
+    assert_eq!(
+        offline_alerts(&store, 60)
+            .timeout_seconds_for(GLOBAL_TENANT_ID, 60)
+            .expect("timeout"),
         180
     );
 }
@@ -324,11 +337,18 @@ fn given_no_setting_when_the_timeout_is_computed_then_the_configured_default_is_
 fn given_a_saved_setting_when_the_timeout_is_computed_then_it_replaces_the_default() {
     // GIVEN the setting is saved
     let store = memory_store();
-    store.set_setting("offline_after_seconds", "300").expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "300")])
+        .expect("set");
 
     // WHEN the timeout is computed
     // THEN it replaces the default
-    assert_eq!(offline_alerts(&store, 60).timeout_seconds_for(5).expect("timeout"), 300);
+    assert_eq!(
+        offline_alerts(&store, 60)
+            .timeout_seconds_for(GLOBAL_TENANT_ID, 5)
+            .expect("timeout"),
+        300
+    );
 }
 
 #[test]
@@ -338,38 +358,66 @@ fn given_detection_disabled_by_the_setting_or_the_default_when_the_timeout_is_co
 
     // WHEN the timeout is computed
     // THEN the timeout is 0
-    assert_eq!(offline_alerts(&store, 0).timeout_seconds_for(5).expect("timeout"), 0);
-    store.set_setting("offline_after_seconds", "-1").expect("set");
-    assert_eq!(offline_alerts(&store, 60).timeout_seconds_for(5).expect("timeout"), 0);
+    assert_eq!(
+        offline_alerts(&store, 0)
+            .timeout_seconds_for(GLOBAL_TENANT_ID, 5)
+            .expect("timeout"),
+        0
+    );
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "-1")])
+        .expect("set");
+    assert_eq!(
+        offline_alerts(&store, 60)
+            .timeout_seconds_for(GLOBAL_TENANT_ID, 5)
+            .expect("timeout"),
+        0
+    );
 }
 
 #[test]
 fn given_an_unparsable_setting_when_the_timeout_is_computed_then_the_configured_default_is_used() {
     // GIVEN a saved setting that is not a number
     let store = memory_store();
-    store.set_setting("offline_after_seconds", "soon").expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "soon")])
+        .expect("set");
 
     // WHEN the timeout is computed
     // THEN the configured default is used
-    assert_eq!(offline_alerts(&store, 60).timeout_seconds_for(5).expect("timeout"), 60);
+    assert_eq!(
+        offline_alerts(&store, 60)
+            .timeout_seconds_for(GLOBAL_TENANT_ID, 5)
+            .expect("timeout"),
+        60
+    );
 }
 
 #[test]
 fn given_detection_disabled_in_the_config_and_120_saved_when_the_timeout_is_computed_then_the_saved_setting_decides() {
     // GIVEN a config with offline detection disabled and offline_after_seconds=120 saved in the store
     let store = memory_store();
-    store.set_setting("offline_after_seconds", "120").expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "120")])
+        .expect("set");
 
     // WHEN the timeout is computed
     // THEN the timeout is the saved setting, which also decides route expiry
-    assert_eq!(offline_alerts(&store, 0).timeout_seconds_for(5).expect("timeout"), 120);
+    assert_eq!(
+        offline_alerts(&store, 0)
+            .timeout_seconds_for(GLOBAL_TENANT_ID, 5)
+            .expect("timeout"),
+        120
+    );
 }
 
 #[test]
 fn given_detection_disabled_in_the_config_and_120_saved_when_the_agent_is_silent_past_it_then_it_is_marked_offline() {
     // GIVEN a config with offline detection disabled and offline_after_seconds=120 saved in the store
     let store = memory_store();
-    store.set_setting("offline_after_seconds", "120").expect("set");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "120")])
+        .expect("set");
     put_agent(store.as_ref(), "agent-runtime-on", 1_000_000 - 200_000, 5, true);
 
     // WHEN the agent has been silent past the saved setting
@@ -436,7 +484,7 @@ fn given_detection_disabled_by_a_non_positive_default_when_the_scan_runs_then_no
     let raised = offline.raise_for_offline_agents(NOW).expect("scan");
 
     // THEN nothing is marked offline and nothing alerts
-    assert!(!offline.detection_enabled().expect("enabled"));
+    assert!(!offline.detection_enabled(GLOBAL_TENANT_ID).expect("enabled"));
     assert_eq!(raised, 0);
     assert!(connected(store.as_ref(), "agent-silent"));
     assert!(store.list_alerts(false).expect("alerts").is_empty());
@@ -552,13 +600,19 @@ impl FaultyStore {
 
     fn break_settings(&self) {
         self.raw
-            .execute_batch("ALTER TABLE server_settings RENAME TO server_settings_away;")
+            .execute_batch(
+                "ALTER TABLE server_settings RENAME TO server_settings_away; \
+                 ALTER TABLE tenant_settings RENAME TO tenant_settings_away;",
+            )
             .unwrap();
     }
 
     fn repair_settings(&self) {
         self.raw
-            .execute_batch("ALTER TABLE server_settings_away RENAME TO server_settings;")
+            .execute_batch(
+                "ALTER TABLE server_settings_away RENAME TO server_settings; \
+                 ALTER TABLE tenant_settings_away RENAME TO tenant_settings;",
+            )
             .unwrap();
     }
 
@@ -637,18 +691,22 @@ fn given_a_mark_whose_clear_failed_to_save_when_the_agent_is_seen_again_then_the
 fn given_route_timeouts_read_for_a_tick_when_the_setting_changes_then_they_keep_the_value_read() {
     // GIVEN route timeouts read once, with offline_after_seconds saved as 120
     let store = memory_store();
-    store.set_setting("offline_after_seconds", "120").unwrap();
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "120")])
+        .unwrap();
     let mut alerts = offline_alerts(&store, 60);
     let timeouts = alerts.route_timeouts().unwrap();
 
     // WHEN the setting is changed to 0, turning offline detection off
-    store.set_setting("offline_after_seconds", "0").unwrap();
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "0")])
+        .unwrap();
 
     // THEN every route of that tick still gets the value read (the store is not
     // read again per route), and the next tick's read sees the change
-    assert_eq!(timeouts.seconds_for(5), 120);
-    assert_eq!(timeouts.seconds_for(60), 180);
-    assert_eq!(alerts.route_timeouts().unwrap().seconds_for(5), 15);
+    assert_eq!(timeouts.seconds_for(GLOBAL_TENANT_ID, 5), 120);
+    assert_eq!(timeouts.seconds_for(GLOBAL_TENANT_ID, 60), 180);
+    assert_eq!(alerts.route_timeouts().unwrap().seconds_for(GLOBAL_TENANT_ID, 5), 15);
 }
 
 #[test]
@@ -656,17 +714,19 @@ fn given_offline_detection_off_when_a_route_timeout_is_computed_then_it_is_three
  {
     // GIVEN offline detection turned off by the saved setting
     let store = memory_store();
-    store.set_setting("offline_after_seconds", "0").unwrap();
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "0")])
+        .unwrap();
     let mut alerts = offline_alerts(&store, 60);
     let timeouts = alerts.route_timeouts().unwrap();
 
     // WHEN route timeouts are computed for several heartbeat intervals
     // THEN each is three heartbeats, with a missing or invalid heartbeat taken
     // as the shortest valid one (1 s)
-    assert_eq!(timeouts.seconds_for(5), 15);
-    assert_eq!(timeouts.seconds_for(60), 180);
-    assert_eq!(timeouts.seconds_for(0), 3);
-    assert_eq!(timeouts.seconds_for(-4), 3);
+    assert_eq!(timeouts.seconds_for(GLOBAL_TENANT_ID, 5), 15);
+    assert_eq!(timeouts.seconds_for(GLOBAL_TENANT_ID, 60), 180);
+    assert_eq!(timeouts.seconds_for(GLOBAL_TENANT_ID, 0), 3);
+    assert_eq!(timeouts.seconds_for(GLOBAL_TENANT_ID, -4), 3);
 }
 
 #[test]
@@ -674,23 +734,28 @@ fn given_offline_detection_on_with_a_one_second_base_when_the_heartbeat_is_not_p
  {
     // GIVEN offline detection on with the shortest base, 1 s
     let store = memory_store();
-    store.set_setting("offline_after_seconds", "1").unwrap();
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "1")])
+        .unwrap();
     let mut alerts = offline_alerts(&store, 60);
     let timeouts = alerts.route_timeouts().unwrap();
 
     // WHEN route timeouts are computed for a missing or invalid heartbeat
     // THEN the heartbeat counts as the shortest valid one (1 s), as with
     // detection off: three heartbeats, never the 1 s base alone
-    assert_eq!(timeouts.seconds_for(0), 3);
-    assert_eq!(timeouts.seconds_for(-4), 3);
-    assert_eq!(timeouts.seconds_for(1), 3);
+    assert_eq!(timeouts.seconds_for(GLOBAL_TENANT_ID, 0), 3);
+    assert_eq!(timeouts.seconds_for(GLOBAL_TENANT_ID, -4), 3);
+    assert_eq!(timeouts.seconds_for(GLOBAL_TENANT_ID, 1), 3);
 }
 
 #[test]
 fn given_route_timeouts_read_once_when_the_settings_can_no_longer_be_read_then_the_last_read_ones_are_kept() {
     // GIVEN route timeouts read once with offline_after_seconds saved as 120
     let faulty = FaultyStore::new();
-    faulty.store.set_setting("offline_after_seconds", "120").unwrap();
+    faulty
+        .store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "120")])
+        .unwrap();
     let mut alerts = OfflineAlerts::new(Arc::clone(&faulty.store), pipeline_for(&faulty.store), 60).unwrap();
     alerts.route_timeouts().unwrap();
 
@@ -700,7 +765,7 @@ fn given_route_timeouts_read_once_when_the_settings_can_no_longer_be_read_then_t
 
     // THEN the read fails, and the timeouts read before are the ones to use
     assert!(read.is_err());
-    assert_eq!(alerts.last_route_timeouts().seconds_for(5), 120);
+    assert_eq!(alerts.last_route_timeouts().seconds_for(GLOBAL_TENANT_ID, 5), 120);
 }
 
 #[test]
@@ -715,5 +780,84 @@ fn given_settings_that_have_never_been_read_when_the_route_timeouts_are_needed_t
 
     // THEN the configured default is the one to use
     assert!(read.is_err());
-    assert_eq!(alerts.last_route_timeouts().seconds_for(5), 45);
+    assert_eq!(alerts.last_route_timeouts().seconds_for(GLOBAL_TENANT_ID, 5), 45);
+}
+
+// -- Each tenant's own offline timeout (ADR-0018) ------------------------------
+
+#[test]
+fn given_two_tenants_with_their_own_offline_timeouts_when_both_agents_are_silent_200s_then_only_the_shorter_ones_goes_offline()
+ {
+    // GIVEN the global tenant at 120 s and another tenant at 600 s, each with
+    // an agent silent for 200 s
+    let store = memory_store();
+    let other = store.create_tenant("Other", 1).expect("create").expect("a free name");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "120")])
+        .expect("set");
+    store
+        .set_tenant_settings(other, &[("offline_after_seconds", "600")])
+        .expect("set");
+    put_agent(store.as_ref(), "global-agent", NOW - 200_000, 5, true);
+    put_agent_in(store.as_ref(), other, "other-agent", NOW - 200_000, 5, true);
+
+    // WHEN the scan runs
+    let raised = offline_alerts(&store, 60).raise_for_offline_agents(NOW).expect("scan");
+
+    // THEN only the global tenant's agent goes offline and alerts
+    assert_eq!(raised, 1);
+    assert!(!connected(store.as_ref(), "global-agent"));
+    assert!(connected(store.as_ref(), "other-agent"));
+}
+
+#[test]
+fn given_one_tenant_with_offline_detection_off_when_the_scan_runs_then_its_agents_neither_go_offline_nor_alert() {
+    // GIVEN another tenant that turned offline detection off, with a silent
+    // agent and a disconnected one, and a silent agent in the global tenant
+    let store = memory_store();
+    let other = store.create_tenant("Other", 1).expect("create").expect("a free name");
+    store
+        .set_tenant_settings(other, &[("offline_after_seconds", "0")])
+        .expect("set");
+    put_agent_in(store.as_ref(), other, "other-silent", 1, 5, true);
+    put_agent_in(store.as_ref(), other, "other-gone", 1, 5, false);
+    put_agent(store.as_ref(), "global-silent", 1, 5, true);
+    let offline = offline_alerts(&store, 60);
+
+    // WHEN the scan runs
+    let raised = offline.raise_for_offline_agents(NOW).expect("scan");
+
+    // THEN only the global tenant's agent is marked offline and alerted
+    assert!(!offline.detection_enabled(other).expect("enabled"));
+    assert!(offline.detection_enabled(GLOBAL_TENANT_ID).expect("enabled"));
+    assert_eq!(raised, 1);
+    assert!(connected(store.as_ref(), "other-silent"));
+    let alerts = store.list_alerts(false).expect("alerts");
+    assert_eq!(alerts.len(), 1);
+    assert_eq!(alerts[0].agent_id, "global-silent");
+}
+
+#[test]
+fn given_route_timeouts_read_for_a_tick_then_each_tenant_has_its_own_and_the_rest_the_default() {
+    // GIVEN two tenants with their own settings and one without
+    let store = memory_store();
+    let other = store.create_tenant("Other", 1).expect("create").expect("a free name");
+    let plain = store.create_tenant("Plain", 1).expect("create").expect("a free name");
+    store
+        .set_tenant_settings(GLOBAL_TENANT_ID, &[("offline_after_seconds", "120")])
+        .expect("set");
+    store
+        .set_tenant_settings(other, &[("offline_after_seconds", "0")])
+        .expect("set");
+    let mut alerts = offline_alerts(&store, 45);
+
+    // WHEN the route timeouts are read
+    let timeouts = alerts.route_timeouts().unwrap();
+
+    // THEN each tenant's route timeout follows its own setting, and the
+    // tenant without one follows the configured default
+    assert_eq!(timeouts.seconds_for(GLOBAL_TENANT_ID, 5), 120);
+    assert_eq!(timeouts.seconds_for(other, 5), 15);
+    assert_eq!(timeouts.seconds_for(plain, 5), 45);
+    assert_eq!(timeouts.offline_seconds_for(other, 5), 0);
 }

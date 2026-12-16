@@ -509,7 +509,7 @@ store_scenarios! {
         store.insert_alert(&alert("agent-esc", "cpu", "red", 1000)).unwrap();
         store.insert_alert(&alert("agent-esc", "memory", "yellow", 9000)).unwrap();
         // WHEN escalate_old_alerts is called with a cutoff that only covers the older alert
-        store.escalate_old_alerts(5000, 10000).unwrap();
+        store.escalate_old_alerts(GLOBAL_TENANT_ID, 5000, 10000).unwrap();
         // THEN the old alert has a non-zero escalated_at
         let alerts = store.list_alerts(false).unwrap();
         assert_eq!(alerts.len(), 2);

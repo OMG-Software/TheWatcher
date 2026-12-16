@@ -14,7 +14,7 @@ async function openDashboard(api: FakeApi) {
 const goTo = (label: string) => fireEvent.click(within(screen.getByRole('navigation')).getByRole('button', { name: label }));
 
 const alertRecord = { alert_id: 9, agent_id: 'agent-1', indicator: 'cpu', old_status: 'green', new_status: 'red', message: 'cpu high', created_at: 1000, acknowledged_by: '', acknowledged_at: 0, deleted_at: 0, note: '', escalated_at: 0 };
-const settings = { webhook_url: '', offline_after_seconds: 45, escalation_timeout_seconds: 600, metrics_retention_days: 7, reports_enabled: false, reports_schedule: 'daily', reports_hour: 8, reports_day_of_week: 1, reports_webhook_url: '' };
+const settings = { webhook_url: '', offline_after_seconds: 45, escalation_timeout_seconds: 600, reports_enabled: false, reports_schedule: 'daily', reports_hour: 8, reports_day_of_week: 1, reports_webhook_url: '' };
 
 const alertsApi = () => new FakeApi('admin').on('GET /api/alerts', ok([alertRecord])).on('GET /api/alerts/unacknowledged', ok([alertRecord]));
 const ackModal = () => screen.getByRole('heading', { name: 'Acknowledge alert' }).closest('.modal-panel') as HTMLElement;
@@ -310,7 +310,7 @@ describe('GIVEN settings where only one field was edited', () => {
         gets += 1;
         if (gets === 1) return ok(settings);
         if (gets === 2) return fail(500, 'config unreadable');
-        return ok({ ...settings, webhook_url: 'https://hooks.example.com/a', metrics_retention_days: 90 });
+        return ok({ ...settings, webhook_url: 'https://hooks.example.com/a', escalation_timeout_seconds: 900 });
       })
       .on('PUT /api/settings', ok());
     await openDashboard(api);
@@ -321,11 +321,11 @@ describe('GIVEN settings where only one field was edited', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
 
-    await waitFor(() => expect(screen.getByLabelText('Metrics retention (days)')).toHaveValue(90));
+    await waitFor(() => expect(screen.getByLabelText('Escalation timeout (seconds)')).toHaveValue(900));
     expect(screen.getByLabelText('Webhook URL')).toHaveValue('https://hooks.example.com/a');
   });
 
-  it('WHEN a field is edited and saved THEN the unedited fields are sent with their server values', async () => {
+  it('WHEN a field is edited and saved THEN only that field is sent, and the unedited ones keep their server values', async () => {
     const api = new FakeApi('admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', ok());
     await openDashboard(api);
     goTo('Settings');
@@ -334,7 +334,7 @@ describe('GIVEN settings where only one field was edited', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
 
     await waitFor(() => expect(api.count('PUT /api/settings')).toBe(1));
-    expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ ...settings, offline_after_seconds: 90 });
+    expect(api.calls.find((call) => call.method === 'PUT')?.body).toEqual({ offline_after_seconds: 90 });
   });
 });
 

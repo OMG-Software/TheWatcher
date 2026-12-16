@@ -45,7 +45,7 @@ use crate::report_generator::{
 use crate::retention::run_retention;
 use crate::setting_parse::parse_int_setting;
 use crate::status_engine::StatusEngine;
-use crate::store::{Store, StoreResult, make_store};
+use crate::store::{Store, StoreResult, TenantRecord, make_store};
 use crate::zap::ZapHandler;
 use startup_signal::StartupSignal;
 
@@ -108,14 +108,17 @@ struct DispatchedCommand {
 struct AgentRoute {
     routing_id: Vec<u8>,
     last_frame: Instant,
+    /// The agent's tenant, whose `offline_after_seconds` the route expires by
+    /// (ADR-0018).
+    tenant_id: i64,
     /// The agent's heartbeat interval as last read from the store: on every
     /// frame (the frame handler reads the agent's record anyway) and on every
     /// route expiry. Expiry uses it as is when the store cannot be read.
     heartbeat_seconds: i32,
 }
 
-/// Scheduled digest delivery state (#49). The last-sent time itself is
-/// persisted in the `reports.last_sent_ms` setting.
+/// One tenant's scheduled digest delivery state (#49). The last-sent time
+/// itself is persisted in the tenant's `reports.last_sent_ms` setting.
 #[derive(Default)]
 struct ReportState {
     in_flight: bool,
@@ -146,7 +149,8 @@ struct LoopState {
     /// attacker-chosen agent_id.
     enrollment_peer_last_request_ms: HashMap<String, i64>,
     last_retention_run_ms: i64,
-    report: ReportState,
+    /// tenant_id -> its digest delivery state (ADR-0018).
+    reports: HashMap<i64, ReportState>,
 }
 
 /// The endpoints the sockets actually bound.
@@ -269,7 +273,7 @@ impl Server {
                 enrollment_last_request_ms: HashMap::new(),
                 enrollment_peer_last_request_ms: HashMap::new(),
                 last_retention_run_ms: 0,
-                report: ReportState::default(),
+                reports: HashMap::new(),
             }),
         })
     }
@@ -485,16 +489,8 @@ impl Server {
         scanned?;
         expired?;
 
-        // Escalate unacknowledged alerts older than the configurable timeout.
-        let escalation_seconds = parse_int_setting(
-            &self.store.get_setting("escalation_timeout_seconds", "3600")?,
-            3600,
-            "escalation_timeout_seconds",
-        );
-        if escalation_seconds > 0 {
-            let cutoff = now - i64::from(escalation_seconds) * 1000;
-            self.store.escalate_old_alerts(cutoff, now)?;
-        }
+        let tenants = self.store.list_tenants()?;
+        self.escalate_alerts(&tenants, now)?;
 
         self.run_periodic_maintenance(state, now);
 
@@ -508,19 +504,38 @@ impl Server {
         });
 
         // A bad report setting or a failing webhook must not stop the loop.
-        if let Err(error) = self.maybe_send_report(state, now) {
+        if let Err(error) = self.maybe_send_reports(state, &tenants, now) {
             log::error!("Scheduled report failed: {error}");
         }
         Ok(())
     }
 
-    /// #46: marks agents silent past their per-agent cutoff (dashboard
-    /// setting, heartbeat interval) offline and raises their alerts, when
-    /// offline detection is on.
-    fn scan_offline_agents(state: &mut LoopState, now: i64) -> StoreResult<()> {
-        if state.offline_alerts.detection_enabled()? {
-            state.offline_alerts.raise_for_offline_agents(now)?;
+    /// Escalates each tenant's unacknowledged alerts older than its own
+    /// escalation timeout (ADR-0018): its saved `escalation_timeout_seconds`,
+    /// else an hour. A suspended tenant's alerts are left as they are.
+    fn escalate_alerts(&self, tenants: &[TenantRecord], now: i64) -> StoreResult<()> {
+        let saved: HashMap<i64, String> = self
+            .store
+            .list_tenant_setting("escalation_timeout_seconds")?
+            .into_iter()
+            .collect();
+        for tenant in tenants.iter().filter(|tenant| !tenant.suspended) {
+            let escalation_seconds = saved
+                .get(&tenant.tenant_id)
+                .map_or(3600, |text| parse_int_setting(text, 3600, "escalation_timeout_seconds"));
+            if escalation_seconds > 0 {
+                let cutoff = now - i64::from(escalation_seconds) * 1000;
+                self.store.escalate_old_alerts(tenant.tenant_id, cutoff, now)?;
+            }
         }
+        Ok(())
+    }
+
+    /// #46: marks agents silent past their per-agent cutoff (their tenant's
+    /// setting, heartbeat interval) offline and raises their alerts, in the
+    /// tenants that have offline detection on.
+    fn scan_offline_agents(state: &mut LoopState, now: i64) -> StoreResult<()> {
+        state.offline_alerts.raise_for_offline_agents(now)?;
         Ok(())
     }
 
@@ -552,59 +567,91 @@ impl Server {
         }
     }
 
-    /// Sends the scheduled digest when one is due (#48, #49). Building the
-    /// payload is quick and happens here; the HTTP POST runs on the
-    /// notification worker. The last-sent time lives in the
+    /// Sends each tenant's scheduled digest when one is due (#48, #49,
+    /// ADR-0018). Building a payload is quick and happens here; the HTTP POST
+    /// runs on the notification worker. A tenant's last-sent time lives in its
     /// `reports.last_sent_ms` setting, so a restart inside the scheduled hour
     /// does not send it again. A failed delivery (no response or a non-2xx
-    /// status) is retried with backoff while the scheduled hour lasts.
-    fn maybe_send_report(&self, state: &mut LoopState, now: i64) -> anyhow::Result<()> {
+    /// status) is retried with backoff while the scheduled hour lasts. A
+    /// suspended tenant gets no digest.
+    fn maybe_send_reports(&self, state: &mut LoopState, tenants: &[TenantRecord], now: i64) -> anyhow::Result<()> {
         // Record the outcome of digests the worker finished since the last tick.
         for result in self.notifier.drain_results() {
             if result.kind != NotificationKind::ReportDigest {
                 continue;
             }
-            state.report.in_flight = false;
+            let report = state.reports.entry(result.tenant_id).or_default();
+            report.in_flight = false;
             if result.success {
-                state.report.failures = 0;
-                self.store.set_setting("reports.last_sent_ms", &now.to_string())?;
-                log::info!("Reports: digest delivered status={}", result.http_status);
+                report.failures = 0;
+                self.store
+                    .set_tenant_settings(result.tenant_id, &[("reports.last_sent_ms", &now.to_string())])?;
+                log::info!(
+                    "Reports: digest delivered tenant={} status={}",
+                    result.tenant_id,
+                    result.http_status
+                );
             } else {
-                state.report.failures += 1;
-                let delay = report_retry_delay_ms(state.report.failures);
-                state.report.next_attempt_ms = now + delay;
+                report.failures += 1;
+                let delay = report_retry_delay_ms(report.failures);
+                report.next_attempt_ms = now + delay;
                 log::warn!(
-                    "Reports: digest delivery failed status={}, retry in {} s",
+                    "Reports: digest delivery failed tenant={} status={}, retry in {} s",
+                    result.tenant_id,
                     result.http_status,
                     delay / 1000
                 );
             }
         }
 
-        if state.report.in_flight || now < state.report.next_attempt_ms {
-            return Ok(());
+        let enabled: HashSet<i64> = self
+            .store
+            .list_tenant_setting("reports.enabled")?
+            .into_iter()
+            .filter(|(_, value)| value == "true")
+            .map(|(tenant_id, _)| tenant_id)
+            .collect();
+        // A deleted tenant's state goes with it.
+        state
+            .reports
+            .retain(|tenant_id, report| report.in_flight || tenants.iter().any(|t| t.tenant_id == *tenant_id));
+        let mut failure = None;
+        for tenant in tenants {
+            if tenant.suspended || !enabled.contains(&tenant.tenant_id) {
+                continue;
+            }
+            // One tenant's bad setting must not hold back the others' digests.
+            if let Err(error) = self.maybe_send_report(state, tenant.tenant_id, now) {
+                log::error!("Scheduled report of tenant {} failed: {error}", tenant.tenant_id);
+                failure = Some(error);
+            }
         }
-        if self.store.get_setting("reports.enabled", "false")? != "true" {
-            return Ok(());
-        }
+        failure.map_or(Ok(()), Err)
+    }
 
-        let schedule = load_report_schedule(self.store.as_ref())?;
-        let last_sent_ms = load_report_last_sent_ms(self.store.as_ref())?;
+    /// Sends the tenant's digest when it is due and none is in flight.
+    fn maybe_send_report(&self, state: &mut LoopState, tenant_id: i64, now: i64) -> anyhow::Result<()> {
+        let report = state.reports.entry(tenant_id).or_default();
+        if report.in_flight || now < report.next_attempt_ms {
+            return Ok(());
+        }
+        let schedule = load_report_schedule(self.store.as_ref(), tenant_id)?;
+        let last_sent_ms = load_report_last_sent_ms(self.store.as_ref(), tenant_id)?;
         if !report_due(&schedule, last_sent_ms, now) {
-            state.report.failures = 0; // outside the slot: start the next one fresh
+            report.failures = 0; // outside the slot: start the next one fresh
             return Ok(());
         }
 
-        let Some(notification) = build_report_notification(self.store.as_ref(), now)? else {
+        let Some(notification) = build_report_notification(self.store.as_ref(), tenant_id, now)? else {
             // No usable URL: check again in a minute rather than every second.
-            state.report.next_attempt_ms = now + report_retry_delay_ms(1);
+            report.next_attempt_ms = now + report_retry_delay_ms(1);
             return Ok(());
         };
-        log::info!("Sending scheduled fleet digest report");
+        log::info!("Sending the scheduled fleet digest report of tenant {tenant_id}");
         if self.notifier.submit(notification) {
-            state.report.in_flight = true;
+            report.in_flight = true;
         } else {
-            state.report.next_attempt_ms = now + report_retry_delay_ms(1);
+            report.next_attempt_ms = now + report_retry_delay_ms(1);
         }
         Ok(())
     }

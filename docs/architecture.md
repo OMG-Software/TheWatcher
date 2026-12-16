@@ -163,16 +163,19 @@ The once-a-second offline scan sits next to it. The rule lives in
 `OfflineAlerts` (`offline_alerts.rs`), which marks silent agents
 offline and then raises their `Heartbeat` alerts through `AlertPipeline`:
 
-- Base timeout: the `offline_after_seconds` server setting (dashboard Settings,
-  10-86400), falling back to the `OFFLINE_AFTER_SECONDS` config value (default
-  60) when the setting was never saved. A non-positive config value disables
-  offline detection.
+- Base timeout: the `offline_after_seconds` setting of the agent's tenant
+  (dashboard Settings, 10-86400; ADR-0018), falling back to the
+  `OFFLINE_AFTER_SECONDS` config value (default 60) when the tenant never
+  saved one. A non-positive config value disables offline detection for every
+  tenant that has not saved its own. The scan reads every tenant's setting
+  once per tick, not once per agent.
 - Effective timeout per agent: `max(base, 3 x heartbeat_interval)`. With the
   default 5 s heartbeat the base applies; a 60 s heartbeat gets 180 s, so an
   agent heartbeating on time never flaps offline.
-- The saved setting overrides the config value in both directions: a saved
-  value of 0 or less disables offline detection, and a saved positive value
-  enables it even when `OFFLINE_AFTER_SECONDS` is 0 in the config.
+- A tenant's saved setting overrides the config value in both directions: a
+  saved value of 0 or less disables offline detection in that tenant, and a
+  saved positive value enables it even when `OFFLINE_AFTER_SECONDS` is 0 in the
+  config.
 - Agents of a suspended tenant are left out of both steps (ADR-0018): the
   data plane drops their frames on purpose, so their silence is no loss. The
   resume restarts the timeout of those still counted as connected (it sets
@@ -201,7 +204,9 @@ offline and then raises their `Heartbeat` alerts through `AlertPipeline`:
 
 ### Data Retention
 
-`run_retention` prunes, per run (hourly, and once at server start):
+`run_retention` prunes, per run (hourly, and once at server start). The
+periods cover the whole server, not one tenant: global admins set them in
+Control Panel (`/api/control/settings`).
 
 | Data | Setting (days) | Default | Rule |
 | --- | --- | --- | --- |
@@ -380,7 +385,8 @@ time; see [Rust server](rust-server.md#postgresql)) both persist:
 - users (email logins), their group membership, password hashes, and sessions;
 - the tenant of every agent, silence, maintenance window, runbook and view;
 - status history and soft-deletable alerts;
-- runtime server settings such as thresholds and webhook URL;
+- each tenant's settings (webhook URLs, scheduled reports, timeouts) and the
+  server-wide retention settings;
 - first seen and last seen timestamps;
 - metric snapshots;
 - silences, saved views, runbooks, maintenance windows, and matched log lines.
@@ -721,11 +727,11 @@ it:
    `resolve_runbook_url` (`runbook.rs`): the agent's own runbook beats a
    generic one, an exact indicator beats its kind beats `*`, and a stored URL
    that is not valid http(s) is skipped. It then stores the alert and queues the
-   `notifications.webhook_url` webhook, whose payload also carries the agent's
-   `runbook_markdown`.
+   `notifications.webhook_url` webhook of the agent's tenant (ADR-0018), whose
+   payload also carries the agent's `runbook_markdown`.
 
 Once the alert is stored, `raise` reports it as raised. A store error while
-preparing its webhook (reading `notifications.webhook_url`, building the
+preparing its webhook (reading the tenant's `notifications.webhook_url`, building the
 payload) is logged and loses only the webhook, so a caller never takes a
 stored alert for a failed one and raises it again.
 
@@ -764,8 +770,11 @@ joins once the request in flight ends.
 
 ### Scheduled reports
 
-When `reports.enabled` is `true`, the server loop queues a digest to
-`reports.webhook_url` once per period, inside the scheduled UTC hour:
+Each tenant has its own digest (ADR-0018), covering its own approved agents
+and their open alerts. When a tenant's `reports.enabled` is `true`, the server
+loop queues its digest to its `reports.webhook_url` once per period, inside
+its scheduled UTC hour. A suspended tenant gets none. These are tenant
+settings:
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -778,9 +787,11 @@ When `reports.enabled` is `true`, the server loop queues a digest to
 
 A malformed or out-of-range value falls back to its default. A digest with no
 response or a non-2xx status is a failure: the last-sent time is not updated
-and it is retried after 1, 2, 4, 8 and then 15 minutes while the hour lasts.
-`POST /api/reports/send` still sends immediately and synchronously on the API
-thread and returns `sent: true` only for a 2xx response.
+and it is retried after 1, 2, 4, 8 and then 15 minutes while the hour lasts;
+each tenant has its own retry state, so one tenant's failing webhook does not
+hold back another's digest. `POST /api/reports/send` still sends the acting
+tenant's digest immediately and synchronously on the API thread and returns
+`sent: true` only for a 2xx response.
 
 ### Offline agents and operator disconnects
 

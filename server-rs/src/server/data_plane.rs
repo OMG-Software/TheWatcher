@@ -240,7 +240,13 @@ impl Server {
 
         // Issue #141: learn where this agent is reachable. With CURVE the frame
         // passed the ZAP identity check, so this connection belongs to agent_id.
-        self.learn_route(state, agent_id, &identity_msg, record.heartbeat_interval);
+        self.learn_route(
+            state,
+            agent_id,
+            &identity_msg,
+            record.tenant_id,
+            record.heartbeat_interval,
+        );
 
         // Update last_seen timestamp for every inbound frame.
         let was_offline = !record.connected;
@@ -575,15 +581,24 @@ impl Server {
     /// Issue #141: records that `agent_id` is reachable at `routing_id` (the
     /// connection of a frame that passed the identity checks). A routing id
     /// reaches at most one agent: another agent's route with the same id is
-    /// removed. `heartbeat_seconds` is the agent's heartbeat interval as
-    /// stored now; route expiry uses it.
-    fn learn_route(&self, state: &mut LoopState, agent_id: &str, routing_id: &[u8], heartbeat_seconds: i32) {
+    /// removed. `tenant_id` is the agent's tenant, whose offline setting the
+    /// route expires by, and `heartbeat_seconds` its heartbeat interval as
+    /// stored now; route expiry uses both.
+    fn learn_route(
+        &self,
+        state: &mut LoopState,
+        agent_id: &str,
+        routing_id: &[u8],
+        tenant_id: i64,
+        heartbeat_seconds: i32,
+    ) {
         let now = Instant::now();
         if let Some(known) = state.agent_routes.get_mut(agent_id)
             && known.routing_id == routing_id
         {
             // Usual case: same connection as before.
             known.last_frame = now;
+            known.tenant_id = tenant_id;
             known.heartbeat_seconds = heartbeat_seconds;
             return;
         }
@@ -599,6 +614,7 @@ impl Server {
             AgentRoute {
                 routing_id: routing_id.to_vec(),
                 last_frame: now,
+                tenant_id,
                 heartbeat_seconds,
             },
         );
@@ -635,8 +651,8 @@ impl Server {
     /// first, on the routes they were admitted against, and a route cannot
     /// expire between a command's admission and its sending.
     ///
-    /// Two store reads per call, none per route: the offline setting and the
-    /// approved agents' heartbeat intervals, so a heartbeat interval changed
+    /// Two store reads per call, none per route: the tenants' offline settings
+    /// and the approved agents' heartbeat intervals, so a heartbeat interval changed
     /// while the agent is silent counts at once. When either read fails, the
     /// routes still expire, with the setting last read and the intervals each
     /// route last had, and the error is returned afterwards.
@@ -654,8 +670,8 @@ impl Server {
         let now = Instant::now();
         let mut expired = Vec::new();
         for (agent_id, route) in &state.agent_routes {
-            let timeout =
-                Duration::from_secs(u64::try_from(timeouts.seconds_for(route.heartbeat_seconds)).unwrap_or(0));
+            let seconds = timeouts.seconds_for(route.tenant_id, route.heartbeat_seconds);
+            let timeout = Duration::from_secs(u64::try_from(seconds).unwrap_or(0));
             if now.saturating_duration_since(route.last_frame) > timeout {
                 expired.push(agent_id.clone());
             }
@@ -675,8 +691,8 @@ impl Server {
         read
     }
 
-    /// Reads the route timeout setting and refreshes each route's heartbeat
-    /// interval from the agents' records.
+    /// Reads the tenants' route timeout settings and refreshes each route's
+    /// heartbeat interval from the agents' records.
     fn read_route_timeouts(&self, state: &mut LoopState) -> anyhow::Result<()> {
         state.offline_alerts.route_timeouts()?;
         for agent in self.store.list_approved_agents()? {

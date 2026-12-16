@@ -256,20 +256,31 @@ impl AlertPipeline {
         AlertOutcome::Raised
     }
 
-    /// Queues the alert webhook. The URL is read and validated here and the
-    /// payload is built here, so the worker thread never touches the store.
+    /// Queues the alert webhook of the agent's tenant (ADR-0018). The URL is
+    /// read and validated here and the payload is built here, so the worker
+    /// thread never touches the store. An alert whose agent is gone has no
+    /// tenant, so no webhook.
     fn notify(&self, alert: &AlertRecord, alert_id: i64) -> StoreResult<()> {
         let Some(worker) = &self.worker else {
             return Ok(());
         };
-        let webhook_url = self.store.get_setting("notifications.webhook_url", "")?;
+        let Some(agent) = self.store.get_agent(&alert.agent_id)? else {
+            return Ok(());
+        };
+        let tenant_id = agent.tenant_id;
+        let webhook_url = self
+            .store
+            .get_tenant_setting(tenant_id, "notifications.webhook_url", "")?;
         if webhook_url.is_empty() {
             return Ok(());
         }
 
         let Some(target) = parse_webhook_url(&webhook_url) else {
             // The path and query usually hold the endpoint's secret.
-            log::warn!("Skipping unsupported webhook URL: {}", mask_webhook_url(&webhook_url));
+            log::warn!(
+                "Skipping unsupported webhook URL of tenant {tenant_id}: {}",
+                mask_webhook_url(&webhook_url)
+            );
             return Ok(());
         };
 
@@ -279,6 +290,7 @@ impl AlertPipeline {
         // id (the notification's tag) and counts it.
         worker.submit(Notification {
             kind: NotificationKind::AlertWebhook,
+            tenant_id,
             url: webhook_url,
             target,
             // Strings are always valid UTF-8 here (agent text is decoded

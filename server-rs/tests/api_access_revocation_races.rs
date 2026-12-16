@@ -604,7 +604,10 @@ fn given_an_operator_deleting_a_silence_when_its_access_is_revoked_while_it_wait
 fn given_a_global_admin_changing_settings_when_it_is_demoted_while_it_waits_then_no_setting_changes() {
     // GIVEN a global admin's settings change, waiting for the change lock
     let race = Revocation::new();
-    let before = race.store().get_setting("offline_after_seconds", "").unwrap();
+    let before = race
+        .store()
+        .get_tenant_setting(GLOBAL_TENANT_ID, "offline_after_seconds", "")
+        .unwrap();
     let global_admin = race.global_admin;
 
     // WHEN the admin is demoted before the change gets the lock
@@ -618,7 +621,12 @@ fn given_a_global_admin_changing_settings_when_it_is_demoted_while_it_waits_then
 
     // THEN the role is checked again under the lock: 403, and the setting is unchanged
     assert_eq!(status, 403);
-    assert_eq!(race.store().get_setting("offline_after_seconds", "").unwrap(), before);
+    assert_eq!(
+        race.store()
+            .get_tenant_setting(GLOBAL_TENANT_ID, "offline_after_seconds", "")
+            .unwrap(),
+        before
+    );
 }
 
 #[test]

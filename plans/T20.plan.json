@@ -422,20 +422,165 @@
       "id": "T20.3",
       "title": "Per-tenant settings",
       "description": "ADR-0018: alert webhook, report settings and report webhook, escalation timeout and offline timeout per tenant, changed by the tenant's operators and admins; retention stays server-wide and moves to Control Panel (global admins). The alert pipeline, report generator and offline detection read their tenant's settings. A non-global tenant's webhooks may not resolve to a loopback, private or link-local address, checked at send time against the resolved address (new ADR-0024).",
-      "status": "pending",
+      "status": "complete",
       "is_leaf": false,
       "dependencies": [
         "T20.2"
       ],
       "acceptance_criteria": [
-        "decomposed when T20.2 is complete"
+        "every leaf complete",
+        "each tenant's alert webhook, reports, escalation and offline timeouts are its own, changed by its operators (webhook URLs: admins)",
+        "retention is server-wide and changed in Control Panel by global admins",
+        "PR open, CI green"
       ],
       "tests": {
         "unit": [],
         "integration": []
       },
-      "implementation_notes": "server-rs/src/api/settings.rs (keys at lines 48-49, ranges at 141-142), webhook.rs, notification_worker.rs, report_generator.rs, offline_alerts.rs, retention.rs.",
-      "subtasks": [],
+      "implementation_notes": "Owner's choices of 2026-12-11 (plan description) applied with these defaults, not asked again: webhook URLs stay admin-only (tenant admins, or global admins acting in the tenant), as they were for global admins; ADR-0015 already kept every webhook off restricted resolved addresses, so ADR-0024 records that every tenant's webhooks keep that rule and that any future allow-list is the global tenant's only, and adds the save-time check (400) that ADR-0015 described but the code did not make. A suspended tenant gets no escalation and no digest. Retention is refused on PUT /api/settings with 400 naming /api/control/settings.",
+      "subtasks": [
+        {
+          "id": "T20.3.1",
+          "title": "Store: tenant_settings",
+          "description": "A tenant_settings table (tenant_id, key, value; cascades with the tenant), get_tenant_setting, list_tenant_setting (every tenant's value for one key, one read per tick), set_tenant_settings (false for an unknown tenant; PostgreSQL takes FOR KEY SHARE on the tenant). escalate_old_alerts takes the tenant. SCHEMA_VERSION 3 -> 4; TENANT_SETTING_KEYS names the tenant keys.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [],
+          "acceptance_criteria": [
+            "each tenant reads its own values; the server's settings are apart",
+            "unknown tenant stores nothing",
+            "deleting a tenant deletes its settings",
+            "escalation covers one tenant",
+            "a version 3 database is refused"
+          ],
+          "tests": {
+            "unit": [],
+            "integration": [
+              "tests/store_tenant_settings.rs (store_scenarios: SQLite and PostgreSQL)"
+            ]
+          },
+          "implementation_notes": "store/mod.rs, store/sqlite.rs, store/postgres.rs, both schema.rs.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.3.2",
+          "title": "Alerts, offline detection, escalation and reports read their tenant's settings",
+          "description": "AlertPipeline::notify reads the agent's tenant's notifications.webhook_url. OfflineAlerts reads every tenant's offline_after_seconds once per scan (RouteTimeouts holds a per-tenant map; AgentRoute carries its tenant). The tick escalates each active tenant by its own timeout and sends each active tenant's digest with its own retry state; Notification and DeliveryResult carry the tenant. build_report_json covers one tenant.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.3.1"
+          ],
+          "acceptance_criteria": [
+            "an alert goes to its tenant's webhook only",
+            "tenants with different offline timeouts and one with detection off",
+            "each digest counts only its tenant",
+            "a running server escalates only the active tenant past its timeout"
+          ],
+          "tests": {
+            "unit": [],
+            "integration": [
+              "alert_pipeline.rs, offline_alerts.rs, report_generator.rs, server_lifecycle.rs"
+            ]
+          },
+          "implementation_notes": "offline_alerts.rs, alert_pipeline.rs, report_generator.rs, notification_worker.rs, server/mod.rs, server/data_plane.rs.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.3.3",
+          "title": "API: tenant settings and Control Panel retention",
+          "description": "GET/PUT /api/settings and POST /api/reports/send act in the acting tenant for operators and admins; webhook URLs admin-only and refused at save time unless parse_webhook_url accepts them (ADR-0024); retention keys are 400. GET/PUT /api/control/settings hold the retention for global admins. settings_update and server_settings_update are audited with keys only.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.3.1"
+          ],
+          "acceptance_criteria": [
+            "matrix rows: settings per tenant (OPERATORS, webhooks ADMIN), control settings global ADMIN",
+            "a global admin acting in tenant B changes B's settings and the audit names tenant B",
+            "restricted or https URLs are 400 and store nothing"
+          ],
+          "tests": {
+            "unit": [],
+            "integration": [
+              "api_settings.rs, api_settings_reports.rs, api_authorization_matrix.rs, api_tenant_header.rs, integration_server_api.rs"
+            ]
+          },
+          "implementation_notes": "api/settings.rs.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.3.4",
+          "title": "Dashboard: Settings per tenant, Retention in Control Panel",
+          "description": "canViewSettings and canEditWebhooks follow the level in the tenant shown; the Settings page says which tenant it changes and sends only the fields it edits; Control Panel has a Retention form on /api/control/settings without the tenant header.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.3.3"
+          ],
+          "acceptance_criteria": [
+            "tenant admins and operators see Settings, viewers do not",
+            "a global admin working in tenant B saves B's settings",
+            "retention loads and saves without the header"
+          ],
+          "tests": {
+            "unit": [
+              "permissions.test.ts, api.tenants.test.ts"
+            ],
+            "integration": [
+              "App.tenantSettings.test.tsx and the updated App tests"
+            ]
+          },
+          "implementation_notes": "permissions.ts, models.ts (TenantSettings, RetentionSettings), api.ts (fetchRetentionSettings, updateRetentionSettings), SettingsPage.tsx, ControlPanelPage.tsx, testing/fakeApi.ts.",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.3.5",
+          "title": "Docs, ADR-0024 and CHANGELOG",
+          "description": "api.md, authorization.md, configuration.md, architecture.md, dashboard.md, threat-model.md, rust-server.md; ADR-0024 and its index row; CHANGELOG [0.13.0].",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.3.3",
+            "T20.3.4"
+          ],
+          "acceptance_criteria": [
+            "no doc still says the settings are server-wide or global-only"
+          ],
+          "tests": {
+            "unit": [],
+            "integration": []
+          },
+          "implementation_notes": "",
+          "subtasks": [],
+          "open_questions": []
+        },
+        {
+          "id": "T20.3.6",
+          "title": "Verify part 3 and open its PR",
+          "description": "fmt, clippy (with and without postgres-bundled), cargo test --workspace, dashboard lint/build/test; commit; ask before pushing; open the PR against main.",
+          "status": "complete",
+          "is_leaf": true,
+          "dependencies": [
+            "T20.3.5"
+          ],
+          "acceptance_criteria": [
+            "all checks green locally",
+            "PR open with base main"
+          ],
+          "tests": {
+            "unit": [],
+            "integration": []
+          },
+          "implementation_notes": "All local checks passed (2,338 Rust tests, 440 dashboard tests; PostgreSQL tests run in CI). PR #218 opened against main.",
+          "subtasks": [],
+          "open_questions": []
+        }
+      ],
       "open_questions": []
     },
     {

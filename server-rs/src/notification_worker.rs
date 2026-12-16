@@ -23,6 +23,9 @@ pub enum NotificationKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Notification {
     pub kind: NotificationKind,
+    /// The tenant whose webhook this is (ADR-0018), handed back in its
+    /// [`DeliveryResult`].
+    pub tenant_id: i64,
     /// Original URL, for log lines only.
     pub url: String,
     pub target: WebhookTarget,
@@ -39,6 +42,7 @@ impl Default for Notification {
     fn default() -> Self {
         Self {
             kind: NotificationKind::AlertWebhook,
+            tenant_id: 0,
             url: String::new(),
             target: WebhookTarget::default(),
             body: String::new(),
@@ -53,6 +57,8 @@ impl Default for Notification {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeliveryResult {
     pub kind: NotificationKind,
+    /// The notification's tenant.
+    pub tenant_id: i64,
     pub tag: i64,
     pub success: bool,
     /// 0 when the request never got a response.
@@ -238,6 +244,7 @@ fn run(shared: &Shared) {
 
         let mut result = DeliveryResult {
             kind: next.kind,
+            tenant_id: next.tenant_id,
             tag: next.tag,
             success: false,
             http_status: 0,
@@ -263,6 +270,7 @@ fn stopping(shared: &Shared) -> bool {
 fn deliver(shared: &Shared, notification: &Notification) -> DeliveryResult {
     let mut result = DeliveryResult {
         kind: notification.kind,
+        tenant_id: notification.tenant_id,
         tag: notification.tag,
         success: false,
         http_status: 0,

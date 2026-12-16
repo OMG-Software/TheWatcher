@@ -195,7 +195,10 @@ fn webhook_store(connected: bool) -> Arc<dyn Store> {
     let store = memory_store();
     add_agent(store.as_ref(), "a1", false, connected);
     store
-        .set_setting("notifications.webhook_url", "http://hooks.example.net/alert")
+        .set_tenant_settings(
+            GLOBAL_TENANT_ID,
+            &[("notifications.webhook_url", "http://hooks.example.net/alert")],
+        )
         .expect("set");
     store
 }
@@ -278,7 +281,10 @@ fn given_a_webhook_url_that_fails_validation_when_an_alert_is_raised_then_it_is_
     let store = memory_store();
     add_agent(store.as_ref(), "a1", false, true);
     store
-        .set_setting("notifications.webhook_url", "http://127.0.0.1/alert")
+        .set_tenant_settings(
+            GLOBAL_TENANT_ID,
+            &[("notifications.webhook_url", "http://127.0.0.1/alert")],
+        )
         .expect("set");
     let worker = Arc::new(NotificationWorker::new().expect("start the worker"));
     let pipeline = AlertPipeline::with_worker(Arc::clone(&store), Arc::clone(&worker));
@@ -310,7 +316,10 @@ fn given_a_webhook_alert_when_it_is_raised_then_the_payload_is_exactly_the_docum
         .expect("insert an agent");
     add_runbook(store.as_ref(), "", "app-errors", "red", "https://wiki/app-errors");
     store
-        .set_setting("notifications.webhook_url", "http://hooks.example.net/alert")
+        .set_tenant_settings(
+            GLOBAL_TENANT_ID,
+            &[("notifications.webhook_url", "http://hooks.example.net/alert")],
+        )
         .expect("set");
     let capture = Capture::default();
     let pipeline = AlertPipeline::with_worker(Arc::clone(&store), capture.worker());
@@ -348,9 +357,12 @@ fn given_a_webhook_url_the_client_refuses_when_an_alert_is_raised_then_the_warni
     let log = CapturedLog::new();
     let store = webhook_store(false);
     store
-        .set_setting(
-            "notifications.webhook_url",
-            "https://hooks.example.net/T0/secret-token?key=hunter2",
+        .set_tenant_settings(
+            GLOBAL_TENANT_ID,
+            &[(
+                "notifications.webhook_url",
+                "https://hooks.example.net/T0/secret-token?key=hunter2",
+            )],
         )
         .expect("set");
     let capture = Capture::default();
@@ -377,13 +389,16 @@ fn given_the_webhook_setting_unreadable_when_an_alert_is_raised_then_the_stored_
     add_agent(faulty.store.as_ref(), "a1", false, true);
     faulty
         .store
-        .set_setting("notifications.webhook_url", "http://hooks.example.net/alert")
+        .set_tenant_settings(
+            GLOBAL_TENANT_ID,
+            &[("notifications.webhook_url", "http://hooks.example.net/alert")],
+        )
         .expect("set");
     let capture = Capture::default();
     let pipeline = AlertPipeline::with_worker(Arc::clone(&faulty.store), capture.worker());
     faulty
         .raw()
-        .execute_batch("ALTER TABLE server_settings RENAME TO server_settings_gone;")
+        .execute_batch("ALTER TABLE tenant_settings RENAME TO tenant_settings_gone;")
         .expect("rename the settings table");
 
     // WHEN an alert is raised
@@ -393,4 +408,92 @@ fn given_the_webhook_setting_unreadable_when_an_alert_is_raised_then_the_stored_
     assert_eq!(outcome.expect("raise"), AlertOutcome::Raised);
     assert_eq!(alerts(faulty.store.as_ref(), false).len(), 1);
     assert_eq!(capture.size(), 0);
+}
+
+// ── Each tenant's own webhook (ADR-0018) ─────────────────────────────────────
+
+#[test]
+fn given_two_tenants_with_their_own_webhooks_when_each_raises_an_alert_then_each_goes_to_its_tenants_webhook_only() {
+    // GIVEN the global tenant with a webhook, another tenant with its own, and
+    // a third tenant with none, each with an agent
+    let store = memory_store();
+    let other = store.create_tenant("Other", 1).expect("create").expect("a free name");
+    let quiet = store.create_tenant("Quiet", 1).expect("create").expect("a free name");
+    for (tenant_id, agent_id) in [
+        (GLOBAL_TENANT_ID, "global-agent"),
+        (other, "other-agent"),
+        (quiet, "quiet-agent"),
+    ] {
+        store
+            .upsert_agent(&AgentRecord {
+                agent_id: agent_id.to_string(),
+                tenant_id,
+                approved: true,
+                connected: true,
+                ..AgentRecord::default()
+            })
+            .expect("insert an agent");
+    }
+    store
+        .set_tenant_settings(
+            GLOBAL_TENANT_ID,
+            &[("notifications.webhook_url", "http://global.example.net/alert")],
+        )
+        .expect("set");
+    store
+        .set_tenant_settings(
+            other,
+            &[("notifications.webhook_url", "http://other.example.net/alert")],
+        )
+        .expect("set");
+    let sent: Arc<Mutex<Vec<(i64, String, String)>>> = Arc::default();
+    let worker = {
+        let sent = Arc::clone(&sent);
+        Arc::new(
+            NotificationWorker::with_deliverer(
+                Options::default(),
+                Box::new(move |notification: &Notification| {
+                    let body: Value = serde_json::from_str(&notification.body).expect("a JSON body");
+                    sent.lock().unwrap_or_else(PoisonError::into_inner).push((
+                        notification.tenant_id,
+                        notification.target.host.clone(),
+                        body["agent_id"].as_str().unwrap_or_default().to_string(),
+                    ));
+                    200
+                }),
+            )
+            .expect("start the worker"),
+        )
+    };
+    let pipeline = AlertPipeline::with_worker(Arc::clone(&store), worker);
+
+    // WHEN an agent of each tenant raises an alert
+    for agent_id in ["global-agent", "other-agent", "quiet-agent"] {
+        assert_eq!(
+            pipeline.raise(&log_alert(agent_id, "red")).expect("raise"),
+            AlertOutcome::Raised
+        );
+    }
+
+    // THEN each alert of a tenant with a webhook goes to that tenant's
+    // webhook, and the tenant without one sends nothing
+    assert!(eventually(
+        || sent.lock().unwrap_or_else(PoisonError::into_inner).len() == 2,
+        LONG,
+        POLL
+    ));
+    std::thread::sleep(Duration::from_millis(100));
+    let mut sent = sent.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    sent.sort();
+    assert_eq!(
+        sent,
+        vec![
+            (
+                GLOBAL_TENANT_ID,
+                "global.example.net".to_string(),
+                "global-agent".to_string()
+            ),
+            (other, "other.example.net".to_string(), "other-agent".to_string()),
+        ]
+    );
 }

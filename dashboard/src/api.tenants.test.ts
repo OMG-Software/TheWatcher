@@ -11,6 +11,7 @@ import {
   fetchAgents,
   fetchControlAgents,
   fetchControlUsers,
+  fetchRetentionSettings,
   fetchSession,
   fetchTenants,
   logout,
@@ -22,6 +23,7 @@ import {
   setActingTenant,
   setSessionId,
   suspendTenant,
+  updateRetentionSettings,
   updateSettings,
 } from './api';
 
@@ -90,6 +92,8 @@ describe('GIVEN the tenant a tab works in', () => {
     await fetchTenants();
     await fetchControlAgents();
     await fetchControlUsers();
+    await fetchRetentionSettings();
+    await updateRetentionSettings({ alerts_retention_days: 120 });
     await createTenant('Beta', 'boss@beta.test');
     await renameTenant(4, 'Beta Ltd');
     await suspendTenant(4);
@@ -99,6 +103,25 @@ describe('GIVEN the tenant a tab works in', () => {
     for (const [, init] of fetchMock.mock.calls) {
       expect((init as RequestInit).headers ?? {}).not.toHaveProperty('X-TheWatcher-Tenant');
     }
+  });
+});
+
+describe('GIVEN the server-wide retention settings', () => {
+  it('WHEN they are read and changed THEN Control Panel\'s settings route is used, with only the changed periods sent', async () => {
+    const periods = { metrics_retention_days: 7, status_history_retention_days: 90, alerts_retention_days: 90, log_matches_retention_days: 30 };
+    const fetchMock = stubFetch(periods);
+    setActingTenant(7);
+
+    expect(await fetchRetentionSettings()).toEqual(periods);
+    await updateRetentionSettings({ metrics_retention_days: 14 });
+
+    expect(fetchMock).toHaveBeenNthCalledWith(1, '/api/control/settings', { credentials: 'include' });
+    expect(fetchMock).toHaveBeenNthCalledWith(2, '/api/control/settings', {
+      body: JSON.stringify({ metrics_retention_days: 14 }),
+      credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      method: 'PUT',
+    });
   });
 });
 

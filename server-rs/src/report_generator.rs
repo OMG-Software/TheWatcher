@@ -2,7 +2,7 @@
 //! JSON, its schedule and the notification handed to the worker (issues #49
 //! and #137).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -16,7 +16,7 @@ use crate::webhook::{mask_webhook_url, parse_webhook_url};
 const HOUR_MS: i64 = 3_600_000;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
-/// Digest schedule read from the `reports.*` settings.
+/// Digest schedule read from a tenant's `reports.*` settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReportSchedule {
     pub weekly: bool,
@@ -42,10 +42,25 @@ struct AgentAge {
     alert_count: i32,
 }
 
-/// Builds a fleet health summary JSON payload from current store state.
-pub fn build_report_json(store: &dyn Store, now_ms: i64) -> StoreResult<Value> {
-    let agents = store.list_approved_agents()?;
-    let alerts = store.list_unacknowledged_alerts()?;
+/// Builds the tenant's fleet health summary JSON payload from current store
+/// state: its approved agents and their open alerts (ADR-0018).
+pub fn build_report_json(store: &dyn Store, tenant_id: i64, now_ms: i64) -> StoreResult<Value> {
+    let agents: Vec<_> = store
+        .list_approved_agents()?
+        .into_iter()
+        .filter(|agent| agent.tenant_id == tenant_id)
+        .collect();
+    let tenant_agents: HashSet<String> = store
+        .list_agents()?
+        .into_iter()
+        .filter(|agent| agent.tenant_id == tenant_id)
+        .map(|agent| agent.agent_id)
+        .collect();
+    let alerts: Vec<_> = store
+        .list_unacknowledged_alerts()?
+        .into_iter()
+        .filter(|alert| tenant_agents.contains(&alert.agent_id))
+        .collect();
 
     let total = i32::try_from(agents.len()).unwrap_or(i32::MAX);
     let mut offline = 0;
@@ -136,18 +151,19 @@ pub fn build_report_json(store: &dyn Store, now_ms: i64) -> StoreResult<Value> {
     }))
 }
 
-/// Builds the digest notification for `reports.webhook_url`. Returns `None`
-/// when no URL is configured or it fails the webhook security check (logged).
-pub fn build_report_notification(store: &dyn Store, now_ms: i64) -> StoreResult<Option<Notification>> {
-    let webhook_url = store.get_setting("reports.webhook_url", "")?;
+/// Builds the tenant's digest notification for its `reports.webhook_url`.
+/// Returns `None` when it has no URL or the URL fails the webhook security
+/// check (logged).
+pub fn build_report_notification(store: &dyn Store, tenant_id: i64, now_ms: i64) -> StoreResult<Option<Notification>> {
+    let webhook_url = store.get_tenant_setting(tenant_id, "reports.webhook_url", "")?;
     if webhook_url.is_empty() {
-        log::debug!("No reports.webhook_url configured, skipping report");
+        log::debug!("Tenant {tenant_id} has no reports.webhook_url, skipping report");
         return Ok(None);
     }
 
     let Some(target) = parse_webhook_url(&webhook_url) else {
         log::warn!(
-            "Reports: invalid or private webhook URL: {}",
+            "Reports: invalid or private webhook URL of tenant {tenant_id}: {}",
             mask_webhook_url(&webhook_url)
         );
         return Ok(None);
@@ -155,11 +171,12 @@ pub fn build_report_notification(store: &dyn Store, now_ms: i64) -> StoreResult<
 
     Ok(Some(Notification {
         kind: NotificationKind::ReportDigest,
+        tenant_id,
         url: webhook_url,
         target,
         // Strings are always valid UTF-8 here (agent text is decoded lossily,
         // #56), so serialising cannot fail.
-        body: nlohmann::dump(&build_report_json(store, now_ms)?),
+        body: nlohmann::dump(&build_report_json(store, tenant_id, now_ms)?),
         tag: now_ms,
         timeout_seconds: 5,
         // The scheduler retries with backoff.
@@ -167,18 +184,32 @@ pub fn build_report_notification(store: &dyn Store, now_ms: i64) -> StoreResult<
     }))
 }
 
-/// Parses a setting that must be one whole number within `[min, max]`;
+/// Parses a tenant setting that must be one whole number within `[min, max]`;
 /// otherwise (empty, trailing junk, out of range) the fallback.
-fn whole_number_setting(store: &dyn Store, key: &str, fallback: i64, min: i64, max: i64) -> StoreResult<i64> {
-    let text = store.get_setting(key, "")?;
+fn whole_number_setting(
+    store: &dyn Store,
+    tenant_id: i64,
+    key: &str,
+    fallback: i64,
+    min: i64,
+    max: i64,
+) -> StoreResult<i64> {
+    let text = store.get_tenant_setting(tenant_id, key, "")?;
     Ok(match stoll_whole(&text) {
         Some(value) if (min..=max).contains(&value) => value,
         _ => fallback,
     })
 }
 
-fn int_setting(store: &dyn Store, key: &str, fallback: i32, min: i32, max: i32) -> StoreResult<i32> {
-    let value = whole_number_setting(store, key, i64::from(fallback), i64::from(min), i64::from(max))?;
+fn int_setting(store: &dyn Store, tenant_id: i64, key: &str, fallback: i32, min: i32, max: i32) -> StoreResult<i32> {
+    let value = whole_number_setting(
+        store,
+        tenant_id,
+        key,
+        i64::from(fallback),
+        i64::from(min),
+        i64::from(max),
+    )?;
     Ok(i32::try_from(value).unwrap_or(fallback))
 }
 
@@ -202,20 +233,22 @@ fn in_slot(schedule: &ReportSchedule, ms: i64) -> bool {
     hour_of_day(ms) == schedule.hour && (!schedule.weekly || day_of_week(ms) == schedule.day_of_week)
 }
 
-/// Reads `reports.schedule`, `reports.hour` and `reports.day_of_week`. A
-/// missing, malformed or out-of-range value falls back to its default.
-pub fn load_report_schedule(store: &dyn Store) -> StoreResult<ReportSchedule> {
+/// Reads the tenant's `reports.schedule`, `reports.hour` and
+/// `reports.day_of_week`. A missing, malformed or out-of-range value falls
+/// back to its default.
+pub fn load_report_schedule(store: &dyn Store, tenant_id: i64) -> StoreResult<ReportSchedule> {
     Ok(ReportSchedule {
-        weekly: store.get_setting("reports.schedule", "daily")? == "weekly",
-        hour: int_setting(store, "reports.hour", 8, 0, 23)?,
-        day_of_week: int_setting(store, "reports.day_of_week", 1, 0, 6)?,
+        weekly: store.get_tenant_setting(tenant_id, "reports.schedule", "daily")? == "weekly",
+        hour: int_setting(store, tenant_id, "reports.hour", 8, 0, 23)?,
+        day_of_week: int_setting(store, tenant_id, "reports.day_of_week", 1, 0, 6)?,
     })
 }
 
-/// Reads `reports.last_sent_ms`. Only a whole, non-negative number counts;
-/// anything else (empty, "123junk", negative) is treated as never sent (0).
-pub fn load_report_last_sent_ms(store: &dyn Store) -> StoreResult<i64> {
-    whole_number_setting(store, "reports.last_sent_ms", 0, 0, i64::MAX)
+/// Reads the tenant's `reports.last_sent_ms`. Only a whole, non-negative
+/// number counts; anything else (empty, "123junk", negative) is treated as
+/// never sent (0).
+pub fn load_report_last_sent_ms(store: &dyn Store, tenant_id: i64) -> StoreResult<i64> {
+    whole_number_setting(store, tenant_id, "reports.last_sent_ms", 0, 0, i64::MAX)
 }
 
 /// True when a digest is due: now is inside the scheduled UTC hour (and day for
