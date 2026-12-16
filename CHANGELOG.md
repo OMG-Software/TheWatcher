@@ -293,6 +293,11 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   agent and the C++ agent apply the same rule. A saved pattern of this kind
   is now skipped by the agent with a warning: change it to one without the
   overlap, for example `ERROR.*disk` in place of `ERROR\s*(.*)disk`.
+- The dashboard builds with Vite 8.3.8 in place of 8.3.5, whose development
+  server could be made to run code when reachable over the network
+  (GHSA-p4f5-76q4-ffq7). The dashboard's `npm run dev` binds 127.0.0.1, and
+  the served dashboard is a static build that never ran it. Rolldown,
+  PostCSS and their dependencies move up with it.
 - The dashboard's build now uses semver 6.3.2 in place of 6.3.1, which had
   a regular-expression denial of service in range parsing
   (GHSA-rfgr-cjwv-66j6). It reaches the build through Babel, which the
