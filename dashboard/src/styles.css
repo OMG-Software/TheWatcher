@@ -1948,12 +1948,12 @@ label.check-control span {
   cursor: pointer;
 }
 
-.group-member:hover:not(:disabled) {
+.group-member:hover:not([aria-disabled='true']) {
   border-color: var(--border2);
   background: oklch(0.62 0.16 240 / 0.12);
 }
 
-.group-member:disabled {
+.group-member[aria-disabled='true'] {
   cursor: not-allowed;
   opacity: 0.6;
 }

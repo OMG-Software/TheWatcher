@@ -142,8 +142,12 @@ describe('GIVEN the Groups tab', () => {
     await openGroups(api);
 
     const bob = await panel(/^In Viewer/).findByRole('button', { name: 'Remove bob@example.test from Viewer' });
-    expect(bob).toBeDisabled();
-    expect(panel(/^In Viewer/).getByText(/Viewer is their only group/)).toBeInTheDocument();
+    // Still focusable, so a keyboard or screen reader user reaches the row and hears why.
+    expect(bob).not.toBeDisabled();
+    expect(bob).toHaveAttribute('aria-disabled', 'true');
+    expect(bob).toHaveAccessibleDescription(/^Viewer Viewer is their only group/);
+    bob.focus();
+    expect(bob).toHaveFocus();
     fireEvent.click(bob);
     expect(callsTo(api, 'DELETE', '/api/groups/')).toEqual([]);
   });
@@ -158,11 +162,14 @@ describe('GIVEN the Groups tab', () => {
     pickGroup('Admin');
 
     const members = panel(/^In Admin/);
-    expect(await members.findByRole('button', { name: 'Remove thewatcher from Admin' })).toBeDisabled();
-    expect(members.getByText('The built-in admin always stays in the admin group.')).toBeInTheDocument();
-    expect(members.getByRole('button', { name: 'Remove tester from Admin' })).toBeEnabled();
-    expect(members.getByRole('button', { name: 'Remove dave@example.test from Admin' })).toBeEnabled();
-    expect(members.getByText('Admin · Disabled')).toBeInTheDocument();
+    const builtIn = await members.findByRole('button', { name: 'Remove thewatcher from Admin' });
+    expect(builtIn).toHaveAttribute('aria-disabled', 'true');
+    expect(builtIn).toHaveAccessibleDescription('Admin The built-in admin always stays in the admin group.');
+    expect(members.getByRole('button', { name: 'Remove tester from Admin' })).not.toHaveAttribute('aria-disabled');
+    const dave = members.getByRole('button', { name: 'Remove dave@example.test from Admin' });
+    expect(dave).not.toHaveAttribute('aria-disabled');
+    // Each row's level, and whether the account is disabled, is read with its name.
+    expect(dave).toHaveAccessibleDescription('Admin · Disabled Their only group: removing them puts them in Viewer.');
   });
 
   it('WHEN the tenant has one enabled admin THEN they are not offered for removal from Admin, while a disabled admin is', async () => {
@@ -174,9 +181,12 @@ describe('GIVEN the Groups tab', () => {
     pickGroup('Admin');
 
     const members = panel(/^In Admin/);
-    expect(await members.findByRole('button', { name: 'Remove tester from Admin' })).toBeDisabled();
-    expect(members.getByText(/last enabled admin/)).toBeInTheDocument();
-    expect(members.getByRole('button', { name: 'Remove dave@example.test from Admin' })).toBeEnabled();
+    const lastAdmin = await members.findByRole('button', { name: 'Remove tester from Admin' });
+    expect(lastAdmin).toHaveAttribute('aria-disabled', 'true');
+    expect(lastAdmin).toHaveAccessibleDescription(/last enabled admin/);
+    fireEvent.click(lastAdmin);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(members.getByRole('button', { name: 'Remove dave@example.test from Admin' })).not.toHaveAttribute('aria-disabled');
   });
 
   it('WHEN the server refuses a move THEN its reason is shown and nothing moves', async () => {
@@ -188,7 +198,7 @@ describe('GIVEN the Groups tab', () => {
     fireEvent.click(await panel(/^In Operator/).findByRole('button', { name: 'Remove carol@example.test from Operator' }));
 
     expect(await screen.findByText(/cannot remove the tenant’s last admin/)).toBeInTheDocument();
-    expect(panel(/^In Operator/).getByRole('button', { name: 'Remove carol@example.test from Operator' })).toBeEnabled();
+    expect(panel(/^In Operator/).getByRole('button', { name: 'Remove carol@example.test from Operator' })).not.toHaveAttribute('aria-disabled');
     expect(tenant.user(6).group_ids).toEqual([2]);
   });
 });
@@ -229,6 +239,7 @@ describe('GIVEN an admin taking themself out of Admin', () => {
 
     fireEvent.click(await panel(/^In Admin/).findByRole('button', { name: 'Remove tester from Admin' }));
     const dialog = await screen.findByRole('dialog', { name: 'Leave the admin group' });
+    expect(dialog).toHaveTextContent('You lose admin rights in this tenant at once. Only another admin of this tenant, or a global admin, can give them back.');
     fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
 
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
@@ -251,6 +262,18 @@ describe('GIVEN an admin taking themself out of Admin', () => {
     expect(api.count('GET /api/session')).toBe(sessionReads + 1);
     expect(within(nav).getByRole('button', { name: 'Monitoring' })).toHaveAttribute('aria-current', 'page');
     expect(within(nav).getByRole('button', { name: 'Settings' })).toBeInTheDocument();
+  });
+
+  it('WHEN a global admin in the global tenant starts to leave Admin THEN they are told they lose global admin', async () => {
+    const { api } = selfTenant(true);
+    await openGroups(api);
+    pickGroup('Admin');
+
+    fireEvent.click(await panel(/^In Admin/).findByRole('button', { name: 'Remove tester from Admin' }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Leave the admin group' });
+    expect(dialog).toHaveTextContent('You lose global admin at once: Control Panel, and admin rights in every tenant. Only another global admin can give them back.');
+    expect(dialog).not.toHaveTextContent('in this tenant');
   });
 
   it('WHEN the dashboard refresh after the change hangs THEN the session is still read again and the admin-only tabs go', async () => {

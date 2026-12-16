@@ -480,7 +480,9 @@ so two admins changing the same group at once do not undo each other's
 changes. A user being moved is disabled until the refresh is done.
 
 The tab does not offer a removal the server refuses with 409, and says why on
-the user's row:
+the user's row. Such a row is marked `aria-disabled` rather than disabled, so
+it stays in the tab order, and a screen reader reads the reason with it, as it
+reads each row's level and whether the account is disabled:
 
 - viewer, when it is the user's only group (add them to another group first,
   or disable the account to end their access);
@@ -493,8 +495,11 @@ them in viewer. A refusal the server still sends, for example because another
 admin changed the group meanwhile, is shown in the page's error banner and
 moves no one.
 
-Taking yourself out of admin asks first, because only another admin can give
-the rights back. Once the server has made the change, the dashboard reads your
+Taking yourself out of admin asks first, because you cannot give the rights
+back yourself: another admin of the tenant, or a global admin, has to. In the
+global tenant the dialog says that you lose global admin, which is Control
+Panel and admin rights in every tenant, and that only another global admin can
+give it back. Once the server has made the change, the dashboard reads your
 session again (`GET /api/session`) and shows what your new level allows; the
 Groups tab goes and the dashboard returns to Monitoring.
 

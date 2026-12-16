@@ -17,7 +17,7 @@ function groupLabel(group: GroupRecord): string {
  * left and its members on the right. A click moves one user, with one request, so two admins editing the same group
  * never undo each other's changes; the panels then show the tenant as the refresh after it reads it. A member the
  * server would refuse to take out (viewer as their only group, the built-in admin, the last enabled admin) is not
- * offered, and the reason is shown on their row. Taking yourself out of admin asks first, and `onOwnLevelChanged`
+ * offered, and the reason is shown on their row and read with it. Taking yourself out of admin asks first, and `onOwnLevelChanged`
  * then reads the session again so the dashboard follows your new level.
  */
 export function GroupsPage({
@@ -64,30 +64,42 @@ export function GroupsPage({
   const row = (user: UserRecord, member: boolean) => {
     const block = member ? removalBlock(group, user, users) : null;
     const busy = isBusy(moveKey(user));
+    const unavailable = busy || block !== null;
     const action = member ? `Remove ${user.login} from ${label}` : `Add ${user.login} to ${label}`;
     const note = block ?? (member && fallsBackToViewer(group, user) ? 'Their only group: removing them puts them in Viewer.' : null);
+    const idBase = `group-${group.group_id}-user-${user.user_id}`;
     return (
       <li key={user.user_id}>
+        {/* aria-disabled, not disabled: a row that cannot move stays in the tab order, so its reason is read. */}
         <button
           aria-busy={busy || undefined}
+          aria-describedby={note ? `${idBase}-detail ${idBase}-note` : `${idBase}-detail`}
+          aria-disabled={unavailable || undefined}
           aria-label={action}
           className={`group-member${user.disabled ? ' is-disabled' : ''}`}
-          disabled={busy || block !== null}
-          onClick={() => (member ? remove(user) : add(user))}
+          onClick={() => {
+            if (unavailable) return;
+            if (member) remove(user);
+            else add(user);
+          }}
           title={block ?? undefined}
           type="button"
         >
           {member ? <ArrowLeft aria-hidden size={14} /> : null}
           <span className="group-member-name">
             <span className="group-member-login">{user.login}{busy ? '…' : ''}</span>
-            <span className="group-member-detail">
+            <span className="group-member-detail" id={`${idBase}-detail`}>
               {levelLabel(user.level)}
               {user.disabled ? ' · Disabled' : ''}
             </span>
           </span>
           {member ? null : <ArrowRight aria-hidden size={14} />}
         </button>
-        {note ? <p className="field-hint group-member-note">{note}</p> : null}
+        {note ? (
+          <p className="field-hint group-member-note" id={`${idBase}-note`}>
+            {note}
+          </p>
+        ) : null}
       </li>
     );
   };
@@ -102,10 +114,18 @@ export function GroupsPage({
           danger
           errorKey={leaveKey}
           message={
-            <>
-              Take yourself out of <strong>Admin</strong>? You lose admin rights in this tenant at once, and only another admin can give them
-              back.
-            </>
+            // In the global tenant, its admin group is what makes a global admin (ADR-0018).
+            session.global ? (
+              <>
+                Take yourself out of <strong>Admin</strong>? You lose global admin at once: Control Panel, and admin rights in every tenant.
+                Only another global admin can give them back.
+              </>
+            ) : (
+              <>
+                Take yourself out of <strong>Admin</strong>? You lose admin rights in this tenant at once. Only another admin of this tenant,
+                or a global admin, can give them back.
+              </>
+            )
           }
           onCancel={() => setLeavingAdmin(null)}
           onConfirm={() => {
