@@ -676,7 +676,7 @@
           "id": "T20.4.4",
           "title": "Verify part 4 and open its PR",
           "description": "fmt, clippy, cargo test --workspace (no Rust change expected), dashboard lint/build/test; commit; open the PR against main.",
-          "status": "in_progress",
+          "status": "complete",
           "is_leaf": true,
           "dependencies": [
             "T20.4.3"
@@ -689,7 +689,7 @@
             "unit": [],
             "integration": []
           },
-          "implementation_notes": "Dashboard lint, build and 462 tests pass locally (Node 24 container); no Rust file changed, so the Rust checks are left to CI.",
+          "implementation_notes": "Dashboard lint, build and 462 tests pass locally (Node 24 container); no Rust file changed, so the Rust checks are left to CI. PR #219 opened against main.",
           "subtasks": [],
           "open_questions": []
         }
@@ -828,7 +828,7 @@
       {
         "id": "T20.4.4",
         "label": "Verify part 4 and open its PR",
-        "status": "in_progress",
+        "status": "complete",
         "is_leaf": true
       }
     ],
