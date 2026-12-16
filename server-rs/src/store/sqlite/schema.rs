@@ -183,6 +183,17 @@ const CREATE_SERVER_SETTINGS: &str = "
         value TEXT NOT NULL
     );";
 
+/// A tenant's own settings (ADR-0018): its webhooks, reports, escalation and
+/// offline timeouts. They go with the tenant.
+const CREATE_TENANT_SETTINGS: &str = "
+    CREATE TABLE IF NOT EXISTS tenant_settings (
+        tenant_id INTEGER NOT NULL,
+        key       TEXT NOT NULL,
+        value     TEXT NOT NULL,
+        PRIMARY KEY (tenant_id, key),
+        FOREIGN KEY(tenant_id) REFERENCES tenants(tenant_id) ON DELETE CASCADE
+    );";
+
 /// `agent_id` '*' is every agent of the silence's tenant.
 const CREATE_SILENCES: &str = "
     CREATE TABLE IF NOT EXISTS silences (
@@ -339,6 +350,7 @@ impl SqliteStore {
             CREATE_ALERTS,
             CREATE_MAINTENANCE_WINDOWS,
             CREATE_SERVER_SETTINGS,
+            CREATE_TENANT_SETTINGS,
             CREATE_SILENCES,
             CREATE_LOG_MATCHES,
             CREATE_VIEWS,

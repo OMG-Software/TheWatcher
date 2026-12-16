@@ -116,7 +116,7 @@ describe('GIVEN the tenant picker', () => {
 });
 
 describe('GIVEN a global admin switching tenant', () => {
-  it('WHEN another tenant is chosen THEN every request names it, only its records show, the page says where changes apply and Settings is gone', async () => {
+  it('WHEN another tenant is chosen THEN every request names it, only its records show, the page says where changes apply and its Settings are offered', async () => {
     const api = apiFor();
     await openDashboard(api);
     await screen.findByText('global-web');
@@ -130,13 +130,13 @@ describe('GIVEN a global admin switching tenant', () => {
     expect(screen.queryByText('global-web')).toBeNull();
     expect(picker().value).toBe('2');
     expect(screen.getByRole('status', { name: 'Working tenant' })).toHaveTextContent('Acme');
-    expect(navButton('Settings')).toBeNull();
+    expect(navButton('Settings')).not.toBeNull();
     const after = api.calls.slice(before).filter((call) => !call.path.startsWith('/api/tenants'));
     expect(after.length).toBeGreaterThan(0);
     expect(after.every((call) => call.tenant === '2')).toBe(true);
   });
 
-  it('WHEN it returns to its own tenant THEN requests name no tenant again and Settings is back', async () => {
+  it('WHEN it returns to its own tenant THEN requests name no tenant again and Settings is still there', async () => {
     const api = apiFor();
     await openDashboard(api);
     await waitFor(() => expect(optionLabels()).toContain('Acme'));

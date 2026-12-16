@@ -241,7 +241,6 @@ describe('GIVEN webhook URLs on the settings page', () => {
     webhook_url: masked ? 'https://hooks.slack.com/…' : 'https://hooks.slack.com/services/secret',
     offline_after_seconds: 120,
     escalation_timeout_seconds: 3600,
-    metrics_retention_days: 30,
     reports_enabled: false,
     reports_schedule: 'daily',
     reports_hour: 8,
@@ -258,7 +257,7 @@ describe('GIVEN webhook URLs on the settings page', () => {
     const webhook = await screen.findByLabelText('Webhook URL');
     expect(webhook).toHaveValue('https://hooks.slack.com/…');
     expect(webhook).toHaveAttribute('readonly');
-    expect(screen.getByText(/only be changed by a global admin/)).toBeInTheDocument();
+    expect(screen.getByText(/only be changed by an admin/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
 

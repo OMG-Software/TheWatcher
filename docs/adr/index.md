@@ -36,3 +36,4 @@ records disagree.
 | [0021](0021-each-tenant-enrolls-agents-with-its-own-token.md) | Each tenant enrolls agents with its own token | Accepted | 2026-12-10 |
 | [0022](0022-tenants-share-the-servers-one-curve-key.md) | Tenants share the server's one CURVE key | Accepted | 2026-12-10 |
 | [0023](0023-the-multi-tenant-release-starts-from-an-empty-database.md) | The multi-tenant release starts from an empty database | Accepted | 2026-12-10 |
+| [0024](0024-every-tenants-webhooks-stay-off-internal-addresses.md) | Every tenant's webhooks stay off internal addresses | Accepted | 2026-12-11 |

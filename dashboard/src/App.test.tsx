@@ -33,12 +33,16 @@ describe('GIVEN a signed-in user, level gating', () => {
     expect(labels).not.toContain('Settings');
   });
 
-  it('WHEN an operator signs in to another tenant THEN silences and maintenance show but settings stays hidden', async () => {
+  it('WHEN an operator signs in to another tenant THEN silences, maintenance and that tenant\'s settings show', async () => {
     const labels = await tabs('operator', false)();
 
     expect(labels).toContain('Silences');
     expect(labels).toContain('Maintenance');
-    expect(labels).not.toContain('Settings');
+    expect(labels).toContain('Settings');
+  });
+
+  it('WHEN a viewer signs in to another tenant THEN settings stays hidden', async () => {
+    expect(await tabs('viewer', false)()).not.toContain('Settings');
   });
 
   it('WHEN a global viewer signs in THEN settings stays hidden', async () => {
@@ -152,7 +156,7 @@ describe('GIVEN the settings page', () => {
   });
 
   it('WHEN settings load THEN the real values fill the form and an edit is saved', async () => {
-    const settings = { webhook_url: 'https://hooks.example.com/x', offline_after_seconds: 45, escalation_timeout_seconds: 600, metrics_retention_days: 7, reports_enabled: false, reports_schedule: 'daily', reports_hour: 8, reports_day_of_week: 1, reports_webhook_url: '' };
+    const settings = { webhook_url: 'https://hooks.example.com/x', offline_after_seconds: 45, escalation_timeout_seconds: 600, reports_enabled: false, reports_schedule: 'daily', reports_hour: 8, reports_day_of_week: 1, reports_webhook_url: '' };
     const api = new FakeApi('admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', ok());
     await openDashboard(api);
     goTo('Settings');
@@ -164,7 +168,7 @@ describe('GIVEN the settings page', () => {
   });
 
   it('WHEN a save fails THEN the edited values stay in the form with the server message', async () => {
-    const settings = { webhook_url: '', offline_after_seconds: 45, escalation_timeout_seconds: 600, metrics_retention_days: 7, reports_enabled: false, reports_schedule: 'daily', reports_hour: 8, reports_day_of_week: 1, reports_webhook_url: '' };
+    const settings = { webhook_url: '', offline_after_seconds: 45, escalation_timeout_seconds: 600, reports_enabled: false, reports_schedule: 'daily', reports_hour: 8, reports_day_of_week: 1, reports_webhook_url: '' };
     const api = new FakeApi('admin').on('GET /api/settings', ok(settings)).on('PUT /api/settings', fail(400, 'offline_after_seconds out of range'));
     await openDashboard(api);
     goTo('Settings');

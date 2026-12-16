@@ -401,7 +401,7 @@ function Dashboard({ chrome, initialView, session, workingIn }: { chrome: Chrome
           <UsersPage isBusy={isBusy} groups={groups} runAction={runAction} session={session} users={users} />
         </>
       ) : null}
-      {view === 'settings' ? <SettingsPage canEditWebhooks={canEditWebhooks(session)} runAction={runAction} /> : null}
+      {view === 'settings' ? <SettingsPage canEditWebhooks={canEditWebhooks(session)} runAction={runAction} tenantName={workingIn} /> : null}
       <AppFooter />
     </ActionFailureContext.Provider>
   );

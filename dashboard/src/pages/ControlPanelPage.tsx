@@ -1,18 +1,30 @@
 import React from 'react';
-import { ExternalLink, Pause, Pencil, Play, Plus, Trash2 } from 'lucide-react';
-import { createTenant, deleteTenant, errorMessage, fetchControlAgents, fetchControlUsers, fetchTenants, renameTenant, resumeTenant, suspendTenant } from '../api';
+import { ExternalLink, Pause, Pencil, Play, Plus, Save, Trash2 } from 'lucide-react';
+import {
+  createTenant,
+  deleteTenant,
+  errorMessage,
+  fetchControlAgents,
+  fetchControlUsers,
+  fetchRetentionSettings,
+  fetchTenants,
+  renameTenant,
+  resumeTenant,
+  suspendTenant,
+  updateRetentionSettings,
+} from '../api';
 import { ActionError, ActionErrorBanner } from '../components/ActionError';
 import { ActionButton } from '../components/ActionButton';
 import { AgentIdentity } from '../components/AgentIdentity';
 import { AppFooter } from '../components/AppFooter';
 import { ConfirmDialog } from '../components/ConfirmDialog';
-import { Field } from '../components/Field';
+import { Field, NumberField } from '../components/Field';
 import { LoadFailed } from '../components/LoadFailed';
 import { Modal } from '../components/Modal';
 import { SignOutError, TenantListError, TopBar, type Chrome } from '../components/TopBar';
 import { usePolling } from '../hooks/usePolling';
-import { ActionFailureContext, useRunAction } from '../hooks/useRunAction';
-import type { ControlAgentRecord, ControlUserRecord, NewTenant, TenantRecord } from '../models';
+import { ActionFailureContext, useRunAction, type RunAction } from '../hooks/useRunAction';
+import type { ControlAgentRecord, ControlUserRecord, NewTenant, RetentionSettings, TenantRecord } from '../models';
 import { levelLabel, type DashboardView } from '../uiLogic';
 
 const POLL_INTERVAL_MS = 15000;
@@ -38,6 +50,80 @@ async function loadControlPanel(signal: AbortSignal): Promise<ControlPanelData> 
     users: users.status === 'fulfilled' ? users.value : [],
     errors,
   };
+}
+
+/** The retention periods with the ranges the server accepts, in days. */
+const RETENTION_FIELDS: { key: keyof RetentionSettings; label: string; min: number; max: number; help: string }[] = [
+  { key: 'metrics_retention_days', label: 'Metrics retention (days)', min: 1, max: 365, help: 'Metrics older than this are deleted by the hourly retention job.' },
+  { key: 'status_history_retention_days', label: 'Status history retention (days)', min: 1, max: 3650, help: 'Status history older than this is deleted, except the newest row per indicator.' },
+  { key: 'alerts_retention_days', label: 'Alerts retention (days)', min: 1, max: 3650, help: 'Acknowledged or archived alerts older than this are deleted; open alerts are kept. Also applies to expired silences and ended maintenance windows.' },
+  { key: 'log_matches_retention_days', label: 'Log matches retention (days)', min: 1, max: 3650, help: 'Log matches older than this are deleted.' },
+];
+
+/**
+ * How long the server keeps its data: one setting for every tenant. Only the periods the user changed are sent;
+ * the others come from the latest server copy, so a change another admin made meanwhile is not overwritten.
+ */
+function RetentionSection({
+  retention,
+  runAction,
+}: {
+  retention: { data: RetentionSettings | null; error: string | null; refresh: () => Promise<string | null> };
+  runAction: RunAction;
+}) {
+  const { data: saved, error, refresh } = retention;
+  const [edits, setEdits] = React.useState<Partial<RetentionSettings>>({});
+  // Locked from the save until the reload after it, so nothing typed meanwhile is dropped with the edits.
+  const [busy, setBusy] = React.useState(false);
+  const draft = saved ? { ...saved, ...edits } : null;
+  const changed = Object.keys(edits).length > 0;
+
+  return (
+    <form
+      className="form-section"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!changed) return;
+        const sent = edits;
+        setBusy(true);
+        void runAction('retention:save', () => updateRetentionSettings(sent), { inline: true })
+          .then(async (ok) => {
+            if (!ok) return; // keep the edits so the user can fix and retry
+            // Drop the edits only once the reload shows the saved values; if it failed, the edits are the saved values.
+            if ((await refresh()) === null) setEdits({});
+          })
+          .finally(() => setBusy(false));
+      }}
+    >
+      <h2>Retention</h2>
+      {!draft && !error ? <div className="banner">Loading retention settings...</div> : null}
+      {!draft && error ? <LoadFailed what="retention settings" message={error} onRetry={() => void refresh()} /> : null}
+      {draft && error ? <LoadFailed what="retention settings" message={error} stale onRetry={() => void refresh()} /> : null}
+      {draft ? (
+        <>
+          <div className="field-grid with-action">
+            {RETENTION_FIELDS.map((field) => (
+              <NumberField
+                disabled={busy}
+                help={`${field.help} Allowed: ${field.min} to ${field.max}.`}
+                key={field.key}
+                label={field.label}
+                max={field.max}
+                min={field.min}
+                value={draft[field.key]}
+                onChange={(next) => setEdits((current) => ({ ...current, [field.key]: next }))}
+              />
+            ))}
+            <div className="form-action">
+              <ActionButton busy={busy} disabled={!changed} icon={<Save size={14} />} label="Save Retention" onClick={() => undefined} type="submit" />
+            </div>
+          </div>
+          <p className="field-hint">These apply to every tenant on the server.</p>
+          <ActionError actionKey="retention:save" />
+        </>
+      ) : null}
+    </form>
+  );
 }
 
 function formatUtc(ms: number): string {
@@ -71,7 +157,7 @@ function deleteBlocker(tenant: TenantRecord): string | null {
 
 /**
  * Control Panel (ADR-0018): the global admins' page for the whole server. It creates, renames, suspends,
- * resumes and deletes tenants, and lists every agent and user with its tenant. A record is changed by
+ * resumes and deletes tenants, sets how long the server keeps its data, and lists every agent and user with its tenant. A record is changed by
  * opening it in its tenant (`onOpen`), where the usual pages act on it: there are no cross-tenant actions here.
  * A created tenant's answer goes to `onCreated`, which belongs to what outlives this page: the user may have left
  * it by the time the answer arrives, and the generated password cannot be read again.
@@ -88,6 +174,8 @@ export function ControlPanelPage({
   onTenantsChanged: () => void;
 }) {
   const { data, error, loading, loadedAt, refresh } = usePolling(loadControlPanel, { intervalMs: POLL_INTERVAL_MS });
+  // Loaded on its own, and not polled: a form being edited must not move under the user.
+  const retention = usePolling(fetchRetentionSettings);
   // A change here also changes the tenants the picker offers.
   const refreshAll = React.useCallback(async () => {
     const failed = await refresh();
@@ -113,7 +201,15 @@ export function ControlPanelPage({
 
   return (
     <ActionFailureContext.Provider value={context}>
-      <TopBar chrome={chrome} onRefresh={() => void refreshAll()} refreshLabel="Refresh Control Panel" syncedAt={loadedAt} />
+      <TopBar
+        chrome={chrome}
+        onRefresh={() => {
+          void refreshAll();
+          void retention.refresh();
+        }}
+        refreshLabel="Refresh Control Panel"
+        syncedAt={loadedAt}
+      />
       {error && loadedAt ? <LoadFailed what="Control Panel" message={error} stale onRetry={() => void refresh()} /> : null}
       <ActionErrorBanner onDismiss={() => clearFailure()} />
       <SignOutError chrome={chrome} />
@@ -218,6 +314,7 @@ export function ControlPanelPage({
               <p className="field-hint">The first admin&apos;s password is generated and shown once; they change it at their first sign-in.</p>
               <ActionError actionKey="tenant:create" />
             </form>
+            <RetentionSection retention={retention} runAction={runAction} />
           </div>
 
           <h2>Tenants</h2>

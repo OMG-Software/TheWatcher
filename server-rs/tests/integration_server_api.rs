@@ -83,16 +83,12 @@ fn given_a_running_server_with_default_settings_when_the_admin_reads_them_then_e
     let settings = get_json(&fx.client, "/api/settings").expect("the settings");
 
     // THEN the response contains all expected setting keys with sensible defaults
-    for key in [
-        "webhook_url",
-        "offline_after_seconds",
-        "escalation_timeout_seconds",
-        "metrics_retention_days",
-    ] {
+    for key in ["webhook_url", "offline_after_seconds", "escalation_timeout_seconds"] {
         assert!(settings.get(key).is_some(), "{key}");
     }
     assert!(int(&settings, "offline_after_seconds") > 0);
-    assert_eq!(int(&settings, "metrics_retention_days"), 30);
+    let retention = get_json(&fx.client, "/api/control/settings").expect("the retention");
+    assert_eq!(int(&retention, "metrics_retention_days"), 30);
 }
 
 #[test]
@@ -102,12 +98,12 @@ fn given_a_running_server_when_the_admin_updates_metrics_retention_days_to_7_the
     // WHEN the admin updates metrics_retention_days to 7
     assert!(put_json_ok(
         &fx.client,
-        "/api/settings",
+        "/api/control/settings",
         &json!({ "metrics_retention_days": 7 })
     ));
 
-    // THEN subsequent GET /api/settings reflects the new value
-    let updated = get_json(&fx.client, "/api/settings").expect("the settings");
+    // THEN subsequent GET /api/control/settings reflects the new value
+    let updated = get_json(&fx.client, "/api/control/settings").expect("the settings");
     assert_eq!(int(&updated, "metrics_retention_days"), 7);
 }
 
@@ -120,12 +116,12 @@ fn given_a_running_server_when_the_admin_submits_an_out_of_range_metrics_retenti
     // THEN the server rejects it with a 400 response
     assert!(put_json_error(
         &fx.client,
-        "/api/settings",
+        "/api/control/settings",
         &json!({ "metrics_retention_days": 0 })
     ));
     assert!(put_json_error(
         &fx.client,
-        "/api/settings",
+        "/api/control/settings",
         &json!({ "metrics_retention_days": 366 })
     ));
 }

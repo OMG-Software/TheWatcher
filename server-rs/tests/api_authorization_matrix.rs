@@ -23,7 +23,8 @@
 //! Each level runs against its own fresh server, so rows may consume the
 //! record they name (delete, approve, ...) without affecting other rows. The
 //! matrix runs for a caller of a tenant of its own and for a caller of the
-//! global tenant (settings and reports belong to the global tenant alone).
+//! global tenant (Control Panel and its retention settings belong to the
+//! global tenant alone; every tenant has its own settings and reports).
 
 mod support;
 
@@ -229,13 +230,13 @@ const ROWS: &[Row] = &[
     row("DELETE", "/api/silences/{silence_del_other_all}", "", OTHER),
     row("DELETE", "/api/silences/999999", "", UNKNOWN_OPERATORS),
     // ── Settings and reports ──────────────────────────────────────────────
-    // The whole server's: the global tenant's operators and admins only.
-    global_row("GET", "/api/settings", "", OPERATORS),
-    global_row("PUT", "/api/settings", r#"{"offline_after_seconds":120}"#, OPERATORS),
+    // The acting tenant's (ADR-0018): its operators and admins.
+    row("GET", "/api/settings", "", OPERATORS),
+    row("PUT", "/api/settings", r#"{"offline_after_seconds":120}"#, OPERATORS),
     // Webhook URLs belong to admins: operators may save other keys but not these.
-    global_row("PUT", "/api/settings", r#"{"webhook_url":"https://other.example/hook"}"#, ADMIN),
-    global_row("PUT", "/api/settings", r#"{"reports_webhook_url":""}"#, ADMIN),
-    global_row("POST", "/api/reports/send", "", OPERATORS),
+    row("PUT", "/api/settings", r#"{"webhook_url":"http://other.example/hook"}"#, ADMIN),
+    row("PUT", "/api/settings", r#"{"reports_webhook_url":""}"#, ADMIN),
+    row("POST", "/api/reports/send", "", OPERATORS),
     // ── Runbooks ──────────────────────────────────────────────────────────
     // A generic runbook (no agent) covers the whole tenant and needs an admin; an agent's needs an operator.
     row("GET", "/api/runbooks", "", ANYONE),
@@ -299,6 +300,9 @@ const ROWS: &[Row] = &[
     global_row("DELETE", "/api/tenants/999999", "", UNKNOWN_ADMIN),
     global_row("GET", "/api/control/agents", "", ADMIN),
     global_row("GET", "/api/control/users", "", ADMIN),
+    // The server's retention periods, in Control Panel.
+    global_row("GET", "/api/control/settings", "", ADMIN),
+    global_row("PUT", "/api/control/settings", r#"{"metrics_retention_days":7}"#, ADMIN),
     // ── Logout ────────────────────────────────────────────────────────────
     // Last: it ends the session the rows above use.
     row("POST", "/api/logout", "", [200, 200, 200, 200]),
@@ -398,10 +402,14 @@ fn build_world(fx: &ApiFixture, own: i64, other: i64, self_id: i64) -> World {
     w.set("group_own_operator", fx.group_id(own, Level::Operator));
     w.set("group_other_operator", fx.group_id(other, Level::Operator));
 
-    // A stored webhook URL, so a request that clears or replaces it is a change.
-    fx.store
-        .set_setting("reports.webhook_url", "https://hooks.example/secret-token")
-        .expect("set webhook");
+    // A stored webhook URL in each tenant, so a request that clears or
+    // replaces it is a change. It is https://, which the server never sends
+    // to, so the report row makes no request.
+    for tenant in [own, other] {
+        fx.store
+            .set_tenant_settings(tenant, &[("reports.webhook_url", "https://hooks.example/secret-token")])
+            .expect("set webhook");
+    }
     for (tenant, side) in [(own, "own"), (other, "other")] {
         fx.add_agent_in(tenant, &format!("agent-{side}"), true);
         fx.add_agent_in(tenant, &format!("agent-del-{side}"), true);

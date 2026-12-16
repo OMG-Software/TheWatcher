@@ -32,22 +32,26 @@ export interface AgentRecord {
   indicator_status?: Record<string, string>;
 }
 
-export interface ServerSettings {
+/** The settings of the tenant a request acts in (`/api/settings`): alerting and scheduled reports. */
+export interface TenantSettings {
   webhook_url: string;
   offline_after_seconds: number;
   escalation_timeout_seconds: number;
-  metrics_retention_days: number;
-  /** Retention keys added with the status-engine lifecycle work; a server without it neither reports nor stores them. */
-  status_history_retention_days?: number;
-  alerts_retention_days?: number;
-  log_matches_retention_days?: number;
   reports_enabled: boolean;
   reports_schedule: 'daily' | 'weekly';
   reports_hour: number;
   reports_day_of_week: number;
   reports_webhook_url: string;
-  /** True when the server masked the webhook URLs because the caller is not a global admin. */
+  /** True when the server masked the webhook URLs because the caller is not an admin (of the tenant, or a global admin working in it). */
   webhooks_masked?: boolean;
+}
+
+/** How long the server keeps each kind of data, in days (`/api/control/settings`): one setting for the whole server. */
+export interface RetentionSettings {
+  metrics_retention_days: number;
+  status_history_retention_days: number;
+  alerts_retention_days: number;
+  log_matches_retention_days: number;
 }
 
 export interface IndicatorThresholds {

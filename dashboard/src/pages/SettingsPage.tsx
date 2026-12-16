@@ -5,49 +5,53 @@ import { Field, NumberField } from '../components/Field';
 import { LoadFailed } from '../components/LoadFailed';
 import { usePolling } from '../hooks/usePolling';
 import type { RunAction } from '../hooks/useRunAction';
-import type { ServerSettings } from '../models';
+import type { TenantSettings } from '../models';
 
-type RetentionKey = 'metrics_retention_days' | 'status_history_retention_days' | 'alerts_retention_days' | 'log_matches_retention_days';
-
-/** Retention settings with the ranges the server accepts. The last three exist only on servers with the retention lifecycle. */
-const RETENTION_FIELDS: { key: RetentionKey; label: string; min: number; max: number; help: string }[] = [
-  { key: 'metrics_retention_days', label: 'Metrics retention (days)', min: 1, max: 365, help: 'Metrics older than this are deleted by the hourly retention job.' },
-  { key: 'status_history_retention_days', label: 'Status history retention (days)', min: 1, max: 3650, help: 'Status history older than this is deleted, except the newest row per indicator.' },
-  { key: 'alerts_retention_days', label: 'Alerts retention (days)', min: 1, max: 3650, help: 'Acknowledged or archived alerts older than this are deleted; open alerts are kept. Also applies to expired silences and ended maintenance windows.' },
-  { key: 'log_matches_retention_days', label: 'Log matches retention (days)', min: 1, max: 3650, help: 'Log matches older than this are deleted.' },
-];
-
-/** The settings without the two webhook URLs, so a save by a non-admin cannot touch them. */
-function withoutWebhooks(settings: ServerSettings): Partial<ServerSettings> {
-  const rest: Partial<ServerSettings> = { ...settings };
-  delete rest.webhook_url;
-  delete rest.reports_webhook_url;
-  delete rest.webhooks_masked;
-  return rest;
+/**
+ * What a save sends: the fields the form edits, and the two webhook URLs only for someone who may change them.
+ * Nothing else the server answers with goes back (`webhooks_masked`, or a key an older server still reports).
+ */
+function toSave(settings: TenantSettings, withWebhooks: boolean): Partial<TenantSettings> {
+  const { offline_after_seconds, escalation_timeout_seconds, reports_enabled, reports_schedule, reports_hour, reports_day_of_week } = settings;
+  const sent = { offline_after_seconds, escalation_timeout_seconds, reports_enabled, reports_schedule, reports_hour, reports_day_of_week };
+  return withWebhooks ? { ...sent, webhook_url: settings.webhook_url, reports_webhook_url: settings.reports_webhook_url } : sent;
 }
 
+/**
+ * The settings of the tenant shown: alerting and scheduled reports. `tenantName` names that tenant when the user
+ * works in one other than their own. How long data is kept is one setting for the whole server, in Control Panel.
+ */
 export function SettingsPage({
   canEditWebhooks,
   runAction,
+  tenantName,
 }: {
   canEditWebhooks: boolean;
   runAction: RunAction;
+  tenantName: string | null;
 }) {
   // Settings come from the server only. If they cannot be loaded there is no form at
   // all: showing built-in defaults would let "Save" overwrite the real settings.
   const { data: saved, error, refresh } = usePolling(fetchSettings);
   // Only the fields the user changed. Everything else comes from the latest server copy, so a reload
   // (or a change another admin made) is never overridden by values the user did not touch.
-  const [edits, setEdits] = React.useState<Partial<ServerSettings>>({});
+  const [edits, setEdits] = React.useState<Partial<TenantSettings>>({});
   const [saving, setSaving] = React.useState(false); // the form is locked while a save runs, so nothing typed meanwhile is lost
   const draft = saved ? { ...saved, ...edits } : null;
-  // Only a global admin gets real webhook URLs. Everyone else sees them masked, read-only, and never sends them back.
+  // Only an admin gets real webhook URLs. Everyone else sees them masked, read-only, and never sends them back.
   const webhooksEditable = canEditWebhooks && !saved?.webhooks_masked;
-  const setField = <K extends keyof ServerSettings>(key: K, value: ServerSettings[K]) => setEdits((current) => ({ ...current, [key]: value }));
+  const setField = <K extends keyof TenantSettings>(key: K, value: TenantSettings[K]) => setEdits((current) => ({ ...current, [key]: value }));
 
   return (
     <main className="table-wrap management-wrap">
       <div className="management-header"><h1>Settings</h1></div>
+      <p className="form-note">
+        {tenantName ? (
+          <>These settings apply to tenant <strong>{tenantName}</strong> only.</>
+        ) : (
+          'These settings apply to your tenant only.'
+        )}
+      </p>
       {!draft && !error ? <div className="banner">Loading settings...</div> : null}
       {!draft && error ? <LoadFailed what="settings" message={error} onRetry={() => void refresh()} /> : null}
       {draft && error ? <LoadFailed what="settings" message={error} stale onRetry={() => void refresh()} /> : null}
@@ -57,7 +61,7 @@ export function SettingsPage({
           onSubmit={(event) => {
             event.preventDefault();
             setSaving(true);
-            void runAction('settings:save', () => updateSettings(webhooksEditable ? draft : withoutWebhooks(draft)), { inline: true })
+            void runAction('settings:save', () => updateSettings(toSave(draft, webhooksEditable)), { inline: true })
               .then(async (ok) => {
                 if (!ok) return; // keep the edits so the user can fix and retry
                 // Drop the edits only once the reload shows the saved values; if the reload failed,
@@ -87,29 +91,6 @@ export function SettingsPage({
                 </Field>
                 <NumberField label="Offline after (seconds)" min={10} value={draft.offline_after_seconds} onChange={(value) => setField('offline_after_seconds', value)} />
                 <NumberField label="Escalation timeout (seconds)" min={60} value={draft.escalation_timeout_seconds} onChange={(value) => setField('escalation_timeout_seconds', value)} />
-              </div>
-            </section>
-
-            <section className="form-section">
-              <h2>Data Retention</h2>
-              <div className="field-grid">
-                {RETENTION_FIELDS.map((field) => {
-                  const value = draft[field.key];
-                  // A server without the retention lifecycle neither reports nor stores the newer keys.
-                  const supported = value !== undefined;
-                  return (
-                    <NumberField
-                      disabled={!supported}
-                      help={supported ? `${field.help} Allowed: ${field.min} to ${field.max}.` : `${field.help} This server version does not report this setting.`}
-                      key={field.key}
-                      label={field.label}
-                      max={field.max}
-                      min={field.min}
-                      value={value}
-                      onChange={(next) => setField(field.key, next)}
-                    />
-                  );
-                })}
               </div>
             </section>
 
@@ -172,7 +153,7 @@ export function SettingsPage({
               </div>
             </section>
 
-            {!webhooksEditable ? <p className="form-note">Webhook URLs are masked and can only be changed by a global admin.</p> : null}
+            {!webhooksEditable ? <p className="form-note">Webhook URLs are masked and can only be changed by an admin.</p> : null}
             <ActionError actionKey="settings:save" />
             <ActionError actionKey="reports:send" />
             <div className="button-row">

@@ -9,10 +9,13 @@ import {
   canOperate,
   canViewSettings,
   canWriteGenericRunbooks,
+  sessionInTenant,
 } from './permissions';
-import type { UserLevel } from './models';
+import type { SessionInfo, UserLevel } from './models';
 
 const ALL_LEVELS: UserLevel[] = ['viewer', 'operator', 'admin'];
+
+const session = (level: UserLevel, global: boolean): SessionInfo => ({ session_id: 's', user_id: 5, login: 'someone@example.test', level, tenant_id: global ? 1 : 3, global });
 
 const levelsWhere = (predicate: (level: UserLevel) => boolean) => ALL_LEVELS.filter(predicate);
 
@@ -48,17 +51,22 @@ describe('GIVEN the account management rules', () => {
   });
 });
 
-describe('GIVEN settings and webhooks, which belong to the global tenant', () => {
-  it('WHEN a global session is asked THEN operators and admins may open Settings, viewers may not', () => {
-    expect(ALL_LEVELS.filter((level) => canViewSettings({ global: true, level }))).toEqual(['operator', 'admin']);
+describe('GIVEN settings and webhooks, which belong to each tenant', () => {
+  const tenantSession = (level: UserLevel) => sessionInTenant(session(level, false), null);
+  const globalInTenantB = (level: UserLevel) => sessionInTenant(session(level, true), 2);
+
+  it('WHEN a user of a tenant that is not the global one is asked THEN its operators and admins may open Settings, viewers may not', () => {
+    expect(ALL_LEVELS.filter((level) => canViewSettings(tenantSession(level)))).toEqual(['operator', 'admin']);
   });
 
-  it('WHEN a session of another tenant is asked THEN nobody may open Settings', () => {
-    expect(ALL_LEVELS.filter((level) => canViewSettings({ global: false, level }))).toEqual([]);
+  it('WHEN a global user is asked, in its own tenant or working in another THEN the same levels may open Settings', () => {
+    expect(ALL_LEVELS.filter((level) => canViewSettings(session(level, true)))).toEqual(['operator', 'admin']);
+    expect(ALL_LEVELS.filter((level) => canViewSettings(globalInTenantB(level)))).toEqual(['operator', 'admin']);
   });
 
-  it('WHEN canEditWebhooks is asked THEN only a global admin qualifies', () => {
-    expect(ALL_LEVELS.filter((level) => canEditWebhooks({ global: true, level }))).toEqual(['admin']);
-    expect(ALL_LEVELS.filter((level) => canEditWebhooks({ global: false, level }))).toEqual([]);
+  it('WHEN canEditWebhooks is asked THEN only an admin qualifies: of the tenant, or a global one in any tenant', () => {
+    expect(ALL_LEVELS.filter((level) => canEditWebhooks(tenantSession(level)))).toEqual(['admin']);
+    expect(ALL_LEVELS.filter((level) => canEditWebhooks(session(level, true)))).toEqual(['admin']);
+    expect(ALL_LEVELS.filter((level) => canEditWebhooks(globalInTenantB(level)))).toEqual(['admin']);
   });
 });

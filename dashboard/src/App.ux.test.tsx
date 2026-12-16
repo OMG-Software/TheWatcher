@@ -5,7 +5,7 @@ import { App } from './App';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { InfoTip } from './components/InfoTip';
 import { Modal } from './components/Modal';
-import { FakeApi, agentRecord, deferred, ok, type FakeReply } from './testing/fakeApi';
+import { FakeApi, agentRecord, deferred, ok, tenantSettings, type FakeReply } from './testing/fakeApi';
 
 async function openDashboard(api: FakeApi) {
   api.install();
@@ -223,37 +223,30 @@ describe('GIVEN accessibility of rows and dialogs (issue #115)', () => {
 
 // The Modal component's own behaviour (open, focus, Escape, backdrop) is tested in components/Modal.test.tsx.
 
-describe('GIVEN the retention settings (issue: settings fields)', () => {
-  const base = { webhook_url: '', offline_after_seconds: 45, escalation_timeout_seconds: 600, metrics_retention_days: 7, reports_enabled: false, reports_schedule: 'daily', reports_hour: 8, reports_day_of_week: 1, reports_webhook_url: '' };
-
-  it('WHEN the server reports the new retention keys THEN they are editable and saved', async () => {
-    const api = new FakeApi('admin')
-      .on('GET /api/settings', ok({ ...base, status_history_retention_days: 90, alerts_retention_days: 90, log_matches_retention_days: 30 }));
-    await openDashboard(api);
+describe('GIVEN retention, which moved to Control Panel', () => {
+  it('WHEN the Settings page opens THEN it has no retention field', async () => {
+    await openDashboard(new FakeApi('admin'));
     goTo('Settings');
-    const field = await screen.findByLabelText('Alerts retention (days)');
-    expect(field).toBeEnabled();
 
-    fireEvent.change(field, { target: { value: '120' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
-
-    await waitFor(() => expect(api.count('PUT /api/settings')).toBe(1));
-    const sent = api.calls.find((call) => call.method === 'PUT')?.body as Record<string, unknown>;
-    expect(sent.alerts_retention_days).toBe(120);
-    expect(sent.log_matches_retention_days).toBe(30);
+    await screen.findByLabelText('Offline after (seconds)');
+    expect(screen.queryByText('Data Retention')).toBeNull();
+    expect(screen.queryByLabelText(/retention/i)).toBeNull();
   });
 
-  it('WHEN the server does not report them THEN the fields are disabled and no new key is sent', async () => {
-    const api = new FakeApi('admin').on('GET /api/settings', ok(base));
+  it('WHEN an older server still reports retention keys THEN a save does not send them back', async () => {
+    const api = new FakeApi('admin');
+    api.on('GET /api/settings', ok({ ...tenantSettings(), metrics_retention_days: 7, alerts_retention_days: 90 }));
     await openDashboard(api);
     goTo('Settings');
 
-    expect(await screen.findByLabelText('Alerts retention (days)')).toBeDisabled();
+    fireEvent.change(await screen.findByLabelText('Offline after (seconds)'), { target: { value: '90' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save Settings' }));
 
-    await waitFor(() => expect(api.count('PUT /api/settings')).toBe(1));
+    // The fake server refuses a retention key with 400, as the real one does: the save went through.
+    await waitFor(() => expect(api.settings.get(1)?.offline_after_seconds).toBe(90));
     const sent = api.calls.find((call) => call.method === 'PUT')?.body as Record<string, unknown>;
-    expect(Object.keys(sent)).not.toContain('alerts_retention_days');
+    expect(sent.offline_after_seconds).toBe(90);
+    expect(Object.keys(sent).filter((key) => key.includes('retention'))).toEqual([]);
   });
 });
 

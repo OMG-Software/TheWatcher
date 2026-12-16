@@ -10,13 +10,14 @@ import type {
   MaintenanceWindowRecord,
   MetricsSnapshot,
   NewTenant,
+  RetentionSettings,
   RunbookRecord,
-  ServerSettings,
   SessionInfo,
   IndicatorKind,
   SilenceRecord,
   StatusHistoryRow,
   TenantRecord,
+  TenantSettings,
   UserLevel,
   UserRecord,
   ViewRecord,
@@ -480,11 +481,13 @@ export async function setAgentDescription(agentId: string, description: string):
   await jsonPost<{ ok: boolean }>(`/api/agents/${encodeURIComponent(agentId)}/description`, { description });
 }
 
-export async function fetchSettings(signal?: AbortSignal): Promise<ServerSettings> {
-  return fetchJson<ServerSettings>('/api/settings', false, signal);
+/** The settings of the tenant this tab acts in. */
+export async function fetchSettings(signal?: AbortSignal): Promise<TenantSettings> {
+  return fetchJson<TenantSettings>('/api/settings', false, signal);
 }
 
-export async function updateSettings(settings: Partial<ServerSettings>): Promise<void> {
+/** Changes the settings of the tenant this tab acts in. Only an admin may send a webhook URL. */
+export async function updateSettings(settings: Partial<TenantSettings>): Promise<void> {
   await mutateJson<{ ok: boolean }>('/api/settings', {
     body: JSON.stringify(settings),
     headers: { 'Content-Type': 'application/json' },
@@ -648,4 +651,20 @@ export async function fetchControlAgents(signal?: AbortSignal): Promise<ControlA
 /** Every user on the server with its tenant, for Control Panel. */
 export async function fetchControlUsers(signal?: AbortSignal): Promise<ControlUserRecord[]> {
   return request<ControlUserRecord[]>('/api/control/users', {}, false, signal, true);
+}
+
+/** How long the server keeps its data, for Control Panel: one setting for every tenant. */
+export async function fetchRetentionSettings(signal?: AbortSignal): Promise<RetentionSettings> {
+  return request<RetentionSettings>('/api/control/settings', {}, false, signal, true);
+}
+
+/** Changes any of the retention periods; the others stay as they are. */
+export async function updateRetentionSettings(settings: Partial<RetentionSettings>): Promise<void> {
+  await request<{ ok: boolean }>(
+    '/api/control/settings',
+    { body: JSON.stringify(settings), headers: { 'Content-Type': 'application/json' }, method: 'PUT' },
+    false,
+    undefined,
+    true,
+  );
 }

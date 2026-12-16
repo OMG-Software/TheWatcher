@@ -2310,12 +2310,13 @@ impl Backend for PostgresStore {
         Ok(())
     }
 
-    fn escalate_old_alerts(&mut self, cutoff_ms: i64, now_ms: i64) -> StoreResult<()> {
+    fn escalate_old_alerts(&mut self, tenant_id: i64, cutoff_ms: i64, now_ms: i64) -> StoreResult<()> {
         self.conn.exec_params(
             "escalate_old_alerts",
             "UPDATE alerts SET escalated_at=$1 WHERE deleted_at=0 AND acknowledged_at=0 \
-             AND escalated_at=0 AND created_at<$2;",
-            params![now_ms, cutoff_ms],
+             AND escalated_at=0 AND created_at<$2 \
+             AND agent_id IN (SELECT agent_id FROM agents WHERE tenant_id=$3);",
+            params![now_ms, cutoff_ms, tenant_id],
         )?;
         Ok(())
     }
@@ -2405,6 +2406,54 @@ impl Backend for PostgresStore {
             tx.exec_params("set_settings", SET_SETTING_SQL, params![key, value])?;
         }
         tx.commit()
+    }
+
+    fn get_tenant_setting(&mut self, tenant_id: i64, key: &str, fallback: &str) -> StoreResult<String> {
+        let res = self.conn.exec_params(
+            "get_tenant_setting",
+            "SELECT value FROM tenant_settings WHERE tenant_id=$1 AND key=$2;",
+            params![tenant_id, key],
+        )?;
+        if res.rows() == 0 {
+            return Ok(fallback.to_string());
+        }
+        Ok(res.text(0, 0))
+    }
+
+    fn list_tenant_setting(&mut self, key: &str) -> StoreResult<Vec<(i64, String)>> {
+        let res = self.conn.exec_params(
+            "list_tenant_setting",
+            "SELECT tenant_id,value FROM tenant_settings WHERE key=$1 ORDER BY tenant_id;",
+            params![key],
+        )?;
+        (0..res.rows())
+            .map(|row| Ok((res.int64(row, 0)?, res.text(row, 1))))
+            .collect()
+    }
+
+    fn set_tenant_settings(&mut self, tenant_id: i64, settings: &[(&str, &str)]) -> StoreResult<bool> {
+        let mut tx = Transaction::begin(&mut self.conn)?;
+        // FOR KEY SHARE, as the foreign key would take: a tenant deletion
+        // (FOR UPDATE) waits for these writes, or has already removed the
+        // tenant and nothing is written.
+        let tenant = tx.exec_params(
+            "set_tenant_settings tenant",
+            "SELECT 1 FROM tenants WHERE tenant_id=$1 FOR KEY SHARE;",
+            params![tenant_id],
+        )?;
+        if tenant.rows() == 0 {
+            return Ok(false);
+        }
+        for &(key, value) in settings {
+            tx.exec_params(
+                "set_tenant_settings",
+                "INSERT INTO tenant_settings(tenant_id,key,value) VALUES($1,$2,$3) \
+                 ON CONFLICT(tenant_id,key) DO UPDATE SET value=$3;",
+                params![tenant_id, key, value],
+            )?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     // ── Silences ────────────────────────────────────────────────────────────
