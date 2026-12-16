@@ -261,6 +261,7 @@ impl Server {
             self.store.archive_heartbeat_alerts_for_agent(agent_id, now_ms())?;
             log::info!("Agent reconnected, archived heartbeat alerts for agent_id={log_id}");
         }
+        self.send_owed_resume(state, agent_id, record.maintenance, was_offline)?;
         log::trace!("Updated last_seen for agent_id={log_id}");
 
         match FrameType::from_u8(frame.frame_type) {
@@ -397,6 +398,9 @@ impl Server {
                             command_type,
                             now_ms(),
                         )?;
+                    }
+                    if ack.success && command.command_type == CommandType::Resume as u8 {
+                        self.api.api().settle_resume(agent_id);
                     }
                     state.dispatched_commands.remove(&ack.command_id);
                 }
@@ -584,6 +588,39 @@ impl Server {
     /// removed. `tenant_id` is the agent's tenant, whose offline setting the
     /// route expires by, and `heartbeat_seconds` its heartbeat interval as
     /// stored now; route expiry uses both.
+    /// Sends `agent_id` the RESUME it is owed (see `Api::owe_resume`), on a
+    /// frame from it: at once when it comes back from offline, since what was
+    /// sent before is lost, and otherwise only when no RESUME of its is
+    /// waiting for an ACK. An agent back in maintenance is owed nothing.
+    fn send_owed_resume(
+        &self,
+        state: &LoopState,
+        agent_id: &str,
+        in_maintenance: bool,
+        was_offline: bool,
+    ) -> anyhow::Result<()> {
+        let api = self.api.api();
+        if !api.resume_owed(agent_id) {
+            return Ok(());
+        }
+        if in_maintenance {
+            api.settle_resume(agent_id);
+            return Ok(());
+        }
+        let in_flight = state
+            .dispatched_commands
+            .values()
+            .any(|command| command.target_agent_id == agent_id && command.command_type == CommandType::Resume as u8);
+        if was_offline || !in_flight {
+            let command_id = api.enqueue_simple_command(agent_id, CommandType::Resume)?;
+            log::info!(
+                "Queued owed RESUME agent_id={} command_id={command_id}",
+                sanitize_log_text(agent_id)
+            );
+        }
+        Ok(())
+    }
+
     fn learn_route(
         &self,
         state: &mut LoopState,

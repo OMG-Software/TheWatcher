@@ -301,7 +301,14 @@ fn install_service(options: &Options) -> ExitCode {
         Ok(path) => path,
         Err(error) => return failure(&format!("Cannot find the agent executable: {error}")),
     };
-    let definition = service_definition(options, &executable.to_string_lossy());
+    // The service starts in the system directory: a relative --config is
+    // stored as the absolute path it names here.
+    let mut options = options.clone();
+    options.config_path = options
+        .config_path
+        .as_deref()
+        .map(crate::service_definition::absolute_path_argument);
+    let definition = service_definition(&options, &executable.to_string_lossy());
     match crate::service::install(&definition) {
         Ok(status) => ExitCode::from(status),
         Err(error) => failure(&format!("Cannot install the service: {error:#}")),

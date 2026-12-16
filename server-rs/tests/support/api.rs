@@ -466,6 +466,16 @@ impl ApiFixture {
         }
     }
 
+    /// Whether `password` is the user's password but must be replaced before
+    /// it opens a session, as after an admin's reset: the sign-in answers 403
+    /// with `password_change_required`.
+    pub fn login_requires_change(&self, login: &str, password: &str) -> bool {
+        let body = json!({ "login": login, "password": password }).to_string();
+        self.client
+            .post_json("/api/login", &[], &body)
+            .is_some_and(|reply| reply.status == 403 && reply.json()["password_change_required"] == json!(true))
+    }
+
     /// Status of GET /api/session with the given cookie (0: no answer).
     pub fn session_status(&self, cookie: &str) -> u16 {
         self.client

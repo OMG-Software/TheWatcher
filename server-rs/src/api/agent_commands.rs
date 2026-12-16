@@ -37,9 +37,7 @@ pub(super) fn register(routes: &mut Routes) {
     routes.post("/api/agents/:id/pause", |api, req, res| {
         simple_command(api, req, res, CommandType::Pause)
     });
-    routes.post("/api/agents/:id/resume", |api, req, res| {
-        simple_command(api, req, res, CommandType::Resume)
-    });
+    routes.post("/api/agents/:id/resume", resume);
     routes.post("/api/agents/:id/restart_collectors", |api, req, res| {
         simple_command(api, req, res, CommandType::RestartCollectors)
     });
@@ -81,6 +79,14 @@ fn send_command(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let Some(known) = known else {
         return Err(ApiError::bad_request("unknown command_type"));
     };
+    // These four have routes of their own, which store what the agent is told
+    // (maintenance, the interval, the process limit). Sent raw, the agent and
+    // what the dashboard shows of it would part ways.
+    if let Some(route) = dedicated_route(known) {
+        return Err(ApiError::bad_request(format!(
+            "use POST /api/agents/:id/{route} for this command_type"
+        )));
+    }
     // args is optional raw bytes packed by caller; default empty
     let mut args = Vec::new();
     if json::contains(&body, "args") {
@@ -120,6 +126,18 @@ fn send_command(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     );
     res.set_json(&json!({ "ok": true, "command_id": command_id }));
     Ok(())
+}
+
+/// The route that sends `command` with its bookkeeping, for the command types
+/// the raw route refuses.
+fn dedicated_route(command: CommandType) -> Option<&'static str> {
+    match command {
+        CommandType::SetInterval => Some("set_interval"),
+        CommandType::SetProcessLimit => Some("set_process_limit"),
+        CommandType::Pause => Some("pause"),
+        CommandType::Resume => Some("resume"),
+        _ => None,
+    }
 }
 
 /// Takes the change lock for a setting that is stored and then sent to the
@@ -243,7 +261,27 @@ fn start_maintenance(api: &Api, req: &Request, res: &mut Response) -> HandlerRes
     ok(res)
 }
 
-/// The pause, resume, restart_collectors, disconnect and get_status routes.
+/// POST /api/agents/:id/resume: takes the agent out of maintenance. Like
+/// starting maintenance, it applies whether or not the agent is connected: a
+/// connected agent is sent RESUME at once, an offline one when it is next
+/// heard from, because an agent that lost its connection while paused stays
+/// paused (see [`Api::owe_resume`]). An agent of a suspended tenant is
+/// refused with 409.
+fn resume(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
+    let id = req.path_param("id");
+    api.require_agent_access(req, Level::Operator, id)?;
+    api.refuse_suspended_agent(id)?;
+    // Access and the suspension are checked again under the change lock.
+    let (_change_guard, ()) = api.change_lock_authorized(|| {
+        api.require_agent_access(req, Level::Operator, id)?;
+        api.refuse_suspended_agent(id)
+    })?;
+    api.store().set_agent_maintenance(id, false, "", 0)?;
+    api.owe_resume(id)?;
+    ok(res)
+}
+
+/// The pause, restart_collectors, disconnect and get_status routes.
 fn simple_command(api: &Api, req: &Request, res: &mut Response, command_type: CommandType) -> HandlerResult {
     let id = req.path_param("id");
     api.require_agent_access(req, Level::Operator, id)?;
@@ -253,12 +291,8 @@ fn simple_command(api: &Api, req: &Request, res: &mut Response, command_type: Co
     api.admit_command(id)?;
     // Access and admission are checked again under the change lock.
     let _change_guard = lock_for_command(api, req, id)?;
-    match command_type {
-        CommandType::Pause => {
-            api.store().enter_agent_maintenance(id, "command", 0, now_ms())?;
-        }
-        CommandType::Resume => api.store().set_agent_maintenance(id, false, "", 0)?,
-        _ => {}
+    if command_type == CommandType::Pause {
+        api.store().enter_agent_maintenance(id, "command", 0, now_ms())?;
     }
     let command_id = api.enqueue_simple_command(id, command_type)?;
     log::debug!(

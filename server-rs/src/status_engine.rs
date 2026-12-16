@@ -534,8 +534,12 @@ impl StatusEngine {
     ///    indicators marked Blue.
     ///
     /// Manual and scheduled maintenance both go through
-    /// `enter_maintenance` / `exit_maintenance`.
-    pub fn reconcile_maintenance(&mut self, now_ms: i64) -> StoreResult<()> {
+    /// `enter_maintenance` / `exit_maintenance`. Returns the agents this pass took
+    /// out of maintenance (timed maintenance that expired with no window to
+    /// take over, or a window that ended). The agent may have been paused
+    /// while in it, so the caller sends each RESUME.
+    pub fn reconcile_maintenance(&mut self, now_ms: i64) -> StoreResult<Vec<String>> {
+        let mut ended = Vec::new();
         let active_windows = self.store.active_maintenance_windows(now_ms)?;
         let agents = self.store.list_approved_agents()?;
 
@@ -548,7 +552,8 @@ impl StatusEngine {
         for mut agent in agents {
             // #45: timed manual maintenance ends when its until time passes. The
             // pass carries on so an active window takes over without a gap.
-            if agent.maintenance && agent.maintenance_until > 0 && now_ms >= agent.maintenance_until {
+            let expired = agent.maintenance && agent.maintenance_until > 0 && now_ms >= agent.maintenance_until;
+            if expired {
                 self.exit_maintenance(&agent.agent_id)?;
                 log::info!("Timed maintenance expired agent_id={}", agent.agent_id);
                 agent.maintenance = false;
@@ -561,6 +566,9 @@ impl StatusEngine {
                 candidate.tenant_id == agent.tenant_id
                     && (candidate.agent_id == "*" || candidate.agent_id == agent.agent_id)
             });
+            if expired && window.is_none() {
+                ended.push(agent.agent_id.clone());
+            }
 
             if let (Some(window), false) = (window, agent.maintenance) {
                 self.enter_maintenance(&agent.agent_id, &format!("mw:{}", window.reason), 0, now_ms)?;
@@ -573,6 +581,7 @@ impl StatusEngine {
                 // Only maintenance started by a window (prefix "mw:") ends with it.
                 self.exit_maintenance(&agent.agent_id)?;
                 log::info!("Scheduled maintenance ended agent_id={}", agent.agent_id);
+                ended.push(agent.agent_id.clone());
             } else if agent.maintenance && !self.maintenance_marked.contains(&agent.agent_id) {
                 // Maintenance set outside the engine (API, restart), or entered
                 // here with the marking failed: mark indicators once. The agent
@@ -584,7 +593,7 @@ impl StatusEngine {
                 self.maintenance_marked.remove(&agent.agent_id);
             }
         }
-        Ok(())
+        Ok(ended)
     }
 
     /// The status the readings so far confirm, and whether the caller must
@@ -629,8 +638,11 @@ impl StatusEngine {
             None => (1, raw),
         };
         let target = status_to_string(confirmed);
+        // Stored before the status is confirmed too: if recording the
+        // transition fails, the next reading must go on from this run's level,
+        // not from an older, more severe target the run has since left.
+        self.store.set_pending_status(agent_id, indicator, target, count)?;
         if count < required {
-            self.store.set_pending_status(agent_id, indicator, target, count)?;
             log::debug!(
                 "Pending status confirmation agent_id={agent_id} indicator={indicator} target={target} count={count} required={required}"
             );

@@ -63,7 +63,16 @@ pub fn validate_network_thresholds(thresholds: &NetworkThresholds, label: &str) 
 /// monitor a valid unit or channel name in target and no path; and every
 /// monitor a pattern (<= 256), an indicator name (<= 64) and a severity of
 /// yellow, amber or red.
-pub fn validate_collector_config(config: &CollectorConfig) -> Result<(), ApiError> {
+///
+/// A log monitor identical to one in `stored_logs` (the agent's saved config)
+/// is not checked again: it is admitted already, and a check this release
+/// added (a pattern refused by the ReDoS check, a built-in indicator name)
+/// must not block a save of unrelated settings, nor an operator who may not
+/// edit log monitors at all. The agent refuses such a pattern itself.
+pub fn validate_collector_config(
+    config: &CollectorConfig,
+    stored_logs: &[thewatcher::collector_config::LogMonitorConfig],
+) -> Result<(), ApiError> {
     validate_percent_thresholds(&config.cpu, "cpu")?;
     validate_percent_thresholds(&config.memory, "memory")?;
     for readings in [
@@ -121,7 +130,7 @@ pub fn validate_collector_config(config: &CollectorConfig) -> Result<(), ApiErro
     // SEC-10: log-monitor entries name files, journal units and Event Log
     // channels the agent will read whose contents then surface on the
     // dashboard: validate them strictly.
-    for log in &config.logs {
+    for log in config.logs.iter().filter(|log| !stored_logs.contains(log)) {
         no_nul("log path", &log.path)?;
         no_nul("log pattern", &log.pattern)?;
         no_nul("log indicator_name", &log.indicator_name)?;

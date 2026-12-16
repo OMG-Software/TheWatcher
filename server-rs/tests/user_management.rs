@@ -570,7 +570,8 @@ fn given_a_user_below_admin_when_they_act_on_accounts_then_every_request_is_refu
 }
 
 #[test]
-fn given_a_tenant_admin_when_they_reset_a_users_password_then_the_user_signs_in_with_it_and_old_sessions_end() {
+fn given_a_tenant_admin_when_they_reset_a_users_password_then_the_user_must_replace_it_at_sign_in_and_old_sessions_end()
+{
     let w = world();
     // GIVEN a user of tenant A with a password and a live session
     let tenant_user =
@@ -593,11 +594,32 @@ fn given_a_tenant_admin_when_they_reset_a_users_password_then_the_user_signs_in_
         "admin@a.test",
         Some(&json!({ "password": "second-password-2" })),
     );
-    // THEN the new password works, the old one does not and the old session ends
+    // THEN the old password no longer works and the old session ends
     assert_eq!(reset.status, 200);
-    assert!(!w.fx.login("reset@a.test", "second-password-2").is_empty());
     assert!(w.fx.login("reset@a.test", "first-password-1").is_empty());
     assert_eq!(w.fx.session_status(&old_session), 401);
+    // AND the admin's password opens no session until the user replaces it
+    let sign_in = |body: Value| {
+        let reply =
+            w.fx.client
+                .post_json("/api/login", &[], &body.to_string())
+                .expect("the server answers");
+        (reply.status, reply.json(), reply.session_cookie())
+    };
+    let (status, body, cookie) = sign_in(json!({ "login": "reset@a.test", "password": "second-password-2" }));
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["password_change_required"], true);
+    assert!(cookie.is_empty());
+    let (status, body, cookie) = sign_in(json!({
+        "login": "reset@a.test",
+        "password": "second-password-2",
+        "new_password": "third-password-33",
+    }));
+    assert_eq!(status, 200, "{body}");
+    assert!(!cookie.is_empty());
+    // AND from then on the user's own password signs in directly
+    assert!(!w.fx.login("reset@a.test", "third-password-33").is_empty());
+    assert!(w.fx.login("reset@a.test", "second-password-2").is_empty());
 }
 
 // ── API: the last admin and the built-in admin ───────────────────────────────

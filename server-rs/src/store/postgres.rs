@@ -1660,7 +1660,7 @@ impl Backend for PostgresStore {
         let mut tx = Transaction::begin(&mut self.conn)?;
         let upd = tx.exec_params(
             "update_user_password_and_revoke_sessions update",
-            "UPDATE users SET password_hash=$1,password_change_required=FALSE WHERE user_id=$2::bigint;",
+            "UPDATE users SET password_hash=$1,password_change_required=TRUE WHERE user_id=$2::bigint;",
             params![password_hash, user_id],
         )?;
         if upd.affected() == 0 {

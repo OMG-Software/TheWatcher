@@ -110,6 +110,86 @@ fn given_an_online_agent_when_it_is_paused_and_resumed_then_maintenance_follows_
 }
 
 #[test]
+fn given_an_offline_agent_in_maintenance_when_it_is_resumed_then_maintenance_ends_and_resume_waits_for_it() {
+    // GIVEN an agent paused by an operator that then went offline
+    let fx = admin_with_agent("a1");
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    queued(&fx);
+    fx.agents_reachable.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // WHEN it is resumed
+    let res = post(&fx, "/api/agents/a1/resume", json!({}));
+
+    // THEN maintenance ends at once, nothing is queued now, and a RESUME is owed for when it is heard from
+    assert_eq!(res.status, 200, "{}", res.text());
+    let agent = fx.store.get_agent("a1").unwrap().unwrap();
+    assert!(!agent.maintenance);
+    assert_eq!(agent.maintenance_reason, "");
+    assert!(queued(&fx).is_empty());
+    assert!(fx.api.api().resume_owed("a1"));
+}
+
+#[test]
+fn given_an_agent_of_a_suspended_tenant_when_it_is_resumed_then_it_is_409_and_maintenance_stays() {
+    // GIVEN an agent of tenant A in maintenance, and tenant A suspended
+    let fx = ApiFixture::new();
+    let tenant_a = fx.add_tenant("A");
+    fx.add_user("g-admin", Level::Admin);
+    fx.add_agent_in(tenant_a, "agent-a", true);
+    fx.store.set_agent_maintenance("agent-a", true, "command", 0).unwrap();
+    assert_eq!(fx.store.set_tenant_suspended(tenant_a, true).unwrap(), 1);
+
+    // WHEN a global admin working in tenant A resumes it
+    let res = fx.request_in(
+        tenant_a,
+        "POST",
+        "/api/agents/agent-a/resume",
+        "g-admin",
+        Some(&json!({})),
+    );
+
+    // THEN it is refused and nothing changes
+    assert_eq!(res.status, 409, "{}", res.body);
+    assert!(fx.store.get_agent("agent-a").unwrap().unwrap().maintenance);
+    assert!(!fx.api.api().resume_owed("agent-a"));
+}
+
+#[test]
+fn given_an_agent_when_a_raw_command_has_a_route_of_its_own_then_it_is_400_naming_that_route() {
+    // GIVEN an online agent
+    let fx = admin_with_agent("a1");
+
+    // WHEN pause, resume, set_interval and set_process_limit are sent through the raw route
+    for (command, route) in [
+        (CommandType::SetInterval, "set_interval"),
+        (CommandType::SetProcessLimit, "set_process_limit"),
+        (CommandType::Pause, "pause"),
+        (CommandType::Resume, "resume"),
+    ] {
+        let res = post(&fx, "/api/agents/a1/command", json!({ "command_type": command as u8 }));
+
+        // THEN each is refused with the route to use, and nothing changes or is queued
+        assert_eq!(res.status, 400, "{route}");
+        assert_eq!(
+            res.json()["error"],
+            format!("use POST /api/agents/:id/{route} for this command_type")
+        );
+    }
+    assert!(queued(&fx).is_empty());
+    assert!(!fx.store.get_agent("a1").unwrap().unwrap().maintenance);
+    // AND the other command types still go through
+    assert_eq!(
+        post(
+            &fx,
+            "/api/agents/a1/command",
+            json!({ "command_type": CommandType::GetStatus as u8 })
+        )
+        .status,
+        200
+    );
+}
+
+#[test]
 fn given_an_offline_agent_when_maintenance_is_started_then_it_applies_at_once_without_a_pause_command() {
     // GIVEN an agent that cannot receive commands
     let fx = admin_with_agent("a1");
@@ -244,6 +324,53 @@ fn given_an_operator_when_the_collector_save_changes_the_log_monitors_then_it_is
         fx.store.get_agent("a1").unwrap().unwrap().collector_config.logs.len(),
         1
     );
+}
+
+#[test]
+fn given_a_stored_log_monitor_that_newer_checks_refuse_when_its_config_is_saved_unchanged_then_other_settings_are_saved()
+ {
+    // GIVEN an agent whose stored log monitor an older release admitted: a
+    // built-in indicator name and a pattern the ReDoS check now refuses
+    let fx = ApiFixture::new();
+    fx.store.upsert_agent(&online_agent("a1")).unwrap();
+    fx.add_user("admin", Level::Admin);
+    fx.add_user("g_op", Level::Operator);
+    let mut config = thewatcher::collector_config::CollectorConfig::default();
+    let legacy = thewatcher::collector_config::LogMonitorConfig {
+        path: "/var/log/syslog".to_string(),
+        pattern: "(.*)(.*)(.*)z".to_string(),
+        indicator_name: "cpu".to_string(),
+        severity: "red".to_string(),
+        ..Default::default()
+    };
+    config.logs.push(legacy.clone());
+    fx.store.set_agent_collector_config("a1", &config).unwrap();
+
+    // WHEN an operator saves another setting with the monitor sent back unchanged
+    config.cpu_readings = 3;
+    let body = json!({
+        "collection_interval": 30,
+        "process_limit": 10,
+        "collector_config": thewatcher_server::json::ToJson::to_json(&config),
+    });
+    let operator = fx.request("POST", "/api/agents/a1/collector_config", "g_op", Some(&body));
+
+    // THEN the save is stored; an admin adding the same monitor anew is still refused
+    assert_eq!(operator.status, 200, "{}", operator.body);
+    assert_eq!(
+        fx.store.get_agent("a1").unwrap().unwrap().collector_config.cpu_readings,
+        3
+    );
+    let mut renamed = legacy;
+    renamed.path = "/var/log/messages".to_string();
+    config.logs.push(renamed);
+    let body = json!({
+        "collection_interval": 30,
+        "process_limit": 10,
+        "collector_config": thewatcher_server::json::ToJson::to_json(&config),
+    });
+    let admin = fx.request("POST", "/api/agents/a1/collector_config", "admin", Some(&body));
+    assert_eq!(admin.status, 400);
 }
 
 #[test]

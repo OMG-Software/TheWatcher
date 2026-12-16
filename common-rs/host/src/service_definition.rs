@@ -75,10 +75,46 @@ pub fn quote_windows_argument(value: &str) -> String {
     quoted
 }
 
+/// `path` made absolute against the current directory, as `--install-service`
+/// stores a `--config` path: the service starts in the system directory, where
+/// a relative path would name another file. Left as given when it cannot be
+/// made absolute (an empty path).
+pub fn absolute_path_argument(path: &str) -> String {
+    std::path::absolute(path).map_or_else(|_| path.to_string(), |absolute| absolute.to_string_lossy().into_owned())
+}
+
 /// Joins the arguments into one command line, each quoted.
 pub fn build_service_command_line<S: AsRef<str>>(args: &[S]) -> String {
     args.iter()
         .map(|arg| quote_windows_argument(arg.as_ref()))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::absolute_path_argument;
+
+    #[test]
+    fn given_a_relative_path_when_made_absolute_then_it_is_joined_to_the_current_directory() {
+        // GIVEN a relative config path
+        // WHEN it is made absolute
+        let absolute = absolute_path_argument("TheWatcherServer.conf");
+        // THEN it names the same file from the current directory
+        let expected = std::env::current_dir()
+            .expect("current dir")
+            .join("TheWatcherServer.conf");
+        assert_eq!(std::path::Path::new(&absolute), expected);
+    }
+
+    #[test]
+    fn given_an_absolute_or_empty_path_when_made_absolute_then_it_is_unchanged() {
+        // GIVEN a path that is already absolute on this platform, and an empty one
+        let absolute = std::env::current_dir().expect("current dir").join("a.conf");
+        let absolute = absolute.to_string_lossy();
+        // WHEN each is made absolute
+        // THEN neither changes
+        assert_eq!(absolute_path_argument(&absolute), absolute);
+        assert_eq!(absolute_path_argument(""), "");
+    }
 }

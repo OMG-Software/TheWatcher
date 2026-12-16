@@ -44,6 +44,31 @@ fn given_two_tenants_with_an_agent_each_when_each_sends_a_report_then_each_repor
 }
 
 #[test]
+fn given_a_suspended_tenant_when_a_global_admin_working_in_it_sends_a_report_then_it_is_409_and_nothing_is_sent() {
+    // GIVEN tenant B suspended, with a report webhook pointing at a listener
+    let w = AccessWorld::new();
+    let listener = HttpListener::start(1, Some("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"));
+    w.store()
+        .set_tenant_settings(
+            w.tenant_b,
+            &[(
+                "reports.webhook_url",
+                &format!("http://127.0.0.1:{}/hook", listener.port()),
+            )],
+        )
+        .unwrap();
+    assert_eq!(w.store().set_tenant_suspended(w.tenant_b, true).unwrap(), 1);
+
+    // WHEN the global admin working in tenant B sends its report
+    let res = w.fx.request_in(w.tenant_b, "POST", "/api/reports/send", "admin", None);
+
+    // THEN it is refused as the schedule would skip it, and nothing is sent
+    assert_eq!(res.status, 409, "{}", res.body);
+    assert_eq!(res.body["error"], "the tenant is suspended; no report is sent");
+    assert!(listener.requests().is_empty());
+}
+
+#[test]
 fn given_a_loopback_report_webhook_when_a_report_is_sent_then_it_is_refused_and_the_listener_gets_nothing() {
     // GIVEN a reports.webhook_url that points at a local listener (a loopback host is refused by
     // the webhook security check, so the digest must not be delivered)

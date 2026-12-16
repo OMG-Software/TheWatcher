@@ -37,6 +37,18 @@ export function AgentsPage({
   runAction: RunAction;
 }) {
   const [descDrafts, setDescDrafts] = React.useState<Record<string, string>>({});
+  // A draft the agent data now shows as the description has nothing left to keep: it is dropped, so a later change
+  // made elsewhere is not hidden behind it. Until then (a save whose refresh failed, or one still to be refreshed),
+  // the draft stays on screen; a draft edited during a save differs from what was saved and is kept.
+  React.useEffect(() => {
+    setDescDrafts((current) => {
+      const settled = agents.filter((agent) => current[agent.id] === agent.description).map((agent) => agent.id);
+      if (settled.length === 0) return current;
+      const next = { ...current };
+      for (const id of settled) delete next[id];
+      return next;
+    });
+  }, [agents]);
   // Delete and entering maintenance ask first; the dialog names the agent.
   const [confirming, setConfirming] = React.useState<{ kind: 'delete' | 'maintenance'; agent: DashboardAgent } | null>(null);
   const now = useNow();
@@ -105,19 +117,7 @@ export function AgentsPage({
                         disabled={!operator || descValue === agent.description}
                         icon={<Check size={14} />}
                         label="Set"
-                        onClick={() =>
-                          // Once saved (and refreshed) the server's value is shown again, so a later change made
-                          // elsewhere is not hidden behind this draft. A draft edited during the save is kept.
-                          void runAction(`${agent.id}:desc`, () => setAgentDescription(agent.id, descValue)).then((saved) => {
-                            if (!saved) return;
-                            setDescDrafts((current) => {
-                              if (current[agent.id] !== descValue) return current;
-                              const next = { ...current };
-                              delete next[agent.id];
-                              return next;
-                            });
-                          })
-                        }
+                        onClick={() => runAction(`${agent.id}:desc`, () => setAgentDescription(agent.id, descValue))}
                       />
                     </div>
                   </td>

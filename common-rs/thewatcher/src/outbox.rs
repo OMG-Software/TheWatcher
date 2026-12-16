@@ -12,14 +12,20 @@ use std::sync::{Mutex, MutexGuard};
 pub enum FramePriority {
     /// Heartbeats, command acks and config requests.
     Urgent,
-    /// Metrics and log matches: the oldest are dropped when the queue is full.
+    /// Log matches: the oldest are dropped when the bulk queue is full, after
+    /// every queued [`Snapshot`](Self::Snapshot).
     Bulk,
+    /// Metrics snapshots: bulk frames, sent in order with the others, that a
+    /// full bulk queue drops first. The next interval brings a new snapshot,
+    /// while a dropped log match is never sent again.
+    Snapshot,
 }
 
 #[derive(Debug, Default)]
 struct Queues {
     urgent: VecDeque<Vec<u8>>,
-    bulk: VecDeque<Vec<u8>>,
+    /// Each frame with whether it is a [`FramePriority::Snapshot`].
+    bulk: VecDeque<(Vec<u8>, bool)>,
     dropped: usize,
 }
 
@@ -53,30 +59,54 @@ impl Outbox {
         self.queues.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Queues `frame`. When its class is full the oldest frame of that class is
-    /// dropped, so memory stays bounded while the server is unreachable.
+    /// Queues `frame`. When its class is full a frame is dropped, so memory
+    /// stays bounded while the server is unreachable: for an urgent frame the
+    /// oldest urgent one; for a bulk frame the oldest queued snapshot, else
+    /// the oldest log match, except that a snapshot never drops a log match
+    /// and is dropped itself instead.
     pub fn push(&self, frame: Vec<u8>, priority: FramePriority) {
         let mut guard = self.lock();
         let Queues { urgent, bulk, dropped } = &mut *guard;
-        let (limit, queue) = match priority {
-            FramePriority::Urgent => (self.max_urgent, urgent),
-            FramePriority::Bulk => (self.max_bulk, bulk),
+        let snapshot = match priority {
+            FramePriority::Urgent => {
+                if self.max_urgent == 0 {
+                    *dropped += 1;
+                    return;
+                }
+                if urgent.len() >= self.max_urgent {
+                    urgent.pop_front();
+                    *dropped += 1;
+                }
+                urgent.push_back(frame);
+                return;
+            }
+            FramePriority::Bulk => false,
+            FramePriority::Snapshot => true,
         };
-        if limit == 0 {
+        if self.max_bulk == 0 {
             *dropped += 1;
             return;
         }
-        if queue.len() >= limit {
-            queue.pop_front();
+        if bulk.len() >= self.max_bulk {
             *dropped += 1;
+            if let Some(oldest_snapshot) = bulk.iter().position(|(_, is_snapshot)| *is_snapshot) {
+                bulk.remove(oldest_snapshot);
+            } else if snapshot {
+                return;
+            } else {
+                bulk.pop_front();
+            }
         }
-        queue.push_back(frame);
+        bulk.push_back((frame, snapshot));
     }
 
     /// Removes the next frame to send: urgent frames first, then bulk, each FIFO.
     pub fn pop(&self) -> Option<Vec<u8>> {
         let mut queues = self.lock();
-        queues.urgent.pop_front().or_else(|| queues.bulk.pop_front())
+        queues
+            .urgent
+            .pop_front()
+            .or_else(|| queues.bulk.pop_front().map(|(frame, _)| frame))
     }
 
     /// Frames waiting in both classes.

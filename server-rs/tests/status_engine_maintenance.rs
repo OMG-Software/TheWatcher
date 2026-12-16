@@ -43,8 +43,9 @@ impl Harness {
         self.engine.exit_maintenance(agent).expect("exit");
     }
 
-    fn reconcile(&mut self, now_ms: i64) {
-        self.engine.reconcile_maintenance(now_ms).expect("reconcile");
+    /// Runs the maintenance pass and returns the agents it took out of maintenance.
+    fn reconcile(&mut self, now_ms: i64) -> Vec<String> {
+        self.engine.reconcile_maintenance(now_ms).expect("reconcile")
     }
 
     fn status(&self, agent: &str, indicator: &str) -> Option<String> {
@@ -273,10 +274,11 @@ fn given_timed_maintenance_when_the_tick_runs_before_the_until_time_then_the_age
     let mut h = timed_maintenance();
 
     // WHEN the maintenance tick runs before the until time
-    h.reconcile(4000);
+    let ended = h.reconcile(4000);
 
-    // THEN the agent is still in maintenance
+    // THEN the agent is still in maintenance and is not sent RESUME
     assert!(h.agent("agent-timed").maintenance);
+    assert!(ended.is_empty());
 }
 
 #[test]
@@ -284,12 +286,15 @@ fn given_timed_maintenance_when_the_tick_runs_after_the_until_time_then_maintena
     let mut h = timed_maintenance();
 
     // WHEN the maintenance tick runs after the until time
-    h.reconcile(5000);
+    let ended = h.reconcile(5000);
 
-    // THEN maintenance is cleared
+    // THEN maintenance is cleared, and the agent is named so it is sent RESUME
     let agent = h.agent("agent-timed");
     assert!(!agent.maintenance);
     assert_eq!(agent.maintenance_until, 0);
+    assert_eq!(ended, vec!["agent-timed".to_string()]);
+    // AND only once
+    assert!(h.reconcile(6000).is_empty());
 }
 
 #[test]
@@ -552,12 +557,16 @@ fn given_timed_maintenance_expiring_inside_an_active_window_when_the_tick_runs_t
     h.add_window("*", 2000, 4000, "nightly");
 
     // WHEN the tick runs when the timed maintenance expires
-    h.reconcile(3000);
+    let ended = h.reconcile(3000);
 
-    // THEN the agent is in scheduled maintenance without a gap
+    // THEN the agent is in scheduled maintenance without a gap, and stays paused
     let agent = h.agent("agent-overlap");
     assert!(agent.maintenance);
     assert_eq!(agent.maintenance_reason, "mw:nightly");
+    assert!(ended.is_empty());
+    // AND when the window ends it is out of maintenance and named for RESUME
+    assert_eq!(h.reconcile(4000), vec!["agent-overlap".to_string()]);
+    assert!(!h.agent("agent-overlap").maintenance);
 }
 
 // -- Storage failures (PR #203 review) --------------------------------------------

@@ -430,10 +430,11 @@ void Agent::wake_heartbeat()
 }
 
 // Collects one snapshot, polls the log files, and queues any LOG_MATCH frames
-// and then the snapshot. Collection thread only. The snapshot goes last: the
-// bulk queue drops its oldest frame when full and the IO thread drains it only
-// between polls, so a burst of matches queued after the snapshot would push
-// this interval's metrics out.
+// and then the snapshot. Collection thread only. The snapshot goes last, as a
+// FramePriority::Snapshot: a full bulk queue drops queued snapshots before log
+// matches, and drops a new snapshot rather than a log match, so neither a burst
+// of matches nor the snapshot after them loses a match while a snapshot is
+// there to give up.
 void Agent::collect_and_send(CollectorSet& collectors)
 {
     LOG_TRACE("Collecting system metrics snapshot");
@@ -452,7 +453,7 @@ void Agent::collect_and_send(CollectorSet& collectors)
         enqueue(proto::FrameType::LOG_MATCH, proto::pack(m), FramePriority::Bulk);
         LOGF_DEBUG("Queued LOG_MATCH frame indicator=%s path=%s", m.indicator_name.c_str(), m.path.c_str());
     }
-    enqueue(proto::FrameType::METRICS, proto::pack(metrics), FramePriority::Bulk);
+    enqueue(proto::FrameType::METRICS, proto::pack(metrics), FramePriority::Snapshot);
 
     const std::size_t dropped = outbox_.dropped() - dropped_before;
     if (dropped > 0)

@@ -14,7 +14,7 @@
 use crate::cli::Options;
 // The generic types and the quoting live in thewatcher-host, shared with the server.
 pub use thewatcher_host::service_definition::{
-    ServiceDefinition, StartType, build_service_command_line, quote_windows_argument,
+    ServiceDefinition, StartType, absolute_path_argument, build_service_command_line, quote_windows_argument,
 };
 
 /// The display name shown in `services.msc`.

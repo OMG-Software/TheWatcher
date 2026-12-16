@@ -91,3 +91,52 @@ SCENARIO("An outbox class with a limit of zero drops every frame it is given")
         }
     }
 }
+
+SCENARIO("A metrics snapshot never pushes a queued log match out of a full bulk queue")
+{
+    GIVEN("a bulk queue filled by log matches")
+    {
+        Outbox outbox(/*max_urgent=*/4, /*max_bulk=*/3);
+        for (std::uint8_t tag = 1; tag <= 3; ++tag)
+            outbox.push(frame(tag), FramePriority::Bulk);
+
+        WHEN("a metrics snapshot is queued after them")
+        {
+            outbox.push(frame(50), FramePriority::Snapshot);
+
+            THEN("the snapshot is the frame dropped and every match is still sent in order")
+            {
+                REQUIRE(outbox.dropped() == 1);
+                REQUIRE((*outbox.pop())[0] == 1);
+                REQUIRE((*outbox.pop())[0] == 2);
+                REQUIRE((*outbox.pop())[0] == 3);
+                REQUIRE_FALSE(outbox.pop().has_value());
+            }
+        }
+    }
+
+    GIVEN("a full bulk queue holding a match, two snapshots and another match")
+    {
+        Outbox outbox(/*max_urgent=*/4, /*max_bulk=*/4);
+        outbox.push(frame(1), FramePriority::Bulk);
+        outbox.push(frame(50), FramePriority::Snapshot);
+        outbox.push(frame(2), FramePriority::Bulk);
+        outbox.push(frame(51), FramePriority::Snapshot);
+
+        WHEN("a log match and then a new snapshot are queued")
+        {
+            outbox.push(frame(3), FramePriority::Bulk);
+            outbox.push(frame(52), FramePriority::Snapshot);
+
+            THEN("each push dropped the oldest snapshot, and the rest keep their order")
+            {
+                REQUIRE(outbox.dropped() == 2);
+                REQUIRE((*outbox.pop())[0] == 1);
+                REQUIRE((*outbox.pop())[0] == 2);
+                REQUIRE((*outbox.pop())[0] == 3);
+                REQUIRE((*outbox.pop())[0] == 52);
+                REQUIRE_FALSE(outbox.pop().has_value());
+            }
+        }
+    }
+}

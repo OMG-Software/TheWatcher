@@ -27,7 +27,9 @@ while that account still has it
 ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)),
 and the published default `look_at_me` that an older release's database gave
 it, whichever account has that one (the same ADR). A login with either is
-answered `403` with `"password_change_required": true` and sets no cookie.
+answered `403` with `"password_change_required": true` and sets no cookie, and
+so is a password an admin set with `PUT /api/users/:id/password` for someone
+else's account, until its user replaces it.
 Sending the same login again with `new_password` replaces the password, ends
 the account's other sessions and signs in. Any login may carry `new_password`
 to change the password as it signs in. The same applies to a new tenant's first
@@ -227,7 +229,7 @@ dashboard pages with the cursor.
 | `PUT /api/users/:id/disable` | admin | none | `{ok}`; revokes the user's sessions in the same transaction. `403` another tenant's user, `404` unknown or built-in user, `409` the tenant's last enabled admin. |
 | `PUT /api/users/:id/enable` | admin | none | `{ok}`; leftover sessions are dropped only on a real disabled-to-enabled change. `403` another tenant's user, `404` unknown user. |
 | `DELETE /api/users/:id` | admin | none | `{ok}`. `403` another tenant's user, `404` unknown or built-in user, `409` the tenant's last enabled admin. |
-| `PUT /api/users/:id/password` | viewer; own account, or admin for any user of the tenant | `{password, current_password?}` | `{ok}`. `400` when `password` is not a [new password](#authentication) (fewer than 15 characters, the default password, or the user's current one). Changing your own password needs `current_password`: `400` when it is missing, `403` when it is wrong, `429` when too many wrong guesses were made. `403` another user's account for a non-admin (checked before the id is looked up), `403` another tenant's user for an admin, `404` unknown user. |
+| `PUT /api/users/:id/password` | viewer; own account, or admin for any user of the tenant | `{password, current_password?}` | `{ok}`. `400` when `password` is not a [new password](#authentication) (fewer than 15 characters, the default password, or the user's current one). Changing your own password needs `current_password`: `400` when it is missing, `403` when it is wrong, `429` when too many wrong guesses were made. An admin's reset of another user's password ends that user's sessions and makes them choose a new password at their next sign-in (`403 {password_change_required: true}` until they send `new_password`), so the admin never knows the password they go on with. `403` another user's account for a non-admin (checked before the id is looked up), `403` another tenant's user for an admin, `404` unknown user. |
 
 A user's level changes only through group membership. `POST /api/groups` and
 `PUT /api/users/:id` were removed in 0.13.0 and answer `404`.
@@ -246,14 +248,14 @@ tenant's. An agent joins the tenant whose enrollment token it sends (see
 | `POST /api/agents/:id/approve` | operator, agent access | none (a body is ignored) | `{ok}`. `409` the agent is not pending, its tenant is suspended, or its public key is already bound to another approved agent of any tenant. |
 | `POST /api/agents/:id/reject` | operator, agent access | none | `{ok}`. `404` unknown agent, `409` the agent is not pending (a pending agent has no key in ZAP yet, so none is removed). |
 | `DELETE /api/agents/:id` | admin, agent access | none | `{ok}`. Removes the agent, its metrics and alerts, and in one transaction its silences, maintenance windows, agent runbooks and its id in views, so a re-enrolled agent starts clean. A view whose stored config cannot be decoded and mentions the agent makes the delete fail with `500` (nothing is deleted) rather than keeping the id. |
-| `POST /api/agents/:id/command` | operator, agent access | `{command_type, args?}` (`args` is an array of at most 4096 integers from 0 to 255, checked before it becomes bytes; omitted and empty are valid) | `{ok, command_id}`. `400` malformed body, `command_type` that is not an integer from 0 to 255 (it is never wrapped), or unknown `command_type`, `409` the agent is offline. The body is validated first, so an invalid body is `400` for an offline agent too; `409` is only for a valid request. |
+| `POST /api/agents/:id/command` | operator, agent access | `{command_type, args?}` (`args` is an array of at most 4096 integers from 0 to 255, checked before it becomes bytes; omitted and empty are valid) | `{ok, command_id}`. `400` malformed body, `command_type` that is not an integer from 0 to 255 (it is never wrapped), or unknown `command_type`; `400` for SET_INTERVAL (1), SET_PROCESS_LIMIT (2), PAUSE (4) and RESUME (5), which must go through `set_interval`, `set_process_limit`, `pause` and `resume` so what they change is stored; `409` the agent is offline. The body is validated first, so an invalid body is `400` for an offline agent too; `409` is only for a valid request. |
 | `POST /api/agents/:id/set_interval` | operator, agent access | `{interval_seconds}` | `{ok}`; saved and sent to the agent. `400` invalid body (checked before the agent state), `409` the agent is offline. |
 | `POST /api/agents/:id/set_process_limit` | operator, agent access | `{limit}` | `{ok}`; saved and sent to the agent. `400` invalid body (checked before the agent state), `409` the agent is offline. |
 | `POST /api/agents/:id/thresholds` | operator, agent access | `{thresholds: {cpu, memory, disk, network: {warning_pct_of_avg, degraded_pct_of_avg, critical_pct_of_avg}}}`, values finite, above zero and increasing | `{ok}`. |
 | `POST /api/agents/:id/collector_config` | operator, agent access | `{collection_interval, process_limit, heartbeat_interval?, collector_config, runbook_markdown?, config_revision?}` | `{ok}`. Only an admin may add, edit or remove log monitors (`403`), whatever their source (file, journal or Event Log; see [Configuration](configuration.md#per-agent-collector-configuration)). `config_revision` (from `GET /api/agents`) makes the save conditional: `409` when someone else changed the configuration since. |
 | `POST /api/agents/:id/maintenance` | operator, agent access | `{reason?, until_ms?}` (`until_ms` 0 or omitted means until resumed) | `{ok}`; pauses the agent and clears its active alerts. |
 | `POST /api/agents/:id/pause` | operator, agent access | none | `{ok}`; enters maintenance and queues PAUSE. |
-| `POST /api/agents/:id/resume` | operator, agent access | none | `{ok}`; leaves maintenance and queues RESUME. |
+| `POST /api/agents/:id/resume` | operator, agent access | none | `{ok}`; leaves maintenance at once, connected or not, and sends RESUME: now if the agent is reachable, otherwise when it is next heard from (it stays paused through a lost connection). `409` the agent's tenant is suspended. |
 | `POST /api/agents/:id/restart_collectors` | operator, agent access | none | `{ok}`; queues RESTART_COLLECTORS. |
 | `POST /api/agents/:id/disconnect` | operator, agent access | none | `{ok}`; queues DISCONNECT. |
 | `POST /api/agents/:id/get_status` | operator, agent access | none | `{ok}`; queues an immediate report. |
@@ -342,7 +344,7 @@ whole server and are in [Control Panel](#tenants-and-control-panel).
 | --- | --- | --- | --- |
 | `GET /api/settings` | operator | none | The acting tenant's `{webhook_url, offline_after_seconds, escalation_timeout_seconds, reports_enabled, reports_schedule, reports_hour, reports_day_of_week, reports_webhook_url, webhooks_masked}`. A stored value that is not a number is reported as its default. An operator sees the webhook URLs masked and `webhooks_masked: true`; an admin sees them whole. |
 | `PUT /api/settings` | operator | any of the fields above but `webhooks_masked` | `{ok}`. Each field has its own type: a whole number for the numeric settings, a boolean for `reports_enabled`, a string for `reports_schedule` and the webhook URLs. A field of the wrong type, or a value outside what it allows, is `400`, and then nothing is stored. Allowed: `offline_after_seconds` 10 to 86400, `escalation_timeout_seconds` 60 to 604800, `reports_schedule` `daily` or `weekly`, `reports_hour` 0 to 23, `reports_day_of_week` 0 to 6, a webhook URL empty (off) or a plain `http://` URL at most 2048 bytes whose host is not a loopback, private or other restricted address ([ADR-0024](adr/0024-every-tenants-webhooks-stay-off-internal-addresses.md)). A retention field is `400`: it is a server setting. Only an admin may change a webhook URL (`403` otherwise); the masked form or an omitted field means unchanged. Audited as `settings_update` with the keys changed, never the values. |
-| `POST /api/reports/send` | operator | none | `{sent, report}`; builds the acting tenant's fleet digest and sends it to its report webhook now. |
+| `POST /api/reports/send` | operator | none | `{sent, report}`; builds the acting tenant's fleet digest and sends it to its report webhook now. `409` the tenant is suspended (a global admin working in it): a suspended tenant gets no digest. |
 
 ## Tenants and Control Panel
 

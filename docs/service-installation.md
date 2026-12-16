@@ -22,6 +22,10 @@ Install:
 .\target\release\TheWatcherServer.exe --install-service --config C:\ProgramData\TheWatcher\TheWatcherServer.conf
 ```
 
+A relative `--config` path is stored as the absolute path it names from the
+directory you install from, because the service starts in the system
+directory. The same holds for the agent.
+
 Start and stop:
 
 ```powershell

@@ -77,9 +77,10 @@ pub(super) fn run(shared: &Arc<Shared>) {
 /// frames and then the snapshot. A collector that fails is logged and skipped;
 /// the others still report.
 ///
-/// The snapshot goes last: the bulk queue drops its oldest frame when full and
-/// the IO thread drains it only between polls, so a burst of matches queued
-/// after the snapshot would push this interval's metrics out.
+/// The snapshot goes last, as a [`FramePriority::Snapshot`]: a full bulk queue
+/// drops queued snapshots before log matches, and drops a new snapshot rather
+/// than a log match, so neither a burst of matches nor the snapshot after them
+/// loses a match while a snapshot is there to give up.
 fn collect_and_send(shared: &Shared, collectors: &mut CollectorSet) {
     log::trace!("Collecting system metrics snapshot");
     let mut metrics = SystemMetrics::default();
@@ -114,7 +115,7 @@ fn collect_and_send(shared: &Shared, collectors: &mut CollectorSet) {
         );
         shared.enqueue(FrameType::LogMatch, pack(&log_match), FramePriority::Bulk);
     }
-    shared.enqueue(FrameType::Metrics, pack(&metrics), FramePriority::Bulk);
+    shared.enqueue(FrameType::Metrics, pack(&metrics), FramePriority::Snapshot);
 
     let dropped = shared.outbox.dropped().saturating_sub(dropped_before);
     if dropped > 0 {

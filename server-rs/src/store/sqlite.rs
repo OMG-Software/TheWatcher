@@ -1366,7 +1366,7 @@ impl Backend for SqliteStore {
         let tx = tx_begin(&mut self.conn, "sqlite exec")?;
         let changed = run(
             &tx,
-            "UPDATE users SET password_hash=?,password_change_required=0 WHERE user_id=?;",
+            "UPDATE users SET password_hash=?,password_change_required=1 WHERE user_id=?;",
             params![password_hash, user_id],
             "step update_user_password",
         )?;

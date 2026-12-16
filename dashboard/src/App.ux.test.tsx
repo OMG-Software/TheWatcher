@@ -5,7 +5,7 @@ import { App } from './App';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { InfoTip } from './components/InfoTip';
 import { Modal } from './components/Modal';
-import { FakeApi, agentRecord, deferred, ok, tenantSettings, type FakeReply } from './testing/fakeApi';
+import { FakeApi, agentRecord, deferred, fail, ok, tenantSettings, type FakeReply } from './testing/fakeApi';
 
 async function openDashboard(api: FakeApi) {
   api.install();
@@ -410,6 +410,26 @@ describe('GIVEN the forms above the lists (page alignment)', () => {
 
     await waitFor(() => expect(api.count('POST /api/agents/agent-1/description')).toBe(1));
     expect(api.calls.find((call) => call.method === 'POST' && call.path === '/api/agents/agent-1/description')?.body).toEqual({ description: 'Front end' });
+  });
+
+  it('WHEN a description is saved but the agents fail to reload THEN the box keeps showing what was saved', async () => {
+    let agentsFail = false;
+    const api = new FakeApi('admin')
+      .on('POST /api/agents/agent-1/description', () => {
+        agentsFail = true;
+        return ok({ ok: true });
+      })
+      .on('GET /api/agents', () => (agentsFail ? fail(500, 'database unavailable') : ok([agentRecord('agent-1', 'web-01')])));
+    await openDashboard(api);
+    goTo('Agents');
+    const box = await screen.findByLabelText(/^Description of /);
+
+    fireEvent.change(box, { target: { value: 'Front end' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/description')).toBe(1));
+    await waitFor(() => expect(api.count('GET /api/agents')).toBeGreaterThanOrEqual(2));
+    expect(screen.getByLabelText(/^Description of /)).toHaveValue('Front end');
   });
 });
 

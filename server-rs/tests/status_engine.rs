@@ -1146,3 +1146,37 @@ fn given_two_readings_required_and_alert_storage_failing_when_red_is_confirmed_t
     let alerts = faulty.store.list_unacknowledged_alerts().expect("alerts");
     assert_eq!(alerts.iter().filter(|alert| alert.indicator == "cpu").count(), 1);
 }
+
+#[test]
+fn given_two_readings_required_and_alert_storage_failing_when_amber_is_confirmed_after_red_then_the_next_red_reading_raises_amber()
+ {
+    // GIVEN an approved agent requiring two CPU readings, with a green CPU and
+    // one red reading counted, on a database that refuses new alerts
+    let faulty = FaultySqlite::new();
+    insert_approved_agent(faulty.store.as_ref(), "agent-least");
+    configure_agent(faulty.store.as_ref(), "agent-least", |config| config.cpu_readings = 2);
+    let mut engine = StatusEngine::new(Arc::clone(&faulty.store));
+    engine
+        .evaluate_metrics("agent-least", &metrics_with_cpu(10.0), 1000)
+        .expect("evaluate");
+    engine
+        .evaluate_metrics("agent-least", &metrics_with_cpu(96.0), 2000)
+        .expect("evaluate");
+    faulty.fail("INSERT", "alerts");
+
+    // WHEN an amber reading confirms amber while its alert cannot be stored,
+    // and a red reading arrives once the database has recovered
+    let failed = engine.evaluate_metrics("agent-least", &metrics_with_cpu(91.0), 3000);
+    faulty.repair();
+    engine
+        .evaluate_metrics("agent-least", &metrics_with_cpu(96.0), 4000)
+        .expect("evaluate");
+
+    // THEN the run red, amber, red confirms amber, the level every reading reached
+    assert!(failed.is_err());
+    let latest = faulty
+        .store
+        .latest_status_for_indicator("agent-least", "cpu")
+        .expect("latest");
+    assert_eq!(latest.map(|row| row.new_status).as_deref(), Some("amber"));
+}

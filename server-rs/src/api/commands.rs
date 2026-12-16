@@ -77,6 +77,48 @@ impl Api {
         }
     }
 
+    /// Refuses a change for an agent of a suspended tenant with 409, as
+    /// [`Api::admit_command`] does, whether or not the agent is connected.
+    pub fn refuse_suspended_agent(&self, agent_id: &str) -> Result<(), ApiError> {
+        if self.agent_tenant_suspended(agent_id)? {
+            Err(ApiError::conflict(
+                "the agent's tenant is suspended; command not queued",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Owes `agent_id` a RESUME: its maintenance ended on the server's side
+    /// (an operator's Resume, or timed or scheduled maintenance that ran
+    /// out) and it may still be paused, since an agent keeps its paused state
+    /// across a lost connection. Queued now if the agent is reachable. The
+    /// data plane sends it again while it is owed (see [`Api::resume_owed`])
+    /// until the agent acknowledges one. Held in memory only: after a server
+    /// restart nothing is owed.
+    pub fn owe_resume(&self, agent_id: &str) -> Result<(), ApiError> {
+        locked(&self.owed_resumes).insert(agent_id.to_string());
+        if self.agent_reachable(agent_id)? {
+            let command_id = self.enqueue_simple_command(agent_id, CommandType::Resume)?;
+            log::debug!(
+                "Queued RESUME id={command_id} agent={}",
+                thewatcher::text_safety::sanitize_log_text(agent_id)
+            );
+        }
+        Ok(())
+    }
+
+    /// Whether `agent_id` is owed a RESUME (see [`Api::owe_resume`]).
+    pub fn resume_owed(&self, agent_id: &str) -> bool {
+        locked(&self.owed_resumes).contains(agent_id)
+    }
+
+    /// Settles `agent_id`'s owed RESUME: it acknowledged one, or it is in
+    /// maintenance again. Returns whether one was owed.
+    pub fn settle_resume(&self, agent_id: &str) -> bool {
+        locked(&self.owed_resumes).remove(agent_id)
+    }
+
     /// Counts a suspension of `tenant_id`. Called under the exclusive
     /// suspension gate, with the flag stored.
     pub(crate) fn count_suspension(&self, tenant_id: i64) {

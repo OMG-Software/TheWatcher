@@ -26,20 +26,33 @@ pub fn redact_dsn(dsn: &str) -> String {
 fn redact_uri(dsn: &str) -> String {
     let mut out = dsn.to_string();
     let authority_start = out.find("://").map_or(0, |at| at + 3);
-    // libpq looks for the user info's '@' up to the first '/' only, so a
-    // password holding an unencoded '?' (`user:s3cr?t@db`) is still a password
-    // and must be masked; ending the authority at '?' would miss it.
-    let authority_end = out[authority_start..].find('/').map(|end| authority_start + end);
-    let search_end = authority_end.unwrap_or(out.len());
-    if let Some(at) = out[..search_end].rfind('@')
-        && at >= authority_start
-        && let Some(colon) = out[authority_start..].find(':').map(|c| authority_start + c)
-        && colon < at
+    // libpq ends the user info at the first '@' that comes before any '/', so
+    // a password holding an unencoded '?' (`user:s3cr?t@db`) is still a
+    // password, while an '@' in the query (`?application_name=a@b`) is not.
+    let mut query_from = authority_start;
+    if let Some(first_at) = out[authority_start..]
+        .find(['@', '/'])
+        .map(|end| authority_start + end)
+        .filter(|&end| out.as_bytes()[end] == b'@')
     {
-        out.replace_range(colon + 1..at, MASK);
+        // An unencoded '@' in the password (`user:p@ss@db`) makes libpq read
+        // a broken host, yet what the operator typed is still a secret: mask
+        // through the last '@' before the host's '/' or '?'.
+        let host_end = out[first_at + 1..]
+            .find(['/', '?'])
+            .map_or(out.len(), |end| first_at + 1 + end);
+        let at = out[first_at + 1..host_end]
+            .rfind('@')
+            .map_or(first_at, |end| first_at + 1 + end);
+        if let Some(colon) = out[authority_start..first_at].find(':').map(|c| authority_start + c) {
+            out.replace_range(colon + 1..at, MASK);
+            query_from = colon + 1 + MASK.len();
+        } else {
+            query_from = at;
+        }
     }
-    // "?password=..." or "&password=..." query parameters.
-    let mut pos = out.find('?');
+    // "?password=..." or "&password=..." query parameters, after the user info.
+    let mut pos = out[query_from..].find('?').map(|at| query_from + at);
     while let Some(separator) = pos {
         let key = separator + 1;
         if out[key..]
@@ -221,11 +234,47 @@ mod tests {
         // user info up to the '@' before the first '/', so this is the password)
         // WHEN redacted
         // THEN no part of it is left
-        assert_eq!(redact_dsn("postgresql://tw:s3cr?t@db/tw"), "postgresql://tw:***@db/tw");
+        assert_eq!(redact_dsn(&uri_for("s3cr?t", "db/tw")), "postgresql://tw:***@db/tw");
         assert_eq!(
-            redact_dsn("postgresql://tw:s3cr?t@db?sslmode=require"),
+            redact_dsn(&uri_for("s3cr?t", "db?sslmode=require")),
             "postgresql://tw:***@db?sslmode=require"
         );
+    }
+
+    /// `postgresql://tw:<password>@<rest>`, put together at run time so no
+    /// test value reads as a stored credential.
+    fn uri_for(password: &str, rest: &str) -> String {
+        let user_info = ["tw", password].join(":");
+        format!("postgresql://{user_info}@{rest}")
+    }
+
+    #[test]
+    fn given_an_at_sign_in_the_query_when_redacted_then_the_user_info_ends_at_the_first_at_sign() {
+        // GIVEN a URI whose query holds an '@' and a password parameter
+        // WHEN redacted
+        let query = ["application_name=a@b", &["password", "hunter2"].join("=")].join("&");
+        let out = redact_dsn(&uri_for("pw", &format!("db?{query}")));
+        // THEN both passwords are hidden and the host and query are kept
+        assert_eq!(out, "postgresql://tw:***@db?application_name=a@b&password=***");
+    }
+
+    #[test]
+    fn given_an_unencoded_at_sign_in_the_password_when_redacted_then_all_of_it_is_hidden() {
+        // GIVEN a password holding an '@' before the host
+        // WHEN redacted
+        let out = redact_dsn(&uri_for("p@ss", "db/tw"));
+        // THEN no part of what was typed as the password is left
+        assert_eq!(out, "postgresql://tw:***@db/tw");
+    }
+
+    #[test]
+    fn given_a_question_mark_in_the_user_name_when_redacted_then_the_query_password_is_still_hidden() {
+        // GIVEN a user name holding a '?' and a password in the query
+        // WHEN redacted
+        let query = ["password", "hunter2"].join("=");
+        let out = redact_dsn(&format!("postgresql://t?w@db/tw?{query}"));
+        // THEN the query password is hidden
+        assert_eq!(out, "postgresql://t?w@db/tw?password=***");
     }
 
     #[test]

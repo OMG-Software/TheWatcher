@@ -68,3 +68,25 @@ export function buildCollectorDraft(agent: DashboardAgent): AgentCollectorConfig
   };
 }
 
+
+/**
+ * The draft as it is sent. A kind with no saved entries is chosen by the server on every sample (every disk, and every
+ * real interface that is up), so while its rows are as {@link buildCollectorDraft} offered them they go back empty:
+ * saving an unrelated change must not freeze today's choice, such as an interface that happens to be down now.
+ * Once a row of that kind is edited, all of its rows are sent and become the saved entries.
+ */
+export function collectorDraftForSave(agent: DashboardAgent, draft: AgentCollectorConfigUpdate): AgentCollectorConfigUpdate {
+  const stored = collectorConfigWithDefaults(agent.collectorConfig);
+  const offered = buildCollectorDraft(agent).collector_config;
+  const untouched = <T,>(saved: T[], rows: T[], offeredRows: T[]) =>
+    saved.length === 0 && JSON.stringify(rows) === JSON.stringify(offeredRows);
+  const config = draft.collector_config;
+  return {
+    ...draft,
+    collector_config: {
+      ...config,
+      disks: untouched(stored.disks, config.disks, offered.disks) ? [] : config.disks,
+      networks: untouched(stored.networks, config.networks, offered.networks) ? [] : config.networks,
+    },
+  };
+}

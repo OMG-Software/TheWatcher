@@ -213,6 +213,18 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   characters (`400`).
 - The agent's warning for a log source whose allowlist is unset now names the
   source: `Log monitoring of files disabled: LOG_ALLOWED_DIRS is not configured`.
+- An admin's reset of another user's password now makes that user choose a
+  new password at their next sign-in, as a new tenant's first admin must, so
+  the admin never knows the password the account goes on with. The Users
+  page's password dialog says so.
+- `POST /api/agents/:id/command` refuses SET_INTERVAL, SET_PROCESS_LIMIT,
+  PAUSE and RESUME with 400 naming the route to use. Sent raw, they changed
+  the agent without the maintenance, interval or process limit the dedicated
+  routes store, so the dashboard showed a state the agent no longer had.
+- Each tenant now has its own notification queue of 256, and the worker takes
+  the tenants in turn. One tenant's flood of alerts or dead webhook no longer
+  fills the queue other tenants' alert webhooks and digests wait in, nor makes
+  them wait behind its backlog.
 
 ### Removed
 
@@ -263,22 +275,40 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - A log monitor may no longer use a built-in indicator's name (`cpu`,
   `disk:/`, `Heartbeat` and so on): its alerts were taken for the built-in
   ones, so one called `Heartbeat` stopped the agent's offline alerts.
-- Both agents queue an interval's metrics after its log matches, so a burst
-  of matches can no longer push the metrics frame out of the bulk queue, and
-  they log when frames are dropped.
+- A full bulk queue in either agent now drops queued metrics snapshots
+  before log matches, and drops a new snapshot rather than a log match: a
+  dropped match is never sent again, while the next interval brings new
+  metrics. A burst of matches used to push the interval's metrics out, or the
+  metrics the oldest match. The agents also log when frames are dropped.
 - The C++ agent keeps its CURVE keys one pair when the config holds only one
   of them, as the Rust agent does, and drops a malformed server message
   instead of waiting, with no way to stop, for a part that never comes.
 - The dashboard's Configure dialog offers unconfigured disks and interfaces
   enabled only when the server already checks them, so saving an unrelated
-  change no longer starts checking a down interface (and alerting Red).
+  change no longer starts checking a down interface (and alerting Red). With
+  none of a kind saved, the rows go back empty unless one is edited, so the
+  server keeps choosing (an interface down at the time is checked once up).
 - Bulk Acknowledge in the dashboard acknowledges only the open alerts of the
   selection, keeping who acknowledged the others, when, and their note.
 - Smaller dashboard fixes: a saved agent description follows later changes
-  again, Delete is not offered on an all-agents runbook to non-admins, a view
+  again (the box shows what was saved until the agent data shows it too), Delete is not offered on an all-agents runbook to non-admins, a view
   is editable by its owner's user id (as the server judges), only rows on
   screen count towards the live detail rows, and the webhook fields suggest
   an `http://` URL, which is what the server accepts.
+- Resume works for an offline agent: it leaves maintenance at once, and the
+  agent is sent RESUME when it is next heard from. It answered 409 before, so
+  an agent paused by an operator stayed in maintenance until it reconnected.
+- An agent paused by maintenance started from the API stayed paused after a
+  timed maintenance expired or a window that took it over ended, while the
+  dashboard showed it out of maintenance: nothing sent it RESUME. It is now
+  sent one, and sent it again until it acknowledges one, including after a
+  lost connection. The server holds this in memory, so a restart forgets it.
+- "Send report now" (`POST /api/reports/send`) sent a suspended tenant's digest
+  when a global admin working in it asked; it answers 409, as the schedule
+  skips the tenant.
+- `--install-service` with a relative `--config` path (server, Rust agent and
+  C++ agent on Windows) registered that relative path, which the service then
+  read from the system directory. It is stored as the absolute path it names.
 
 ### Security
 
