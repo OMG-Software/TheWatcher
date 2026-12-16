@@ -501,7 +501,10 @@ global tenant the dialog says that you lose global admin, which is Control
 Panel and admin rights in every tenant, and that only another global admin can
 give it back. Once the server has made the change, the dashboard reads your
 session again (`GET /api/session`) and shows what your new level allows; the
-Groups tab goes and the dashboard returns to Monitoring.
+Groups tab goes and the dashboard returns to Monitoring. If that read fails or
+takes more than ten seconds, the dashboard no longer knows your level, so it
+takes the workspace down and says it could not check who is signed in, with
+**Retry** and **Sign in**, as after a change of session in another tab.
 
 ### Views
 

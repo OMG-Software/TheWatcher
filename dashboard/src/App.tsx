@@ -53,7 +53,7 @@ interface CreatedEntry {
 
 /** Session gate: the login page until signed in, then the dashboard. */
 export function App() {
-  const { session, sessionKey, checking, checkError, retryCheck, abandonCheck, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError, reloadSession } =
+  const { session, sessionKey, checking, checkError, checkNote, retryCheck, abandonCheck, expired, signingOut, signOutError, signIn, signOut, dismissSignOutError, reloadSession } =
     useSession();
   // A new tenant's first admin password is shown once. The answer arrives here, in what stays mounted whichever
   // page the user is on and while the session is checked again after another tab's change, so leaving Control
@@ -94,7 +94,7 @@ export function App() {
           </div>
         ) : (
           <div className="banner" role="status">
-            Your session changed in another tab. Checking who is signed in…
+            {checkNote}
           </div>
         )}
       </main>

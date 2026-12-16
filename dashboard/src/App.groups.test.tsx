@@ -309,6 +309,27 @@ describe('GIVEN an admin taking themself out of Admin', () => {
     expect(within(nav).getByRole('button', { name: 'Monitoring' })).toHaveAttribute('aria-current', 'page');
     expect(within(nav).queryByRole('button', { name: 'Groups' })).toBeNull();
   });
+
+  it('WHEN reading their session again fails THEN the old admin tabs go, the reason is shown, and Retry brings back the workspace at the new level', async () => {
+    const { tenant, api, sessionReply } = selfTenant();
+    // Once tester has left admin, the session cannot be read until the test says so.
+    let recovered = false;
+    api.on('GET /api/session', () => (tenant.user(2).level === 'admin' || recovered ? sessionReply() : fail(500, 'database is locked')));
+    await openGroups(api);
+
+    await leaveAdmin();
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Could not check who is signed in: database is locked.');
+    expect(screen.queryByRole('navigation', { name: 'Dashboard views' })).toBeNull();
+
+    recovered = true;
+    fireEvent.click(within(alert).getByRole('button', { name: 'Retry' }));
+
+    const nav = await screen.findByRole('navigation', { name: 'Dashboard views' });
+    expect(within(nav).queryByRole('button', { name: 'Groups' })).toBeNull();
+    expect(within(nav).getByRole('button', { name: 'Monitoring' })).toHaveAttribute('aria-current', 'page');
+  });
 });
 
 describe('GIVEN a global admin working in another tenant', () => {
