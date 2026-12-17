@@ -391,17 +391,20 @@ fn given_a_queued_pause_command_when_the_agent_acknowledges_it_then_the_agent_is
     ));
 }
 
-/// [`reachable_agent`], paused by an operator with the PAUSE acknowledged.
+/// [`reachable_agent`], paused by an operator with the PAUSE acknowledged and
+/// the ACK handled by the server. The Pause route stores the maintenance flag
+/// when it queues the command, so the flag says nothing about the ACK; a
+/// PAUSE ACK handled late would put the agent back in maintenance after a
+/// Resume. The server handles a peer's frames in order, so a stored row from a
+/// METRICS frame sent after the ACK means the ACK was handled.
 fn paused_agent() -> (DataPlaneFixture, AgentPeer) {
     let (fx, peer) = reachable_agent();
     assert_eq!(fx.queue("dp-agent", "pause"), 200);
     let pause = receive_command(&peer);
     peer.send_ack("dp-agent", &pause, true, "paused");
-    assert!(eventually(
-        || fx.agent("dp-agent").is_some_and(|agent| agent["maintenance"] == true),
-        WAIT,
-        POLL
-    ));
+    peer.send_cpu("dp-agent", 6.0);
+    assert!(fx.wait_for_rows("dp-agent", 2));
+    assert_eq!(fx.agent("dp-agent").expect("the agent")["maintenance"], true);
     (fx, peer)
 }
 
