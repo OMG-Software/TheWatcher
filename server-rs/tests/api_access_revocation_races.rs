@@ -322,7 +322,7 @@ fn given_an_operator_sending_a_raw_command_when_its_access_is_revoked_while_it_w
         "POST",
         "/api/agents/busy/command".to_string(),
         "op",
-        json!({ "command_type": 4 }),
+        json!({ "command_type": 6 }),
         Revocation::remove_operator_from_group,
     );
 

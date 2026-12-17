@@ -9,7 +9,7 @@ mod support;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use support::api::{HttpClient, HttpReply, login_as, now_ms};
+use support::api::{HttpClient, HttpReply, login_as, login_changing_password, now_ms};
 use support::enrollment_client::{enroll, make_enroll_request};
 use support::server_fixture::{
     ServerFixture, ServerFixtureOptions, delete_ok, find_agent, find_pending_agent, get_json, post_json_created,
@@ -358,7 +358,8 @@ fn given_a_created_viewer_when_alice_logs_in_with_her_initial_password_then_she_
 }
 
 #[test]
-fn given_a_created_user_when_the_admin_changes_her_password_then_the_old_password_stops_working() {
+fn given_a_created_user_when_the_admin_changes_her_password_then_the_old_password_stops_working_and_she_must_replace_the_new_one()
+ {
     let fx = admin_server();
     let user_id = create_alice(&fx);
 
@@ -370,7 +371,15 @@ fn given_a_created_user_when_the_admin_changes_her_password_then_the_old_passwor
 
     let mut alice = fx.anonymous_client();
     assert!(!login_as(&mut alice, "alice@x.test", "s3cure!password"));
-    assert!(login_as(&mut alice, "alice@x.test", "n3w-password-1!"));
+    // The password the admin set opens no session until she replaces it.
+    assert!(!login_as(&mut alice, "alice@x.test", "n3w-password-1!"));
+    assert!(login_changing_password(
+        &mut alice,
+        "alice@x.test",
+        "n3w-password-1!",
+        "her-own-password-2!"
+    ));
+    assert!(login_as(&mut alice, "alice@x.test", "her-own-password-2!"));
 }
 
 #[test]

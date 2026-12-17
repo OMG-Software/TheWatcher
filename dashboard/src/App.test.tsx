@@ -230,6 +230,8 @@ describe('GIVEN a form whose save fails', () => {
     fireEvent.click(await screen.findAllByRole('button', { name: 'Password' }).then((buttons) => buttons[0]));
 
     expect(screen.getByText('At least 15 characters, and not the current password.')).toBeInTheDocument();
+    // An admin's reset of someone else's password is replaced at their next sign-in.
+    expect(screen.getByText('They must choose a new password of their own the next time they sign in.')).toBeInTheDocument();
   });
 
   it('WHEN the users page loads THEN each user shows the login, the level and the names of their groups', async () => {

@@ -126,13 +126,16 @@ export function RunbooksPage({
                 <td className="wrap">{rb.notes}</td>
                 <td className="uptime">{rb.created_by}</td>
                 <td>
-                  <ActionButton
-                    busy={isBusy(`runbook:delete:${rb.runbook_id}`)}
-                    danger
-                    icon={<Trash2 size={14} />}
-                    label="Delete"
-                    onClick={() => void runAction(`runbook:delete:${rb.runbook_id}`, () => deleteRunbook(rb.runbook_id)).then((deleted) => deleted ? refresh() : undefined)}
-                  />
+                  {/* The server lets only an admin delete a runbook for all agents, as it does for writing one. */}
+                  {rb.agent_id !== '' || canWriteGeneric ? (
+                    <ActionButton
+                      busy={isBusy(`runbook:delete:${rb.runbook_id}`)}
+                      danger
+                      icon={<Trash2 size={14} />}
+                      label="Delete"
+                      onClick={() => void runAction(`runbook:delete:${rb.runbook_id}`, () => deleteRunbook(rb.runbook_id)).then((deleted) => deleted ? refresh() : undefined)}
+                    />
+                  ) : null}
                 </td>
               </tr>
             ))}

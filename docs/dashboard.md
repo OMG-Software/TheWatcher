@@ -369,7 +369,9 @@ Agent Management handles approved agents:
 - the Maintenance button opens a dialog with an optional reason (sent exactly as
   typed, empty if left blank) and enters maintenance with no expiry; for an end time use
   the Maintenance page. The button reads Resume while the agent is in
-  maintenance, and Resume needs no confirmation;
+  maintenance, and Resume needs no confirmation. Resume works for an offline
+  agent too: maintenance ends at once and the agent is told to resume when it
+  is next heard from;
 - Delete asks for confirmation in a dialog that names the agent; nothing is sent
   until it is confirmed. The same applies to deleting a user, a view or a
   maintenance window, and to bulk-archiving alerts (the dialog states the count);
@@ -711,7 +713,7 @@ one query). |
 | `GET /api/users` | List the tenant's users with their level and group ids. |
 | `POST /api/users` | Create a user: `login`, `password` and a starting `group`. |
 | `PUT /api/users/:id/disable`, `PUT /api/users/:id/enable`, `DELETE /api/users/:id` | Disable, re-enable or delete a user. |
-| `PUT /api/users/:id/password` | Change a password. Own account (any level): body needs `password` and `current_password` (400 if missing, 403 if wrong, 429 when throttled). An admin resetting another user of the tenant sends only `password` (only an admin may reset another user; 403 otherwise). A self-service change keeps the requesting session and revokes the account's others (409 if an admin reset landed first; 401 if the account was disabled or the requesting session ended or expired first, and nothing changes); an admin reset revokes all of the target's sessions. |
+| `PUT /api/users/:id/password` | Change a password. Own account (any level): body needs `password` and `current_password` (400 if missing, 403 if wrong, 429 when throttled). An admin resetting another user of the tenant sends only `password` (only an admin may reset another user; 403 otherwise). A self-service change keeps the requesting session and revokes the account's others (409 if an admin reset landed first; 401 if the account was disabled or the requesting session ended or expired first, and nothing changes); an admin reset revokes all of the target's sessions and makes the target choose a new password at their next sign-in. |
 | `GET /api/alerts` | List active, non-deleted alerts. |
 | `GET /api/alerts/unacknowledged` | List active unacknowledged alerts. |
 | `POST /api/alerts/:id/ack` | Acknowledge an alert. |
@@ -726,7 +728,7 @@ one query). |
 | `POST /api/agents/:id/runbook` | Persist the agent markdown runbook. |
 | `POST /api/agents/:id/maintenance` | Enter maintenance with optional reason and expiry. |
 | `POST /api/agents/:id/pause` | Queue maintenance pause. |
-| `POST /api/agents/:id/resume` | Queue maintenance resume. |
+| `POST /api/agents/:id/resume` | End maintenance and send RESUME, now or when the agent is next heard from. |
 | `POST /api/agents/:id/restart_collectors` | Queue collector restart. |
 | `POST /api/agents/:id/get_status` | Queue immediate metrics report. |
 | `GET /api/views` | List views visible to the current user. |
@@ -797,7 +799,8 @@ metrics
 - `maintenance` becomes true from the maintenance action or pause ACK. A pause
   ACK keeps the reason and expiry the maintenance action stored; an agent not
   yet in maintenance gets open-ended maintenance with the reason `command`.
-- `maintenance` becomes false after successful resume ACK.
+- `maintenance` becomes false when Resume is sent, whether or not the agent is
+  connected, and again after a successful resume ACK.
 - ACKs for the other commands (interval, process limit, restart collectors,
   status request) leave `maintenance` alone, so an operator's maintenance
   window, reason and expiry survive them. Like any inbound frame, they still

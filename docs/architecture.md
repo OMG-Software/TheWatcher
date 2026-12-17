@@ -78,7 +78,7 @@ The server does not initiate network connections to agents.
   cpp-httplib's pool grew to), so a slow database call never stalls the IO workers.
   Handlers see the loop's state only through thread-safe copies (for example
   the set of agents that have a learned route).
-- **The notification worker** is one thread with a bounded queue
+- **The notification worker** is one thread with a bounded queue per tenant
   ([Delivery worker](#delivery-worker)).
 - **The main thread** waits for a stop signal (or the Windows service
   manager's stop) or for the server thread to die, then stops everything and
@@ -104,7 +104,13 @@ Status rules:
 - Blue means maintenance. A transition to Blue never raises an alert.
 - Grey and Blue carry no severity when they are the previous state: leaving
   either for Yellow, Amber or Red is a worsening and alerts (after the
-  configured consecutive readings), leaving them for Green does not.
+  configured consecutive readings), leaving them for Green does not. No
+  history at all counts as Grey, so a first status that is already a problem
+  alerts too.
+- Every consecutive reading worse than the current status counts towards the
+  confirmation, whatever its level; once enough have arrived, the least
+  severe level among them is confirmed. Readings at 96%, 91%, 96% (Red,
+  Amber, Red) with three required confirm Amber.
 - A worsening transition is stored with the alert it raises in one transaction
   (`AlertPipeline::raise_for_transition`); the pipeline's checks only read. If
   the alert cannot be stored, neither is the transition, so the next reading
@@ -144,6 +150,17 @@ Manual, timed and scheduled maintenance share one state machine in
 - Maintenance set by the API (`POST /api/agents/:id/maintenance`, pause) sets
   the flag and clears active alerts through the same store transaction; the
   next tick marks the indicators Blue.
+- When maintenance ends on the server's side (`POST /api/agents/:id/resume`,
+  timed maintenance that expires with no window to take over, or a window that
+  ends), the agent is owed a RESUME (`Api::owe_resume`): an agent keeps its
+  paused state across a lost connection, and nothing else would unpause it.
+  It is queued at once if the agent is reachable, and the data plane sends it
+  again on a frame from the agent when the agent comes back from offline, or
+  when no RESUME of its is waiting for an ACK (an unacknowledged command is
+  dropped after 5 minutes), until the agent acknowledges one. An agent put
+  back in maintenance is owed nothing. The debt is held in memory, so a
+  server restart forgets it. Resume works for an offline agent too; only an
+  agent of a suspended tenant is refused (`409`).
 - "In maintenance" means the agent's stored maintenance flag, for manual,
   timed and scheduled maintenance alike. The state machine is the only writer
   of the flag for timed and scheduled maintenance, and both `StatusEngine`
@@ -264,9 +281,12 @@ The agent is always the side that establishes connections.
   (`ZMQ_IMMEDIATE`), and the outbox lock is never held across a ZeroMQ call.
 - The outbox is bounded: 64 urgent frames (heartbeats, acks and config
   requests) and 32 bulk frames (metrics and log matches, which share the one
-  limit). Urgent frames are sent before bulk ones, and when a class is full its
-  oldest frame is dropped, so while the server is unreachable the oldest bulk
-  frames, metrics or log matches, go first. A class with a limit of 0 holds
+  limit). Urgent frames are sent before bulk ones, each class in order. When
+  the urgent class is full its oldest frame is dropped; when the bulk class is
+  full its oldest metrics snapshot is dropped, or, with none queued, the oldest
+  log match, except that a new snapshot is dropped itself rather than a match.
+  A dropped log match is never sent again, while the next interval brings new
+  metrics. A class with a limit of 0 holds
   nothing and drops each frame as it arrives; both agents count every dropped
   frame. ZeroMQ PING/PONG keepalive detects half-open connections.
 - The connection state follows the real handshake (socket monitor), not the
@@ -742,10 +762,18 @@ alert fields) is added in that one function.
 ### Delivery worker
 
 `NotificationWorker` (`notification_worker.rs`) owns a thread
-and a bounded queue (256 entries). The data plane only validates the URL
-(`parse_webhook_url`, unchanged), builds the JSON payload and calls `submit`,
-which never blocks: if the queue is full the notification is dropped,
-logged with the alert id and counted, as the C++ server did. This is a known
+and a bounded queue (256 entries) for each tenant with notifications waiting.
+The tenants take turns, one notification each, so a tenant with a backlog or
+a webhook that times out delays another tenant by at most one delivery (with
+its retries) per turn, and never fills its queue. All the queues together
+hold at most 4096; when they are full, the tenant with the longest queue gives
+up its oldest notification if that queue is longer than the submitting
+tenant's, and otherwise the new notification is dropped, so a flood makes room
+only at its own expense. The data plane only
+validates the URL (`parse_webhook_url`, unchanged), builds the JSON payload
+and calls `submit`, which never blocks: if the tenant's queue is full the
+notification is dropped, logged with the tenant and the alert id and counted,
+as the C++ server did. This is a known
 limitation: the alert itself is stored and shown, but its webhook is lost and
 not retried, and the alert is still reported as raised. Delivery that
 survives a full queue (or a restart) would need a persisted outbox, a schema

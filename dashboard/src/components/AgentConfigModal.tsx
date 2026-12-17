@@ -1,7 +1,7 @@
 import React from 'react';
 import { Plus, Trash2 } from 'lucide-react';
 import { setAgentCollectorConfig } from '../api';
-import { buildCollectorDraft } from '../collectorDraft';
+import { buildCollectorDraft, collectorDraftForSave } from '../collectorDraft';
 import { LOG_SOURCES, logLocation, logSourceOf, logSourceOption, withLogLocation, withLogSource } from '../logSources';
 import { ActionError } from './ActionError';
 import { ActionButton } from './ActionButton';
@@ -100,7 +100,7 @@ export function AgentConfigModal({
         className="config-form"
         onSubmit={(event) => {
           event.preventDefault();
-          void runAction(`${agent.id}:collector_config`, () => setAgentCollectorConfig(agent.id, draft), { inline: true }).then((saved) => {
+          void runAction(`${agent.id}:collector_config`, () => setAgentCollectorConfig(agent.id, collectorDraftForSave(agent, draft)), { inline: true }).then((saved) => {
             if (saved) onClose();
           });
         }}

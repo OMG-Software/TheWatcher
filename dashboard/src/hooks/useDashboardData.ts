@@ -31,6 +31,9 @@ export function useDashboardData() {
 
   return {
     agents,
+    // A new value each time the agents load, and only then (a failed agents request fails the whole load): what
+    // shows that `agents` is newer than a change made before it.
+    agentsLoad: data?.agents ?? null,
     pending,
     groups: data?.groups ?? [],
     alerts: data?.alerts ?? [],

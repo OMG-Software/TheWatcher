@@ -1,8 +1,10 @@
 //! Outbound notifications on a dedicated thread (port of
 //! `server/notification_worker.{hpp,cpp}`), so a slow or dead webhook cannot
-//! stall the data plane (#48).
+//! stall the data plane (#48). Each tenant has its own queue, taken in turn,
+//! so one tenant's flood or dead webhook neither fills another's queue nor
+//! makes it wait behind its backlog (ADR-0018).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
@@ -84,7 +86,11 @@ pub type Deliverer = Box<dyn Fn(&Notification) -> i32 + Send + Sync + 'static>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
+    /// Notifications each tenant's queue holds.
     pub capacity: usize,
+    /// Notifications all the queues hold together, so many tenants cannot
+    /// make the worker hold `capacity` each.
+    pub total_capacity: usize,
     /// Doubles per attempt.
     pub retry_backoff: Duration,
 }
@@ -93,6 +99,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             capacity: 256,
+            total_capacity: 4096,
             retry_backoff: Duration::from_millis(1000),
         }
     }
@@ -100,7 +107,10 @@ impl Default for Options {
 
 #[derive(Default)]
 struct State {
-    queue: VecDeque<Notification>,
+    /// Each tenant's queue. A tenant whose queue empties is removed.
+    queues: HashMap<i64, VecDeque<Notification>>,
+    /// The tenants with a queued notification, in the order they take turns.
+    turns: VecDeque<i64>,
     results: Vec<DeliveryResult>,
     in_flight: usize,
     dropped: usize,
@@ -123,11 +133,56 @@ impl Shared {
     }
 }
 
+impl State {
+    /// The next notification: the oldest of the tenant whose turn it is. That
+    /// tenant goes to the back of the line if it has more.
+    fn take_next(&mut self) -> Option<Notification> {
+        let tenant_id = self.turns.pop_front()?;
+        let queue = self.queues.get_mut(&tenant_id)?;
+        let next = queue.pop_front();
+        if queue.is_empty() {
+            self.queues.remove(&tenant_id);
+        } else {
+            self.turns.push_back(tenant_id);
+        }
+        next
+    }
+
+    fn queued(&self) -> usize {
+        self.queues.values().map(VecDeque::len).sum()
+    }
+
+    /// The tenant with the most queued notifications, and how many.
+    fn longest_queue(&self) -> Option<(i64, usize)> {
+        self.queues
+            .iter()
+            .map(|(&tenant_id, queue)| (tenant_id, queue.len()))
+            .max_by_key(|&(_, len)| len)
+    }
+
+    /// Removes `tenant_id`'s oldest queued notification; an emptied queue
+    /// leaves the turns.
+    fn evict_oldest(&mut self, tenant_id: i64) -> Option<Notification> {
+        let queue = self.queues.get_mut(&tenant_id)?;
+        let evicted = queue.pop_front();
+        if queue.is_empty() {
+            self.queues.remove(&tenant_id);
+            self.turns.retain(|&waiting| waiting != tenant_id);
+        }
+        evicted
+    }
+}
+
 /// Delivers notifications on a dedicated thread so a slow or dead webhook
 /// cannot stall the data plane (#48).
 ///
-/// - [`submit`](Self::submit) never blocks: when the bounded queue is full the
-///   notification is dropped and `false` is returned.
+/// - [`submit`](Self::submit) never blocks: when the tenant's bounded queue is
+///   full the notification is dropped and `false` is returned. Other tenants'
+///   queues are not affected. When all the queues together are full, the
+///   tenant with the longest queue gives up its oldest notification, if that
+///   queue is longer than the submitting tenant's; otherwise the new one is
+///   dropped. A flood makes room only at its own expense.
+/// - The tenants with queued notifications take turns, one notification each.
 /// - Each attempt is bounded by `Notification::timeout_seconds`, and a failed
 ///   attempt is retried with doubling backoff up to `max_attempts`.
 /// - Dropping the worker asks the thread to stop, abandons queued
@@ -171,24 +226,67 @@ impl NotificationWorker {
         })
     }
 
-    /// Queues a notification. Returns false (and drops it) when the queue is
-    /// full; the drop is logged with the notification's kind and tag (an
-    /// alert webhook's tag is the alert id) and counted in [`dropped`](Self::dropped).
+    /// Queues a notification in its tenant's queue. Returns false (and drops
+    /// it) when that queue is full, or all the queues are and no tenant has a
+    /// longer queue to give up a notification; each drop is logged with the
+    /// tenant, the notification's kind and tag (an alert webhook's tag is the
+    /// alert id) and counted in [`dropped`](Self::dropped). A queued
+    /// notification given up for another tenant's also gets a failed
+    /// [`DeliveryResult`] (no attempts), as its producer was told it was
+    /// queued and waits for one.
     pub fn submit(&self, notification: Notification) -> bool {
         {
             let mut state = self.shared.lock();
-            if state.queue.len() >= self.shared.options.capacity {
+            let tenant_id = notification.tenant_id;
+            let own = state.queues.get(&tenant_id).map_or(0, VecDeque::len);
+            let refusal = if own >= self.shared.options.capacity {
+                Some(("Notification queue", self.shared.options.capacity))
+            } else if state.queued() >= self.shared.options.total_capacity {
+                // Room comes from the longest queue, and only if it is longer
+                // than this tenant's: a flood never pushes out another tenant.
+                match state.longest_queue().filter(|&(_, len)| len > own) {
+                    Some((longest, _)) => {
+                        if let Some(evicted) = state.evict_oldest(longest) {
+                            state.dropped += 1;
+                            log::warn!(
+                                "Notification queues full ({}); dropping the oldest of tenant_id={longest}: {:?} notification tag={} url={}",
+                                self.shared.options.total_capacity,
+                                evicted.kind,
+                                evicted.tag,
+                                mask_webhook_url(&evicted.url)
+                            );
+                            state.results.push(DeliveryResult {
+                                kind: evicted.kind,
+                                tenant_id: evicted.tenant_id,
+                                tag: evicted.tag,
+                                success: false,
+                                http_status: 0,
+                                attempts: 0,
+                            });
+                        }
+                        None
+                    }
+                    None => Some(("Notification queues", self.shared.options.total_capacity)),
+                }
+            } else {
+                None
+            };
+            if let Some((what, limit)) = refusal {
                 state.dropped += 1;
                 log::warn!(
-                    "Notification queue full ({}); dropping {:?} notification tag={} url={}",
-                    self.shared.options.capacity,
+                    "{what} of tenant_id={tenant_id} full ({limit}); dropping {:?} notification tag={} url={}",
                     notification.kind,
                     notification.tag,
                     mask_webhook_url(&notification.url)
                 );
                 return false;
             }
-            state.queue.push_back(notification);
+            let queue = state.queues.entry(tenant_id).or_default();
+            let first = queue.is_empty();
+            queue.push_back(notification);
+            if first {
+                state.turns.push_back(tenant_id);
+            }
         }
         self.shared.wake.notify_one();
         true
@@ -202,10 +300,10 @@ impl NotificationWorker {
     /// Notifications queued or in flight.
     pub fn pending(&self) -> usize {
         let state = self.shared.lock();
-        state.queue.len() + state.in_flight
+        state.queued() + state.in_flight
     }
 
-    /// Notifications dropped because the queue was full.
+    /// Notifications dropped because their tenant's queue was full.
     pub fn dropped(&self) -> usize {
         self.shared.lock().dropped
     }
@@ -229,13 +327,13 @@ fn run(shared: &Shared) {
     loop {
         let next = {
             let mut state = shared.lock();
-            while state.queue.is_empty() && !state.stopping {
+            while state.turns.is_empty() && !state.stopping {
                 state = shared.wake.wait(state).unwrap_or_else(PoisonError::into_inner);
             }
             if state.stopping {
                 return;
             }
-            let Some(next) = state.queue.pop_front() else {
+            let Some(next) = state.take_next() else {
                 continue;
             };
             state.in_flight += 1;

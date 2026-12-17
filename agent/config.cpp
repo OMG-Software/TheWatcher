@@ -248,13 +248,34 @@ AgentConfig AgentConfig::load_or_create(const std::filesystem::path& path)
         if (cfg.agent_id.empty() || cfg.agent_public_key.empty() || cfg.agent_secret_key.empty())
         {
             LOG_INFO("Agent config is missing identity fields; generating stable identity values");
-            auto kp = thewatcher::crypto::generate_curve_keypair();
             if (cfg.agent_id.empty())
                 cfg.agent_id = generate_uuid();
-            if (cfg.agent_public_key.empty())
-                cfg.agent_public_key = kp.public_key_z85;
+            // The two keys must stay one pair: filling the missing one from an
+            // unrelated new pair would leave a pair every handshake rejects. A
+            // public key without its secret is useless, so a missing secret key
+            // means a whole new pair; a missing public key is derived from the
+            // secret (as the Rust agent's complete_key_pair does).
             if (cfg.agent_secret_key.empty())
+            {
+                if (!cfg.agent_public_key.empty())
+                    LOG_WARNING("AGENT_SECRET_KEY is missing; replacing AGENT_PUBLIC_KEY with a new key pair");
+                auto kp = thewatcher::crypto::generate_curve_keypair();
+                cfg.agent_public_key = kp.public_key_z85;
                 cfg.agent_secret_key = kp.secret_key_z85;
+            }
+            else if (cfg.agent_public_key.empty())
+            {
+                try
+                {
+                    cfg.agent_public_key = thewatcher::crypto::curve_public_key_for_secret(cfg.agent_secret_key);
+                }
+                catch (const std::exception& e)
+                {
+                    throw std::runtime_error(std::string("AGENT_SECRET_KEY is not a CURVE key, so AGENT_PUBLIC_KEY "
+                                                         "cannot be derived from it: ") +
+                                             e.what());
+                }
+            }
             cfg.save(path);
         }
         LOGF_DEBUG(

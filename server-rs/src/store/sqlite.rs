@@ -1250,6 +1250,17 @@ impl Backend for SqliteStore {
                 params![user_id],
                 "step delete_user",
             )?);
+            // A private view is its owner's alone: nobody else can see, edit or
+            // delete it, so it goes with the user. Public views stay with the
+            // tenant.
+            if changed > 0 {
+                run(
+                    c,
+                    "DELETE FROM views WHERE owner_user_id=? AND is_public=0;",
+                    params![user_id],
+                    "step delete_user_private_views",
+                )?;
+            }
             Ok((changed, true))
         })
     }
@@ -1355,7 +1366,7 @@ impl Backend for SqliteStore {
         let tx = tx_begin(&mut self.conn, "sqlite exec")?;
         let changed = run(
             &tx,
-            "UPDATE users SET password_hash=?,password_change_required=0 WHERE user_id=?;",
+            "UPDATE users SET password_hash=?,password_change_required=1 WHERE user_id=?;",
             params![password_hash, user_id],
             "step update_user_password",
         )?;

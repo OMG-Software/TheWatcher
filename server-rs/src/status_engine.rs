@@ -17,7 +17,9 @@ use thewatcher::proto;
 
 use crate::alert_pipeline::{AlertPipeline, AlertRequest};
 use crate::indicators;
-use crate::store::{METRICS_WINDOW_LIMIT, MaintenanceWindowRecord, StatusHistoryRow, Store, StoreResult};
+use crate::store::{
+    AgentRecord, METRICS_WINDOW_LIMIT, MaintenanceWindowRecord, StatusHistoryRow, Store, StoreError, StoreResult,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IndicatorStatus {
@@ -236,6 +238,15 @@ struct Reading<'a> {
     check_anomaly_and_stale: bool,
     message_label: &'a str,
     unit: &'a str,
+}
+
+/// What one [`StatusEngine::reconcile_maintenance`] pass did.
+#[derive(Debug, Default)]
+pub struct MaintenancePass {
+    /// Agents the pass took out of maintenance.
+    pub ended: Vec<String>,
+    /// Agents whose step failed, with the error. The next pass retries them.
+    pub failed: Vec<(String, StoreError)>,
 }
 
 pub struct StatusEngine {
@@ -534,8 +545,16 @@ impl StatusEngine {
     ///    indicators marked Blue.
     ///
     /// Manual and scheduled maintenance both go through
-    /// `enter_maintenance` / `exit_maintenance`.
-    pub fn reconcile_maintenance(&mut self, now_ms: i64) -> StoreResult<()> {
+    /// `enter_maintenance` / `exit_maintenance`. Each agent's step is its own:
+    /// one that fails is reported in [`MaintenancePass::failed`] and retried
+    /// on the next pass, and the others go on. The pass reports the agents it
+    /// took out of maintenance (timed maintenance that expired with no window
+    /// to take over, or a window that ended), including one whose step failed
+    /// after its exit was stored. The agent may have been paused while in
+    /// it, so the caller sends each RESUME. An error is returned only when
+    /// the windows or agents cannot be read.
+    pub fn reconcile_maintenance(&mut self, now_ms: i64) -> StoreResult<MaintenancePass> {
+        let mut pass = MaintenancePass::default();
         let active_windows = self.store.active_maintenance_windows(now_ms)?;
         let agents = self.store.list_approved_agents()?;
 
@@ -545,44 +564,66 @@ impl StatusEngine {
         self.baseline_cache.retain(|id, _| known.contains(id.as_str()));
         self.staleness_cache.retain(|id, _| known.contains(id.as_str()));
 
-        for mut agent in agents {
-            // #45: timed manual maintenance ends when its until time passes. The
-            // pass carries on so an active window takes over without a gap.
-            if agent.maintenance && agent.maintenance_until > 0 && now_ms >= agent.maintenance_until {
-                self.exit_maintenance(&agent.agent_id)?;
-                log::info!("Timed maintenance expired agent_id={}", agent.agent_id);
-                agent.maintenance = false;
-                agent.maintenance_reason.clear();
-                agent.maintenance_until = 0;
+        for agent in agents {
+            let agent_id = agent.agent_id.clone();
+            if let Err(error) = self.reconcile_agent_maintenance(agent, &active_windows, now_ms, &mut pass.ended) {
+                pass.failed.push((agent_id, error));
             }
+        }
+        Ok(pass)
+    }
 
-            // A '*' window covers every agent of its own tenant only (ADR-0018).
-            let window: Option<&MaintenanceWindowRecord> = active_windows.iter().find(|candidate| {
-                candidate.tenant_id == agent.tenant_id
-                    && (candidate.agent_id == "*" || candidate.agent_id == agent.agent_id)
-            });
+    /// One agent's step of [`reconcile_maintenance`](Self::reconcile_maintenance).
+    /// An exit is pushed to `ended` as soon as it is stored, so a later
+    /// failure in the step does not lose it.
+    fn reconcile_agent_maintenance(
+        &mut self,
+        mut agent: AgentRecord,
+        active_windows: &[MaintenanceWindowRecord],
+        now_ms: i64,
+        ended: &mut Vec<String>,
+    ) -> StoreResult<()> {
+        // A '*' window covers every agent of its own tenant only (ADR-0018).
+        let window: Option<&MaintenanceWindowRecord> = active_windows.iter().find(|candidate| {
+            candidate.tenant_id == agent.tenant_id
+                && (candidate.agent_id == "*" || candidate.agent_id == agent.agent_id)
+        });
 
-            if let (Some(window), false) = (window, agent.maintenance) {
-                self.enter_maintenance(&agent.agent_id, &format!("mw:{}", window.reason), 0, now_ms)?;
-                log::info!(
-                    "Scheduled maintenance started agent_id={} reason={}",
-                    agent.agent_id,
-                    window.reason
-                );
-            } else if window.is_none() && agent.maintenance && agent.maintenance_reason.starts_with("mw:") {
-                // Only maintenance started by a window (prefix "mw:") ends with it.
-                self.exit_maintenance(&agent.agent_id)?;
-                log::info!("Scheduled maintenance ended agent_id={}", agent.agent_id);
-            } else if agent.maintenance && !self.maintenance_marked.contains(&agent.agent_id) {
-                // Maintenance set outside the engine (API, restart), or entered
-                // here with the marking failed: mark indicators once. The agent
-                // counts as marked only when that worked, so a failure is
-                // retried on the next pass.
-                self.mark_indicators_blue(&agent.agent_id, now_ms)?;
-                self.maintenance_marked.insert(agent.agent_id.clone());
-            } else if !agent.maintenance {
-                self.maintenance_marked.remove(&agent.agent_id);
+        // #45: timed manual maintenance ends when its until time passes. The
+        // step carries on so an active window takes over without a gap.
+        let expired = agent.maintenance && agent.maintenance_until > 0 && now_ms >= agent.maintenance_until;
+        if expired {
+            self.exit_maintenance(&agent.agent_id)?;
+            log::info!("Timed maintenance expired agent_id={}", agent.agent_id);
+            agent.maintenance = false;
+            agent.maintenance_reason.clear();
+            agent.maintenance_until = 0;
+            if window.is_none() {
+                ended.push(agent.agent_id.clone());
             }
+        }
+
+        if let (Some(window), false) = (window, agent.maintenance) {
+            self.enter_maintenance(&agent.agent_id, &format!("mw:{}", window.reason), 0, now_ms)?;
+            log::info!(
+                "Scheduled maintenance started agent_id={} reason={}",
+                agent.agent_id,
+                window.reason
+            );
+        } else if window.is_none() && agent.maintenance && agent.maintenance_reason.starts_with("mw:") {
+            // Only maintenance started by a window (prefix "mw:") ends with it.
+            self.exit_maintenance(&agent.agent_id)?;
+            log::info!("Scheduled maintenance ended agent_id={}", agent.agent_id);
+            ended.push(agent.agent_id.clone());
+        } else if agent.maintenance && !self.maintenance_marked.contains(&agent.agent_id) {
+            // Maintenance set outside the engine (API, restart), or entered
+            // here with the marking failed: mark indicators once. The agent
+            // counts as marked only when that worked, so a failure is
+            // retried on the next pass.
+            self.mark_indicators_blue(&agent.agent_id, now_ms)?;
+            self.maintenance_marked.insert(agent.agent_id.clone());
+        } else if !agent.maintenance {
+            self.maintenance_marked.remove(&agent.agent_id);
         }
         Ok(())
     }
@@ -606,15 +647,34 @@ impl StatusEngine {
             return Ok((raw, false));
         }
 
-        let target = status_to_string(raw);
+        // Every reading worse than `previous` counts towards one confirmation,
+        // whatever its level: readings that alternate between Amber and Red
+        // are still consecutive bad readings. The run confirms the least
+        // severe level it saw, the one every reading in it reached.
         let pending = self.store.get_pending_status(agent_id, indicator)?;
-        let count = match pending {
-            // Saturates: a stored count at i32::MAX stays there.
-            Some(pending) if pending.target_status == target => pending.count.saturating_add(1),
-            _ => 1,
+        let (count, confirmed) = match pending {
+            Some(pending) => {
+                let pending_target = status_from_string(&pending.target_status);
+                if is_worse_status(previous, pending_target) {
+                    let least = if (pending_target as i32) < (raw as i32) {
+                        pending_target
+                    } else {
+                        raw
+                    };
+                    // Saturates: a stored count at i32::MAX stays there.
+                    (pending.count.saturating_add(1), least)
+                } else {
+                    (1, raw)
+                }
+            }
+            None => (1, raw),
         };
+        let target = status_to_string(confirmed);
+        // Stored before the status is confirmed too: if recording the
+        // transition fails, the next reading must go on from this run's level,
+        // not from an older, more severe target the run has since left.
+        self.store.set_pending_status(agent_id, indicator, target, count)?;
         if count < required {
-            self.store.set_pending_status(agent_id, indicator, target, count)?;
             log::debug!(
                 "Pending status confirmation agent_id={agent_id} indicator={indicator} target={target} count={count} required={required}"
             );
@@ -629,7 +689,7 @@ impl StatusEngine {
             ));
         }
 
-        Ok((raw, true))
+        Ok((confirmed, true))
     }
 
     fn compute_metric_mean(
@@ -801,7 +861,10 @@ impl StatusEngine {
             created_at: timestamp_ms,
         };
 
-        if previous_row.is_some() && is_worse_status(previous, next) {
+        // No history reads as Grey, so a first status that is already a
+        // problem (a new agent's full disk, a watched process already down)
+        // is a worsening and alerts like any other.
+        if is_worse_status(previous, next) {
             // Maintenance, silences, runbook and webhook are applied by the
             // pipeline, which stores the history row with the alert: if the
             // alert cannot be stored, neither is the transition, and the next

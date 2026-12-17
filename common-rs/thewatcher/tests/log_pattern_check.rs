@@ -197,3 +197,70 @@ fn given_non_ascii_text_when_checked_then_the_check_works_on_bytes_like_the_cpp_
     // THEN it is accepted and does not panic on a character boundary
     assert_eq!(check_log_pattern("ERROR é+ ü*"), None);
 }
+
+#[test]
+fn given_overlapping_atoms_wrapped_in_groups_when_checked_then_the_overlap_is_still_refused() {
+    // GIVEN ".*.*.*z" and "a*a*" with each atom in its own group, plain or nested
+    // WHEN checked
+    // THEN a group boundary does not separate the atoms, so they are refused as the bare forms are
+    for pattern in [
+        "(.*)(.*)(.*)z",
+        "(?:.*)(?:.*)z",
+        "(x(.*))(.*)z",
+        "(a*)a*",
+        "a*(a*)",
+        "(ab)+(ab)+",
+    ] {
+        assert_eq!(refusal(pattern), OVERLAPPING, "{pattern:?}");
+    }
+}
+
+#[test]
+fn given_an_optional_or_zero_width_atom_between_overlapping_atoms_when_checked_then_the_overlap_is_refused() {
+    // GIVEN overlapping atoms separated only by something that can match nothing
+    // WHEN checked
+    // THEN the separator does not count, so they are refused
+    for pattern in [
+        ".*x?.*z",
+        ".*x{0,3}.*z",
+        "a*b*a*",
+        "a*(b)?a*",
+        r".*\b.*z",
+        ".*$.*",
+        ".*(?=x).*z",
+        ".*(?!x).*z",
+    ] {
+        assert_eq!(refusal(pattern), OVERLAPPING, "{pattern:?}");
+    }
+    // A separator that must match something still separates them.
+    assert_eq!(check_log_pattern("a+ba+"), None);
+    assert_eq!(check_log_pattern("a*b+a*"), None);
+}
+
+#[test]
+fn given_an_alternation_when_checked_then_each_branch_touches_what_precedes_and_follows_the_group() {
+    // GIVEN branches that start or end with an atom overlapping the group's neighbours
+    // WHEN checked
+    // THEN the overlap is refused, and branches that do not touch an overlapping neighbour are accepted
+    assert_eq!(refusal("x*(a*|x*)"), OVERLAPPING);
+    assert_eq!(refusal("(a*|b)a*"), OVERLAPPING);
+    assert_eq!(check_log_pattern("(a|b*)c*"), None);
+    assert_eq!(check_log_pattern("(ERROR|WARN).*failed"), None);
+}
+
+#[test]
+fn given_posix_classes_in_brackets_when_checked_then_the_whole_bracket_is_one_atom() {
+    // GIVEN repeated POSIX classes, which std::regex reads as one bracket expression each
+    // WHEN checked
+    // THEN the quantifier applies to the class, so back-to-back repeats overlap
+    assert_eq!(refusal("[[:alpha:]]+[[:alpha:]]+x"), OVERLAPPING);
+    assert_eq!(refusal("[[.a.]]+[[.a.]]+"), OVERLAPPING);
+    assert_eq!(refusal("[[=a=]]*[[=a=]]*"), OVERLAPPING);
+    assert_eq!(refusal("([[:digit:]]+)+"), REPEATED_GROUP);
+    assert_eq!(check_log_pattern("[[:digit:]]+ ms"), None);
+    assert_eq!(check_log_pattern("[[:alpha:]]x[[:alpha:]]"), None);
+    // An unterminated POSIX class runs to the end without panicking.
+    for pattern in ["[[:", "[[:a", "[[:a:", "[[:a:]"] {
+        assert_eq!(check_log_pattern(pattern), None, "{pattern:?}");
+    }
+}

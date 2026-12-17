@@ -216,10 +216,16 @@ fn put_settings(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
 }
 
 /// POST /api/reports/send: generates the acting tenant's fleet digest and
-/// sends it to its report webhook at once (its operators and admins).
+/// sends it to its report webhook at once (its operators and admins). A
+/// suspended tenant gets no digest, scheduled or not: 409.
 fn send_report(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let (session, _) = require_tenant_role(api, req)?;
     let tenant_id = session.tenant_id;
+    // Only a global admin can act in a suspended tenant; its own users are
+    // signed out. A tenant deleted meanwhile counts as suspended.
+    if api.store().tenant_suspended(tenant_id)?.unwrap_or(true) {
+        return Err(ApiError::conflict("the tenant is suspended; no report is sent"));
+    }
     let timestamp = now_ms();
     let payload = build_report_json(api.store(), tenant_id, timestamp)?;
     // Runs on this API request thread, not the data plane, so it can wait

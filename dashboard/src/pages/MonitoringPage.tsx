@@ -41,8 +41,10 @@ export function MonitoringPage({
       return next;
     });
 
-  // `expanded` is in expansion order (a re-expanded row moves to the end), so the tail is the newest.
-  const liveRows = new Set([...expanded].slice(-MAX_LIVE_DETAIL_ROWS));
+  // `expanded` is in expansion order (a re-expanded row moves to the end), so the tail is the newest. Only rows
+  // on screen count: an expanded agent that was deleted or that a view hides must not take a live slot.
+  const shownIds = new Set(agents.map((agent) => agent.id));
+  const liveRows = new Set([...expanded].filter((id) => shownIds.has(id)).slice(-MAX_LIVE_DETAIL_ROWS));
 
   const rows = [...agents].sort((a, b) => a.name.localeCompare(b.name));
 

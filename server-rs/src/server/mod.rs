@@ -28,6 +28,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use thewatcher::crypto::z85_decode;
+use thewatcher::text_safety::sanitize_log_text;
 use thewatcher_host::zmq_settings::{
     DATA_PLANE_MAX_MESSAGE_BYTES, ENROLL_MAX_MESSAGE_BYTES, ENROLL_RECEIVE_HWM, ENROLL_SEND_TIMEOUT_MS,
     HANDSHAKE_IVL_MS, apply_connection_liveness, retry_on_eintr,
@@ -548,8 +549,26 @@ impl Server {
     /// server loop.
     fn run_periodic_maintenance(&self, state: &mut LoopState, now: i64) {
         // Timed manual maintenance and scheduled windows share one state machine.
-        if let Err(error) = state.status_engine.reconcile_maintenance(now) {
-            log::error!("Maintenance reconcile failed: {error}");
+        match state.status_engine.reconcile_maintenance(now) {
+            // The agent may have been paused while in maintenance (starting
+            // it from the API sends PAUSE), so its end sends RESUME.
+            Ok(pass) => {
+                for (agent_id, error) in &pass.failed {
+                    log::error!(
+                        "Maintenance reconcile failed agent_id={}: {error}",
+                        sanitize_log_text(agent_id)
+                    );
+                }
+                for agent_id in pass.ended {
+                    if let Err(error) = self.api.api().owe_resume_from_loop(&agent_id) {
+                        log::error!(
+                            "Cannot send RESUME after maintenance ended agent_id={}: {error}",
+                            sanitize_log_text(&agent_id)
+                        );
+                    }
+                }
+            }
+            Err(error) => log::error!("Maintenance reconcile failed: {error}"),
         }
 
         // Expired sessions are also purged from requests; doing it here too
@@ -584,8 +603,21 @@ impl Server {
             report.in_flight = false;
             if result.success {
                 report.failures = 0;
-                self.store
-                    .set_tenant_settings(result.tenant_id, &[("reports.last_sent_ms", &now.to_string())])?;
+                // Logged, not returned: the drained results of the other
+                // tenants must still clear their in-flight flags, or their
+                // digests stop until a restart.
+                if let Err(error) = self
+                    .store
+                    .set_tenant_settings(result.tenant_id, &[("reports.last_sent_ms", &now.to_string())])
+                {
+                    // Without the record the digest looks due again; wait
+                    // before sending it once more rather than every tick.
+                    report.next_attempt_ms = now + report_retry_delay_ms(1);
+                    log::error!(
+                        "Reports: cannot record the digest of tenant {} as sent: {error}",
+                        result.tenant_id
+                    );
+                }
                 log::info!(
                     "Reports: digest delivered tenant={} status={}",
                     result.tenant_id,

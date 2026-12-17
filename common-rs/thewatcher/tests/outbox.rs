@@ -97,3 +97,43 @@ fn given_producers_on_many_threads_when_they_push_concurrently_then_the_queue_st
     assert_eq!(outbox.len(), 16);
     assert_eq!(outbox.len() + outbox.dropped(), 1000);
 }
+
+#[test]
+fn given_a_bulk_queue_full_of_log_matches_when_a_snapshot_arrives_then_the_snapshot_is_dropped_and_every_match_kept() {
+    // GIVEN a bulk queue filled by log matches
+    let outbox = Outbox::new(4, 3);
+    for tag in 1..=3 {
+        outbox.push(frame(tag), FramePriority::Bulk);
+    }
+
+    // WHEN a metrics snapshot is queued after them
+    outbox.push(frame(50), FramePriority::Snapshot);
+
+    // THEN the snapshot is the frame dropped
+    assert_eq!(outbox.dropped(), 1);
+    let popped: Vec<Option<Vec<u8>>> = (0..4).map(|_| outbox.pop()).collect();
+    assert_eq!(popped, vec![Some(frame(1)), Some(frame(2)), Some(frame(3)), None]);
+}
+
+#[test]
+fn given_a_full_bulk_queue_holding_snapshots_when_frames_arrive_then_the_oldest_snapshot_goes_first_and_order_is_kept()
+{
+    // GIVEN a full bulk queue: a match, two snapshots and another match
+    let outbox = Outbox::new(4, 4);
+    outbox.push(frame(1), FramePriority::Bulk);
+    outbox.push(frame(50), FramePriority::Snapshot);
+    outbox.push(frame(2), FramePriority::Bulk);
+    outbox.push(frame(51), FramePriority::Snapshot);
+
+    // WHEN a log match and then a new snapshot are queued
+    outbox.push(frame(3), FramePriority::Bulk);
+    outbox.push(frame(52), FramePriority::Snapshot);
+
+    // THEN each push dropped the oldest snapshot then queued, and the rest keep their order
+    assert_eq!(outbox.dropped(), 2);
+    let popped: Vec<Option<Vec<u8>>> = (0..5).map(|_| outbox.pop()).collect();
+    assert_eq!(
+        popped,
+        vec![Some(frame(1)), Some(frame(2)), Some(frame(3)), Some(frame(52)), None]
+    );
+}

@@ -182,7 +182,8 @@ function hasPacketErrorBurst(network: NetworkMetrics): boolean {
   return network.errors_in + network.errors_out + network.drops_in + network.drops_out >= NETWORK_ERROR_DELTA_THRESHOLD;
 }
 
-function isDefaultMonitoredNetwork(network: NetworkMetrics): boolean {
+/** The interfaces the server checks when the agent has no network configuration (`should_monitor_default_network`). */
+export function isDefaultMonitoredNetwork(network: NetworkMetrics): boolean {
   return network.is_up && network.is_loopback !== true && !isPseudoInterfaceName(network.interface_name);
 }
 

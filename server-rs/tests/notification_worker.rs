@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
 use support::captured_log::CapturedLog;
-use support::timing::{Gate, eventually};
+use support::timing::{Gate, ReleaseOnDrop, eventually};
 use thewatcher_server::notification_worker::{Notification, NotificationWorker, Options, is_success_status};
 use thewatcher_server::webhook::WebhookTarget;
 
@@ -131,6 +131,146 @@ fn given_a_full_queue_when_more_notifications_are_submitted_then_the_overflow_is
     assert!(!third);
     assert_eq!(worker.dropped(), 1);
     release.release();
+}
+
+fn tenant_notification(tenant_id: i64, tag: i64) -> Notification {
+    Notification {
+        tenant_id,
+        ..make_notification(tag, 1)
+    }
+}
+
+/// The (tenant, tag) of each notification delivered, in order.
+type Delivered = Arc<std::sync::Mutex<Vec<(i64, i64)>>>;
+
+/// A worker holding `capacity` per tenant whose deliverer records the
+/// (tenant, tag) of each notification and waits at the returned gate on the
+/// first one. Bind the three as `(worker, release, delivered)`: the gate is
+/// then dropped, and released, before the worker joins its thread.
+fn recording_worker(capacity: usize) -> (NotificationWorker, ReleaseOnDrop, Delivered) {
+    recording_worker_with_total(capacity, Options::default().total_capacity)
+}
+
+/// [`recording_worker`] with `total_capacity` for all the queues together.
+fn recording_worker_with_total(
+    capacity: usize,
+    total_capacity: usize,
+) -> (NotificationWorker, ReleaseOnDrop, Delivered) {
+    let release = Arc::new(Gate::default());
+    let delivered = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (gate, seen) = (Arc::clone(&release), Arc::clone(&delivered));
+    let worker = NotificationWorker::with_deliverer(
+        Options {
+            capacity,
+            total_capacity,
+            ..Options::default()
+        },
+        Box::new(move |notification| {
+            let first = {
+                let mut seen = seen.lock().unwrap();
+                seen.push((notification.tenant_id, notification.tag));
+                seen.len() == 1
+            };
+            if first {
+                gate.wait();
+            }
+            200
+        }),
+    )
+    .expect("start the worker");
+    (worker, ReleaseOnDrop(release), delivered)
+}
+
+#[test]
+fn given_one_tenants_full_queue_when_another_tenant_submits_then_its_notification_is_queued() {
+    // GIVEN a worker busy with tenant 1's first notification, and tenant 1's queue of 2 full
+    let (worker, release, delivered) = recording_worker(2);
+    assert!(worker.submit(tenant_notification(1, 0)));
+    assert!(eventually(|| delivered.lock().unwrap().len() == 1, LONG, POLL));
+    assert!(worker.submit(tenant_notification(1, 1)));
+    assert!(worker.submit(tenant_notification(1, 2)));
+    assert!(!worker.submit(tenant_notification(1, 3)));
+
+    // WHEN tenant 2 submits
+    let accepted = worker.submit(tenant_notification(2, 10));
+
+    // THEN its notification is queued and delivered; only tenant 1's overflow was dropped
+    assert!(accepted);
+    assert_eq!(worker.dropped(), 1);
+    release.release();
+    assert!(eventually(|| worker.pending() == 0, LONG, POLL));
+    assert!(delivered.lock().unwrap().contains(&(2, 10)));
+}
+
+#[test]
+fn given_a_backlog_in_one_tenant_when_another_tenant_submits_then_the_tenants_take_turns() {
+    // GIVEN a worker busy with tenant 1's first notification and three more of tenant 1's queued
+    let (worker, release, delivered) = recording_worker(16);
+    assert!(worker.submit(tenant_notification(1, 0)));
+    assert!(eventually(|| delivered.lock().unwrap().len() == 1, LONG, POLL));
+    for tag in 1..=3 {
+        assert!(worker.submit(tenant_notification(1, tag)));
+    }
+
+    // WHEN tenant 2 submits two after them
+    assert!(worker.submit(tenant_notification(2, 10)));
+    assert!(worker.submit(tenant_notification(2, 11)));
+    release.release();
+
+    // THEN the tenants alternate, each in its own order, instead of tenant 2 waiting for tenant 1's backlog
+    assert!(eventually(|| worker.pending() == 0, LONG, POLL));
+    assert_eq!(
+        *delivered.lock().unwrap(),
+        vec![(1, 0), (1, 1), (2, 10), (1, 2), (2, 11), (1, 3)]
+    );
+}
+
+#[test]
+fn given_all_queues_full_when_tenants_submit_then_only_the_longest_queue_gives_up_room() {
+    // GIVEN a worker busy with tenant 1's first notification, and all queues
+    // (3 together) full: tenant 1 holds two and tenant 2 one
+    let (worker, release, delivered) = recording_worker_with_total(8, 3);
+    assert!(worker.submit(tenant_notification(1, 0)));
+    assert!(eventually(|| delivered.lock().unwrap().len() == 1, LONG, POLL));
+    assert!(worker.submit(tenant_notification(1, 1)));
+    assert!(worker.submit(tenant_notification(1, 2)));
+    assert!(worker.submit(tenant_notification(2, 10)));
+
+    // WHEN tenant 1, holding the longest queue, submits, and then tenant 2 does
+    let longest = worker.submit(tenant_notification(1, 3));
+    let shorter = worker.submit(tenant_notification(2, 11));
+
+    // THEN tenant 1's new one is dropped, while tenant 2's is queued in place
+    // of tenant 1's oldest
+    let (longest_refused, shorter_queued, dropped) = (!longest, shorter, worker.dropped());
+    release.release();
+    assert!(longest_refused);
+    assert!(shorter_queued);
+    assert_eq!(dropped, 2);
+    assert!(eventually(|| worker.pending() == 0, LONG, POLL));
+    assert_eq!(*delivered.lock().unwrap(), vec![(1, 0), (1, 2), (2, 10), (2, 11)]);
+}
+
+#[test]
+fn given_all_queues_full_when_a_queued_notification_is_given_up_then_a_failed_result_is_reported() {
+    // GIVEN a worker busy with tenant 1's first notification, and all queues
+    // (2 together) held by tenant 1
+    let (worker, release, delivered) = recording_worker_with_total(8, 2);
+    assert!(worker.submit(tenant_notification(1, 0)));
+    assert!(eventually(|| delivered.lock().unwrap().len() == 1, LONG, POLL));
+    assert!(worker.submit(tenant_notification(1, 1)));
+    assert!(worker.submit(tenant_notification(1, 2)));
+
+    // WHEN tenant 2 submits, so tenant 1's oldest queued one is given up
+    assert!(worker.submit(tenant_notification(2, 10)));
+
+    // THEN its producer gets a failed result for it, with no attempt made
+    let results = worker.drain_results();
+    release.release();
+    assert_eq!(results.len(), 1);
+    assert_eq!((results[0].tenant_id, results[0].tag), (1, 1));
+    assert!(!results[0].success);
+    assert_eq!(results[0].attempts, 0);
 }
 
 fn fast_retries() -> Options {

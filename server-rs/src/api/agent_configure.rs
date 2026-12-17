@@ -91,7 +91,7 @@ fn save_collector_config(api: &Api, req: &Request, res: &mut Response) -> Handle
     )?;
 
     let config: CollectorConfig = json::get_at(&body, "collector_config")?;
-    validate_collector_config(&config)?;
+    validate_collector_config(&config, &record.collector_config.logs)?;
 
     // SEC-10: a log path makes the agent read a local file and put
     // its contents on the dashboard — only the tenant's admins may set

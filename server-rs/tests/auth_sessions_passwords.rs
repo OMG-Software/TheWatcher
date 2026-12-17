@@ -55,8 +55,8 @@ fn given_an_admin_and_a_user_with_sessions_when_the_admin_resets_the_password_th
     assert_eq!(fx.session_status(&carol_a), 401);
     assert_eq!(fx.session_status(&carol_b), 401);
     assert_eq!(fx.session_status(&admin), 200);
-    // AND the new password logs in
-    assert!(!fx.login("carol@x.test", "carol-password-2").is_empty());
+    // AND the new password is accepted, with a change required before it opens a session
+    assert!(fx.login_requires_change("carol@x.test", "carol-password-2"));
 }
 
 #[test]
@@ -277,7 +277,7 @@ fn given_an_admin_when_they_reset_another_users_password_with_a_wrong_current_pa
     );
     // THEN the reset succeeds because resets never need the current password
     assert_eq!(status, 200);
-    assert!(!w.fx.login("carol@x.test", "carol-password-new").is_empty());
+    assert!(w.fx.login_requires_change("carol@x.test", "carol-password-new"));
 }
 
 /// A user with a live session, as the wrong-guess scenarios need.

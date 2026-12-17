@@ -391,6 +391,74 @@ fn given_a_queued_pause_command_when_the_agent_acknowledges_it_then_the_agent_is
     ));
 }
 
+/// [`reachable_agent`], paused by an operator with the PAUSE acknowledged.
+fn paused_agent() -> (DataPlaneFixture, AgentPeer) {
+    let (fx, peer) = reachable_agent();
+    assert_eq!(fx.queue("dp-agent", "pause"), 200);
+    let pause = receive_command(&peer);
+    peer.send_ack("dp-agent", &pause, true, "paused");
+    assert!(eventually(
+        || fx.agent("dp-agent").is_some_and(|agent| agent["maintenance"] == true),
+        WAIT,
+        POLL
+    ));
+    (fx, peer)
+}
+
+#[test]
+fn given_a_resume_lost_with_the_connection_when_the_agent_is_heard_from_again_then_it_is_sent_resume_until_it_acknowledges()
+ {
+    // GIVEN a paused agent resumed by an operator, whose RESUME is lost as its
+    // connection drops (it is never acknowledged), and that the offline scan
+    // has since marked offline
+    let (fx, peer) = paused_agent();
+    assert_eq!(fx.queue("dp-agent", "resume"), 200);
+    let lost = receive_command(&peer);
+    assert_eq!(lost.command_type, CommandType::Resume as u8);
+    let store = fx.runner.server.api().store();
+    assert!(!store.get_agent("dp-agent").unwrap().unwrap().maintenance);
+    store
+        .touch_agent("dp-agent", support::api::now_ms(), false, "")
+        .expect("mark the agent offline");
+
+    // WHEN it is heard from again
+    peer.send_cpu("dp-agent", 7.0);
+
+    // THEN it is sent RESUME again
+    let resume = receive_command(&peer);
+    assert_eq!(resume.command_type, CommandType::Resume as u8);
+    assert_ne!(resume.command_id, lost.command_id);
+    // AND once it acknowledges it, nothing more is sent
+    peer.send_ack("dp-agent", &resume, true, "resumed");
+    assert!(eventually(
+        || !fx.runner.server.api().resume_owed("dp-agent"),
+        WAIT,
+        POLL
+    ));
+    peer.send_cpu("dp-agent", 8.0);
+    assert!(peer.receive(Duration::from_millis(500)).is_none());
+}
+
+#[test]
+fn given_a_resume_waiting_for_its_ack_when_the_connected_agent_sends_frames_then_it_is_not_sent_again() {
+    // GIVEN a paused agent resumed by an operator, its RESUME sent and not yet acknowledged
+    let (fx, peer) = paused_agent();
+    assert_eq!(fx.queue("dp-agent", "resume"), 200);
+    let resume = receive_command(&peer);
+
+    // WHEN the still-connected agent sends more frames
+    peer.send_cpu("dp-agent", 7.0);
+
+    // THEN no second RESUME is sent while the first waits for its ACK
+    assert!(peer.receive(Duration::from_millis(500)).is_none());
+    peer.send_ack("dp-agent", &resume, true, "resumed");
+    assert!(eventually(
+        || !fx.runner.server.api().resume_owed("dp-agent"),
+        WAIT,
+        POLL
+    ));
+}
+
 // ── A command for an agent that has not sent a frame is dropped ──────────────
 
 #[test]

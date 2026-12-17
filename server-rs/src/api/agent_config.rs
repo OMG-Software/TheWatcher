@@ -4,7 +4,9 @@
 //! [`crate::webhook`], where the logging code can use it too).
 
 use serde_json::{Value, json};
-use thewatcher::collector_config::{CollectorConfig, LogSource, NetworkThresholds, PercentThresholds};
+use thewatcher::collector_config::{
+    CollectorConfig, LogMonitorConfig, LogSource, NetworkThresholds, PercentThresholds,
+};
 use thewatcher::log_target::check_log_target;
 
 use crate::json::{self, ToJson};
@@ -63,7 +65,13 @@ pub fn validate_network_thresholds(thresholds: &NetworkThresholds, label: &str) 
 /// monitor a valid unit or channel name in target and no path; and every
 /// monitor a pattern (<= 256), an indicator name (<= 64) and a severity of
 /// yellow, amber or red.
-pub fn validate_collector_config(config: &CollectorConfig) -> Result<(), ApiError> {
+///
+/// A log monitor identical to one in `stored_logs` (the agent's saved config),
+/// each saved monitor matched once, is not checked again: it is admitted already, and a check this release
+/// added (a pattern refused by the ReDoS check, a built-in indicator name)
+/// must not block a save of unrelated settings, nor an operator who may not
+/// edit log monitors at all. The agent refuses such a pattern itself.
+pub fn validate_collector_config(config: &CollectorConfig, stored_logs: &[LogMonitorConfig]) -> Result<(), ApiError> {
     validate_percent_thresholds(&config.cpu, "cpu")?;
     validate_percent_thresholds(&config.memory, "memory")?;
     for readings in [
@@ -121,7 +129,29 @@ pub fn validate_collector_config(config: &CollectorConfig) -> Result<(), ApiErro
     // SEC-10: log-monitor entries name files, journal units and Event Log
     // channels the agent will read whose contents then surface on the
     // dashboard: validate them strictly.
-    for log in &config.logs {
+    // Each saved monitor excuses one identical monitor, or the same monitor
+    // turned off, so a saved monitor that newer checks refuse can still be
+    // turned off in place. A second copy of a saved monitor is new and is
+    // checked, and so is one turned back on.
+    let mut unmatched: Vec<&LogMonitorConfig> = stored_logs.iter().collect();
+    let same_or_turned_off = |saved: &LogMonitorConfig, log: &LogMonitorConfig| {
+        saved == log
+            || (!log.enabled
+                && *log
+                    == LogMonitorConfig {
+                        enabled: false,
+                        ..saved.clone()
+                    })
+    };
+    let mut is_saved = |log: &LogMonitorConfig| match unmatched.iter().position(|saved| same_or_turned_off(saved, log))
+    {
+        Some(at) => {
+            unmatched.swap_remove(at);
+            true
+        }
+        None => false,
+    };
+    for log in config.logs.iter().filter(|log| !is_saved(log)) {
         no_nul("log path", &log.path)?;
         no_nul("log pattern", &log.pattern)?;
         no_nul("log indicator_name", &log.indicator_name)?;
@@ -161,6 +191,12 @@ pub fn validate_collector_config(config: &CollectorConfig) -> Result<(), ApiErro
         }
         if log.indicator_name.is_empty() || log.indicator_name.len() > 64 {
             return Err(invalid("log indicator_name must be 1-64 characters".to_string()));
+        }
+        if crate::indicators::is_built_in(&log.indicator_name) {
+            return Err(invalid(
+                "log indicator_name must not be a built-in indicator (cpu, memory, disk, network, process, Heartbeat)"
+                    .to_string(),
+            ));
         }
         if !matches!(log.severity.as_str(), "yellow" | "amber" | "red") {
             return Err(invalid("log severity must be yellow, amber, or red".to_string()));

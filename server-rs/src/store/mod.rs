@@ -810,9 +810,12 @@ store_interface! {
     /// otherwise, so a login that raced a password reset or disable cannot
     /// mint a session after the old ones were revoked. Atomic.
     fn create_session_if_credentials_current(&self, session: &SessionRecord, password_hash: &str) -> StoreResult<bool>;
-    /// Replaces the password hash and revokes the user's sessions except
-    /// `keep_token` (empty keeps none) as one atomic operation. Returns the
-    /// number of sessions revoked, or `None` when the user does not exist.
+    /// An admin's reset of another user's password: replaces the password
+    /// hash, marks the account to change it at the next sign-in (so the
+    /// admin never knows the password the user goes on with) and revokes the
+    /// user's sessions except `keep_token` (empty keeps none), as one atomic
+    /// operation. Returns the number of sessions revoked, or `None` when the
+    /// user does not exist.
     fn update_user_password_and_revoke_sessions(
         &self,
         user_id: i64,

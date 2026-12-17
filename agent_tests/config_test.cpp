@@ -1,5 +1,6 @@
 #include "../agent/config.hpp"
 #include "../agent/enrollment.hpp"
+#include "common/crypto.hpp"
 #include "test_support/temp_dir.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -106,6 +107,57 @@ SCENARIO("AgentConfig derives enrollment and data endpoints from THEWATCHER_SERV
             }
         }
 
+        fs::remove(path);
+    }
+}
+
+SCENARIO("AgentConfig completes a half-present CURVE key pair into one matching pair")
+{
+    thewatcher::crypto::init();
+    const auto pair = thewatcher::crypto::generate_curve_keypair();
+    auto path = thewatcher::test::process_temp_dir().path() / "TheWatcherAgent-half-pair.conf";
+
+    GIVEN("a config with the secret key but no public key")
+    {
+        fs::remove(path);
+        {
+            std::ofstream f(path);
+            f << "AGENT_ID=agent-half\n";
+            f << "AGENT_SECRET_KEY=" << pair.secret_key_z85 << "\n";
+        }
+
+        WHEN("load_or_create is called")
+        {
+            auto cfg = AgentConfig::load_or_create(path);
+
+            THEN("the secret key is kept and the public key is the one that belongs to it")
+            {
+                REQUIRE(cfg.agent_secret_key == pair.secret_key_z85);
+                REQUIRE(cfg.agent_public_key == pair.public_key_z85);
+            }
+        }
+        fs::remove(path);
+    }
+
+    GIVEN("a config with the public key but no secret key")
+    {
+        fs::remove(path);
+        {
+            std::ofstream f(path);
+            f << "AGENT_ID=agent-half\n";
+            f << "AGENT_PUBLIC_KEY=" << pair.public_key_z85 << "\n";
+        }
+
+        WHEN("load_or_create is called")
+        {
+            auto cfg = AgentConfig::load_or_create(path);
+
+            THEN("a whole new pair replaces it, and the two keys belong together")
+            {
+                REQUIRE(cfg.agent_public_key != pair.public_key_z85);
+                REQUIRE(cfg.agent_public_key == thewatcher::crypto::curve_public_key_for_secret(cfg.agent_secret_key));
+            }
+        }
         fs::remove(path);
     }
 }

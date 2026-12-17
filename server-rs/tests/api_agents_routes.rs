@@ -110,6 +110,198 @@ fn given_an_online_agent_when_it_is_paused_and_resumed_then_maintenance_follows_
 }
 
 #[test]
+fn given_an_offline_agent_in_maintenance_when_it_is_resumed_then_maintenance_ends_and_resume_waits_for_it() {
+    // GIVEN an agent paused by an operator that then went offline
+    let fx = admin_with_agent("a1");
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    queued(&fx);
+    fx.agents_reachable.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // WHEN it is resumed
+    let res = post(&fx, "/api/agents/a1/resume", json!({}));
+
+    // THEN maintenance ends at once, nothing is queued now, and a RESUME is owed for when it is heard from
+    assert_eq!(res.status, 200, "{}", res.text());
+    let agent = fx.store.get_agent("a1").unwrap().unwrap();
+    assert!(!agent.maintenance);
+    assert_eq!(agent.maintenance_reason, "");
+    assert!(queued(&fx).is_empty());
+    assert!(fx.api.api().resume_owed("a1"));
+}
+
+#[test]
+fn given_a_resume_owed_and_already_queued_when_the_data_plane_tries_again_then_no_second_resume_is_queued() {
+    // GIVEN an online agent owed a RESUME that is queued but not yet dispatched
+    let fx = admin_with_agent("a1");
+    queued(&fx);
+    fx.api.api().owe_resume_from_loop("a1").unwrap();
+
+    // WHEN the data plane tries to send what is owed on each of the agent's next frames
+    let retries: Vec<_> = (0..3)
+        .map(|_| fx.api.api().try_queue_owed_resume("a1").unwrap())
+        .collect();
+
+    // THEN only the first RESUME is queued, and it is still owed until acknowledged
+    assert!(retries.iter().all(Option::is_none));
+    let types: Vec<u8> = queued(&fx).iter().map(|command| command.cmd.command_type).collect();
+    assert_eq!(types, vec![CommandType::Resume as u8]);
+    assert!(fx.api.api().resume_owed("a1"));
+}
+
+#[test]
+fn given_a_resume_owed_when_an_older_resume_is_acknowledged_then_the_debt_stays_until_its_own_is() {
+    // GIVEN an agent resumed, paused again and resumed again, so its second
+    // debt is for the second RESUME only
+    let fx = admin_with_agent("a1");
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    assert_eq!(post(&fx, "/api/agents/a1/resume", json!({})).status, 200);
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    assert_eq!(post(&fx, "/api/agents/a1/resume", json!({})).status, 200);
+    let resumes: Vec<String> = queued(&fx)
+        .into_iter()
+        .filter(|command| command.cmd.command_type == CommandType::Resume as u8)
+        .map(|command| command.cmd.command_id)
+        .collect();
+    assert_eq!(resumes.len(), 2);
+
+    // WHEN the first RESUME's ACK arrives late, and then the second's
+    let older = fx.api.api().settle_resume_ack("a1", &resumes[0]);
+    let owed_after_older = fx.api.api().resume_owed("a1");
+    let current = fx.api.api().settle_resume_ack("a1", &resumes[1]);
+
+    // THEN only the second settles the debt
+    assert!(!older);
+    assert!(owed_after_older);
+    assert!(current);
+    assert!(!fx.api.api().resume_owed("a1"));
+}
+
+#[test]
+fn given_a_resume_owed_when_the_agent_is_deleted_then_nothing_is_owed() {
+    // GIVEN an offline agent owed a RESUME
+    let fx = admin_with_agent("a1");
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    fx.agents_reachable.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(post(&fx, "/api/agents/a1/resume", json!({})).status, 200);
+    assert!(fx.api.api().resume_owed("a1"));
+
+    // WHEN it is deleted
+    let deleted = support::api_agents::delete(&fx, "/api/agents/a1");
+
+    // THEN an agent enrolled later under its id is owed nothing
+    assert_eq!(deleted.status, 200, "{}", deleted.text());
+    assert!(!fx.api.api().resume_owed("a1"));
+}
+
+#[test]
+fn given_a_resume_owed_when_the_agent_is_paused_again_then_nothing_is_owed_and_only_pause_is_queued() {
+    // GIVEN an agent owed a RESUME that is back online
+    let fx = admin_with_agent("a1");
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    fx.agents_reachable.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(post(&fx, "/api/agents/a1/resume", json!({})).status, 200);
+    queued(&fx);
+    fx.agents_reachable.store(true, std::sync::atomic::Ordering::SeqCst);
+
+    // WHEN an operator pauses it before the RESUME went out, and the server loop then tries to send what is owed
+    assert_eq!(post(&fx, "/api/agents/a1/pause", json!({})).status, 200);
+    let sent = fx.api.api().try_queue_owed_resume("a1").unwrap();
+
+    // THEN no RESUME follows the PAUSE, and nothing is owed any more
+    assert!(sent.is_none());
+    assert!(!fx.api.api().resume_owed("a1"));
+    let types: Vec<u8> = queued(&fx).iter().map(|command| command.cmd.command_type).collect();
+    assert_eq!(types, vec![CommandType::Pause as u8]);
+}
+
+#[test]
+fn given_maintenance_ended_by_the_loop_when_an_agent_is_in_maintenance_again_or_the_lock_is_busy_then_no_resume_is_queued()
+ {
+    // GIVEN an online agent whose timed maintenance the server loop ended
+    let fx = admin_with_agent("a1");
+    queued(&fx);
+
+    // WHEN the loop owes it a RESUME while an API change holds the change lock
+    {
+        let _api_change = fx.api.api().change_lock();
+        fx.api.api().owe_resume_from_loop("a1").unwrap();
+    }
+
+    // THEN nothing is queued yet and the RESUME stays owed
+    assert!(queued(&fx).is_empty());
+    assert!(fx.api.api().resume_owed("a1"));
+
+    // WHEN the agent entered maintenance again before the loop could send it
+    fx.store.enter_agent_maintenance("a1", "mw:patch", 0, 1).unwrap();
+    let sent = fx.api.api().try_queue_owed_resume("a1").unwrap();
+
+    // THEN no RESUME is queued and the debt is settled
+    assert!(sent.is_none());
+    assert!(queued(&fx).is_empty());
+    assert!(!fx.api.api().resume_owed("a1"));
+}
+
+#[test]
+fn given_an_agent_of_a_suspended_tenant_when_it_is_resumed_then_it_is_409_and_maintenance_stays() {
+    // GIVEN an agent of tenant A in maintenance, and tenant A suspended
+    let fx = ApiFixture::new();
+    let tenant_a = fx.add_tenant("A");
+    fx.add_user("g-admin", Level::Admin);
+    fx.add_agent_in(tenant_a, "agent-a", true);
+    fx.store.set_agent_maintenance("agent-a", true, "command", 0).unwrap();
+    assert_eq!(fx.store.set_tenant_suspended(tenant_a, true).unwrap(), 1);
+
+    // WHEN a global admin working in tenant A resumes it
+    let res = fx.request_in(
+        tenant_a,
+        "POST",
+        "/api/agents/agent-a/resume",
+        "g-admin",
+        Some(&json!({})),
+    );
+
+    // THEN it is refused and nothing changes
+    assert_eq!(res.status, 409, "{}", res.body);
+    assert!(fx.store.get_agent("agent-a").unwrap().unwrap().maintenance);
+    assert!(!fx.api.api().resume_owed("agent-a"));
+}
+
+#[test]
+fn given_an_agent_when_a_raw_command_has_a_route_of_its_own_then_it_is_400_naming_that_route() {
+    // GIVEN an online agent
+    let fx = admin_with_agent("a1");
+
+    // WHEN pause, resume, set_interval and set_process_limit are sent through the raw route
+    for (command, route) in [
+        (CommandType::SetInterval, "set_interval"),
+        (CommandType::SetProcessLimit, "set_process_limit"),
+        (CommandType::Pause, "pause"),
+        (CommandType::Resume, "resume"),
+    ] {
+        let res = post(&fx, "/api/agents/a1/command", json!({ "command_type": command as u8 }));
+
+        // THEN each is refused with the route to use, and nothing changes or is queued
+        assert_eq!(res.status, 400, "{route}");
+        assert_eq!(
+            res.json()["error"],
+            format!("use POST /api/agents/:id/{route} for this command_type")
+        );
+    }
+    assert!(queued(&fx).is_empty());
+    assert!(!fx.store.get_agent("a1").unwrap().unwrap().maintenance);
+    // AND the other command types still go through
+    assert_eq!(
+        post(
+            &fx,
+            "/api/agents/a1/command",
+            json!({ "command_type": CommandType::GetStatus as u8 })
+        )
+        .status,
+        200
+    );
+}
+
+#[test]
 fn given_an_offline_agent_when_maintenance_is_started_then_it_applies_at_once_without_a_pause_command() {
     // GIVEN an agent that cannot receive commands
     let fx = admin_with_agent("a1");
@@ -244,6 +436,99 @@ fn given_an_operator_when_the_collector_save_changes_the_log_monitors_then_it_is
         fx.store.get_agent("a1").unwrap().unwrap().collector_config.logs.len(),
         1
     );
+}
+
+#[test]
+fn given_a_stored_log_monitor_that_newer_checks_refuse_when_its_config_is_saved_unchanged_then_other_settings_are_saved()
+ {
+    // GIVEN an agent whose stored log monitor an older release admitted: a
+    // built-in indicator name and a pattern the ReDoS check now refuses
+    let fx = ApiFixture::new();
+    fx.store.upsert_agent(&online_agent("a1")).unwrap();
+    fx.add_user("admin", Level::Admin);
+    fx.add_user("g_op", Level::Operator);
+    let mut config = thewatcher::collector_config::CollectorConfig::default();
+    let legacy = thewatcher::collector_config::LogMonitorConfig {
+        path: "/var/log/syslog".to_string(),
+        pattern: "(.*)(.*)(.*)z".to_string(),
+        indicator_name: "cpu".to_string(),
+        severity: "red".to_string(),
+        ..Default::default()
+    };
+    config.logs.push(legacy.clone());
+    fx.store.set_agent_collector_config("a1", &config).unwrap();
+
+    // WHEN an operator saves another setting with the monitor sent back unchanged
+    config.cpu_readings = 3;
+    let body = json!({
+        "collection_interval": 30,
+        "process_limit": 10,
+        "collector_config": thewatcher_server::json::ToJson::to_json(&config),
+    });
+    let operator = fx.request("POST", "/api/agents/a1/collector_config", "g_op", Some(&body));
+
+    // THEN the save is stored; an admin adding a copy of the monitor, or one like it, is still refused
+    assert_eq!(operator.status, 200, "{}", operator.body);
+    assert_eq!(
+        fx.store.get_agent("a1").unwrap().unwrap().collector_config.cpu_readings,
+        3
+    );
+    let mut copied = config.clone();
+    copied.logs.push(legacy.clone());
+    let body = json!({
+        "collection_interval": 30,
+        "process_limit": 10,
+        "collector_config": thewatcher_server::json::ToJson::to_json(&copied),
+    });
+    let copy = fx.request("POST", "/api/agents/a1/collector_config", "admin", Some(&body));
+    assert_eq!(copy.status, 400, "{}", copy.body);
+    let mut renamed = legacy;
+    renamed.path = "/var/log/messages".to_string();
+    config.logs.push(renamed);
+    let body = json!({
+        "collection_interval": 30,
+        "process_limit": 10,
+        "collector_config": thewatcher_server::json::ToJson::to_json(&config),
+    });
+    let admin = fx.request("POST", "/api/agents/a1/collector_config", "admin", Some(&body));
+    assert_eq!(admin.status, 400);
+}
+
+#[test]
+fn given_a_stored_log_monitor_that_newer_checks_refuse_when_it_is_turned_off_then_the_save_is_stored() {
+    // GIVEN an agent whose stored log monitor an older release admitted, with
+    // a pattern the ReDoS check now refuses
+    let fx = ApiFixture::new();
+    fx.store.upsert_agent(&online_agent("a1")).unwrap();
+    fx.add_user("admin", Level::Admin);
+    let mut config = thewatcher::collector_config::CollectorConfig::default();
+    config.logs.push(thewatcher::collector_config::LogMonitorConfig {
+        path: "/var/log/syslog".to_string(),
+        pattern: "(.*)(.*)(.*)z".to_string(),
+        indicator_name: "log_disk".to_string(),
+        severity: "red".to_string(),
+        ..Default::default()
+    });
+    fx.store.set_agent_collector_config("a1", &config).unwrap();
+    let save = |config: &thewatcher::collector_config::CollectorConfig| {
+        let body = json!({
+            "collection_interval": 30,
+            "process_limit": 10,
+            "collector_config": thewatcher_server::json::ToJson::to_json(config),
+        });
+        fx.request("POST", "/api/agents/a1/collector_config", "admin", Some(&body))
+    };
+
+    // WHEN an admin turns it off, and then back on
+    config.logs[0].enabled = false;
+    let off = save(&config);
+    config.logs[0].enabled = true;
+    let on = save(&config);
+
+    // THEN it is stored turned off, and turning it back on is checked and refused
+    assert_eq!(off.status, 200, "{}", off.body);
+    assert!(!fx.store.get_agent("a1").unwrap().unwrap().collector_config.logs[0].enabled);
+    assert_eq!(on.status, 400, "{}", on.body);
 }
 
 #[test]

@@ -435,7 +435,8 @@ working document for audit, design review, and regression testing.
   `.*.*.*z`) would block the agent collection thread while it holds the
   collector lock (#169). `common/log_pattern.hpp` refuses back-references,
   repeated groups that contain a quantifier or alternation, back-to-back
-  overlapping unbounded quantifiers and more than three unbounded
+  overlapping unbounded quantifiers (also through a group, an optional or
+  zero-width atom, or a POSIX class) and more than three unbounded
   quantifiers; the server rejects such a pattern with 400 when the config is
   saved and the agent refuses it again. Residual risk: the check is
   structural and conservative, so an unusual pattern that it accepts could
@@ -471,7 +472,9 @@ multicast, documentation (`3fff::/20` too), benchmark, IETF protocol assignments
 IPv6 literals are parsed before range checks so alternate textual forms of the
 same restricted address are handled consistently.
 
-Webhook delivery runs on a separate worker thread with bounded queue (256), 2 s
+Webhook delivery runs on a separate worker thread with a bounded queue (256)
+per tenant (4096 in all, the longest queue giving way first), taken in turn,
+so one tenant cannot crowd out another's, and 2 s
 or 5 s timeouts and limited retries. One deadline covers resolving the host
 name, connecting to any of its addresses, sending and reading the answer, so a
 slow resolver or a receiver that answers one byte at a time cannot hold the

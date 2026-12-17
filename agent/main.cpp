@@ -230,8 +230,12 @@ int main(int argc, char* argv[])
         };
         if (!config_path.empty())
         {
+            // The service starts in the system directory: a relative path is
+            // stored as the absolute path it names here.
+            std::error_code absolute_error;
+            const auto absolute_config = std::filesystem::absolute(config_path, absolute_error);
             service_args.push_back("--config");
-            service_args.push_back(config_path);
+            service_args.push_back(absolute_error ? config_path : absolute_config.string());
         }
         if (!cli_log_level.empty())
         {

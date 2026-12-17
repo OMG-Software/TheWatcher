@@ -213,6 +213,20 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   characters (`400`).
 - The agent's warning for a log source whose allowlist is unset now names the
   source: `Log monitoring of files disabled: LOG_ALLOWED_DIRS is not configured`.
+- An admin's reset of another user's password now makes that user choose a
+  new password at their next sign-in, as a new tenant's first admin must, so
+  the admin never knows the password the account goes on with. The Users
+  page's password dialog says so.
+- `POST /api/agents/:id/command` refuses SET_INTERVAL, SET_PROCESS_LIMIT,
+  PAUSE and RESUME with 400 naming the route to use. Sent raw, they changed
+  the agent without the maintenance, interval or process limit the dedicated
+  routes store, so the dashboard showed a state the agent no longer had.
+- Each tenant now has its own notification queue of 256 (4096 in all; when
+  that is full the longest queue gives way first), and the worker takes the
+  tenants in turn. One tenant's flood of alerts or dead webhook no longer
+  fills the queue other tenants' alert webhooks and digests wait in, nor makes
+  them wait behind its backlog. A queued digest given up this way is reported
+  as a failed delivery, so it is retried like any other.
 
 ### Removed
 
@@ -244,9 +258,85 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 - The dashboard's top bar no longer makes the page scroll sideways on a
   window narrower than the bar's contents (about 1150 pixels): the user's side
   of the bar wraps onto a second row under the page tabs.
+- Readings that alternate between two bad levels (say CPU at 96%, 91%, 96%
+  with three readings required) now confirm the least severe of them. Before,
+  each change of level started the count again, so the indicator could stay
+  Green with no alert for as long as the readings kept alternating.
+- A first status that is already a problem (a new agent's full disk, a
+  watched process already down) raises an alert, as a worsening from Grey.
+  With the default of one reading it used to be stored without one.
+- One tenant's scheduled-digest bookkeeping failing no longer stops the other
+  tenants' digests until a restart.
+- A PostgreSQL URI whose password holds an unencoded `?` has the password
+  masked in debug logs too.
+- Deleting a user deletes their private views, which nobody else could see,
+  change or delete. Public views stay with the tenant.
+- PostgreSQL lists agents with the same last-seen (or first-seen) time in
+  byte order of their ids, as SQLite does, and locks the views it rewrites
+  when an agent is deleted.
+- A log monitor may no longer use a built-in indicator's name (`cpu`,
+  `disk:/`, `Heartbeat` and so on): its alerts were taken for the built-in
+  ones, so one called `Heartbeat` stopped the agent's offline alerts.
+  A saved log monitor that newer checks refuse is let through when it is sent
+  back unchanged, so other settings can still be saved, and when it is only
+  turned off; turning it back on checks it.
+- A full bulk queue in either agent now drops queued metrics snapshots
+  before log matches, and drops a new snapshot rather than a log match: a
+  dropped match is never sent again, while the next interval brings new
+  metrics. A burst of matches used to push the interval's metrics out, or the
+  metrics the oldest match. The agents also log when frames are dropped.
+- The C++ agent keeps its CURVE keys one pair when the config holds only one
+  of them, as the Rust agent does, and drops a malformed server message
+  instead of waiting, with no way to stop, for a part that never comes.
+- The dashboard's Configure dialog offers unconfigured disks and interfaces
+  enabled only when the server already checks them, so saving an unrelated
+  change no longer starts checking a down interface (and alerting Red). With
+  none of a kind saved, the rows go back empty unless one is edited, so the
+  server keeps choosing (an interface down at the time is checked once up).
+- Bulk Acknowledge in the dashboard acknowledges only the open alerts of the
+  selection, keeping who acknowledged the others, when, and their note.
+- Smaller dashboard fixes: a saved agent description follows later changes
+  again (the box shows what was saved until the agents load again after the
+  save), Delete is not offered on an all-agents runbook to non-admins, a view
+  is editable by its owner's user id (as the server judges), only rows on
+  screen count towards the live detail rows, and the webhook fields suggest
+  an `http://` URL, which is what the server accepts.
+- Resume works for an offline agent: it leaves maintenance at once, and the
+  agent is sent RESUME when it is next heard from. It answered 409 before, so
+  an agent paused by an operator stayed in maintenance until it reconnected.
+- An agent paused by maintenance started from the API stayed paused after a
+  timed maintenance expired or a window that took it over ended, while the
+  dashboard showed it out of maintenance: nothing sent it RESUME. It is now
+  sent one, and sent it again until it acknowledges one, including after a
+  lost connection. The server holds this in memory, so a restart forgets it.
+  Only an ACK of a RESUME sent for the current maintenance ending settles it,
+  and deleting the agent drops it. One agent's failing step in the
+  maintenance pass no longer stops the pass for the others.
+- "Send report now" (`POST /api/reports/send`) sent a suspended tenant's digest
+  when a global admin working in it asked; it answers 409, as the schedule
+  skips the tenant.
+- `--install-service` with a relative `--config` path (server, Rust agent and
+  C++ agent on Windows) registered that relative path, which the service then
+  read from the system directory. It is stored as the absolute path it names.
 
 ### Security
 
+- The log-pattern check (#169) now also refuses overlapping unbounded
+  quantifiers that only a group, an optional atom, an anchor or a look-ahead
+  stood between, such as `(.*)(.*)(.*)z`, `.*x?.*z`, `.*\b.*z` and
+  `.*(?=x).*z`. Each of these is as slow as `.*.*.*z` in `std::regex`: over
+  a second on a 200-character line without a match, growing with the fourth
+  power of the length, which holds the C++ agent's collection thread. It
+  also reads POSIX classes such as `[[:alpha:]]` as one atom, so
+  `[[:alpha:]]+[[:alpha:]]+x` is refused like `a+a+x`. The server, the Rust
+  agent and the C++ agent apply the same rule. A saved pattern of this kind
+  is now skipped by the agent with a warning: change it to one without the
+  overlap, for example `ERROR.*disk` in place of `ERROR\s*(.*)disk`.
+- The dashboard builds with Vite 8.3.8 in place of 8.3.5, whose development
+  server could be made to run code when reachable over the network
+  (GHSA-p4f5-76q4-ffq7). The dashboard's `npm run dev` binds 127.0.0.1, and
+  the served dashboard is a static build that never ran it. Rolldown,
+  PostCSS and their dependencies move up with it.
 - The dashboard's build now uses semver 6.3.2 in place of 6.3.1, which had
   a regular-expression denial of service in range parsing
   (GHSA-rfgr-cjwv-66j6). It reaches the build through Babel, which the
@@ -371,7 +461,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
     threads: while 4 are waiting, a webhook to a host name fails at once.
   - Webhook URLs are masked in log lines, and `PASSWORD=` in a PostgreSQL
     connection string is redacted whatever its case, as is the password of a
-    URI whose scheme is in capitals.
+    URI whose scheme is in capitals. A URI's password is also hidden when its
+  user name holds an `@`, and when the user-info and query passwords run into
+  each other (`tw:pw?password=x@db`) both are hidden.
   - The server does not start when its notification worker thread cannot be
     started, instead of accepting webhooks that would never be sent.
   - A request with more than 200 headers, or a header block larger than

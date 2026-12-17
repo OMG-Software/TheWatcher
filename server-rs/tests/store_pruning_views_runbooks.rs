@@ -210,6 +210,18 @@ store_scenarios! {
         assert_eq!(got.agent_ids.len(), 2);
     }
 
+    given_a_users_views_when_the_user_is_deleted_then_the_private_ones_go_and_the_public_ones_stay(store) {
+        // GIVEN a user with a private and a public view
+        let uid = store.create_user(GLOBAL_TENANT_ID, "leaver@example.test", "hash", Level::Operator).unwrap().unwrap();
+        let private_id = store.create_view(&view(uid, "Mine", false, 1000)).unwrap();
+        let public_id = store.create_view(&view(uid, "Shared", true, 1000)).unwrap();
+        // WHEN the user is deleted
+        assert_eq!(store.delete_user(uid, GLOBAL_TENANT_ID).unwrap(), 1);
+        // THEN the private view, which nobody else could reach, is gone; the public one stays with the tenant
+        assert!(store.get_view(private_id).unwrap().is_none());
+        assert!(store.get_view(public_id).unwrap().is_some());
+    }
+
     given_a_private_view_when_the_owner_lists_views_then_it_is_included(store) {
         // GIVEN a user and a private view
         let uid = store.create_user(GLOBAL_TENANT_ID, "view-owner@example.test", "hash", Level::Operator).unwrap().unwrap();

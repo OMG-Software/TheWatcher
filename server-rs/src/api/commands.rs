@@ -77,6 +77,129 @@ impl Api {
         }
     }
 
+    /// Refuses a change for an agent of a suspended tenant with 409, as
+    /// [`Api::admit_command`] does, whether or not the agent is connected.
+    pub fn refuse_suspended_agent(&self, agent_id: &str) -> Result<(), ApiError> {
+        if self.agent_tenant_suspended(agent_id)? {
+            Err(ApiError::conflict(
+                "the agent's tenant is suspended; command not queued",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Owes `agent_id` a RESUME: its maintenance ended on the server's side
+    /// (an operator's Resume, or timed or scheduled maintenance that ran
+    /// out) and it may still be paused, since an agent keeps its paused state
+    /// across a lost connection. Queued now if the agent is reachable. The
+    /// data plane sends it again while it is owed (see [`Api::resume_owed`])
+    /// until the agent acknowledges one queued for this debt; an ACK of a
+    /// RESUME from an earlier debt settles nothing. A new debt replaces an
+    /// old one. Held in memory only: after a server restart nothing is owed.
+    ///
+    /// The caller holds the change lock, as the Resume route does, so no
+    /// PAUSE can be queued between the end of maintenance and this RESUME.
+    /// The server loop uses [`Api::owe_resume_from_loop`] instead.
+    pub fn owe_resume(&self, agent_id: &str) -> Result<(), ApiError> {
+        locked(&self.owed_resumes).insert(agent_id.to_string(), Default::default());
+        if self.agent_reachable(agent_id)? {
+            let command_id = self.enqueue_simple_command(agent_id, CommandType::Resume)?;
+            self.count_owed_resume(agent_id, &command_id);
+            log::debug!(
+                "Queued RESUME id={command_id} agent={}",
+                thewatcher::text_safety::sanitize_log_text(agent_id)
+            );
+        }
+        Ok(())
+    }
+
+    /// [`Api::owe_resume`] for the server loop, which ended the maintenance
+    /// outside the change lock and must not wait for it: the RESUME is owed,
+    /// and queued now only through [`Api::try_queue_owed_resume`].
+    pub fn owe_resume_from_loop(&self, agent_id: &str) -> Result<(), ApiError> {
+        locked(&self.owed_resumes).insert(agent_id.to_string(), Default::default());
+        if self.agent_reachable(agent_id)?
+            && let Some(command_id) = self.try_queue_owed_resume(agent_id)?
+        {
+            log::debug!(
+                "Queued RESUME id={command_id} agent={}",
+                thewatcher::text_safety::sanitize_log_text(agent_id)
+            );
+        }
+        Ok(())
+    }
+
+    /// Queues the RESUME `agent_id` is owed, under the change lock, so it
+    /// cannot follow a PAUSE an operator queued after the maintenance ended:
+    /// the agent's stored maintenance is read again there, and an agent in
+    /// maintenance again (or gone) is owed nothing. `None` when nothing was
+    /// queued, including when the lock is busy with an API change (the debt
+    /// stays, and the data plane tries again on the agent's next frame) and
+    /// when a RESUME for the agent is still waiting to be dispatched after
+    /// any PAUSE there: that one counts for the debt instead.
+    pub fn try_queue_owed_resume(&self, agent_id: &str) -> Result<Option<String>, ApiError> {
+        let Some(_change_guard) = self.try_change_lock() else {
+            return Ok(None);
+        };
+        if !self.resume_owed(agent_id) {
+            return Ok(None);
+        }
+        let in_maintenance = self.store().get_agent(agent_id)?.is_none_or(|agent| agent.maintenance);
+        if in_maintenance {
+            self.settle_resume(agent_id);
+            return Ok(None);
+        }
+        // The last PAUSE or RESUME waiting for this agent, if it is a RESUME,
+        // already does what is owed. A RESUME before a PAUSE does not.
+        let waiting = locked(&self.cmd_queue)
+            .iter()
+            .rev()
+            .find(|pending| {
+                pending.agent_id == agent_id
+                    && (pending.cmd.command_type == CommandType::Resume as u8
+                        || pending.cmd.command_type == CommandType::Pause as u8)
+            })
+            .filter(|pending| pending.cmd.command_type == CommandType::Resume as u8)
+            .map(|pending| pending.cmd.command_id.clone());
+        if let Some(command_id) = waiting {
+            self.count_owed_resume(agent_id, &command_id);
+            return Ok(None);
+        }
+        let command_id = self.enqueue_simple_command(agent_id, CommandType::Resume)?;
+        self.count_owed_resume(agent_id, &command_id);
+        Ok(Some(command_id))
+    }
+
+    /// Counts `command_id` as a RESUME queued for `agent_id`'s current debt.
+    fn count_owed_resume(&self, agent_id: &str, command_id: &str) {
+        if let Some(queued) = locked(&self.owed_resumes).get_mut(agent_id) {
+            queued.insert(command_id.to_string());
+        }
+    }
+
+    /// Whether `agent_id` is owed a RESUME (see [`Api::owe_resume`]).
+    pub fn resume_owed(&self, agent_id: &str) -> bool {
+        locked(&self.owed_resumes).contains_key(agent_id)
+    }
+
+    /// Settles `agent_id`'s owed RESUME whatever was queued for it: it is in
+    /// maintenance again, or deleted. Returns whether one was owed.
+    pub fn settle_resume(&self, agent_id: &str) -> bool {
+        locked(&self.owed_resumes).remove(agent_id).is_some()
+    }
+
+    /// Settles `agent_id`'s owed RESUME if `command_id`, which the agent
+    /// acknowledged, was queued for it. Returns whether it settled the debt.
+    pub fn settle_resume_ack(&self, agent_id: &str, command_id: &str) -> bool {
+        let mut owed = locked(&self.owed_resumes);
+        if owed.get(agent_id).is_some_and(|queued| queued.contains(command_id)) {
+            owed.remove(agent_id);
+            return true;
+        }
+        false
+    }
+
     /// Counts a suspension of `tenant_id`. Called under the exclusive
     /// suspension gate, with the flag stored.
     pub(crate) fn count_suspension(&self, tenant_id: i64) {

@@ -805,7 +805,7 @@ impl Backend for PostgresStore {
     fn list_agents(&mut self) -> StoreResult<Vec<AgentRecord>> {
         let res = self.conn.exec(
             "list_agents",
-            &format!("{AGENT_SELECT} ORDER BY last_seen DESC,agent_id;"),
+            &format!("{AGENT_SELECT} ORDER BY last_seen DESC,agent_id COLLATE \"C\";"),
         )?;
         collect(&res, row_to_agent)
     }
@@ -813,7 +813,9 @@ impl Backend for PostgresStore {
     fn list_approved_agents(&mut self) -> StoreResult<Vec<AgentRecord>> {
         let res = self.conn.exec(
             "list_approved_agents",
-            &format!("{AGENT_SELECT} WHERE approved=TRUE AND rejected=FALSE ORDER BY last_seen DESC,agent_id;"),
+            &format!(
+                "{AGENT_SELECT} WHERE approved=TRUE AND rejected=FALSE ORDER BY last_seen DESC,agent_id COLLATE \"C\";"
+            ),
         )?;
         collect(&res, row_to_agent)
     }
@@ -821,7 +823,7 @@ impl Backend for PostgresStore {
     fn list_pending_agents(&mut self) -> StoreResult<Vec<AgentRecord>> {
         let res = self.conn.exec(
             "list_pending_agents",
-            &format!("{AGENT_SELECT} WHERE approved=FALSE AND rejected=FALSE ORDER BY first_seen DESC,agent_id;"),
+            &format!("{AGENT_SELECT} WHERE approved=FALSE AND rejected=FALSE ORDER BY first_seen DESC,agent_id COLLATE \"C\";"),
         )?;
         collect(&res, row_to_agent)
     }
@@ -882,7 +884,12 @@ impl Backend for PostgresStore {
         // fails, which rolls the whole delete back (see remove_agent_from_view_config).
         let mut rewritten: Vec<(String, String)> = Vec::new();
         {
-            let res = tx.exec("delete_agent views", "SELECT view_id,config_json FROM views;")?;
+            // FOR UPDATE: a view saved by another node between this read and
+            // the rewrite below would otherwise lose that save.
+            let res = tx.exec(
+                "delete_agent views",
+                "SELECT view_id,config_json FROM views FOR UPDATE;",
+            )?;
             for i in 0..res.rows() {
                 if let Some(updated) =
                     remove_agent_from_view_config(&res.text(i, 1), agent_id).map_err(StoreError::Failed)?
@@ -1499,6 +1506,16 @@ impl Backend for PostgresStore {
                 params![user_id],
             )?
             .affected();
+        // A private view is its owner's alone: nobody else can see, edit or
+        // delete it, so it goes with the user. Public views stay with the
+        // tenant.
+        if changed > 0 {
+            tx.exec_params(
+                "delete_user_private_views",
+                "DELETE FROM views WHERE owner_user_id=$1 AND is_public=FALSE;",
+                params![user_id],
+            )?;
+        }
         tx.commit()?;
         Ok(changed)
     }
@@ -1643,7 +1660,7 @@ impl Backend for PostgresStore {
         let mut tx = Transaction::begin(&mut self.conn)?;
         let upd = tx.exec_params(
             "update_user_password_and_revoke_sessions update",
-            "UPDATE users SET password_hash=$1,password_change_required=FALSE WHERE user_id=$2::bigint;",
+            "UPDATE users SET password_hash=$1,password_change_required=TRUE WHERE user_id=$2::bigint;",
             params![password_hash, user_id],
         )?;
         if upd.affected() == 0 {

@@ -37,3 +37,22 @@ impl Gate {
         self.changed.notify_all();
     }
 }
+
+/// A [`Gate`] that is released when this is dropped, also while a failed
+/// assertion unwinds, so a worker blocked at it can be joined. Declare it
+/// after the worker, so it is dropped (and releases) first.
+pub struct ReleaseOnDrop(pub std::sync::Arc<Gate>);
+
+impl std::ops::Deref for ReleaseOnDrop {
+    type Target = Gate;
+
+    fn deref(&self) -> &Gate {
+        &self.0
+    }
+}
+
+impl Drop for ReleaseOnDrop {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}

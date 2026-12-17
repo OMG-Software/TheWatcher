@@ -85,6 +85,9 @@ export function UsersPage({
               />
             </label>
             <p className="field-hint">At least 15 characters, and not the current password.</p>
+            {changingOwnPassword ? null : (
+              <p className="field-hint">They must choose a new password of their own the next time they sign in.</p>
+            )}
             <ActionError actionKey={pwKey} />
             <div className="button-row modal-actions">
               <button className="text-button secondary" disabled={pwBusy} onClick={closePw}>Cancel</button>

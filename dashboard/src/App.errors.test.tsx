@@ -276,7 +276,7 @@ describe('GIVEN the archived alerts list', () => {
 });
 
 describe('GIVEN a view whose save is still running', () => {
-  const view = (id: number, name: string) => ({ view_id: id, name, owner_user_id: 1, owner_login: 'tester', is_public: false, agent_ids: [], created_at: 1000 });
+  const view = (id: number, name: string) => ({ view_id: id, name, owner_user_id: 2, owner_login: 'tester', is_public: false, agent_ids: [], created_at: 1000 });
 
   it('WHEN another action starts meanwhile THEN Cancel stays disabled until the save settles', async () => {
     const save = deferred<FakeReply>();

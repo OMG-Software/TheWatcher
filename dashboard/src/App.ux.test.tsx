@@ -5,7 +5,7 @@ import { App } from './App';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { InfoTip } from './components/InfoTip';
 import { Modal } from './components/Modal';
-import { FakeApi, agentRecord, deferred, ok, tenantSettings, type FakeReply } from './testing/fakeApi';
+import { FakeApi, agentRecord, deferred, fail, ok, tenantSettings, type FakeReply } from './testing/fakeApi';
 
 async function openDashboard(api: FakeApi) {
   api.install();
@@ -124,6 +124,22 @@ describe('GIVEN the Alerts page selection (issue #110)', () => {
     fireEvent.click(within(dialog()).getByRole('button', { name: 'Archive 1 alert' }));
     await waitFor(() => expect(api.count('POST /api/alerts/bulk-archive')).toBe(1));
     expect(api.calls.find((call) => call.path === '/api/alerts/bulk-archive')?.body).toEqual({ alert_ids: [3] });
+  });
+
+  it('WHEN acknowledged and open alerts are bulk acknowledged THEN only the open ones are sent, keeping the earlier acknowledgement', async () => {
+    const api = new FakeApi('admin').on(
+      'GET /api/alerts',
+      ok([alertRow(1, 'agent-1'), alertRow(2, 'agent-1', { acknowledged_by: 'alice', acknowledged_at: 5000, note: 'disk swapped' })]),
+    );
+    await openDashboard(api);
+    goTo('Alerts');
+    fireEvent.click(await screen.findByRole('button', { name: 'Select all alerts' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'Acknowledge (2)' }));
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Acknowledge' }));
+
+    await waitFor(() => expect(api.count('POST /api/alerts/bulk-ack')).toBe(1));
+    expect(api.calls.find((call) => call.path === '/api/alerts/bulk-ack')?.body).toEqual({ alert_ids: [1], note: '' });
   });
 
   it('WHEN an agent has only archived alerts THEN it is in the agent filter once archived alerts are shown', async () => {
@@ -394,6 +410,112 @@ describe('GIVEN the forms above the lists (page alignment)', () => {
 
     await waitFor(() => expect(api.count('POST /api/agents/agent-1/description')).toBe(1));
     expect(api.calls.find((call) => call.method === 'POST' && call.path === '/api/agents/agent-1/description')?.body).toEqual({ description: 'Front end' });
+  });
+
+  it('WHEN a description is saved but the agents fail to reload THEN the box keeps showing what was saved', async () => {
+    let agentsFail = false;
+    const api = new FakeApi('admin')
+      .on('POST /api/agents/agent-1/description', () => {
+        agentsFail = true;
+        return ok({ ok: true });
+      })
+      .on('GET /api/agents', () => (agentsFail ? fail(500, 'database unavailable') : ok([agentRecord('agent-1', 'web-01')])));
+    await openDashboard(api);
+    goTo('Agents');
+    const box = await screen.findByLabelText(/^Description of /);
+
+    fireEvent.change(box, { target: { value: 'Front end' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/description')).toBe(1));
+    await waitFor(() => expect(api.count('GET /api/agents')).toBeGreaterThanOrEqual(2));
+    expect(screen.getByLabelText(/^Description of /)).toHaveValue('Front end');
+  });
+
+  it('WHEN the box is edited back to the old description while the save is in flight THEN that edit is kept', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const save = deferred<FakeReply>();
+    let saved = false;
+    const api = new FakeApi('admin')
+      .on('POST /api/agents/agent-1/description', () => save.promise)
+      .on('GET /api/agents', () => ok([{ ...agentRecord('agent-1', 'web-01'), description: saved ? 'Front end' : '' }]));
+    await openDashboard(api);
+    goTo('Agents');
+    fireEvent.change(await screen.findByLabelText(/^Description of /), { target: { value: 'Front end' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/description')).toBe(1));
+
+    // The user changes their mind while the save is in flight, and a poll brings the old description meanwhile.
+    fireEvent.change(screen.getByLabelText(/^Description of /), { target: { value: '' } });
+    const polledBefore = api.count('GET /api/agents');
+    await vi.advanceTimersByTimeAsync(5500);
+    await waitFor(() => expect(api.count('GET /api/agents')).toBeGreaterThan(polledBefore));
+    saved = true;
+    save.resolve(ok({ ok: true }));
+
+    // Once the save's refresh shows the saved description, the box still holds the later edit, ready to Set.
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Set' })).toBeEnabled());
+    expect(screen.getByLabelText(/^Description of /)).toHaveValue('');
+  });
+
+  it('WHEN the box is edited back to the old description while saving and the reload fails THEN that edit survives the next poll', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const save = deferred<FakeReply>();
+    let reloads: 'old' | 'fail' | 'saved' = 'old';
+    const api = new FakeApi('admin')
+      .on('POST /api/agents/agent-1/description', () => save.promise)
+      .on('GET /api/agents', () =>
+        reloads === 'fail'
+          ? fail(500, 'database unavailable')
+          : ok([{ ...agentRecord('agent-1', 'web-01'), description: reloads === 'saved' ? 'Front end' : '' }]),
+      );
+    await openDashboard(api);
+    goTo('Agents');
+    fireEvent.change(await screen.findByLabelText(/^Description of /), { target: { value: 'Front end' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/description')).toBe(1));
+
+    // The user changes their mind while saving; the save succeeds but its reload fails, leaving the old data.
+    fireEvent.change(screen.getByLabelText(/^Description of /), { target: { value: '' } });
+    reloads = 'fail';
+    const before = api.count('GET /api/agents');
+    save.resolve(ok({ ok: true }));
+    await waitFor(() => expect(api.count('GET /api/agents')).toBeGreaterThan(before));
+
+    // A later poll brings the saved description.
+    reloads = 'saved';
+    const polled = api.count('GET /api/agents');
+    await vi.advanceTimersByTimeAsync(5500);
+    await waitFor(() => expect(api.count('GET /api/agents')).toBeGreaterThan(polled));
+
+    // The later edit is still in the box, ready to Set.
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Set' })).toBeEnabled());
+    expect(screen.getByLabelText(/^Description of /)).toHaveValue('');
+  });
+
+  it('WHEN another operator saves a description right after this one THEN the box shows theirs once the agents load again', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    let stored = '';
+    const api = new FakeApi('admin')
+      .on('POST /api/agents/agent-1/description', () => {
+        // Another operator's save lands before this save's reload reads the description.
+        stored = 'Back end';
+        return ok({ ok: true });
+      })
+      .on('GET /api/agents', () => ok([{ ...agentRecord('agent-1', 'web-01'), description: stored }]));
+    await openDashboard(api);
+    goTo('Agents');
+    fireEvent.change(await screen.findByLabelText(/^Description of /), { target: { value: 'Front end' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Set' }));
+    await waitFor(() => expect(api.count('POST /api/agents/agent-1/description')).toBe(1));
+
+    // A poll after the save brings the other operator's description.
+    const polled = api.count('GET /api/agents');
+    await vi.advanceTimersByTimeAsync(5500);
+    await waitFor(() => expect(api.count('GET /api/agents')).toBeGreaterThan(polled));
+
+    // The unchanged draft no longer hides it.
+    await waitFor(() => expect(screen.getByLabelText(/^Description of /)).toHaveValue('Back end'));
   });
 });
 
