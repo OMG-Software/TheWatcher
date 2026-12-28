@@ -153,6 +153,10 @@ function Plot({ chart, history }: { chart: HostChart; history: MetricHistory }) 
   // A refresh can bring fewer points than the one being read.
   const shown = active === null || active >= times.length ? null : active;
 
+  const last = times.length - 1;
+  const at = shown ?? last;
+  const reading = chart.lines.map(({ label, series }) => (chart.lines.length > 1 ? `${label} ${pointText(series, at)}` : pointText(series, at))).join(', ');
+
   const nearest = (clientX: number) => {
     const box = ref.current?.getBoundingClientRect();
     if (!box) return;
@@ -164,8 +168,8 @@ function Plot({ chart, history }: { chart: HostChart; history: MetricHistory }) 
     setActive(best);
   };
   const onKeyDown = (event: React.KeyboardEvent) => {
-    const last = times.length - 1;
-    const target = { ArrowLeft: Math.max(0, (shown ?? times.length) - 1), ArrowRight: Math.min(last, (shown ?? -1) + 1), Home: 0, End: last }[event.key];
+    // The first arrow key shows the latest reading, the one the slider stands at until then.
+    const target = { ArrowLeft: Math.max(0, (shown ?? times.length) - 1), ArrowRight: Math.min(last, (shown ?? last) + 1), Home: 0, End: last }[event.key];
     if (target !== undefined) {
       event.preventDefault();
       setActive(target);
@@ -174,7 +178,11 @@ function Plot({ chart, history }: { chart: HostChart; history: MetricHistory }) 
 
   return (
     <div
-      aria-label={`${chart.title} graph. Use the left and right arrow keys to read its values.`}
+      aria-label={`${chart.title} graph`}
+      aria-valuemax={last}
+      aria-valuemin={0}
+      aria-valuenow={at}
+      aria-valuetext={`${reading}, ${timeText(times[at])}`}
       className="chart-plot"
       onBlur={() => setActive(null)}
       onKeyDown={onKeyDown}
@@ -182,7 +190,8 @@ function Plot({ chart, history }: { chart: HostChart; history: MetricHistory }) 
       onPointerLeave={() => setActive(null)}
       onPointerMove={(event) => nearest(event.clientX)}
       ref={ref}
-      role="group"
+      // Moving along the time axis one reading at a time, with a slider's keys.
+      role="slider"
       tabIndex={0}
     >
       <svg aria-hidden="true" height={bottom + PLOT.axis} width={width}>
@@ -227,7 +236,8 @@ function Plot({ chart, history }: { chart: HostChart; history: MetricHistory }) 
           </g>
         )}
       </svg>
-      <div aria-live="polite">
+      {/* The slider's value says the same to a screen reader. */}
+      <div aria-hidden="true">
         {shown === null ? null : (
           <div className="chart-tooltip" style={x(times[shown]) > width / 2 ? { right: width - x(times[shown]) + 12 } : { left: x(times[shown]) + 12 }}>
             {chart.lines.map(({ label, series }, index) => (

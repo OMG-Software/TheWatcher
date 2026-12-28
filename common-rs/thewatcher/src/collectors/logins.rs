@@ -229,19 +229,19 @@ mod platform {
                 let error = std::io::Error::from_raw_os_error(count.saturating_neg());
                 return Err(format!("sd_get_sessions failed: {error}"));
             }
-            let mut ids = Vec::new();
-            if !list.is_null() {
-                let mut next = list;
-                // SAFETY: the array ends with a null pointer, every entry before
-                // it is a string the caller owns, and `next` stops at that null.
-                while let Some(id) = unsafe { take_string(*next) } {
-                    ids.push(id);
-                    // SAFETY: the entry just read was not the final null.
-                    next = unsafe { next.add(1) };
-                }
-                // SAFETY: the array itself is the caller's to free as well.
-                unsafe { libc::free(list.cast()) };
+            // Null stands for an empty array.
+            if list.is_null() {
+                return Ok(Vec::new());
             }
+            // SAFETY: on success the array holds `count` entries.
+            let entries = unsafe { std::slice::from_raw_parts(list, usize::try_from(count).unwrap_or(0)) };
+            let ids = entries
+                .iter()
+                // SAFETY: every entry is a string the caller owns, and is taken once.
+                .filter_map(|&id| unsafe { take_string(id) })
+                .collect();
+            // SAFETY: the array is the caller's to free as well, and `entries` is not used again.
+            unsafe { libc::free(list.cast()) };
             Ok(ids)
         }
 

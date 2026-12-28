@@ -113,11 +113,13 @@ describe('GIVEN a host page opened by its address', () => {
   it('WHEN a graph is read with the keyboard, or as a table THEN each reading is shown with its time', async () => {
     open(new FakeApi('admin').on(`GET ${SERIES}`, ok(history())));
     const cpu = await card('CPU usage');
-    const plot = within(cpu).getByRole('group');
+    const plot = within(cpu).getByRole('slider', { name: 'CPU usage graph' });
+    expect(plot.getAttribute('aria-valuetext')).toMatch(/^20%, /);
 
     fireEvent.keyDown(plot, { key: 'Home' });
     fireEvent.keyDown(plot, { key: 'ArrowRight' });
     expect(cpu.querySelector('.chart-tooltip')).toHaveTextContent('60%');
+    expect(plot.getAttribute('aria-valuetext')).toMatch(/^60%, /);
     fireEvent.keyDown(plot, { key: 'Escape' });
     expect(cpu.querySelector('.chart-tooltip')).toBeNull();
 

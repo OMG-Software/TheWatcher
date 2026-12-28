@@ -206,7 +206,7 @@ function networkMbps(network: NetworkMetrics): number {
 
 /** The accounts logged in, each once, sorted: one person with several terminals is one user. */
 export function loggedInUsers(logins: LoginMetrics): string[] {
-  return [...new Set(logins.sessions.map((session) => session.username))].sort();
+  return [...new Set(logins.sessions.map((session) => session.username))].sort((a, b) => a.localeCompare(b));
 }
 
 /** Users one status detail names before it says how many more there are. */
