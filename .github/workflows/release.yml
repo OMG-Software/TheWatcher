@@ -546,7 +546,7 @@ jobs:
         run: bash scripts/release/prefetch-wraps.sh
 
       - name: Build, test and package on FreeBSD 14
-        uses: vmactions/freebsd-vm@811efaaac0668df8bfb8308c3ec997b5ab50037b # v1.6.0
+        uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
         env:
           THEWATCHER_VERSION: ${{ needs.prepare.outputs.version }}
           THEWATCHER_RELEASE: ${{ github.run_number }}
