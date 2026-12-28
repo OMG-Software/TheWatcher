@@ -130,9 +130,9 @@ function RangeNotes({ history }: { history: MetricHistory }) {
   if (history.first_sample - history.since > gapMs(history)) {
     notes.push(`The first reading is from ${new Date(history.first_sample).toLocaleString()}. Older readings may have passed the metrics retention period.`);
   }
-  // Below twice the interval, at most every other reading is left out.
-  if (history.sample_ms >= 2 * intervalMs) {
-    notes.push(`This time frame is long, so one reading every ${formatDuration(history.sample_ms / 1000)} is used, and a short peak may not show. Pick a shorter one to see every reading.`);
+  if (history.sample_ms > intervalMs) {
+    const seconds = Math.ceil(history.sample_ms / 1000);
+    notes.push(`This time frame is long, so at most one reading every ${seconds < 120 ? `${seconds} seconds` : formatDuration(seconds)} is used, and a short peak may not show. Pick a shorter one to see every reading.`);
   }
   return notes.map((note) => <p className="form-note" key={note}>{note}</p>);
 }

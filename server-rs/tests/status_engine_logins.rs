@@ -289,3 +289,113 @@ fn given_alert_storage_failing_when_a_second_user_logs_in_then_the_next_reading_
     assert_eq!(alerts.len(), 2);
     assert!(alerts[1].starts_with("bob "));
 }
+
+fn asking_for(readings: i32) -> LoginMonitorConfig {
+    LoginMonitorConfig {
+        readings,
+        ..LoginMonitorConfig::default()
+    }
+}
+
+#[test]
+fn given_three_readings_required_when_different_users_take_turns_then_no_login_lasted_and_the_light_stays_green() {
+    // GIVEN a monitor that wants three readings
+    let mut h = Harness::configured(asking_for(3));
+
+    // WHEN someone is always logged in, but never the same user for long
+    for user in ["alice", "bob", "carol", "dave"] {
+        h.record(&logged_in(&[user]));
+    }
+
+    // THEN nothing is raised
+    assert_eq!(h.status().as_deref(), Some("green"));
+    assert!(h.alerts().is_empty());
+}
+
+#[test]
+fn given_a_known_user_when_more_readings_are_asked_for_then_they_are_not_announced_again() {
+    // GIVEN a red host alice is logged in to
+    let mut h = Harness::new();
+    h.record(&logged_in(&["alice"]));
+
+    // WHEN the monitor is changed to ask for three readings, and she stays
+    h.configure(asking_for(3));
+    for _ in 0..4 {
+        h.record(&logged_in(&["alice"]));
+    }
+
+    // THEN the light stays red and her one alert is the only one
+    assert_eq!(h.status().as_deref(), Some("red"));
+    assert_eq!(h.alerts().len(), 1);
+}
+
+#[test]
+fn given_a_login_still_being_counted_when_the_server_restarts_then_the_count_goes_on() {
+    // GIVEN a red host, a monitor that wants three readings, and bob there for two
+    let mut h = Harness::configured(asking_for(3));
+    for _ in 0..3 {
+        h.record(&logged_in(&["alice"]));
+    }
+    h.record(&logged_in(&["alice", "bob"]));
+    h.record(&logged_in(&["alice", "bob"]));
+    assert_eq!(h.alerts().len(), 1);
+
+    // WHEN the server restarts and both stay
+    h.engine = StatusEngine::new(Arc::clone(&h.store));
+    h.record(&logged_in(&["alice", "bob"]));
+    h.record(&logged_in(&["alice", "bob"]));
+
+    // THEN bob is announced at his third reading, and alice is not repeated
+    let alerts = h.alerts();
+    assert_eq!(alerts.len(), 2, "{alerts:?}");
+    assert!(alerts[1].starts_with("bob "));
+}
+
+#[test]
+fn given_a_monitor_turned_off_and_on_again_when_a_new_user_logs_in_then_the_old_count_is_not_used() {
+    // GIVEN a monitor that wants three readings, turned off after alice was there for two
+    let mut h = Harness::configured(asking_for(3));
+    h.record(&logged_in(&["alice"]));
+    h.record(&logged_in(&["alice"]));
+    h.configure(LoginMonitorConfig {
+        enabled: false,
+        ..asking_for(3)
+    });
+    h.record(&logged_in(&[]));
+
+    // WHEN it is turned on and she logs in for one reading
+    h.configure(asking_for(3));
+    h.record(&logged_in(&["alice"]));
+
+    // THEN that is one reading, not three
+    assert_eq!(h.status().as_deref(), Some("green"));
+    assert!(h.alerts().is_empty());
+}
+
+#[test]
+fn given_a_restarted_server_when_a_new_users_alert_cannot_be_stored_then_the_next_reading_raises_it() {
+    // GIVEN a red host, a restarted server and a database that refuses new alerts
+    let faulty = FaultySqlite::new();
+    let store = Arc::clone(&faulty.store);
+    insert_approved_agent(store.as_ref(), AGENT);
+    let record = |engine: &mut StatusEngine, users: &[&str], now| {
+        let metrics = logged_in(users);
+        insert_metrics(store.as_ref(), AGENT, now, &metrics);
+        engine.evaluate_metrics(AGENT, &metrics, now)
+    };
+    record(&mut StatusEngine::new(Arc::clone(&store)), &["alice"], 1000).expect("evaluate");
+    let mut engine = StatusEngine::new(Arc::clone(&store));
+    faulty.fail("INSERT", "alerts");
+
+    // WHEN bob is there from the first snapshot on, which is stored before it is evaluated
+    let failed = record(&mut engine, &["alice", "bob"], 2000);
+    faulty.repair();
+    record(&mut engine, &["alice", "bob"], 3000).expect("evaluate");
+    record(&mut engine, &["alice", "bob"], 4000).expect("evaluate");
+
+    // THEN he is announced once
+    assert!(failed.is_err());
+    let alerts = login_messages(store.as_ref());
+    assert_eq!(alerts.len(), 2, "{alerts:?}");
+    assert!(alerts[1].starts_with("bob "));
+}

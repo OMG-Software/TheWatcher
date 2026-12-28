@@ -128,6 +128,18 @@ fn given_a_utmp_file_nothing_writes_to_when_parsed_then_the_answer_is_unknown() 
 }
 
 #[test]
+fn given_a_utmp_file_that_ends_inside_a_record_when_parsed_then_the_answer_is_unknown() {
+    for layout in LAYOUTS {
+        // GIVEN a boot record and a login that was cut short
+        let mut bytes = file(layout, &[boot(), login(10, "alice", "pts/0", "")]);
+        bytes.truncate(layout.record_size() + 100);
+        // WHEN it is parsed
+        // THEN it does not claim that no one is logged in
+        assert_eq!(parse_utmp(&bytes, layout, |_| true), None, "{layout:?}");
+    }
+}
+
+#[test]
 fn given_a_name_that_fills_its_field_when_parsed_then_it_stops_at_the_field() {
     // GIVEN a 32-byte user name, which utmp stores without a NUL
     let bytes = file(

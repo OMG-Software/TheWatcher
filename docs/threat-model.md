@@ -194,8 +194,12 @@ working document for audit, design review, and regression testing.
 - Metrics hold the user name, terminal, source address and login time of every
   login session on a host. Every user of the tenant, viewers included, can read
   them, and the logged-in users alert puts the names and addresses in the alert
-  history and in the tenant's webhook messages. Metrics are deleted after
-  `metrics_retention_days` and alerts after `alerts_retention_days`. Turning
+  history and in the tenant's webhook messages. The status history holds the
+  same text. Metrics are deleted after `metrics_retention_days`. Alerts are
+  deleted after `alerts_retention_days`, but an open one is kept until it is
+  acknowledged or deleted. Status history is deleted after
+  `status_history_retention_days`, except the newest row of each indicator, so
+  the last text of the Logins light stays while the host exists. Turning
   the monitor off for a host stops its light and alerts, but its agent still
   reports the sessions.
 - A `*` silence or maintenance window, and a generic runbook, apply only to

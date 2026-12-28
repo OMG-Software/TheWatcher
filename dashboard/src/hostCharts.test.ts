@@ -34,6 +34,20 @@ describe('GIVEN the history of a host', () => {
   });
 });
 
+describe('GIVEN a host whose Logins light was red', () => {
+  const color = (enabled: boolean, overrides: Partial<AgentRecord> = {}) => {
+    const collector_config = { ...DEFAULT_COLLECTOR_CONFIG, logins: { enabled, warning_users: 0, degraded_users: 0, critical_users: 1, readings: 1 } };
+    const agent = { ...host({ collector_config, indicator_status: { logins: 'red' }, ...overrides }), connected: true };
+    return buildHostCharts(agent, metricHistory([metricSeries('logins', 'count', [1])]))[0].color;
+  };
+
+  it('WHEN its monitor is turned off THEN the graph is grey, and blue in maintenance', () => {
+    expect(color(true)).toBe('red');
+    expect(color(false)).toBe('grey');
+    expect(color(false, { maintenance: true })).toBe('blue');
+  });
+});
+
 describe('GIVEN the scale of a graph', () => {
   const chart = (unit: 'percent' | 'mbps' | 'count', values: number[], limits: number[]) => {
     const series = metricSeries(unit === 'percent' ? 'cpu' : unit === 'mbps' ? 'network' : 'logins', unit, values);
@@ -49,6 +63,18 @@ describe('GIVEN the scale of a graph', () => {
 
     expect(top).toBeLessThanOrEqual(20);
     expect(limitsShown.map((limit) => limit.value)).toEqual([14]);
+  });
+
+  it.each([
+    [1.001, [0.5, 1, 2.002]],
+    [0.3, []],
+    [0.7, [0.7]],
+    [1234.5, []],
+  ])('WHEN the highest reading is %d THEN the scale reaches it and every limit it takes in', (highest, limits) => {
+    const { top, limitsShown } = chartScale(chart('mbps', [0, highest], limits));
+
+    expect(top).toBeGreaterThanOrEqual(Math.max(highest, ...limits));
+    expect(limitsShown).toHaveLength(limits.length);
   });
 
   it('WHEN every reading is zero THEN the scale still has a height, and a count has whole steps', () => {

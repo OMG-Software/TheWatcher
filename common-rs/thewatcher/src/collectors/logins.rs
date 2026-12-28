@@ -129,13 +129,18 @@ const UTMP_USER_PROCESS: i16 = 7;
 /// The logins in the bytes of a `utmp` file. `is_alive` says whether a process
 /// still runs: a login whose process died without tidying up is not one.
 ///
-/// `None` when the file has no record of any kind. A system that keeps `utmp`
+/// `None` when the file has no record of any kind, or ends inside one: what
+/// was cut off could have been a login. A system that keeps `utmp`
 /// records at least its boot there, so an empty file is one nobody writes to
 /// (Alpine), and says nothing about who is logged in.
 pub fn parse_utmp(bytes: &[u8], layout: UtmpLayout, is_alive: impl Fn(i32) -> bool) -> Option<Vec<LoginSession>> {
+    let records = bytes.chunks_exact(layout.record_size());
+    if !records.remainder().is_empty() {
+        return None;
+    }
     let mut any_record = false;
     let mut sessions = Vec::new();
-    for record in bytes.chunks_exact(layout.record_size()) {
+    for record in records {
         let record_type = i16::from_ne_bytes(field(record, 0));
         any_record |= record_type != UTMP_EMPTY;
         if record_type != UTMP_USER_PROCESS || !is_alive(i32::from_ne_bytes(field(record, 4))) {
@@ -245,29 +250,49 @@ mod platform {
             Ok(ids)
         }
 
-        /// One string property; `None` when the session has none (or has ended).
-        fn text(getter: GetTextFn, id: &CStr) -> Option<String> {
+        /// One string property, or the (negative) error code.
+        fn text(getter: GetTextFn, id: &CStr) -> Result<String, c_int> {
             let mut value: *mut c_char = std::ptr::null_mut();
             // SAFETY: `id` is NUL-terminated and `value` a valid place for the result.
-            if unsafe { getter(id.as_ptr(), &mut value) } < 0 {
-                return None;
+            let code = unsafe { getter(id.as_ptr(), &mut value) };
+            if code < 0 {
+                return Err(code);
             }
             // SAFETY: on success `value` is null or a string the caller owns.
-            unsafe { take_string(value) }.map(|text| text.to_string_lossy().into_owned())
+            unsafe { take_string(value) }
+                .map(|text| text.to_string_lossy().into_owned())
+                .ok_or(-libc::ENODATA)
         }
 
-        /// The session, or `None` when it is no login or ended while being read.
-        fn session(&self, id: &CStr) -> Option<LoginSession> {
+        /// The session, or `None` when it is no login or ended while being
+        /// read. Any other failure is an error: a session that cannot be read
+        /// may be a login, and leaving it out would say that it is not.
+        fn session(&self, id: &CStr) -> Result<Option<LoginSession>, String> {
+            match self.read_session(id) {
+                Ok(session) => Ok(session),
+                // How sd-login(3) says that there is no such session.
+                Err(code) if code == -libc::ENXIO => Ok(None),
+                Err(code) => Err(format!(
+                    "cannot read session {}: {}",
+                    id.to_string_lossy(),
+                    std::io::Error::from_raw_os_error(code.saturating_neg())
+                )),
+            }
+        }
+
+        fn read_session(&self, id: &CStr) -> Result<Option<LoginSession>, c_int> {
             let class = Self::text(self.get_class, id)?;
             let state = Self::text(self.get_state, id)?;
             if !is_login_session(&class, &state) {
-                return None;
+                return Ok(None);
             }
             let mut uid: libc::uid_t = 0;
             // SAFETY: `id` is NUL-terminated and `uid` a valid place for the result.
-            if unsafe { (self.get_uid)(id.as_ptr(), &mut uid) } < 0 {
-                return None;
+            let code = unsafe { (self.get_uid)(id.as_ptr(), &mut uid) };
+            if code < 0 {
+                return Err(code);
             }
+            // The rest only describes the login, which counts without it.
             let mut started_us = 0u64;
             if let Some(get_start_time) = self.get_start_time {
                 // SAFETY: `id` is NUL-terminated and `started_us` a valid place for the result.
@@ -275,12 +300,12 @@ mod platform {
                     started_us = 0;
                 }
             }
-            Some(LoginSession {
+            Ok(Some(LoginSession {
                 username: uid_to_name(uid),
                 terminal: Self::text(self.get_tty, id).unwrap_or_default(),
                 remote_host: Self::text(self.get_remote_host, id).unwrap_or_default(),
                 login_time_ms: started_us / 1000,
-            })
+            }))
         }
     }
 
@@ -294,7 +319,7 @@ mod platform {
         }
         let library = LIBRARY.get_or_init(load).as_ref().map_err(Clone::clone)?;
         let ids = library.session_ids()?;
-        Ok(ids.iter().filter_map(|id| library.session(id)).collect())
+        ids.iter().filter_map(|id| library.session(id).transpose()).collect()
     }
 
     fn is_alive(pid: i32) -> bool {
@@ -307,11 +332,110 @@ mod platform {
     fn read_utmp() -> Result<Vec<LoginSession>, String> {
         const PATH: &str = "/var/run/utmp";
         let bytes = std::fs::read(PATH).map_err(|error| format!("cannot read {PATH}: {error}"))?;
-        parse_utmp(&bytes, UtmpLayout::HOST, is_alive).ok_or_else(|| format!("{PATH} is not kept on this system"))
+        parse_utmp(&bytes, UtmpLayout::HOST, is_alive)
+            .ok_or_else(|| format!("{PATH} is not kept on this system, or is damaged"))
     }
 
     pub fn read_sessions() -> Result<Vec<LoginSession>, String> {
         read_logind().or_else(|logind| read_utmp().map_err(|utmp| format!("{logind}; {utmp}")))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Gives `text` the way libsystemd does: in memory the caller frees.
+        ///
+        /// # Safety
+        /// `out` is a valid place for the result.
+        unsafe fn give(text: &CStr, out: *mut *mut c_char) -> c_int {
+            // SAFETY: `text` is NUL-terminated and `out` valid (the caller's promise).
+            unsafe { *out = libc::strdup(text.as_ptr()) };
+            0
+        }
+
+        unsafe extern "C" fn no_sessions(_: *mut *mut *mut c_char) -> c_int {
+            0
+        }
+        unsafe extern "C" fn user_class(_: *const c_char, out: *mut *mut c_char) -> c_int {
+            // SAFETY: `SdLogin::text` passes a valid place.
+            unsafe { give(c"user", out) }
+        }
+        unsafe extern "C" fn active(_: *const c_char, out: *mut *mut c_char) -> c_int {
+            // SAFETY: `SdLogin::text` passes a valid place.
+            unsafe { give(c"active", out) }
+        }
+        unsafe extern "C" fn ended(_: *const c_char, _: *mut *mut c_char) -> c_int {
+            -libc::ENXIO
+        }
+        unsafe extern "C" fn refused(_: *const c_char, _: *mut *mut c_char) -> c_int {
+            -libc::EACCES
+        }
+        unsafe extern "C" fn root(_: *const c_char, out: *mut libc::uid_t) -> c_int {
+            // SAFETY: `SdLogin::read_session` passes a valid place.
+            unsafe { *out = 0 };
+            0
+        }
+        unsafe extern "C" fn uid_refused(_: *const c_char, _: *mut libc::uid_t) -> c_int {
+            -libc::EACCES
+        }
+
+        /// A library that knows one login of root and refuses everything optional.
+        fn library() -> SdLogin {
+            SdLogin {
+                get_sessions: no_sessions,
+                get_class: user_class,
+                get_state: active,
+                get_uid: root,
+                get_tty: refused,
+                get_remote_host: refused,
+                get_start_time: None,
+            }
+        }
+
+        #[test]
+        fn given_a_session_without_its_optional_properties_when_read_then_it_is_still_a_login() {
+            // GIVEN a session whose terminal and remote host cannot be read
+            // WHEN it is read
+            let session = library().session(c"1").expect("a readable session").expect("a login");
+            // THEN the login counts, and they are empty
+            assert_eq!(session.username, uid_to_name(0));
+            assert_eq!((session.terminal.as_str(), session.remote_host.as_str()), ("", ""));
+        }
+
+        #[test]
+        fn given_a_session_that_ended_when_read_then_it_is_left_out() {
+            // GIVEN a session that ends after it was listed
+            let library = SdLogin {
+                get_state: ended,
+                ..library()
+            };
+            // WHEN it is read
+            // THEN it is no login, and no error
+            assert_eq!(library.session(c"1"), Ok(None));
+        }
+
+        #[test]
+        fn given_a_session_that_cannot_be_read_when_read_then_it_is_an_error_and_not_nobody() {
+            // GIVEN a session whose class, state or user is refused
+            let class = SdLogin {
+                get_class: refused,
+                ..library()
+            };
+            let state = SdLogin {
+                get_state: refused,
+                ..library()
+            };
+            let uid = SdLogin {
+                get_uid: uid_refused,
+                ..library()
+            };
+            // WHEN each is read
+            // THEN each is an error
+            for library in [class, state, uid] {
+                assert!(library.session(c"1").is_err());
+            }
+        }
     }
 }
 
@@ -328,6 +452,7 @@ pub fn filetime_to_unix_ms(filetime: i64) -> u64 {
 mod platform {
     use std::ffi::c_void;
 
+    use windows_sys::Win32::Foundation::{ERROR_CTX_WINSTATION_NOT_FOUND, ERROR_FILE_NOT_FOUND};
     use windows_sys::Win32::System::RemoteDesktop::{
         WTS_CURRENT_SERVER_HANDLE, WTS_INFO_CLASS, WTS_SESSION_INFOW, WTSActive, WTSClientName, WTSDisconnected,
         WTSEnumerateSessionsW, WTSFreeMemory, WTSINFOW, WTSQuerySessionInformationW, WTSSessionInfo,
@@ -346,15 +471,21 @@ mod platform {
         }
     }
 
-    /// One property of a session and its size in bytes; `None` when Windows refuses it.
-    fn query(session_id: u32, class: WTS_INFO_CLASS) -> Option<(WtsMemory, usize)> {
+    /// One property of a session and its size in bytes.
+    fn query(session_id: u32, class: WTS_INFO_CLASS) -> Result<(WtsMemory, usize), std::io::Error> {
         let mut buffer: *mut u16 = std::ptr::null_mut();
         let mut bytes = 0u32;
         // SAFETY: both out-pointers are valid for the call.
         let ok = unsafe {
             WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, session_id, class, &mut buffer, &mut bytes)
         };
-        (ok != 0 && !buffer.is_null()).then(|| (WtsMemory(buffer.cast()), bytes as usize))
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if buffer.is_null() {
+            return Err(std::io::Error::other("no data"));
+        }
+        Ok((WtsMemory(buffer.cast()), bytes as usize))
     }
 
     fn wide_text(units: &[u16]) -> String {
@@ -364,27 +495,42 @@ mod platform {
 
     /// The name of the computer a Remote Desktop session comes from; empty for the console.
     fn client_name(session_id: u32) -> String {
-        let Some((memory, bytes)) = query(session_id, WTSClientName) else {
+        let Ok((memory, bytes)) = query(session_id, WTSClientName) else {
             return String::new();
         };
         // SAFETY: Windows returned `bytes` bytes of UTF-16 text there, alive until `memory` drops.
         wide_text(unsafe { std::slice::from_raw_parts(memory.0.cast::<u16>(), bytes / 2) })
     }
 
-    fn session(session_id: u32) -> Option<LoginSession> {
-        let (memory, bytes) = query(session_id, WTSSessionInfo)?;
+    /// Whether a query failed because the session is gone.
+    fn has_ended(error: &std::io::Error) -> bool {
+        error
+            .raw_os_error()
+            .and_then(|code| u32::try_from(code).ok())
+            .is_some_and(|code| code == ERROR_FILE_NOT_FOUND || code == ERROR_CTX_WINSTATION_NOT_FOUND)
+    }
+
+    /// The session, or `None` when it has no user or ended while being read.
+    /// Any other failure is an error: a session that cannot be read may be a
+    /// login, and leaving it out would say that it is not.
+    fn session(session_id: u32) -> Result<Option<LoginSession>, String> {
+        let (memory, bytes) = match query(session_id, WTSSessionInfo) {
+            Ok(answer) => answer,
+            Err(error) if has_ended(&error) => return Ok(None),
+            Err(error) => return Err(format!("cannot read session {session_id}: {error}")),
+        };
         if bytes < size_of::<WTSINFOW>() {
-            return None;
+            return Err(format!("cannot read session {session_id}: {bytes} bytes are too few"));
         }
         // SAFETY: Windows returned a whole WTSINFOW, which is plain data, alive until `memory` drops.
         let info = unsafe { memory.0.cast::<WTSINFOW>().read_unaligned() };
         // The services session and a login screen have no user.
         let user = wide_text(&info.UserName);
         if user.is_empty() {
-            return None;
+            return Ok(None);
         }
         let domain = wide_text(&info.Domain);
-        Some(LoginSession {
+        Ok(Some(LoginSession {
             username: if domain.is_empty() {
                 user
             } else {
@@ -393,7 +539,7 @@ mod platform {
             terminal: wide_text(&info.WinStationName),
             remote_host: client_name(session_id),
             login_time_ms: filetime_to_unix_ms(info.LogonTime),
-        })
+        }))
     }
 
     pub fn read_sessions() -> Result<Vec<LoginSession>, String> {
@@ -412,11 +558,11 @@ mod platform {
         let memory = WtsMemory(list.cast());
         // SAFETY: Windows returned `count` records there, alive until `memory` drops.
         let records = unsafe { std::slice::from_raw_parts(memory.0.cast::<WTS_SESSION_INFOW>(), count as usize) };
-        Ok(records
+        records
             .iter()
             .filter(|record| record.State == WTSActive || record.State == WTSDisconnected)
-            .filter_map(|record| session(record.SessionId))
-            .collect())
+            .filter_map(|record| session(record.SessionId).transpose())
+            .collect()
     }
 }
 

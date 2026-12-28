@@ -254,9 +254,18 @@ struct Reading<'a> {
     check_anomaly_and_stale: bool,
     message_label: &'a str,
     unit: &'a str,
-    /// Says more than the label, value and unit would; `None` builds the
-    /// message from those.
-    message: Option<&'a str>,
+}
+
+/// What the engine knows of one user logged in to a host.
+#[derive(Debug, Clone, Copy, Default)]
+struct KnownLogin {
+    /// Consecutive readings the user was logged in for.
+    readings: i32,
+    /// The login lasted as long as the monitor asks. It stays confirmed until
+    /// the user is gone, also when the monitor is changed to ask for more.
+    confirmed: bool,
+    /// The confirmed login was evaluated, and any alert it called for is stored.
+    announced: bool,
 }
 
 /// What one [`StatusEngine::reconcile_maintenance`] pass did.
@@ -277,10 +286,9 @@ pub struct StatusEngine {
     /// dropped cheaply when it is deleted or leaves maintenance.
     baseline_cache: HashMap<String, HashMap<String, BaselineCacheEntry>>,
     staleness_cache: HashMap<String, HashMap<String, StalenessEntry>>,
-    /// agent_id -> user -> consecutive readings the user was logged in for,
-    /// up to one more than the monitor asks for. See
+    /// agent_id -> user -> their login. See
     /// [`evaluate_logins`](Self::evaluate_logins).
-    login_readings: HashMap<String, HashMap<String, i32>>,
+    known_logins: HashMap<String, HashMap<String, KnownLogin>>,
 }
 
 impl StatusEngine {
@@ -298,7 +306,7 @@ impl StatusEngine {
             maintenance_marked: HashSet::new(),
             baseline_cache: HashMap::new(),
             staleness_cache: HashMap::new(),
-            login_readings: HashMap::new(),
+            known_logins: HashMap::new(),
         }
     }
 
@@ -311,6 +319,9 @@ impl StatusEngine {
 
         let config = agent.map(|agent| agent.collector_config).unwrap_or_default();
         let stale_after = config.stale_after_seconds;
+        // First, so that a failure further down loses no login: this snapshot
+        // is stored already, and would count as known the next time.
+        self.restore_logins(agent_id, &config.logins, timestamp_ms)?;
 
         self.evaluate_numeric(
             agent_id,
@@ -323,7 +334,6 @@ impl StatusEngine {
                 check_anomaly_and_stale: true,
                 message_label: indicators::CPU,
                 unit: "%",
-                message: None,
             },
             stale_after,
             timestamp_ms,
@@ -340,7 +350,6 @@ impl StatusEngine {
                 check_anomaly_and_stale: true,
                 message_label: indicators::MEMORY,
                 unit: "%",
-                message: None,
             },
             stale_after,
             timestamp_ms,
@@ -368,7 +377,6 @@ impl StatusEngine {
                     check_anomaly_and_stale: true,
                     message_label: &label,
                     unit: "%",
-                    message: None,
                 },
                 stale_after,
                 timestamp_ms,
@@ -403,7 +411,6 @@ impl StatusEngine {
                     check_anomaly_and_stale: network.is_up,
                     message_label: &label,
                     unit: "Mbps",
-                    message: None,
                 },
                 stale_after,
                 timestamp_ms,
@@ -445,11 +452,12 @@ impl StatusEngine {
         self.evaluate_logins(agent_id, &metrics.logins, &config.logins, timestamp_ms)
     }
 
-    /// The logged-in users indicator, and its alerts. A worsening alerts like
-    /// any other and names everyone logged in. Another user logging in while
-    /// the light is already on changes no status, so that raises an alert of
-    /// its own, naming them; like a status, a login counts once it lasted
-    /// `config.readings` readings.
+    /// The logged-in users indicator, and its alerts. A login counts once it
+    /// lasted `config.readings` readings, each user's by itself, so the status
+    /// needs no confirmation of its own. A worsening alerts like any other and
+    /// names everyone who counts. Another user logging in while the light is
+    /// already on changes no status, so that raises an alert of its own,
+    /// naming them.
     fn evaluate_logins(
         &mut self,
         agent_id: &str,
@@ -458,18 +466,16 @@ impl StatusEngine {
         timestamp_ms: i64,
     ) -> StoreResult<()> {
         if !config.enabled {
-            self.login_readings.remove(agent_id);
             return Ok(());
         }
         if !logins.available {
-            self.login_readings.remove(agent_id);
+            self.known_logins.insert(agent_id.to_string(), HashMap::new());
             // An agent that never reported logins has no such indicator.
             if self
                 .store
                 .latest_status_for_indicator(agent_id, indicators::LOGINS)?
                 .is_some()
             {
-                self.store.clear_pending_status(agent_id, indicators::LOGINS)?;
                 let message = "the agent cannot tell who is logged in";
                 self.record_transition(
                     agent_id,
@@ -482,95 +488,127 @@ impl StatusEngine {
             return Ok(());
         }
 
-        let users = logins.users();
-        let required = config.readings.max(1);
-        let before = match self.login_readings.get(agent_id) {
-            Some(readings) => readings.clone(),
-            None => self.logins_before(agent_id, required, timestamp_ms)?,
+        // Kept before anything is raised: when storing an alert fails, its
+        // users are still not announced, and the next reading raises it.
+        let known = self.known_logins.entry(agent_id.to_string()).or_default();
+        let before = std::mem::take(known);
+        for user in logins.users() {
+            let mut login = before.get(user).copied().unwrap_or_default();
+            login.readings = login.readings.saturating_add(1);
+            login.confirmed |= login.readings >= config.readings;
+            known.insert(user.to_string(), login);
+        }
+        let confirmed = LoginMetrics {
+            available: true,
+            sessions: logins
+                .sessions
+                .iter()
+                .filter(|session| known.get(&session.username).is_some_and(|login| login.confirmed))
+                .cloned()
+                .collect(),
         };
-        let mut readings: HashMap<String, i32> = users
+        let users = confirmed.users();
+        let new_users: Vec<&str> = users
             .iter()
-            .map(|user| {
-                let count = before.get(*user).copied().unwrap_or(0).min(required) + 1;
-                ((*user).to_string(), count)
-            })
+            .copied()
+            .filter(|user| known.get(*user).is_some_and(|login| !login.announced))
             .collect();
 
-        let message = logins::describe(logins);
-        let (previous, next) = self.evaluate_numeric(
-            agent_id,
-            &Reading {
-                indicator: indicators::LOGINS,
-                raw: logins::classify(users.len(), config),
-                value: users.len() as f64,
-                required_readings: required,
-                anomaly: &AnomalyConfig::default(),
-                check_anomaly_and_stale: false,
-                message_label: indicators::LOGINS,
-                unit: "",
-                message: Some(&message),
-            },
-            0,
-            timestamp_ms,
-        )?;
+        let previous = self
+            .store
+            .latest_status_for_indicator(agent_id, indicators::LOGINS)?
+            .map_or(IndicatorStatus::Grey, |row| status_from_string(&row.new_status));
+        let next = logins::classify(users.len(), config);
+        // A light that is off can still have logins to count: they are named too.
+        let message = logins::describe(if next == IndicatorStatus::Green {
+            logins
+        } else {
+            &confirmed
+        });
+        self.record_transition(agent_id, indicators::LOGINS, next, &message, timestamp_ms)?;
 
-        if is_worse_status(previous, next) {
-            // That alert named everyone, those still being counted too.
-            readings.values_mut().for_each(|count| *count = required + 1);
-        } else if next != IndicatorStatus::Green {
-            let new_users: Vec<&str> = users
-                .iter()
-                .copied()
-                .filter(|user| readings.get(*user) == Some(&required))
-                .collect();
-            if !new_users.is_empty() {
-                let status = status_to_string(next).to_string();
-                self.pipeline.raise(&AlertRequest {
-                    agent_id: agent_id.to_string(),
-                    indicator: indicators::LOGINS.to_string(),
-                    old_status: status.clone(),
-                    new_status: status,
-                    message: logins::describe_new(logins, &new_users),
-                    created_at: timestamp_ms,
-                    deduplicate: false,
-                    single_open_heartbeat: false,
-                })?;
-            }
+        if next != IndicatorStatus::Green && !is_worse_status(previous, next) && !new_users.is_empty() {
+            let status = status_to_string(next).to_string();
+            self.pipeline.raise(&AlertRequest {
+                agent_id: agent_id.to_string(),
+                indicator: indicators::LOGINS.to_string(),
+                old_status: status.clone(),
+                new_status: status,
+                message: logins::describe_new(&confirmed, &new_users),
+                created_at: timestamp_ms,
+                deduplicate: false,
+                single_open_heartbeat: false,
+            })?;
         }
-        // Only now: when storing an alert failed, the next reading raises it.
-        self.login_readings.insert(agent_id.to_string(), readings);
+        if let Some(known) = self.known_logins.get_mut(agent_id) {
+            known.values_mut().for_each(|login| login.announced = login.confirmed);
+        }
         Ok(())
     }
 
-    /// Who was logged in at the snapshot before this one, each counted as
-    /// known: after a server restart only those who came since are new.
-    fn logins_before(&self, agent_id: &str, required: i32, timestamp_ms: i64) -> StoreResult<HashMap<String, i32>> {
+    /// Makes sure the engine knows who was logged in before this snapshot.
+    /// After a server restart, maintenance or a monitor turned on again it
+    /// counts back through the stored snapshots, so a login goes on from the
+    /// readings it already lasted, and only those who came since are new.
+    fn restore_logins(&mut self, agent_id: &str, config: &LoginMonitorConfig, timestamp_ms: i64) -> StoreResult<()> {
+        if !config.enabled {
+            self.known_logins.remove(agent_id);
+            return Ok(());
+        }
+        if self.known_logins.contains_key(agent_id) {
+            return Ok(());
+        }
+        let required = config.readings.max(1);
         let rows = self
             .store
-            .get_metrics_in_window(agent_id, 0, timestamp_ms.saturating_sub(1), 1)?;
-        let previous = rows
-            .first()
-            .and_then(|row| proto::unpack::<SystemMetrics>(&row.metrics_cbor).ok())
-            .unwrap_or_default();
-        Ok(previous
-            .logins
-            .users()
+            .get_metrics_in_window(agent_id, 0, timestamp_ms.saturating_sub(1), required)?;
+        let mut readings: HashMap<String, i32> = HashMap::new();
+        // Newest first. A login's run ends at the first snapshot without it.
+        for (row, age) in rows.iter().rev().zip(0..) {
+            let logins = proto::unpack::<SystemMetrics>(&row.metrics_cbor)
+                .map(|metrics| metrics.logins)
+                .unwrap_or_default();
+            if age == 0 {
+                readings = logins.users().into_iter().map(|user| (user.to_string(), 1)).collect();
+                continue;
+            }
+            let mut any_run_goes_on = false;
+            for user in logins.users() {
+                if let Some(count) = readings.get_mut(user).filter(|count| **count == age) {
+                    *count += 1;
+                    any_run_goes_on = true;
+                }
+            }
+            if !any_run_goes_on {
+                break;
+            }
+        }
+        let known = readings
             .into_iter()
-            .map(|user| (user.to_string(), required + 1))
-            .collect())
+            .map(|(user, readings)| {
+                let confirmed = readings >= required;
+                let login = KnownLogin {
+                    readings,
+                    confirmed,
+                    announced: confirmed,
+                };
+                (user, login)
+            })
+            .collect();
+        self.known_logins.insert(agent_id.to_string(), known);
+        Ok(())
     }
 
-    /// The common path of cpu, memory, disks, interfaces and logins: confirm
-    /// the raw classification over consecutive readings, apply anomaly and
-    /// stale detection, record the transition. Returns the status before and
-    /// after.
+    /// The common path of cpu, memory, disks and interfaces: confirm the raw
+    /// classification over consecutive readings, apply anomaly and stale
+    /// detection, record the transition.
     fn evaluate_numeric(
         &mut self,
         agent_id: &str,
         reading: &Reading<'_>,
         stale_after_seconds: i32,
         timestamp_ms: i64,
-    ) -> StoreResult<(IndicatorStatus, IndicatorStatus)> {
+    ) -> StoreResult<()> {
         let previous_row = self.store.latest_status_for_indicator(agent_id, reading.indicator)?;
         let previous = previous_row.map_or(IndicatorStatus::Grey, |row| status_from_string(&row.new_status));
         let (confirmed, clear_pending_once_recorded) = self.confirm_numeric_status(
@@ -600,15 +638,12 @@ impl StatusEngine {
         } else {
             confirmed
         };
-        let message = match reading.message {
-            Some(message) => message.to_string(),
-            None => transition_message(reading.message_label, previous, next, reading.value, reading.unit),
-        };
+        let message = transition_message(reading.message_label, previous, next, reading.value, reading.unit);
         self.record_transition(agent_id, reading.indicator, next, &message, timestamp_ms)?;
         if clear_pending_once_recorded {
             self.store.clear_pending_status(agent_id, reading.indicator)?;
         }
-        Ok((previous, next))
+        Ok(())
     }
 
     /// The flag and the clearing of active alerts are one store transaction,
@@ -641,7 +676,7 @@ impl StatusEngine {
     fn forget_agent_state(&mut self, agent_id: &str) {
         self.baseline_cache.remove(agent_id);
         self.staleness_cache.remove(agent_id);
-        self.login_readings.remove(agent_id);
+        self.known_logins.remove(agent_id);
     }
 
     /// Number of agents with cached state (for tests and diagnostics).
@@ -703,7 +738,7 @@ impl StatusEngine {
         self.maintenance_marked.retain(|id| known.contains(id.as_str()));
         self.baseline_cache.retain(|id, _| known.contains(id.as_str()));
         self.staleness_cache.retain(|id, _| known.contains(id.as_str()));
-        self.login_readings.retain(|id, _| known.contains(id.as_str()));
+        self.known_logins.retain(|id, _| known.contains(id.as_str()));
 
         for agent in agents {
             let agent_id = agent.agent_id.clone();

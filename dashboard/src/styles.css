@@ -2141,6 +2141,13 @@ a.server-name:hover {
   opacity: 0.3;
 }
 
+/* The band of a point with no neighbour. */
+.chart-range {
+  stroke: currentColor;
+  stroke-width: 4;
+  opacity: 0.3;
+}
+
 .chart-point { fill: currentColor; }
 
 .chart-marker {

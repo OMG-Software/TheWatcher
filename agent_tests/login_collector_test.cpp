@@ -3,6 +3,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <filesystem>
+#include <fstream>
+#include <string>
+
 using namespace thewatcher;
 using namespace thewatcher::agent;
 
@@ -17,6 +21,37 @@ SCENARIO("Fixed-size login record fields are read up to their end")
         {
             REQUIRE(bounded_text(full) == "root");
             REQUIRE(bounded_text(part) == "bob");
+        }
+    }
+}
+
+SCENARIO("A file of login records that ends inside one is noticed")
+{
+    GIVEN("a file of two ten-byte records")
+    {
+        const auto path = std::filesystem::temp_directory_path() / "thewatcher_login_records_test";
+        const auto write = [&](size_t size) {
+            std::ofstream(path, std::ios::binary) << std::string(size, 'x');
+        };
+
+        WHEN("it is whole, cut short, empty and missing")
+        {
+            write(20);
+            const bool whole = ends_inside_record(path, 10);
+            write(13);
+            const bool cut = ends_inside_record(path, 10);
+            write(0);
+            const bool empty = ends_inside_record(path, 10);
+            std::filesystem::remove(path);
+            const bool missing = ends_inside_record(path, 10);
+
+            THEN("only the one cut short ends inside a record")
+            {
+                REQUIRE_FALSE(whole);
+                REQUIRE(cut);
+                REQUIRE_FALSE(empty);
+                REQUIRE_FALSE(missing);
+            }
         }
     }
 }

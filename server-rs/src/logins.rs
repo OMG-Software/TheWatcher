@@ -28,9 +28,10 @@ pub fn classify(users: usize, config: &LoginMonitorConfig) -> IndicatorStatus {
     }
 }
 
-/// `items`, at most `max` of them, joined by commas, and how many were left out.
-fn joined(items: &[String], max: usize) -> String {
-    let mut text = items.iter().take(max).cloned().collect::<Vec<_>>().join(", ");
+/// The text of `items`, at most `max` of them, joined by commas, and how many
+/// were left out. Only those it names are put into words.
+fn joined<T>(items: &[T], max: usize, text_of: impl Fn(&T) -> String) -> String {
+    let mut text = items.iter().take(max).map(text_of).collect::<Vec<_>>().join(", ");
     if items.len() > max {
         text.push_str(&format!(" and {} more", items.len() - max));
     }
@@ -61,7 +62,7 @@ fn user_and_places(logins: &LoginMetrics, user: &str) -> String {
     if places.is_empty() {
         name
     } else {
-        format!("{name} ({})", joined(&places, MAX_SESSIONS_NAMED))
+        format!("{name} ({})", joined(&places, MAX_SESSIONS_NAMED, String::clone))
     }
 }
 
@@ -79,19 +80,18 @@ pub fn describe(logins: &LoginMetrics) -> String {
     if users.is_empty() {
         return users_logged_in(0);
     }
-    let named: Vec<String> = users.iter().map(|user| user_and_places(logins, user)).collect();
-    format!("{}: {}", users_logged_in(users.len()), joined(&named, MAX_USERS_NAMED))
+    let named = joined(&users, MAX_USERS_NAMED, |user| user_and_places(logins, user));
+    format!("{}: {named}", users_logged_in(users.len()))
 }
 
 /// "bob (tty2) logged in; 2 users logged in: alice, bob".
 pub fn describe_new(logins: &LoginMetrics, new_users: &[&str]) -> String {
-    let new: Vec<String> = new_users.iter().map(|user| user_and_places(logins, user)).collect();
-    let users: Vec<String> = logins.users().into_iter().map(sanitize_log_text).collect();
+    let users = logins.users();
     format!(
         "{} logged in; {}: {}",
-        joined(&new, MAX_USERS_NAMED),
+        joined(new_users, MAX_USERS_NAMED, |user| user_and_places(logins, user)),
         users_logged_in(users.len()),
-        joined(&users, MAX_USERS_NAMED)
+        joined(&users, MAX_USERS_NAMED, |user| sanitize_log_text(user))
     )
 }
 

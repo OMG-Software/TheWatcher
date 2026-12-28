@@ -1,17 +1,23 @@
 import React from 'react';
-import { RANGE_PRESETS, parseCustomRange, rangeWindow, toLocalInput, type TimeRange } from '../timeRange';
+import { RANGE_PRESETS, parseCustomRange, rangeWindow, toLocalInput, type TimeRange, type TimeWindow } from '../timeRange';
+
+/** The custom form as typed, and the time frame it was opened with. */
+interface Draft {
+  from: string;
+  to: string;
+  opened: TimeWindow;
+}
+
+const draftOf = (opened: TimeWindow): Draft => ({ from: toLocalInput(opened.since), to: toLocalInput(opened.until), opened });
 
 /** Picks the time frame of every graph on the page: a preset up to now, or two times of the user's own. */
 export function TimeRangePicker({ onChange, range }: { onChange: (range: TimeRange) => void; range: TimeRange }) {
-  const [custom, setCustom] = React.useState<{ from: string; to: string } | null>(() =>
-    range.kind === 'between' ? { from: toLocalInput(range.since), to: toLocalInput(range.until) } : null,
-  );
+  const [custom, setCustom] = React.useState<Draft | null>(() => (range.kind === 'between' ? draftOf(range) : null));
   const [error, setError] = React.useState<string | null>(null);
 
   const openCustom = () => {
     // Starts from the time frame on screen.
-    const { since, until } = rangeWindow(range, Date.now());
-    setCustom({ from: toLocalInput(since), to: toLocalInput(until) });
+    setCustom(draftOf(rangeWindow(range, Date.now())));
   };
 
   return (
@@ -40,7 +46,7 @@ export function TimeRangePicker({ onChange, range }: { onChange: (range: TimeRan
           className="range-custom"
           onSubmit={(event) => {
             event.preventDefault();
-            const parsed = parseCustomRange(custom.from, custom.to);
+            const parsed = parseCustomRange(custom.from, custom.to, custom.opened);
             if ('error' in parsed) {
               setError(parsed.error);
               return;

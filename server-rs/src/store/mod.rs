@@ -887,6 +887,9 @@ store_interface! {
     fn list_status_history(&self, agent_id: &str, limit: i32) -> StoreResult<Vec<StatusHistoryRow>>;
     /// The newest status row of every indicator the agent has (one row each).
     fn latest_status_per_indicator(&self, agent_id: &str) -> StoreResult<Vec<StatusHistoryRow>>;
+    /// Every indicator the agent has, with the time of the oldest status row
+    /// still kept for it, sorted by indicator.
+    fn first_status_per_indicator(&self, agent_id: &str) -> StoreResult<Vec<(String, i64)>>;
     /// The newest status of every indicator of every agent, in one query,
     /// ordered by agent then indicator.
     fn latest_indicator_status_all(&self) -> StoreResult<Vec<IndicatorStatusRow>>;

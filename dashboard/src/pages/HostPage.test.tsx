@@ -131,8 +131,27 @@ describe('GIVEN a host page opened by its address', () => {
     const until = 1_000_000 + 30 * 24 * HOUR_MS;
     open(new FakeApi('admin').on(`GET ${SERIES}`, ok(history({ until, sample_ms: 120_000, first_sample: until - 24 * HOUR_MS }))));
 
-    expect(await screen.findByText(/one reading every 2m is used/)).toBeInTheDocument();
+    expect(await screen.findByText(/at most one reading every 2m is used/)).toBeInTheDocument();
     expect(screen.getByText(/The first reading is from/)).toBeInTheDocument();
+  });
+
+  it.each([
+    [30_000, false],
+    [45_000, true],
+  ])('WHEN one reading per %d ms is used of one every 30 seconds THEN the page says so only if some are left out', async (sample_ms, said) => {
+    open(new FakeApi('admin').on(`GET ${SERIES}`, ok(history({ sample_ms }))));
+
+    await card('CPU usage');
+    expect(screen.queryAllByText(/at most one reading every 45 seconds is used/)).toHaveLength(said ? 1 : 0);
+  });
+
+  it('WHEN a point stands alone THEN its lowest and highest reading are drawn too', async () => {
+    const lone = { ...metricSeries('cpu', 'percent', [50, null, 20]), min: [10, null, 20], max: [90, null, 20] };
+    open(new FakeApi('admin').on(`GET ${SERIES}`, ok(metricHistory([lone]))));
+
+    const marks = (await card('CPU usage')).querySelectorAll('.chart-range');
+    expect(marks).toHaveLength(1);
+    expect(Number(marks[0].getAttribute('y1'))).toBeGreaterThan(Number(marks[0].getAttribute('y2')));
   });
 
   it('WHEN there are no readings, or they cannot be read THEN the page says which', async () => {

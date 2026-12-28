@@ -17,6 +17,9 @@
 
 #include <signal.h>
 #include <utmpx.h>
+#if defined(__linux__)
+#include <paths.h>
+#endif
 #else
 #error "Unsupported platform"
 #endif
@@ -61,6 +64,13 @@ namespace
         return out;
     }
 
+    // Whether a session query that just failed did so because the session is gone.
+    bool session_has_ended() noexcept
+    {
+        const DWORD error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_CTX_WINSTATION_NOT_FOUND;
+    }
+
     // The computer a Remote Desktop session comes from; empty for the console.
     std::string client_name(DWORD session_id)
     {
@@ -97,10 +107,14 @@ namespace
             DWORD bytes = 0;
             if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, list[i].SessionId, WTSSessionInfo, &buffer,
                                              &bytes))
-                continue;
+            {
+                if (session_has_ended())
+                    continue;
+                return std::nullopt; // it may be a login, so "no one" would be a guess
+            }
             const WtsMemory info_memory(buffer);
             if (bytes < sizeof(WTSINFOW))
-                continue;
+                return std::nullopt;
             const auto& info = *reinterpret_cast<const WTSINFOW*>(buffer);
             const auto user = narrow(info.UserName, std::size(info.UserName));
             if (user.empty())
@@ -138,6 +152,9 @@ namespace
             session.login_time_ms = entry.ut_time > 0 ? static_cast<uint64_t>(entry.ut_time) * 1000 : 0;
             out.push_back(std::move(session));
         }
+        // Anything but a clean end leaves out records that could be logins.
+        if (!file.eof() || file.gcount() != 0)
+            return std::nullopt;
         return out;
     }
 
@@ -166,6 +183,11 @@ namespace
 
     std::optional<Sessions> read_sessions()
     {
+#if defined(__linux__)
+        // glibc takes a record that was cut short for the end of the file.
+        if (ends_inside_record(_PATH_UTMP, sizeof(utmpx)))
+            return std::nullopt;
+#endif
         const UtmpxPass pass;
         bool any_record = false;
         Sessions out;

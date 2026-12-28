@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <filesystem>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <vector>
 
 namespace thewatcher::agent
@@ -16,6 +18,15 @@ template <size_t N>
 std::string bounded_text(const char (&field)[N])
 {
     return std::string(field, std::find(field, field + N, '\0'));
+}
+
+/// Whether a file of fixed-size records ends inside one. What was cut off could
+/// have been a login. A file whose size is not known is not said to.
+inline bool ends_inside_record(const std::filesystem::path& path, size_t record_size)
+{
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    return !error && size % record_size != 0;
 }
 
 /// Who is logged in: `utmpx` (Linux, FreeBSD, NetBSD, DragonFly), `utmp`

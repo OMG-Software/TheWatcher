@@ -13,10 +13,10 @@ use support::api::{ADMIN_PASSWORD, ApiFixture, now_ms};
 use support::api_agents::{delete, get, online_agent, post, post_raw, queued, sign_in_default_admin, stored_agent};
 use support::store_backend::store_scenarios;
 use tempfile::TempDir;
-use thewatcher::collector_config::CollectorConfig;
+use thewatcher::collector_config::{CollectorConfig, ProcessWatchConfig};
 use thewatcher::metrics::SystemMetrics;
 use thewatcher_server::json::ToJson;
-use thewatcher_server::store::{MetricsRow, make_store};
+use thewatcher_server::store::{MetricsRow, StatusHistoryRow, make_store};
 
 /// An admin session on a fresh server with the online agent "a1".
 fn admin_with_agent(agent_id: &str) -> ApiFixture {
@@ -371,7 +371,7 @@ fn given_an_agents_history_when_its_series_are_requested_then_each_monitored_thi
     let body = res.json();
     assert_eq!(body["agent_id"], "graphed");
     assert_eq!((&body["since"], &body["until"]), (&json!(0), &json!(600_000)));
-    assert_eq!((&body["bucket_ms"], &body["sample_ms"]), (&json!(60_000), &json!(29)));
+    assert_eq!((&body["bucket_ms"], &body["sample_ms"]), (&json!(66_667), &json!(29)));
     assert_eq!(body["samples"], 3);
     assert_eq!(
         (&body["first_sample"], &body["last_sample"]),
@@ -387,6 +387,52 @@ fn given_an_agents_history_when_its_series_are_requested_then_each_monitored_thi
         series[0]["summary"],
         json!({ "avg": 30.167, "min": 10.0, "max": 60.5, "p95": 60.5, "last": 60.5 })
     );
+}
+
+#[test]
+fn given_a_process_watched_since_the_second_reading_when_its_series_is_requested_then_the_first_has_none() {
+    // GIVEN three readings without nginx, and a watch whose first status came with the second
+    let mut fx = ApiFixture::new();
+    let mut agent = online_agent("watching");
+    agent.collector_config.processes = vec![ProcessWatchConfig {
+        name: "nginx".to_string(),
+        ..ProcessWatchConfig::default()
+    }];
+    fx.store.upsert_agent(&agent).unwrap();
+    sign_in_default_admin(&mut fx);
+    for minute in 1..=3 {
+        fx.store
+            .insert_metrics(&MetricsRow {
+                agent_id: "watching".to_string(),
+                timestamp_ms: minute * 60_000,
+                metrics_cbor: thewatcher::proto::pack(&SystemMetrics::default()),
+            })
+            .unwrap();
+    }
+    fx.store
+        .insert_status_history(&StatusHistoryRow {
+            agent_id: "watching".to_string(),
+            indicator: "process:nginx".to_string(),
+            old_status: "grey".to_string(),
+            new_status: "yellow".to_string(),
+            created_at: 2 * 60_000,
+            ..StatusHistoryRow::default()
+        })
+        .unwrap();
+
+    // WHEN its history is requested
+    let res = get(&fx, "/api/metrics/watching/series?since=0&until=600000&points=20");
+
+    // THEN it was missing only once it was looked for
+    let body = res.json();
+    let process = body["series"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|series| series["measure"] == "process")
+        .expect("a process series");
+    assert_eq!(process["item"], "nginx");
+    assert_eq!(process["avg"], json!([null, 0.0, 0.0]));
 }
 
 #[test]

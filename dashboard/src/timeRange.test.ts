@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { DAY_MS, HOUR_MS, parseCustomRange, rangeKey, rangePollMs, rangeWindow, timeTicks, toLocalInput } from './timeRange';
 
 describe('GIVEN a time frame that runs up to now', () => {
@@ -35,7 +35,40 @@ describe('GIVEN a time frame between two times', () => {
   });
 });
 
+describe('GIVEN a place where daylight saving starts on 29 March 2026 and ends on 25 October', () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it('WHEN a custom range inside the repeated hour is shown unchanged THEN it stays that range', () => {
+    vi.stubEnv('TZ', 'Europe/London');
+    // 01:30 comes twice that night: at 00:30 and at 01:30 UTC.
+    const opened = { since: Date.UTC(2026, 9, 25, 0, 30), until: Date.UTC(2026, 9, 25, 1, 30) };
+    const [from, to] = [toLocalInput(opened.since), toLocalInput(opened.until)];
+    expect(from).toBe(to);
+
+    expect(parseCustomRange(from, to, opened)).toEqual({ range: { kind: 'between', ...opened } });
+    expect(parseCustomRange('2026-10-24T12:00', to, opened)).toEqual({ range: { kind: 'between', since: Date.UTC(2026, 9, 24, 11), until: opened.until } });
+  });
+
+  it.each([Date.UTC(2026, 2, 26, 12), Date.UTC(2026, 9, 22, 12)])('WHEN a week from %d is drawn THEN every tick is at midnight', (since) => {
+    vi.stubEnv('TZ', 'Europe/London');
+
+    const { ticks } = timeTicks(since, since + 7 * DAY_MS, 8);
+
+    expect(ticks).toHaveLength(7);
+    expect(ticks.map((tick) => new Date(tick).getHours())).toEqual(ticks.map(() => 0));
+  });
+});
+
 describe('GIVEN the time axis of a graph', () => {
+  it.each([2, 3, 4])('WHEN there is room for %d ticks on a year THEN there are no more than one over', (most) => {
+    const since = new Date('2026-03-01T08:37').getTime();
+
+    const { ticks } = timeTicks(since, since + 366 * DAY_MS, most);
+
+    expect(ticks.length).toBeGreaterThan(0);
+    expect(ticks.length).toBeLessThanOrEqual(most + 1);
+  });
+
   it.each([HOUR_MS, DAY_MS, 7 * DAY_MS, 90 * DAY_MS, 366 * DAY_MS])('WHEN the window is %d ms THEN its ticks are inside it, evenly spaced and not too many', (length) => {
     const since = new Date('2026-03-01T08:37').getTime();
 
@@ -45,6 +78,7 @@ describe('GIVEN the time axis of a graph', () => {
     expect(ticks.length).toBeLessThanOrEqual(7);
     expect(ticks[0]).toBeGreaterThanOrEqual(since);
     expect(ticks[ticks.length - 1]).toBeLessThanOrEqual(since + length);
-    expect(ticks[1] - ticks[0]).toBe(step);
+    // Days apart, but for the hour daylight saving may add or take.
+    expect(Math.abs(ticks[1] - ticks[0] - step)).toBeLessThanOrEqual(step >= DAY_MS ? HOUR_MS : 0);
   });
 });

@@ -285,14 +285,15 @@ routes act in the caller's tenant, so a global admin names another tenant with
 | --- | --- | --- | --- |
 | `GET /api/metrics` | viewer | none | Array of `{agent_id, timestamp_ms, metrics}` for the latest sample of each of the tenant's agents. A row that cannot be decoded is logged and skipped. |
 | `GET /api/metrics/:id` | viewer, agent access | `?limit=` | Same shape, newest first, undecodable rows skipped. |
-| `GET /api/metrics/:id/series` | viewer, agent access | `?since=&until=&points=` (`since` and `until` in milliseconds, required) | The metric history as series, below. `400` when `since` is not before `until` or they are more than 366 days apart. |
+| `GET /api/metrics/:id/series` | viewer, agent access | `?since=&until=&points=` (`since` and `until` in milliseconds; the last 24 hours without them) | The metric history as series, below. `400` when `since` is not before `until` or they are more than 366 days apart. |
 
 A series answer is `{agent_id, since, until, bucket_ms, sample_ms,
 collection_interval, samples, first_sample, last_sample, times, series}`. The
 window is cut into at most `points` buckets of `bucket_ms`, and `times` holds
 one time per bucket that has a reading. Each entry of `series` is `{measure,
 item, unit, avg, min, max, summary}`: `avg`, `min` and `max` have one value per
-entry of `times` (`null` without a reading), and `summary` is `{avg, min, max,
+entry of `times` (`null` without a reading, and for a process before the server
+first looked for it), and `summary` is `{avg, min, max,
 p95, last}` over the whole window. `item` is the mount point, interface or
 process name, and empty for the host's own measures.
 

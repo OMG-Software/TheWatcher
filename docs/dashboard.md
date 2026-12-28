@@ -524,7 +524,10 @@ A host's page (`#host-<agent id>`, so it can be bookmarked) graphs everything
 measured on the host: CPU, load average, memory, swap, space used and activity
 of each disk, traffic and errors of each interface, copies of each watched
 process, logged-in users, and the times it was reporting. Log watches have no
-measurement, so they have no graph.
+measurement, so they have no graph. Only what is monitored now is drawn, with
+at most 64 disks, interfaces and processes each. A disk or interface shows its
+whole history; a process starts where the server first looked for it, because
+agents report other processes only while they are among the busiest.
 
 One time frame applies to every graph: the last 1, 6 or 24 hours, 7, 30 or 90
 days, or Custom, between two times up to 366 days apart. A frame that runs up to
@@ -542,7 +545,7 @@ point, and Table shows them all as numbers.
 
 The page says so when readings are missing at the start of the time frame
 (metrics are kept for `metrics_retention_days`), and when the frame is so long
-that only some readings are used.
+that not every reading is used.
 
 ### Views
 

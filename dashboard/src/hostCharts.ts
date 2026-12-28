@@ -112,7 +112,8 @@ export function buildHostCharts(agent: DashboardAgent, history: MetricHistory): 
     {
       id: 'logins',
       title: 'Logged-in users',
-      color: indicatorColor(agent, 'logins'),
+      // What the light last said no longer holds once its monitor is off.
+      color: indicatorColor(logins.enabled ? agent : { ...agent, indicatorStatus: {} }, 'logins'),
       limits: limits(['Warning', logins.warning_users], ['Degraded', logins.degraded_users], ['Critical', logins.critical_users]),
     },
     [['Users', find('logins')]],
@@ -128,7 +129,9 @@ function niceTicks(highest: number, unit: SeriesUnit): number[] {
   const power = 10 ** Math.floor(Math.log10(rough));
   let step = ([1, 2, 5, 10].find((factor) => factor * power >= rough * 0.999) ?? 10) * power;
   if (unit === 'count') step = Math.max(1, step);
-  const count = Math.max(1, Math.ceil((highest / base / step) * 0.999));
+  let count = Math.max(1, Math.ceil(highest / base / step));
+  // The division can round down past a whole number of steps.
+  if (count * step * base < highest) count += 1;
   return Array.from({ length: count + 1 }, (_, index) => index * step * base);
 }
 

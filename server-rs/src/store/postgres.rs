@@ -2081,6 +2081,16 @@ impl Backend for PostgresStore {
         collect(&res, row_to_status_history)
     }
 
+    fn first_status_per_indicator(&mut self, agent_id: &str) -> StoreResult<Vec<(String, i64)>> {
+        let res = self.conn.exec_params(
+            "first_status_per_indicator",
+            "SELECT indicator,MIN(created_at) FROM status_history WHERE agent_id=$1 \
+             GROUP BY indicator ORDER BY indicator COLLATE \"C\";",
+            params![agent_id],
+        )?;
+        collect(&res, |r, row| Ok((r.text(row, 0), r.int64(row, 1)?)))
+    }
+
     fn latest_indicator_status_all(&mut self) -> StoreResult<Vec<IndicatorStatusRow>> {
         // MAX(id) is the newest row of each (agent, indicator); "C" collation keeps the order the same as SQLite's.
         let res = self.conn.exec(

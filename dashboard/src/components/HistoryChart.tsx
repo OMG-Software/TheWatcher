@@ -209,7 +209,15 @@ function Plot({ chart, history }: { chart: HostChart; history: MetricHistory }) 
             <g className={`series-${index + 1}`} key={series.measure}>
               {lineRuns(times, series.avg, gap).map(([first, last]) => {
                 const indexes = Array.from({ length: last - first + 1 }, (_, offset) => first + offset);
-                if (first === last) return <circle className="chart-point" cx={x(times[first])} cy={y(series.avg[first] ?? 0)} key={first} r={2.5} />;
+                if (first === last) {
+                  const [low, high] = [series.min[first] ?? 0, series.max[first] ?? 0];
+                  return (
+                    <React.Fragment key={first}>
+                      {plain || low === high ? null : <line className="chart-range" x1={x(times[first])} x2={x(times[first])} y1={y(low)} y2={y(high)} />}
+                      <circle className="chart-point" cx={x(times[first])} cy={y(series.avg[first] ?? 0)} r={2.5} />
+                    </React.Fragment>
+                  );
+                }
                 return (
                   <React.Fragment key={first}>
                     {plain ? null : <polygon className="chart-band" points={[...indexes.map((at) => point(at, series.max[at])), ...[...indexes].reverse().map((at) => point(at, series.min[at]))].join(' ')} />}

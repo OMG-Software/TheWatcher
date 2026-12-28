@@ -3,7 +3,7 @@
 //! each reduced to at most a few hundred buckets with the average, lowest and
 //! highest reading in them, and a summary of the whole window.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use thewatcher::collector_config::CollectorConfig;
 use thewatcher::metrics::SystemMetrics;
@@ -24,6 +24,8 @@ const MAX_ITEMS: usize = 64;
 pub struct Plan {
     pub since_ms: i64,
     pub until_ms: i64,
+    /// The most points a series may have.
+    pub points: i64,
     /// One snapshot is read per this many milliseconds.
     pub sample_ms: i64,
     /// The width of one point. Never less than the collection interval, which
@@ -35,12 +37,16 @@ impl Plan {
     pub fn new(since_ms: i64, until_ms: i64, points: i32, interval_seconds: i32) -> Self {
         let window = (until_ms - since_ms).max(1);
         let points = i64::from(points.max(1));
+        // Samples and points are cut at multiples of their width since 1970,
+        // so a graph does not shift as its window moves on. A window that
+        // starts inside one then touches one more: that one is allowed for.
         let interval_ms = i64::from(interval_seconds.max(1)) * 1000;
         Self {
             since_ms,
             until_ms,
-            sample_ms: div_ceil(window, MAX_SAMPLES),
-            bucket_ms: div_ceil(window, points).max(interval_ms),
+            points,
+            sample_ms: div_ceil(window, MAX_SAMPLES - 1),
+            bucket_ms: div_ceil(window, (points - 1).max(1)).max(interval_ms),
         }
     }
 
@@ -181,16 +187,19 @@ type Readings = Vec<(usize, f64)>;
 pub struct HistoryBuilder<'a> {
     config: &'a CollectorConfig,
     plan: Plan,
+    /// Since when each watched process was looked for.
+    watched_since: HashMap<String, i64>,
     /// The time of each snapshot.
     times: Vec<i64>,
     readings: BTreeMap<(Measure, String), Readings>,
 }
 
 impl<'a> HistoryBuilder<'a> {
-    pub fn new(config: &'a CollectorConfig, plan: Plan) -> Self {
+    pub fn new(config: &'a CollectorConfig, plan: Plan, watched_since: HashMap<String, i64>) -> Self {
         Self {
             config,
             plan,
+            watched_since,
             times: Vec::new(),
             readings: BTreeMap::new(),
         }
@@ -207,7 +216,9 @@ impl<'a> HistoryBuilder<'a> {
     }
 
     /// Only what the configuration monitors is kept, as it is now: a disk
-    /// added to it yesterday shows its whole history.
+    /// added to it yesterday shows its whole history. A process does not: an
+    /// agent always reports the watched ones, but others only when they are
+    /// among the busiest, so before the watch a missing one may have run.
     pub fn add(&mut self, timestamp_ms: i64, metrics: &SystemMetrics) {
         let config = self.config;
         self.put(Measure::Cpu, "", metrics.cpu.usage_percent);
@@ -245,6 +256,12 @@ impl<'a> HistoryBuilder<'a> {
             .processes
             .iter()
             .filter(|watch| watch.enabled && !watch.name.is_empty())
+            .filter(|watch| {
+                self.watched_since
+                    .get(&watch.name)
+                    .is_some_and(|since| *since <= timestamp_ms)
+            })
+            .collect::<Vec<_>>()
         {
             let running = metrics.top_processes.iter().filter(|p| p.name == watch.name).count();
             self.put(Measure::Process, &watch.name, running as f64);
@@ -261,8 +278,11 @@ impl<'a> HistoryBuilder<'a> {
         // The bucket of each snapshot, numbered from 0 without the empty ones.
         let mut bucket_of = Vec::with_capacity(self.times.len());
         let mut buckets: Vec<(i64, Vec<i64>)> = Vec::new();
+        let width = self.plan.bucket_ms;
+        let first = self.plan.since_ms.div_euclid(width);
         for time in &self.times {
-            let id = time.div_euclid(self.plan.bucket_ms);
+            // Only a single point is too few for the one that is cut; it takes all.
+            let id = (time.div_euclid(width) - first).min(self.plan.points - 1);
             match buckets.last_mut() {
                 Some((last, times)) if *last == id => times.push(*time),
                 _ => buckets.push((id, vec![*time])),
@@ -358,6 +378,10 @@ mod tests {
         }
     }
 
+    fn watched_since(name: &str, since_ms: i64) -> HashMap<String, i64> {
+        HashMap::from([(name.to_string(), since_ms)])
+    }
+
     fn keys(history: &History) -> Vec<(&'static str, &str)> {
         history
             .series
@@ -386,8 +410,8 @@ mod tests {
         assert!(hour.sample_ms < 30_000);
         assert!(week.sample_ms < 30_000);
         assert_eq!(hour.bucket_ms, 30_000);
-        assert_eq!(month.sample_ms, 123_429);
-        assert_eq!(month.bucket_ms, 8_640_000);
+        assert_eq!(month.sample_ms, 123_435);
+        assert_eq!(month.bucket_ms, 8_668_897);
     }
 
     #[test]
@@ -415,10 +439,11 @@ mod tests {
         let plan = Plan {
             since_ms: 0,
             until_ms: 30_000,
+            points: 3,
             sample_ms: 1,
             bucket_ms: 10_000,
         };
-        let mut builder = HistoryBuilder::new(&config, plan);
+        let mut builder = HistoryBuilder::new(&config, plan, HashMap::new());
         for (time, value) in [(1000, 10.0), (3000, 30.0), (21_000, 50.0), (22_000, f64::NAN)] {
             builder.add(time, &cpu(value));
         }
@@ -451,7 +476,7 @@ mod tests {
     fn given_a_hundred_readings_when_summarised_then_p95_is_the_95th_smallest() {
         // GIVEN the readings 100 down to 1
         let config = CollectorConfig::default();
-        let mut builder = HistoryBuilder::new(&config, Plan::new(0, 100_000, 10, 1));
+        let mut builder = HistoryBuilder::new(&config, Plan::new(0, 100_000, 10, 1), HashMap::new());
         for n in 0..100_i64 {
             builder.add(n * 1000, &cpu((100 - n) as f64));
         }
@@ -512,7 +537,7 @@ mod tests {
         };
 
         // WHEN collected
-        let mut builder = HistoryBuilder::new(&config, Plan::new(0, 60_000, 10, 30));
+        let mut builder = HistoryBuilder::new(&config, Plan::new(0, 60_000, 10, 30), watched_since("nginx", 1000));
         builder.add(1000, &metrics);
         let history = builder.finish();
 
@@ -541,7 +566,7 @@ mod tests {
     fn given_snapshots_that_do_not_know_who_is_logged_in_when_collected_then_logins_have_no_reading_there() {
         // GIVEN a snapshot from an older agent and one that knows no one is logged in
         let config = CollectorConfig::default();
-        let mut builder = HistoryBuilder::new(&config, Plan::new(0, 100_000, 100, 1));
+        let mut builder = HistoryBuilder::new(&config, Plan::new(0, 100_000, 100, 1), HashMap::new());
         builder.add(1000, &cpu(1.0));
         let mut known = cpu(1.0);
         known.logins.available = true;
@@ -557,12 +582,69 @@ mod tests {
     }
 
     #[test]
+    fn given_any_window_when_cut_then_it_never_has_more_samples_or_points_than_allowed() {
+        // GIVEN windows that start and end on and off the borders, and few or many points
+        let config = CollectorConfig::default();
+        for (since, length) in [
+            (0, 60_000),
+            (30_000, 60_000),
+            (7, 630_000_000),
+            (0, 630_000_000),
+            (59_999, 3_600_000),
+        ] {
+            for points in [1, 2, 3, 300] {
+                // WHEN a reading a second is reduced, up to and including both ends
+                let plan = Plan::new(since, since + length, points, 1);
+                let step = (length / 5000).max(1000);
+                let mut builder = HistoryBuilder::new(&config, plan, HashMap::new());
+                for time in (since..=since + length).step_by(usize::try_from(step).expect("a step")) {
+                    builder.add(time, &cpu(1.0));
+                }
+                let history = builder.finish();
+
+                // THEN neither limit is passed
+                let slots = plan.until_ms / plan.sample_ms - plan.since_ms / plan.sample_ms + 1;
+                assert!(slots <= MAX_SAMPLES, "{since}+{length}: {slots} samples");
+                assert!(
+                    history.times.len() <= usize::try_from(points).expect("points"),
+                    "{since}+{length}: {} of {points} points",
+                    history.times.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn given_a_process_watched_from_some_time_on_when_collected_then_it_has_no_reading_before_that() {
+        // GIVEN a watch that began at 50 s, on a process that was never reported
+        let config = CollectorConfig {
+            processes: vec![ProcessWatchConfig {
+                name: "nginx".to_string(),
+                ..ProcessWatchConfig::default()
+            }],
+            ..CollectorConfig::default()
+        };
+        let plan = Plan::new(0, 100_000, 100, 1);
+        let mut builder = HistoryBuilder::new(&config, plan, watched_since("nginx", 50_000));
+
+        // WHEN snapshots from before and after are collected
+        builder.add(1000, &cpu(1.0));
+        builder.add(50_000, &cpu(1.0));
+        let history = builder.finish();
+
+        // THEN it was missing only once it was looked for
+        let process = series(&history, Measure::Process);
+        assert_eq!(process.points[0], None);
+        assert_eq!(process.points[1].map(|point| point.max), Some(0.0));
+    }
+
+    #[test]
     fn given_no_snapshots_when_reduced_then_the_history_is_empty() {
         // GIVEN no snapshots
         // WHEN reduced
         // THEN there is nothing to draw
         let config = CollectorConfig::default();
-        let builder = HistoryBuilder::new(&config, Plan::new(0, 1000, 10, 30));
+        let builder = HistoryBuilder::new(&config, Plan::new(0, 1000, 10, 30), HashMap::new());
         assert_eq!(builder.finish(), History::default());
     }
 }

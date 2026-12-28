@@ -101,7 +101,7 @@ fn series_to_json(series: &Series) -> Value {
 }
 
 /// GET /api/metrics/:id/series?since=MS&until=MS&points=N: the history of
-/// everything monitored on one agent, reduced to at most about `points` points
+/// everything monitored on one agent, reduced to at most `points` points
 /// per series. The window defaults to the last 24 hours.
 fn metric_series(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let id = req.path_param("id");
@@ -120,7 +120,14 @@ fn metric_series(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
     };
 
     let plan = Plan::new(since, until, points, agent.collection_interval);
-    let mut builder = HistoryBuilder::new(&agent.collector_config, plan);
+    // A watched process has a status from the first snapshot it was looked for in.
+    let watched_since = api
+        .store()
+        .first_status_per_indicator(id)?
+        .into_iter()
+        .filter_map(|(indicator, since)| Some((indicator.strip_prefix("process:")?.to_string(), since)))
+        .collect();
+    let mut builder = HistoryBuilder::new(&agent.collector_config, plan, watched_since);
     for (from, to) in plan.reads() {
         for row in api.store().sample_metrics(id, from, to, plan.sample_ms)? {
             // A row that cannot be decoded is a gap, not an error.
