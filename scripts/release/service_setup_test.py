@@ -1544,11 +1544,34 @@ class GivenLogsBesideTheConfig(HostCase):
         self.assertFalse(old.exists())
         self.assertTrue((self.host.state / "active" / "thewatcher-agent").exists())
 
-    def test_when_the_service_does_not_start_again_then_it_says_so(self):
+    def test_when_the_service_does_not_start_again_then_it_says_so_and_the_next_upgrade_starts_it(self):
+        """The next upgrade must not take it for a service the administrator stopped."""
         self.add_running_agent_with_a_log()
-        result = self.host.run("agent", "upgrade", FAIL_START="1")
+        active = self.host.state / "active" / "thewatcher-agent"
+        state = self.host.root / "var/lib/thewatcher-setup"
+        result = self.host.run("agent", "upgrade", FAIL_START="1", FAIL_HANDBACK="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("could not start thewatcher-agent again", result.stderr)
+        self.assertFalse(active.exists())
+        self.assertEqual([p.name for p in state.iterdir()], ["agent.restart"])
+
+        self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+        self.assertTrue(active.exists())
+        self.assertEqual(list(state.iterdir()), [])
+
+        # Once it ran again, a service the administrator stops stays stopped.
+        active.unlink()
+        self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+        self.assertFalse(active.exists())
+
+    def test_when_the_service_was_started_by_hand_then_the_next_upgrade_restarts_and_forgets(self):
+        self.add_running_agent_with_a_log()
+        self.host.run("agent", "upgrade", FAIL_START="1")
+        self.host.mark_active("thewatcher-agent")
+        self.host.call_log.write_text("", encoding="utf-8")
+        self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+        self.assertEqual(self.service_calls(), ["systemctl restart thewatcher-agent"])
+        self.assertEqual(list((self.host.root / "var/lib/thewatcher-setup").iterdir()), [])
 
     def test_when_the_service_was_stopped_then_the_logs_move_and_it_stays_stopped(self):
         old = self.add_running_agent_with_a_log()
@@ -1563,6 +1586,7 @@ class GivenLogsBesideTheConfig(HostCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(old.read_text(encoding="utf-8"), "live\n")
         self.assertIn("could not stop thewatcher-agent", result.stdout + result.stderr)
+        self.assertEqual(list((self.host.root / "var/lib/thewatcher-setup").iterdir()), [])
 
     def test_when_the_new_log_exists_or_the_old_one_is_a_link_then_neither_is_moved(self):
         self.host.add_user("thewatcher-agent")

@@ -89,8 +89,6 @@ binary="${root}/usr/bin/${binary_name}"
 conf_dir="${root}${config_dir}"
 conf="${conf_dir}/${config_name}"
 logs="${root}${log_dir}"
-# Set when the running service was stopped to move its logs, and started again.
-moved_and_started=
 # The agent config with placeholders that the package ships (packaging/linux).
 template="${root}/usr/share/thewatcher-agent/TheWatcherAgent.conf"
 # The install marker: a file that exists only while an install is in progress. It is
@@ -106,6 +104,10 @@ template="${root}/usr/share/thewatcher-agent/TheWatcherAgent.conf"
 # and the next upgrade (running as root) would then truncate whatever the link names.
 state_dir="${root}/var/lib/thewatcher-setup"
 marker="${state_dir}/${component}.incomplete"
+# There from before the service is stopped to move its logs until it runs again. Without
+# it, an upgrade after one that was cut short would take the service for one the
+# administrator stopped.
+restart_marker="${state_dir}/${component}.restart"
 # The built-in admin's first password (ADR-0016). --init-config writes a new one beside a
 # new server config, unless the database exists. When this run wrote one, it is shown last
 # (see show_initial_password).
@@ -350,16 +352,19 @@ old_logs() {
 
 # Moves the old logs to the log directory. A running service would go on writing to the
 # old file, and those lines would be lost when /var/log is another filesystem, so it is
-# stopped for the move and started again: sets moved_and_started. Called when everything
-# that can fail the setup is done, and only warns itself, so the service is never left down.
+# stopped for the move; the caller starts it again (see stopped_for_move). Called when
+# everything that can fail the setup is done, and only warns itself.
 move_old_logs() {
     [ -n "$(old_logs)" ] || return 0
-    was_active=
     if service_active; then
-        was_active=1
+        if ! { mkdir -p "${state_dir}" && chmod 0755 "${state_dir}" && touch "${restart_marker}"; }; then
+            warn "could not write ${restart_marker}, so the earlier logs of ${service} stay in ${config_dir}"
+            return 0
+        fi
         service_stop || true
         # policy-rc.d can refuse without an error.
         if service_active; then
+            rm -f "${restart_marker}"
             warn "could not stop ${service}, so its earlier logs stay in ${config_dir}"
             return 0
         fi
@@ -373,10 +378,19 @@ move_old_logs() {
     fi
     hand_over_logs || warn "could not give ${log_dir} to ${user}"
     chown "${user}:${user}" "${conf_dir}" || warn "could not give ${config_dir} to ${user}, so ${service} cannot read its config"
-    if [ -n "${was_active}" ]; then
-        moved_and_started=1
-        service_resume || true
-        service_active || warn "could not start ${service} again; see: $(start_hint)"
+}
+
+# True when the service is down because this or an earlier run stopped it to move its logs.
+stopped_for_move() {
+    [ -e "${restart_marker}" ] && ! service_active
+}
+
+resume_service() {
+    service_resume || true
+    if service_active; then
+        rm -f "${restart_marker}"
+    else
+        warn "could not start ${service} again, the next upgrade retries it; see: $(start_hint)"
     fi
 }
 
@@ -961,6 +975,9 @@ install_steps() {
     prepare_files
     reload_units
     move_old_logs
+    if stopped_for_move; then
+        resume_service
+    fi
 
     if [ "${flavour}" = none ]; then
         warn "this package has no service definition; the config was created but nothing is enabled or started"
@@ -998,7 +1015,10 @@ do_upgrade() {
         open_firewall
     fi
     move_old_logs
-    if [ -z "${moved_and_started}" ] && service_active; then
+    if stopped_for_move; then
+        resume_service
+    elif service_active; then
+        rm -f "${restart_marker}"
         service_restart || warn "could not restart ${service} onto the new version; see: $(start_hint)"
     fi
 }
@@ -1017,7 +1037,7 @@ do_remove() {
     fi
     # Config, data, logs and the user stay: they hold the CURVE keys and the database. The
     # marker of an install that never finished does not: nothing else would remove it.
-    rm -f "${marker}" "${fw_pending}"
+    rm -f "${marker}" "${restart_marker}" "${fw_pending}"
     rmdir "${state_dir}" 2>/dev/null || true
 }
 

@@ -713,7 +713,8 @@ are left alone: open the ports yourself.
 **Logs.** On Linux the services log to `/var/log/thewatcher/TheWatcherServer.log` and
 `/var/log/thewatcher-agent/TheWatcherAgent.log` (and to the journal). Packages before
 0.13.0 logged beside the config in `/etc`; an upgrade moves those files, and stops a
-running service while it does. A unit you
+running service while it does (if it cannot start it again, the next upgrade
+tries once more). A unit you
 replaced, or an `ExecStart` you overrode with `systemctl edit`, keeps logging beside
 the config until you add `--log-dir` to it.
 
