@@ -12,7 +12,7 @@ mod support;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use rusqlite::Connection;
 use serde_json::json;
@@ -104,8 +104,7 @@ fn given_logins_creating_sessions_while_the_password_is_reset_when_the_threads_f
 
     const CREATORS: usize = 6;
     const CREATOR_BUDGET: usize = 400; // sessions each creator may attempt
-    // Wall-clock cap as well, so a slow disk bounds the loops by time.
-    let creator_deadline = Instant::now() + Duration::from_secs(5);
+    const IN_FLIGHT: usize = 20; // sessions made before the password is reset
     let created_count = AtomicUsize::new(0);
     let errors = AtomicUsize::new(0);
     let revoke_errors = AtomicUsize::new(0);
@@ -120,7 +119,7 @@ fn given_logins_creating_sessions_while_the_password_is_reset_when_the_threads_f
                 (&store, &old_hash, &created_count, &errors, &stop, &created);
             scope.spawn(move || {
                 for i in 0..CREATOR_BUDGET {
-                    if stop.load(Ordering::SeqCst) || Instant::now() >= creator_deadline {
+                    if stop.load(Ordering::SeqCst) {
                         break;
                     }
                     let token = format!("tok-{t}-{i}");
@@ -138,8 +137,17 @@ fn given_logins_creating_sessions_while_the_password_is_reset_when_the_threads_f
                 }
             });
         }
-        // Reset once logins are demonstrably in flight.
-        poll(|| created_count.load(Ordering::SeqCst) >= 20, Duration::from_secs(10));
+        // Reset once logins are demonstrably in flight. Generous, because each
+        // session is a synced write and a CI runner's disk can take seconds.
+        let in_flight = poll(
+            || created_count.load(Ordering::SeqCst) >= IN_FLIGHT,
+            Duration::from_secs(60),
+        );
+        assert!(
+            in_flight,
+            "{} sessions in a minute",
+            created_count.load(Ordering::SeqCst)
+        );
         // Several resets at once: each is its own transaction, so they must
         // queue behind one another rather than nest on the shared connection.
         thread::scope(|updaters| {
@@ -164,7 +172,6 @@ fn given_logins_creating_sessions_while_the_password_is_reset_when_the_threads_f
     // THEN no call failed and no session made with the old credentials is still valid
     assert_eq!(errors.load(Ordering::SeqCst), 0);
     assert_eq!(revoke_errors.load(Ordering::SeqCst), 0);
-    assert!(created_count.load(Ordering::SeqCst) >= 20);
     let now = now_ms();
     for token in created.lock().unwrap_or_else(PoisonError::into_inner).iter() {
         assert!(
