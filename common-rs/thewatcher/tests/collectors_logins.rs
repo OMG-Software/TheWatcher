@@ -24,7 +24,7 @@ fn put(bytes: &mut [u8], offset: usize, value: &[u8]) {
     bytes[offset..offset + value.len()].copy_from_slice(value);
 }
 
-/// A `struct utmp` as glibc lays it out for `layout`.
+/// A `struct utmp` as the C library lays it out for `layout`.
 fn encode(layout: UtmpLayout, record: &Record) -> Vec<u8> {
     let mut bytes = vec![0u8; layout.record_size()];
     put(&mut bytes, 0, &record.kind.to_ne_bytes());
@@ -137,6 +137,42 @@ fn given_a_utmp_file_that_ends_inside_a_record_when_parsed_then_the_answer_is_un
         // THEN it does not claim that no one is logged in
         assert_eq!(parse_utmp(&bytes, layout, |_| true), None, "{layout:?}");
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn given_a_record_of_this_systems_c_library_when_parsed_then_every_field_is_found() {
+    // GIVEN a login in the C library's own struct, whose layout glibc and musl do not share
+    // SAFETY: utmpx holds only integers and arrays of them, for which zeros are valid.
+    let mut record: libc::utmpx = unsafe { std::mem::zeroed() };
+    let fill = |field: &mut [libc::c_char], text: &str| {
+        for (to, from) in field.iter_mut().zip(text.bytes()) {
+            *to = from as libc::c_char;
+        }
+    };
+    record.ut_type = USER_PROCESS;
+    record.ut_pid = 10;
+    record.ut_tv.tv_sec = 1_700_000_000;
+    fill(&mut record.ut_line, "pts/0");
+    fill(&mut record.ut_user, "alice");
+    fill(&mut record.ut_host, "192.0.2.1");
+    assert_eq!(size_of::<libc::utmpx>(), UtmpLayout::HOST.record_size());
+    // SAFETY: `record` is live, was zeroed including its padding, and is read as bytes only.
+    let bytes = unsafe { std::slice::from_raw_parts((&raw const record).cast::<u8>(), size_of::<libc::utmpx>()) };
+
+    // WHEN it is parsed with the layout of this build
+    let sessions = parse_utmp(bytes, UtmpLayout::HOST, |pid| pid == 10);
+
+    // THEN every field is read from where the C library put it
+    assert_eq!(
+        sessions,
+        Some(vec![LoginSession {
+            username: "alice".into(),
+            terminal: "pts/0".into(),
+            remote_host: "192.0.2.1".into(),
+            login_time_ms: 1_700_000_000_000,
+        }])
+    );
 }
 
 #[test]

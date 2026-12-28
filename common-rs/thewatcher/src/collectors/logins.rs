@@ -71,9 +71,10 @@ pub fn is_login_session(class: &str, state: &str) -> bool {
 
 // ── utmp ─────────────────────────────────────────────────────────────────────
 
-/// The size and time fields of a `struct utmp` record, which differ by
+/// The size and time fields of a `struct utmp` record. With glibc they differ by
 /// architecture: 64-bit ports that must share the file with 32-bit programs
-/// (x86-64 among them) keep 32-bit times, the others (aarch64) do not.
+/// (x86-64 among them) keep 32-bit times, the others (aarch64) do not. musl has
+/// 64-bit times on all of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UtmpLayout {
     /// 384-byte records with 32-bit times.
@@ -83,14 +84,15 @@ pub enum UtmpLayout {
 }
 
 impl UtmpLayout {
-    /// The layout of this build's architecture.
-    pub const HOST: Self = if cfg!(any(target_arch = "aarch64", target_arch = "loongarch64")) {
+    /// The layout of the C library and architecture this build is for.
+    #[cfg(target_os = "linux")]
+    pub const HOST: Self = if size_of::<libc::utmpx>() == Self::Native64.record_size() {
         Self::Native64
     } else {
         Self::Compat32
     };
 
-    pub fn record_size(self) -> usize {
+    pub const fn record_size(self) -> usize {
         match self {
             Self::Compat32 => 384,
             Self::Native64 => 400,
