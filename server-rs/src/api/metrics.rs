@@ -120,14 +120,7 @@ fn metric_series(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
     };
 
     let plan = Plan::new(since, until, points, agent.collection_interval);
-    // A watched process has a status from the first snapshot it was looked for in.
-    let watched_since = api
-        .store()
-        .first_status_per_indicator(id)?
-        .into_iter()
-        .filter_map(|(indicator, since)| Some((indicator.strip_prefix("process:")?.to_string(), since)))
-        .collect();
-    let mut builder = HistoryBuilder::new(&agent.collector_config, plan, watched_since);
+    let mut builder = HistoryBuilder::new(&agent.collector_config, plan);
     for (from, to) in plan.reads() {
         for row in api.store().sample_metrics(id, from, to, plan.sample_ms)? {
             // A row that cannot be decoded is a gap, not an error.

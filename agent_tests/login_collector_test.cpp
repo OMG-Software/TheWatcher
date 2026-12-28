@@ -3,8 +3,11 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <filesystem>
+#include <array>
 #include <fstream>
+#include <optional>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 
 using namespace thewatcher;
@@ -25,32 +28,72 @@ SCENARIO("Fixed-size login record fields are read up to their end")
     }
 }
 
-SCENARIO("A file of login records that ends inside one is noticed")
+namespace
 {
-    GIVEN("a file of two ten-byte records")
+
+// Gives out some bytes, then fails as a disk would.
+class FailingBuffer final : public std::stringbuf
+{
+public:
+    using std::stringbuf::stringbuf;
+
+protected:
+    int_type underflow() override
     {
-        const auto path = std::filesystem::temp_directory_path() / "thewatcher_login_records_test";
-        const auto write = [&](size_t size) {
-            std::ofstream(path, std::ios::binary) << std::string(size, 'x');
-        };
+        throw std::runtime_error("read error");
+    }
+    std::streamsize xsgetn(char* out, std::streamsize count) override
+    {
+        if (in_avail() < count)
+            return underflow();
+        return std::stringbuf::xsgetn(out, count);
+    }
+};
 
-        WHEN("it is whole, cut short, empty and missing")
+} // namespace
+
+SCENARIO("Login records are used only when all of them could be read")
+{
+    using Record = std::array<char, 10>;
+    const auto records_in = [](size_t bytes) {
+        std::istringstream in(std::string(bytes, 'x'));
+        const auto records = read_records<Record>(in);
+        return records ? std::optional(records->size()) : std::nullopt;
+    };
+
+    GIVEN("streams that are whole, empty and cut short")
+    {
+        THEN("only the one cut short gives nothing")
         {
-            write(20);
-            const bool whole = ends_inside_record(path, 10);
-            write(13);
-            const bool cut = ends_inside_record(path, 10);
-            write(0);
-            const bool empty = ends_inside_record(path, 10);
-            std::filesystem::remove(path);
-            const bool missing = ends_inside_record(path, 10);
+            REQUIRE(records_in(20) == 2);
+            REQUIRE(records_in(0) == 0);
+            REQUIRE_FALSE(records_in(13).has_value());
+            REQUIRE_FALSE(records_in(3).has_value());
+        }
+    }
 
-            THEN("only the one cut short ends inside a record")
+    GIVEN("a file that cannot be opened")
+    {
+        std::ifstream missing("no-such-directory/utmp", std::ios::binary);
+
+        THEN("that is not a file without records")
+        {
+            REQUIRE_FALSE(read_records<Record>(missing).has_value());
+        }
+    }
+
+    GIVEN("a stream that fails after a whole record")
+    {
+        FailingBuffer buffer(std::string(10, 'x'));
+        std::istream in(&buffer);
+
+        WHEN("it is read")
+        {
+            const auto records = read_records<Record>(in);
+
+            THEN("the record before the error is not taken for all there are")
             {
-                REQUIRE_FALSE(whole);
-                REQUIRE(cut);
-                REQUIRE_FALSE(empty);
-                REQUIRE_FALSE(missing);
+                REQUIRE_FALSE(records.has_value());
             }
         }
     }

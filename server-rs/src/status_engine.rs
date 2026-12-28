@@ -6,9 +6,10 @@
 //! methods take `&mut self`. A store error stops the call and is returned; the
 //! C++ let the exception reach the caller, which logged it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use serde_json::{Value, json};
 use thewatcher::collector_config::{
     AnomalyConfig, CollectorConfig, DiskMonitorConfig, LoginMonitorConfig, NetworkInterfaceConfig, NetworkThresholds,
     PercentThresholds,
@@ -257,15 +258,48 @@ struct Reading<'a> {
 }
 
 /// What the engine knows of one user logged in to a host.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct KnownLogin {
-    /// Consecutive readings the user was logged in for.
+    /// Consecutive readings the user was logged in for, up to the announcement.
     readings: i32,
-    /// The login lasted as long as the monitor asks. It stays confirmed until
-    /// the user is gone, also when the monitor is changed to ask for more.
-    confirmed: bool,
-    /// The confirmed login was evaluated, and any alert it called for is stored.
+    /// The login lasted as long as the monitor asks, and any alert that called
+    /// for is stored. It holds until the user is gone, also when the monitor
+    /// is changed to ask for more readings.
     announced: bool,
+}
+
+impl KnownLogin {
+    fn counts(self, required_readings: i32) -> bool {
+        self.announced || self.readings >= required_readings
+    }
+}
+
+/// user -> their login.
+type KnownLogins = BTreeMap<String, KnownLogin>;
+
+fn known_logins_to_json(known: &KnownLogins) -> String {
+    let users = known.iter().map(|(user, login)| {
+        let state = json!({ "readings": login.readings, "announced": login.announced });
+        (user.clone(), state)
+    });
+    Value::Object(users.collect()).to_string()
+}
+
+/// `None` for text that [`known_logins_to_json`] did not write.
+fn known_logins_from_json(text: &str) -> Option<KnownLogins> {
+    let Ok(Value::Object(users)) = serde_json::from_str(text) else {
+        return None;
+    };
+    users
+        .into_iter()
+        .map(|(user, state)| {
+            let login = KnownLogin {
+                readings: i32::try_from(state["readings"].as_i64()?).ok()?,
+                announced: state["announced"].as_bool()?,
+            };
+            Some((user, login))
+        })
+        .collect()
 }
 
 /// What one [`StatusEngine::reconcile_maintenance`] pass did.
@@ -286,9 +320,9 @@ pub struct StatusEngine {
     /// dropped cheaply when it is deleted or leaves maintenance.
     baseline_cache: HashMap<String, HashMap<String, BaselineCacheEntry>>,
     staleness_cache: HashMap<String, HashMap<String, StalenessEntry>>,
-    /// agent_id -> user -> their login. See
-    /// [`evaluate_logins`](Self::evaluate_logins).
-    known_logins: HashMap<String, HashMap<String, KnownLogin>>,
+    /// agent_id -> what the store holds for it. See
+    /// [`save_known_logins`](Self::save_known_logins).
+    known_logins: HashMap<String, KnownLogins>,
 }
 
 impl StatusEngine {
@@ -319,9 +353,6 @@ impl StatusEngine {
 
         let config = agent.map(|agent| agent.collector_config).unwrap_or_default();
         let stale_after = config.stale_after_seconds;
-        // First, so that a failure further down loses no login: this snapshot
-        // is stored already, and would count as known the next time.
-        self.restore_logins(agent_id, &config.logins, timestamp_ms)?;
 
         self.evaluate_numeric(
             agent_id,
@@ -466,10 +497,11 @@ impl StatusEngine {
         timestamp_ms: i64,
     ) -> StoreResult<()> {
         if !config.enabled {
-            return Ok(());
+            // Turned on again it starts afresh, whoever is logged in by then.
+            return self.save_known_logins(agent_id, KnownLogins::new());
         }
         if !logins.available {
-            self.known_logins.insert(agent_id.to_string(), HashMap::new());
+            self.save_known_logins(agent_id, KnownLogins::new())?;
             // An agent that never reported logins has no such indicator.
             if self
                 .store
@@ -488,22 +520,29 @@ impl StatusEngine {
             return Ok(());
         }
 
-        // Kept before anything is raised: when storing an alert fails, its
-        // users are still not announced, and the next reading raises it.
-        let known = self.known_logins.entry(agent_id.to_string()).or_default();
-        let before = std::mem::take(known);
+        // Stored before anything is raised: when storing an alert fails, its
+        // users are still not announced, and the next reading raises it, also
+        // after a restart.
+        let before = self.known_logins(agent_id)?;
+        let mut known = KnownLogins::new();
         for user in logins.users() {
             let mut login = before.get(user).copied().unwrap_or_default();
-            login.readings = login.readings.saturating_add(1);
-            login.confirmed |= login.readings >= config.readings;
+            if !login.announced {
+                login.readings = login.readings.saturating_add(1);
+            }
             known.insert(user.to_string(), login);
         }
+        self.save_known_logins(agent_id, known.clone())?;
         let confirmed = LoginMetrics {
             available: true,
             sessions: logins
                 .sessions
                 .iter()
-                .filter(|session| known.get(&session.username).is_some_and(|login| login.confirmed))
+                .filter(|session| {
+                    known
+                        .get(&session.username)
+                        .is_some_and(|login| login.counts(config.readings))
+                })
                 .cloned()
                 .collect(),
         };
@@ -540,61 +579,43 @@ impl StatusEngine {
                 single_open_heartbeat: false,
             })?;
         }
-        if let Some(known) = self.known_logins.get_mut(agent_id) {
-            known.values_mut().for_each(|login| login.announced = login.confirmed);
+        for login in known.values_mut() {
+            login.announced = login.counts(config.readings);
         }
-        Ok(())
+        self.save_known_logins(agent_id, known)
     }
 
-    /// Makes sure the engine knows who was logged in before this snapshot.
-    /// After a server restart, maintenance or a monitor turned on again it
-    /// counts back through the stored snapshots, so a login goes on from the
-    /// readings it already lasted, and only those who came since are new.
-    fn restore_logins(&mut self, agent_id: &str, config: &LoginMonitorConfig, timestamp_ms: i64) -> StoreResult<()> {
-        if !config.enabled {
-            self.known_logins.remove(agent_id);
-            return Ok(());
+    /// Who was logged in to the host at its last reading, from the store the
+    /// first time.
+    fn known_logins(&mut self, agent_id: &str) -> StoreResult<KnownLogins> {
+        if let Some(known) = self.known_logins.get(agent_id) {
+            return Ok(known.clone());
         }
-        if self.known_logins.contains_key(agent_id) {
-            return Ok(());
-        }
-        let required = config.readings.max(1);
-        let rows = self
-            .store
-            .get_metrics_in_window(agent_id, 0, timestamp_ms.saturating_sub(1), required)?;
-        let mut readings: HashMap<String, i32> = HashMap::new();
-        // Newest first. A login's run ends at the first snapshot without it.
-        for (row, age) in rows.iter().rev().zip(0..) {
-            let logins = proto::unpack::<SystemMetrics>(&row.metrics_cbor)
-                .map(|metrics| metrics.logins)
-                .unwrap_or_default();
-            if age == 0 {
-                readings = logins.users().into_iter().map(|user| (user.to_string(), 1)).collect();
-                continue;
-            }
-            let mut any_run_goes_on = false;
-            for user in logins.users() {
-                if let Some(count) = readings.get_mut(user).filter(|count| **count == age) {
-                    *count += 1;
-                    any_run_goes_on = true;
-                }
-            }
-            if !any_run_goes_on {
-                break;
-            }
-        }
-        let known = readings
-            .into_iter()
-            .map(|(user, readings)| {
-                let confirmed = readings >= required;
-                let login = KnownLogin {
-                    readings,
-                    confirmed,
-                    announced: confirmed,
-                };
-                (user, login)
+        let row = self.store.get_pending_status(agent_id, indicators::LOGINS)?;
+        let known = row.map_or_else(KnownLogins::new, |row| {
+            known_logins_from_json(&row.target_status).unwrap_or_else(|| {
+                log::warn!("Stored logins cannot be read; counting them afresh agent_id={agent_id}");
+                KnownLogins::new()
             })
-            .collect();
+        });
+        self.known_logins.insert(agent_id.to_string(), known.clone());
+        Ok(known)
+    }
+
+    /// Keeps `known` for the next reading, in the store too, so that a restart
+    /// neither repeats an alert nor loses one that could not be stored. It is
+    /// the logins indicator's pending status, as JSON. Written only when it
+    /// changes, which is when someone comes, is counted or goes.
+    fn save_known_logins(&mut self, agent_id: &str, known: KnownLogins) -> StoreResult<()> {
+        if self.known_logins(agent_id)? == known {
+            return Ok(());
+        }
+        if known.is_empty() {
+            self.store.clear_pending_status(agent_id, indicators::LOGINS)?;
+        } else {
+            let state = known_logins_to_json(&known);
+            self.store.set_pending_status(agent_id, indicators::LOGINS, &state, 0)?;
+        }
         self.known_logins.insert(agent_id.to_string(), known);
         Ok(())
     }

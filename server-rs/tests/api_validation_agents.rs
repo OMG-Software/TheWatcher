@@ -16,7 +16,7 @@ use tempfile::TempDir;
 use thewatcher::collector_config::{CollectorConfig, ProcessWatchConfig};
 use thewatcher::metrics::SystemMetrics;
 use thewatcher_server::json::ToJson;
-use thewatcher_server::store::{MetricsRow, StatusHistoryRow, make_store};
+use thewatcher_server::store::{MetricsRow, make_store};
 
 /// An admin session on a fresh server with the online agent "a1".
 fn admin_with_agent(agent_id: &str) -> ApiFixture {
@@ -390,8 +390,8 @@ fn given_an_agents_history_when_its_series_are_requested_then_each_monitored_thi
 }
 
 #[test]
-fn given_a_process_watched_since_the_second_reading_when_its_series_is_requested_then_the_first_has_none() {
-    // GIVEN three readings without nginx, and a watch whose first status came with the second
+fn given_a_process_looked_for_since_the_second_reading_when_its_series_is_requested_then_the_first_has_none() {
+    // GIVEN three readings without nginx, of which the first did not look for it
     let mut fx = ApiFixture::new();
     let mut agent = online_agent("watching");
     agent.collector_config.processes = vec![ProcessWatchConfig {
@@ -405,20 +405,13 @@ fn given_a_process_watched_since_the_second_reading_when_its_series_is_requested
             .insert_metrics(&MetricsRow {
                 agent_id: "watching".to_string(),
                 timestamp_ms: minute * 60_000,
-                metrics_cbor: thewatcher::proto::pack(&SystemMetrics::default()),
+                metrics_cbor: thewatcher::proto::pack(&SystemMetrics {
+                    watched_processes: if minute == 1 { vec![] } else { vec!["nginx".to_string()] },
+                    ..SystemMetrics::default()
+                }),
             })
             .unwrap();
     }
-    fx.store
-        .insert_status_history(&StatusHistoryRow {
-            agent_id: "watching".to_string(),
-            indicator: "process:nginx".to_string(),
-            old_status: "grey".to_string(),
-            new_status: "yellow".to_string(),
-            created_at: 2 * 60_000,
-            ..StatusHistoryRow::default()
-        })
-        .unwrap();
 
     // WHEN its history is requested
     let res = get(&fx, "/api/metrics/watching/series?since=0&until=600000&points=20");

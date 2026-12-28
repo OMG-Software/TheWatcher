@@ -526,8 +526,9 @@ of each disk, traffic and errors of each interface, copies of each watched
 process, logged-in users, and the times it was reporting. Log watches have no
 measurement, so they have no graph. Only what is monitored now is drawn, with
 at most 64 disks, interfaces and processes each. A disk or interface shows its
-whole history; a process starts where the server first looked for it, because
-agents report other processes only while they are among the busiest.
+whole history; a process has a gap where the agent did not look for it (before
+the watch reached it, or while it was off), because agents report other
+processes only while they are among the busiest.
 
 One time frame applies to every graph: the last 1, 6 or 24 hours, 7, 30 or 90
 days, or Custom, between two times up to 366 days apart. A frame that runs up to

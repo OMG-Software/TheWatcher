@@ -4,10 +4,10 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <filesystem>
+#include <istream>
 #include <optional>
 #include <string>
-#include <system_error>
+#include <type_traits>
 #include <vector>
 
 namespace thewatcher::agent
@@ -20,13 +20,22 @@ std::string bounded_text(const char (&field)[N])
     return std::string(field, std::find(field, field + N, '\0'));
 }
 
-/// Whether a file of fixed-size records ends inside one. What was cut off could
-/// have been a login. A file whose size is not known is not said to.
-inline bool ends_inside_record(const std::filesystem::path& path, size_t record_size)
+/// Every fixed-size record of a stream; none when it is not open, or does not end cleanly after
+/// one, because of a read error or a record that was cut short. What is missing
+/// then could be a login.
+template <typename Record>
+std::optional<std::vector<Record>> read_records(std::istream& in)
 {
-    std::error_code error;
-    const auto size = std::filesystem::file_size(path, error);
-    return !error && size % record_size != 0;
+    static_assert(std::is_trivially_copyable_v<Record>);
+    if (!in)
+        return std::nullopt; // a file that could not be opened
+    std::vector<Record> records;
+    Record record;
+    while (in.read(reinterpret_cast<char*>(&record), sizeof(record)))
+        records.push_back(record);
+    if (in.bad() || in.gcount() != 0)
+        return std::nullopt;
+    return records;
 }
 
 /// Who is logged in: `utmpx` (Linux, FreeBSD, NetBSD, DragonFly), `utmp`

@@ -1593,6 +1593,8 @@ class GivenTheHelperScript(unittest.TestCase):
         text = HELPER.read_text(encoding="utf-8")
         for bashism in ("[[", "function ", "local ", "source ", "<<<", "$'", "${!", "=~"):
             self.assertNotIn(bashism, text, f"bash-only syntax {bashism!r} breaks Alpine's busybox sh")
+        # diffutils is not on a minimal openSUSE, and the packages do not depend on it.
+        self.assertNotRegex(text, r"(?m)^[^#\n]*\b(cmp|diff) ")
 
     def test_when_it_is_read_then_it_keeps_unix_line_endings(self):
         self.assertNotIn(b"\r", HELPER.read_bytes())

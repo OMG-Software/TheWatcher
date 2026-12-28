@@ -177,7 +177,9 @@ to 15 characters, so for names that long the executable basename from
 `/proc/<pid>/exe` is used, falling back to `argv[0]` of `/proc/<pid>/cmdline`
 when the link is unreadable. Windows compares names case-insensitively.
 FreeBSD `ki_comm` is cut to 19 characters and has no fallback. A matched
-process is reported under the watch's configured name. Process readers on
+process is reported under the watch's configured name. `metrics.watched_processes`
+names the watches a snapshot looked for: only for those does a process missing
+from `metrics.top_processes` mean that it was not running. Process readers on
 FreeBSD, OpenBSD and NetBSD use `sysctl(KERN_PROC)`; OpenBSD does not report
 thread counts (always 1); DragonFly BSD reports no processes.
 

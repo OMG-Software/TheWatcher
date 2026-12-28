@@ -140,6 +140,10 @@ pub struct SystemMetrics {
     pub uptime_seconds: f64,
     /// Wire element 12; absent from older agents (decodes as not available).
     pub logins: LoginMetrics,
+    /// The watched processes this snapshot looked for, by the watch's name.
+    /// Only these are known not to run when `top_processes` has none of them.
+    /// Wire element 13; absent from older agents (decodes as none).
+    pub watched_processes: Vec<String>,
 }
 
 // ── CBOR codecs ──────────────────────────────────────────────────────────────
@@ -147,8 +151,9 @@ pub struct SystemMetrics {
 use minicbor::Decoder;
 
 use crate::proto::cbor::{
-    Seq, put_array, put_bool, put_double, put_double_vec, put_int, put_string, put_uint64, put_vec, read_bool,
-    read_double, read_double_vec, read_int, read_string, read_uint32, read_uint64, read_vec,
+    Seq, put_array, put_bool, put_double, put_double_vec, put_int, put_string, put_string_vec, put_uint64, put_vec,
+    read_bool, read_double, read_double_vec, read_int, read_string, read_string_vec, read_uint32, read_uint64,
+    read_vec,
 };
 use crate::proto::{ProtoError, Wire};
 
@@ -439,7 +444,7 @@ impl Wire for LoginMetrics {
 
 impl Wire for SystemMetrics {
     fn encode(&self, out: &mut Vec<u8>) {
-        put_array(out, 12);
+        put_array(out, 13);
         self.cpu.encode(out);
         self.memory.encode(out);
         put_vec(out, &self.disks);
@@ -452,6 +457,7 @@ impl Wire for SystemMetrics {
         put_string(out, &self.platform);
         put_double(out, self.uptime_seconds);
         self.logins.encode(out);
+        put_string_vec(out, &self.watched_processes);
     }
 
     fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
@@ -467,8 +473,10 @@ impl Wire for SystemMetrics {
         let hostname = seq.field(d, read_string)?;
         let platform = seq.field(d, read_string)?;
         let uptime_seconds = seq.field(d, read_double)?;
-        // Element 12 (logins) is absent from agents that predate it.
+        // Elements 12 (logins) and 13 (watched_processes) are absent from
+        // agents that predate them.
         let logins = seq.optional(d, LoginMetrics::decode)?.unwrap_or_default();
+        let watched_processes = seq.optional(d, read_string_vec)?.unwrap_or_default();
         seq.finish(d)?;
         Ok(Self {
             cpu,
@@ -483,6 +491,7 @@ impl Wire for SystemMetrics {
             platform,
             uptime_seconds,
             logins,
+            watched_processes,
         })
     }
 }

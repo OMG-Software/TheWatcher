@@ -155,32 +155,6 @@ store_scenarios! {
         assert_eq!(history[1].new_status, "yellow");
     }
 
-    given_statuses_of_two_agents_when_the_first_per_indicator_is_read_then_each_has_its_oldest_time_sorted_by_name(store) {
-        // GIVEN an agent with two indicators, one of them with two rows, and another agent's older row
-        add_agent(store, "firsts");
-        add_agent(store, "firsts-other");
-        for (agent, indicator, created_at) in [
-            ("firsts", "process:nginx", 300),
-            ("firsts", "cpu", 200),
-            ("firsts", "process:nginx", 100),
-            ("firsts-other", "cpu", 1),
-        ] {
-            store.insert_status_history(&StatusHistoryRow {
-                agent_id: agent.into(),
-                indicator: indicator.into(),
-                old_status: "grey".into(),
-                new_status: "green".into(),
-                created_at,
-                ..StatusHistoryRow::default()
-            }).unwrap();
-        }
-        // WHEN the first status per indicator is read
-        let firsts = store.first_status_per_indicator("firsts").unwrap();
-        // THEN each of its indicators is there once, with its oldest time
-        assert_eq!(firsts, [("cpu".to_string(), 200), ("process:nginx".to_string(), 100)]);
-        assert!(store.first_status_per_indicator("nobody").unwrap().is_empty());
-    }
-
     given_agents_with_tied_newest_timestamps_when_latest_metrics_are_read_then_each_agent_appears_once_sorted_by_id(store) {
         // GIVEN two agents, one with two rows at the same newest timestamp
         add_agent(store, "lm-b");

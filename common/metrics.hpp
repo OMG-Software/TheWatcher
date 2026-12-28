@@ -125,6 +125,10 @@ struct SystemMetrics
     double uptime_seconds = 0.0;
     // Appended wire field 12; absent from older agents (decodes as not available).
     LoginMetrics logins;
+    // The watched processes this snapshot looked for, by the watch's name. Only
+    // these are known not to run when top_processes has none of them.
+    // Appended wire field 13; absent from older agents (decodes as none).
+    std::vector<std::string> watched_processes;
 };
 
 } // namespace thewatcher
@@ -580,7 +584,7 @@ inline thewatcher::LoginMetrics from_cbor<thewatcher::LoginMetrics>(cbor_item_t*
 template <>
 inline CborPtr to_cbor(const thewatcher::SystemMetrics& m)
 {
-    auto root = adopt(cbor_new_definite_array(12));
+    auto root = adopt(cbor_new_definite_array(13));
 
     auto cpu = to_cbor(m.cpu);
     auto memory = to_cbor(m.memory);
@@ -602,6 +606,10 @@ inline CborPtr to_cbor(const thewatcher::SystemMetrics& m)
     push(root.get(), make_double(m.uptime_seconds));
     auto logins = to_cbor(m.logins);
     push(root.get(), logins.release());
+    auto watched_processes = adopt(cbor_new_definite_array(m.watched_processes.size()));
+    for (const auto& name : m.watched_processes)
+        push(watched_processes.get(), make_string(name));
+    push(root.get(), watched_processes.release());
 
     return root;
 }
@@ -626,9 +634,18 @@ inline thewatcher::SystemMetrics from_cbor<thewatcher::SystemMetrics>(cbor_item_
     m.hostname = read_string(array_get(item, 8));
     m.platform = read_string(array_get(item, 9));
     m.uptime_seconds = read_double(array_get(item, 10));
-    // Element 11 (logins) is absent from agents that predate it.
+    // Elements 11 (logins) and 12 (watched_processes) are absent from agents
+    // that predate them.
     if (cbor_array_size(item) >= 12)
         m.logins = from_cbor<thewatcher::LoginMetrics>(array_get(item, 11));
+    if (cbor_array_size(item) >= 13)
+    {
+        cbor_item_t* names = array_get(item, 12);
+        if (!cbor_isa_array(names))
+            throw std::runtime_error("Expected CBOR array");
+        for (size_t i = 0; i < cbor_array_size(names); ++i)
+            m.watched_processes.push_back(read_string(array_get(names, i)));
+    }
 
     return m;
 }

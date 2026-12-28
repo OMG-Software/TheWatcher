@@ -22,7 +22,8 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   two times up to 366 days apart. Each graph shows the average, 95th
   percentile, lowest and highest reading and the configured limits, so a limit
   can be set from what is normal for that host. The arrow beside a host's name
-  still expands its row.
+  still expands its row. The graph of a watched process needs an upgraded
+  agent, which reports the watches each snapshot looked for.
 - `GET /api/metrics/:id/series?since=&until=&points=` answers an agent's
   metric history as series ready to draw.
 - **An agent config to fill in.** Installed without a server address, the Linux

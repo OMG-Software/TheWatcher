@@ -286,7 +286,8 @@ replace_unfilled_config() {
         mv -f "${unfilled}" "${conf}"
         exit 1
     fi
-    if cmp -s "${unfilled}" "${template}"; then
+    # cksum, because cmp is missing from minimal systems.
+    if [ "$(cksum <"${unfilled}")" = "$(cksum <"${template}")" ]; then
         rm -f "${unfilled}"
     else
         say "kept the unfinished config as ${config_dir}/${config_name}.unfinished"

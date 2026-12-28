@@ -292,8 +292,8 @@ collection_interval, samples, first_sample, last_sample, times, series}`. The
 window is cut into at most `points` buckets of `bucket_ms`, and `times` holds
 one time per bucket that has a reading. Each entry of `series` is `{measure,
 item, unit, avg, min, max, summary}`: `avg`, `min` and `max` have one value per
-entry of `times` (`null` without a reading, and for a process before the server
-first looked for it), and `summary` is `{avg, min, max,
+entry of `times` (`null` without a reading, and for a process where the agent
+did not look for it), and `summary` is `{avg, min, max,
 p95, last}` over the whole window. `item` is the mount point, interface or
 process name, and empty for the host's own measures.
 

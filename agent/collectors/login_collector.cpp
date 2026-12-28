@@ -18,6 +18,8 @@
 #include <signal.h>
 #include <utmpx.h>
 #if defined(__linux__)
+#include <fstream>
+
 #include <paths.h>
 #endif
 #else
@@ -136,12 +138,12 @@ namespace
     std::optional<Sessions> read_sessions()
     {
         std::ifstream file(_PATH_UTMP, std::ios::binary);
-        if (!file)
+        const auto entries = read_records<struct utmp>(file);
+        if (!entries)
             return std::nullopt;
 
         Sessions out;
-        struct utmp entry;
-        while (file.read(reinterpret_cast<char*>(&entry), sizeof(entry)))
+        for (const auto& entry : *entries)
         {
             LoginSession session;
             session.username = bounded_text(entry.ut_name);
@@ -152,29 +154,34 @@ namespace
             session.login_time_ms = entry.ut_time > 0 ? static_cast<uint64_t>(entry.ut_time) * 1000 : 0;
             out.push_back(std::move(session));
         }
-        // Anything but a clean end leaves out records that could be logins.
-        if (!file.eof() || file.gcount() != 0)
-            return std::nullopt;
         return out;
     }
 
 #else
 
-    // Rewinds and closes the utmpx database around one pass over it.
-    class UtmpxPass
+#if defined(__linux__)
+
+    // Read here and not with getutxent(), which reports a read error, and a
+    // record that was cut short, as the end of the file.
+    std::optional<std::vector<utmpx>> read_entries()
     {
-    public:
-        UtmpxPass()
-        {
-            setutxent();
-        }
-        ~UtmpxPass()
-        {
-            endutxent();
-        }
-        UtmpxPass(const UtmpxPass&) = delete;
-        UtmpxPass& operator=(const UtmpxPass&) = delete;
-    };
+        std::ifstream file(_PATH_UTMP, std::ios::binary);
+        return read_records<utmpx>(file);
+    }
+
+#else
+
+    std::optional<std::vector<utmpx>> read_entries()
+    {
+        std::vector<utmpx> entries;
+        setutxent();
+        while (const utmpx* entry = getutxent())
+            entries.push_back(*entry);
+        endutxent();
+        return entries;
+    }
+
+#endif
 
     bool is_alive(pid_t pid) noexcept
     {
@@ -183,29 +190,27 @@ namespace
 
     std::optional<Sessions> read_sessions()
     {
-#if defined(__linux__)
-        // glibc takes a record that was cut short for the end of the file.
-        if (ends_inside_record(_PATH_UTMP, sizeof(utmpx)))
+        const auto entries = read_entries();
+        if (!entries)
             return std::nullopt;
-#endif
-        const UtmpxPass pass;
+
         bool any_record = false;
         Sessions out;
-        while (const utmpx* entry = getutxent())
+        for (const auto& entry : *entries)
         {
-            any_record = any_record || entry->ut_type != EMPTY;
+            any_record = any_record || entry.ut_type != EMPTY;
             // A login whose process died without tidying up is not one.
-            if (entry->ut_type != USER_PROCESS || !is_alive(entry->ut_pid))
+            if (entry.ut_type != USER_PROCESS || !is_alive(entry.ut_pid))
                 continue;
             LoginSession session;
-            session.username = bounded_text(entry->ut_user);
+            session.username = bounded_text(entry.ut_user);
             if (session.username.empty())
                 continue;
-            session.terminal = bounded_text(entry->ut_line);
-            session.remote_host = bounded_text(entry->ut_host);
+            session.terminal = bounded_text(entry.ut_line);
+            session.remote_host = bounded_text(entry.ut_host);
             if (session.remote_host.starts_with(':'))
                 session.remote_host.clear(); // the local X display
-            session.login_time_ms = entry->ut_tv.tv_sec > 0 ? static_cast<uint64_t>(entry->ut_tv.tv_sec) * 1000 : 0;
+            session.login_time_ms = entry.ut_tv.tv_sec > 0 ? static_cast<uint64_t>(entry.ut_tv.tv_sec) * 1000 : 0;
             out.push_back(std::move(session));
         }
         // A system that keeps utmpx records at least its boot; without any

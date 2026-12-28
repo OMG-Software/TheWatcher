@@ -613,6 +613,12 @@ void ProcessCollector::update(SystemMetrics& metrics)
         metrics.top_processes.push_back(std::move(pi));
     }
 
+    // Without any process the list could not be read, so nothing was looked for.
+    metrics.watched_processes.clear();
+    for (const auto& watch : watches_)
+        if (discovered_count > 0 && watch.enabled && !watch.name.empty())
+            metrics.watched_processes.push_back(watch.name);
+
     LOGF_TRACE("Process collector updated discovered=%zu reported=%zu limit=%d watches=%zu", discovered_count,
                metrics.top_processes.size(), limit_, watches_.size());
 }

@@ -449,6 +449,7 @@ json_writer!(SystemMetrics {
     platform: plain,
     uptime_seconds: float,
     logins: nested,
+    watched_processes: plain,
 });
 
 #[cfg(test)]

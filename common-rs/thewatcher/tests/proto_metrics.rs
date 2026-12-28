@@ -125,6 +125,7 @@ fn system() -> SystemMetrics {
         platform: "linux".to_string(),
         uptime_seconds: 123_456.789,
         logins: logins(),
+        watched_processes: vec!["nginx".to_string(), "sshd".to_string()],
     }
 }
 
@@ -453,10 +454,10 @@ fn given_a_non_bool_loopback_flag_when_unpacked_then_it_is_rejected() {
 
 #[test]
 fn given_an_outer_system_metrics_array_with_an_extra_element_when_unpacked_then_the_fields_are_kept() {
-    // GIVEN a packed SystemMetrics whose outer array header is bumped from 12 to 13 elements
+    // GIVEN a packed SystemMetrics whose outer array header is bumped from 13 to 14 elements
     let mut bytes = pack(&system());
-    assert_eq!(bytes[0], 0x8C);
-    bytes[0] = 0x8D;
+    assert_eq!(bytes[0], 0x8D);
+    bytes[0] = 0x8E;
     bytes.extend_from_slice(&text("future field"));
 
     // WHEN it is unpacked
@@ -713,11 +714,12 @@ fn given_vector_elements_of_the_wrong_kind_when_unpacked_then_it_is_rejected() {
 
 #[test]
 fn given_a_snapshot_from_an_agent_without_logins_when_unpacked_then_who_is_logged_in_is_unknown() {
-    // GIVEN the eleven elements older agents send: the current snapshot without its last element
+    // GIVEN the eleven elements older agents send: the current snapshot without its last two elements
     let mut bytes = pack(&system());
-    let tail = pack(&logins()).len();
+    // The names are an array header and, for each, a one-byte header and the text.
+    let tail = pack(&logins()).len() + 1 + (1 + "nginx".len()) + (1 + "sshd".len());
     bytes.truncate(bytes.len() - tail);
-    assert_eq!(bytes[0], 0x8C, "a twelve-element array");
+    assert_eq!(bytes[0], 0x8D, "a thirteen-element array");
     bytes[0] = 0x8B;
 
     // WHEN it is unpacked
@@ -727,6 +729,7 @@ fn given_a_snapshot_from_an_agent_without_logins_when_unpacked_then_who_is_logge
     assert_eq!(decoded.hostname, system().hostname);
     assert!(!decoded.logins.available);
     assert!(decoded.logins.sessions.is_empty());
+    assert!(decoded.watched_processes.is_empty());
 }
 
 #[test]

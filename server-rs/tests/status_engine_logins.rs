@@ -354,22 +354,83 @@ fn given_a_login_still_being_counted_when_the_server_restarts_then_the_count_goe
 #[test]
 fn given_a_monitor_turned_off_and_on_again_when_a_new_user_logs_in_then_the_old_count_is_not_used() {
     // GIVEN a monitor that wants three readings, turned off after alice was there for two
-    let mut h = Harness::configured(asking_for(3));
-    h.record(&logged_in(&["alice"]));
-    h.record(&logged_in(&["alice"]));
-    h.configure(LoginMonitorConfig {
-        enabled: false,
-        ..asking_for(3)
-    });
-    h.record(&logged_in(&[]));
+    for restarted in [false, true] {
+        let mut h = Harness::configured(asking_for(3));
+        h.record(&logged_in(&["alice"]));
+        h.record(&logged_in(&["alice"]));
+        h.configure(LoginMonitorConfig {
+            enabled: false,
+            ..asking_for(3)
+        });
+        // AND she stays logged in all the while
+        for _ in 0..4 {
+            h.record(&logged_in(&["alice"]));
+        }
 
-    // WHEN it is turned on and she logs in for one reading
-    h.configure(asking_for(3));
-    h.record(&logged_in(&["alice"]));
+        // WHEN it is turned on, by a server that may have been restarted
+        h.configure(asking_for(3));
+        if restarted {
+            h.engine = StatusEngine::new(Arc::clone(&h.store));
+        }
+        h.record(&logged_in(&["alice"]));
+        h.record(&logged_in(&["alice"]));
 
-    // THEN that is one reading, not three
-    assert_eq!(h.status().as_deref(), Some("green"));
-    assert!(h.alerts().is_empty());
+        // THEN she was there for two readings, not for all of them
+        assert_eq!(h.status().as_deref(), Some("green"));
+        assert!(h.alerts().is_empty());
+
+        // AND the third one counts
+        h.record(&logged_in(&["alice"]));
+        assert_eq!(h.status().as_deref(), Some("red"));
+        assert_eq!(h.alerts().len(), 1);
+    }
+}
+
+#[test]
+fn given_a_new_users_alert_that_could_not_be_stored_when_the_server_restarts_then_the_next_reading_raises_it() {
+    // GIVEN a red host, and bob logging in while the database refuses new alerts
+    let faulty = FaultySqlite::new();
+    let store = Arc::clone(&faulty.store);
+    insert_approved_agent(store.as_ref(), AGENT);
+    let record = |engine: &mut StatusEngine, users: &[&str], now| {
+        let metrics = logged_in(users);
+        insert_metrics(store.as_ref(), AGENT, now, &metrics);
+        engine.evaluate_metrics(AGENT, &metrics, now)
+    };
+    let mut engine = StatusEngine::new(Arc::clone(&store));
+    record(&mut engine, &["alice"], 1000).expect("evaluate");
+    faulty.fail("INSERT", "alerts");
+    let failed = record(&mut engine, &["alice", "bob"], 2000);
+    faulty.repair();
+
+    // WHEN the server restarts before the next reading, and once more after it
+    for now in [3000, 4000] {
+        record(&mut StatusEngine::new(Arc::clone(&store)), &["alice", "bob"], now).expect("evaluate");
+    }
+
+    // THEN bob is announced, once, and alice is not repeated
+    assert!(failed.is_err());
+    let alerts = login_messages(store.as_ref());
+    assert_eq!(alerts.len(), 2, "{alerts:?}");
+    assert!(alerts[1].starts_with("bob "));
+}
+
+#[test]
+fn given_stored_logins_that_cannot_be_read_when_a_reading_arrives_then_it_is_evaluated_all_the_same() {
+    // GIVEN a pending status that is not what the engine writes
+    let mut h = Harness::new();
+    for state in ["red", r#"{"alice":{"readings":"many"}}"#] {
+        h.store
+            .set_pending_status(AGENT, "logins", state, 0)
+            .expect("set the state");
+        h.engine = StatusEngine::new(Arc::clone(&h.store));
+
+        // WHEN alice is logged in
+        h.record(&logged_in(&["alice"]));
+
+        // THEN the light is red
+        assert_eq!(h.status().as_deref(), Some("red"), "{state}");
+    }
 }
 
 #[test]

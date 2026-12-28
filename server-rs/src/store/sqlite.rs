@@ -1661,17 +1661,6 @@ impl Backend for SqliteStore {
         )
     }
 
-    fn first_status_per_indicator(&mut self, agent_id: &str) -> StoreResult<Vec<(String, i64)>> {
-        all(
-            &self.conn,
-            "SELECT indicator,MIN(created_at) FROM status_history WHERE agent_id=? \
-             GROUP BY indicator ORDER BY indicator;",
-            params![agent_id],
-            "first_status_per_indicator",
-            |row| Ok((text(row, 0)?, row.get(1)?)),
-        )
-    }
-
     fn latest_indicator_status_all(&mut self) -> StoreResult<Vec<IndicatorStatusRow>> {
         // MAX(id) is the newest row of each (agent, indicator): ids only grow, so
         // no timestamp tie-break is needed.
