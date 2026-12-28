@@ -282,6 +282,9 @@ impl Collector for ProcessCollector {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(super) use platform::uid_to_name;
+
 // ── Linux ────────────────────────────────────────────────────────────────────
 
 #[cfg(target_os = "linux")]
@@ -313,7 +316,8 @@ mod platform {
         u64::try_from(size).ok().filter(|&s| s > 0).unwrap_or(4096)
     }
 
-    fn uid_to_name(uid: u32) -> String {
+    /// The account name of `uid`, or the number when it has none.
+    pub fn uid_to_name(uid: u32) -> String {
         let mut buffer = vec![0 as libc::c_char; 4096];
         let mut entry = MaybeUninit::<libc::passwd>::uninit();
         let mut result: *mut libc::passwd = std::ptr::null_mut();

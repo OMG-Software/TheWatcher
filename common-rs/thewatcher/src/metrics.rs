@@ -91,6 +91,39 @@ pub struct NetworkMetrics {
     pub is_loopback: bool,
 }
 
+/// One login session on the host.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LoginSession {
+    /// The account: a user name, or `DOMAIN\\user` on Windows.
+    pub username: String,
+    /// The terminal or station (`tty2`, `pts/0`, `RDP-Tcp#3`); may be empty.
+    pub terminal: String,
+    /// Where a remote login came from; empty for a local one.
+    pub remote_host: String,
+    /// When the session began, in Unix milliseconds; 0 when the OS does not say.
+    pub login_time_ms: u64,
+}
+
+/// Who is logged in to the host.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LoginMetrics {
+    /// False when the agent cannot tell who is logged in (or predates the
+    /// logins collector): an empty `sessions` then means "unknown", not "no one".
+    pub available: bool,
+    pub sessions: Vec<LoginSession>,
+}
+
+impl LoginMetrics {
+    /// The accounts with at least one session, each once, sorted. One person
+    /// with several terminals is one user.
+    pub fn users(&self) -> Vec<&str> {
+        let mut users: Vec<&str> = self.sessions.iter().map(|session| session.username.as_str()).collect();
+        users.sort_unstable();
+        users.dedup();
+        users
+    }
+}
+
 /// The whole snapshot carried by one `METRICS` frame.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SystemMetrics {
@@ -105,6 +138,8 @@ pub struct SystemMetrics {
     pub hostname: String,
     pub platform: String,
     pub uptime_seconds: f64,
+    /// Wire element 12; absent from older agents (decodes as not available).
+    pub logins: LoginMetrics,
 }
 
 // ── CBOR codecs ──────────────────────────────────────────────────────────────
@@ -361,9 +396,50 @@ impl Wire for NetworkMetrics {
     }
 }
 
+impl Wire for LoginSession {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 4);
+        put_string(out, &self.username);
+        put_string(out, &self.terminal);
+        put_string(out, &self.remote_host);
+        put_uint64(out, self.login_time_ms);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 4, "Invalid LoginSession CBOR payload")?;
+        let username = seq.field(d, read_string)?;
+        let terminal = seq.field(d, read_string)?;
+        let remote_host = seq.field(d, read_string)?;
+        let login_time_ms = seq.field(d, read_uint64)?;
+        seq.finish(d)?;
+        Ok(Self {
+            username,
+            terminal,
+            remote_host,
+            login_time_ms,
+        })
+    }
+}
+
+impl Wire for LoginMetrics {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 2);
+        put_bool(out, self.available);
+        put_vec(out, &self.sessions);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 2, "Invalid LoginMetrics CBOR payload")?;
+        let available = seq.field(d, read_bool)?;
+        let sessions = seq.field(d, read_vec)?;
+        seq.finish(d)?;
+        Ok(Self { available, sessions })
+    }
+}
+
 impl Wire for SystemMetrics {
     fn encode(&self, out: &mut Vec<u8>) {
-        put_array(out, 11);
+        put_array(out, 12);
         self.cpu.encode(out);
         self.memory.encode(out);
         put_vec(out, &self.disks);
@@ -375,6 +451,7 @@ impl Wire for SystemMetrics {
         put_string(out, &self.hostname);
         put_string(out, &self.platform);
         put_double(out, self.uptime_seconds);
+        self.logins.encode(out);
     }
 
     fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
@@ -390,6 +467,8 @@ impl Wire for SystemMetrics {
         let hostname = seq.field(d, read_string)?;
         let platform = seq.field(d, read_string)?;
         let uptime_seconds = seq.field(d, read_double)?;
+        // Element 12 (logins) is absent from agents that predate it.
+        let logins = seq.optional(d, LoginMetrics::decode)?.unwrap_or_default();
         seq.finish(d)?;
         Ok(Self {
             cpu,
@@ -403,6 +482,7 @@ impl Wire for SystemMetrics {
             hostname,
             platform,
             uptime_seconds,
+            logins,
         })
     }
 }

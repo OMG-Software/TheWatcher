@@ -5,7 +5,8 @@ mod proto_common;
 
 use proto_common::*;
 use thewatcher::metrics::{
-    CpuMetrics, DiskMetrics, MemoryMetrics, NetworkMetrics, ProcessInfo, SystemMetrics, TemperatureMetrics,
+    CpuMetrics, DiskMetrics, LoginMetrics, LoginSession, MemoryMetrics, NetworkMetrics, ProcessInfo, SystemMetrics,
+    TemperatureMetrics,
 };
 use thewatcher::proto::{Frame, FrameType, ProtoError, Wire, decode_frame, encode_frame, pack, unpack};
 
@@ -94,6 +95,18 @@ fn network() -> NetworkMetrics {
     }
 }
 
+fn logins() -> LoginMetrics {
+    LoginMetrics {
+        available: true,
+        sessions: vec![LoginSession {
+            username: "alice".to_string(),
+            terminal: "pts/0".to_string(),
+            remote_host: "192.0.2.7".to_string(),
+            login_time_ms: 1_790_000_000_000,
+        }],
+    }
+}
+
 fn system() -> SystemMetrics {
     SystemMetrics {
         cpu: cpu(),
@@ -111,6 +124,7 @@ fn system() -> SystemMetrics {
         hostname: "h\u{f6}st-01".to_string(),
         platform: "linux".to_string(),
         uptime_seconds: 123_456.789,
+        logins: logins(),
     }
 }
 
@@ -439,10 +453,10 @@ fn given_a_non_bool_loopback_flag_when_unpacked_then_it_is_rejected() {
 
 #[test]
 fn given_an_outer_system_metrics_array_with_an_extra_element_when_unpacked_then_the_fields_are_kept() {
-    // GIVEN a packed SystemMetrics whose outer array header is bumped from 11 to 12 elements
+    // GIVEN a packed SystemMetrics whose outer array header is bumped from 12 to 13 elements
     let mut bytes = pack(&system());
-    assert_eq!(bytes[0], 0x8B);
-    bytes[0] = 0x8C;
+    assert_eq!(bytes[0], 0x8C);
+    bytes[0] = 0x8D;
     bytes.extend_from_slice(&text("future field"));
 
     // WHEN it is unpacked
@@ -693,4 +707,41 @@ fn given_vector_elements_of_the_wrong_kind_when_unpacked_then_it_is_rejected() {
         double(0.0),
     ]);
     assert_eq!(message(unpack::<SystemMetrics>(&system_bytes)), "Expected CBOR array");
+}
+
+// ── Logins ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn given_a_snapshot_from_an_agent_without_logins_when_unpacked_then_who_is_logged_in_is_unknown() {
+    // GIVEN the eleven elements older agents send: the current snapshot without its last element
+    let mut bytes = pack(&system());
+    let tail = pack(&logins()).len();
+    bytes.truncate(bytes.len() - tail);
+    assert_eq!(bytes[0], 0x8C, "a twelve-element array");
+    bytes[0] = 0x8B;
+
+    // WHEN it is unpacked
+    let decoded: SystemMetrics = unpack(&bytes).expect("an older snapshot decodes");
+
+    // THEN everything else is there, and the logins are "not available", not "no one"
+    assert_eq!(decoded.hostname, system().hostname);
+    assert!(!decoded.logins.available);
+    assert!(decoded.logins.sessions.is_empty());
+}
+
+#[test]
+fn given_several_sessions_of_one_account_when_users_are_listed_then_each_account_counts_once() {
+    // GIVEN three sessions of two accounts
+    let session = |name: &str| LoginSession {
+        username: name.to_string(),
+        ..LoginSession::default()
+    };
+    let logins = LoginMetrics {
+        available: true,
+        sessions: vec![session("bob"), session("alice"), session("bob")],
+    };
+
+    // WHEN the users are listed
+    // THEN each is there once, sorted
+    assert_eq!(logins.users(), ["alice", "bob"]);
 }

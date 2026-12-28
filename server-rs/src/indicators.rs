@@ -11,6 +11,8 @@ pub const DISK: &str = "disk";
 pub const NETWORK: &str = "network";
 /// "process:<name>"
 pub const PROCESS: &str = "process";
+/// Users logged in to the host.
+pub const LOGINS: &str = "logins";
 pub const HEARTBEAT: &str = "Heartbeat";
 
 /// One selectable indicator kind. `qualifier` names what follows the colon in
@@ -23,7 +25,7 @@ pub struct Kind {
     pub qualifier: &'static str,
 }
 
-pub const KINDS: [Kind; 6] = [
+pub const KINDS: [Kind; 7] = [
     Kind {
         name: CPU,
         label: "CPU",
@@ -48,6 +50,11 @@ pub const KINDS: [Kind; 6] = [
         name: PROCESS,
         label: "Watched processes",
         qualifier: "process",
+    },
+    Kind {
+        name: LOGINS,
+        label: "Logged-in users",
+        qualifier: "",
     },
     Kind {
         name: HEARTBEAT,
@@ -150,6 +157,7 @@ mod tests {
             "disk:/",
             "network:eth0",
             "process:nginx",
+            "logins",
             "Heartbeat",
             "heartbeat",
             "processes",
@@ -174,11 +182,14 @@ mod tests {
 
     #[test]
     fn given_the_listed_kinds_when_asked_if_known_then_exactly_those_are_known() {
-        // GIVEN the six selectable kinds
+        // GIVEN the seven selectable kinds
         // WHEN asked
-        // THEN each is known, in the C++ order, and other spellings are not
+        // THEN each is known, in table order, and other spellings are not
         let names: Vec<&str> = KINDS.iter().map(|kind| kind.name).collect();
-        assert_eq!(names, ["cpu", "memory", "disk", "network", "process", "Heartbeat"]);
+        assert_eq!(
+            names,
+            ["cpu", "memory", "disk", "network", "process", "logins", "Heartbeat"]
+        );
         assert!(names.iter().all(|name| is_known_kind(name)));
         assert!(!is_known_kind("heartbeat"));
         assert!(!is_known_kind("processes"));
@@ -187,10 +198,10 @@ mod tests {
     }
 
     #[test]
-    fn given_the_listed_kinds_when_their_labels_and_qualifiers_are_read_then_they_match_the_cpp_table() {
+    fn given_the_listed_kinds_when_their_labels_and_qualifiers_are_read_then_they_are_the_documented_ones() {
         // GIVEN the kinds table
         // WHEN read
-        // THEN labels and qualifiers are those of indicators.hpp
+        // THEN each has its label and qualifier
         let table: Vec<(&str, &str)> = KINDS.iter().map(|kind| (kind.label, kind.qualifier)).collect();
         assert_eq!(
             table,
@@ -200,6 +211,7 @@ mod tests {
                 ("Disk (every mount point)", "mount point"),
                 ("Network (every interface)", "interface"),
                 ("Watched processes", "process"),
+                ("Logged-in users", ""),
                 ("Agent offline (heartbeat)", ""),
             ]
         );

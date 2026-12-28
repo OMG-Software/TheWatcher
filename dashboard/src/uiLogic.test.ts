@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { NAV_ITEMS, levelLabel, colorLabel, isInsecureOrigin, parseInlineMarkdown, parseMarkdownBlocks, parseViewHash, safeMarkdownHref } from './uiLogic';
+import { NAV_ITEMS, levelLabel, colorLabel, isInsecureOrigin, parseInlineMarkdown, hostHash, parseHostHash, parseMarkdownBlocks, parseViewHash, safeMarkdownHref } from './uiLogic';
 
 describe('GIVEN dashboard navigation rules', () => {
   it('WHEN the nav item list is read THEN it matches the requested top-level order without pending enrollments', () => {
@@ -146,5 +146,15 @@ describe('GIVEN hostile runbook lines (Sonar S8786)', () => {
     expect(parseMarkdownBlocks('- ')).toEqual([{ type: 'paragraph', text: '-' }]);
     expect(parseMarkdownBlocks('#### big')).toEqual([{ type: 'paragraph', text: '#### big' }]);
     expect(parseMarkdownBlocks('## Title')).toEqual([{ type: 'heading', level: 2, text: 'Title' }]);
+  });
+});
+
+describe('GIVEN the hash of a host page', () => {
+  it.each(['agent-1', 'web 01/eu', 'høst#1'])('WHEN the hash of host %s is read back THEN it names the same host', (id) => {
+    expect(parseHostHash(hostHash(id))).toBe(id);
+  });
+
+  it('WHEN the hash is empty, a view, or broken THEN no host is open', () => {
+    for (const hash of ['', '#view-3', '#host-', '#host-%E0%A4%A']) expect(parseHostHash(hash)).toBeNull();
   });
 });

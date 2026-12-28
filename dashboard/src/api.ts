@@ -8,6 +8,7 @@ import type {
   GroupRecord,
   LogMatchRecord,
   MaintenanceWindowRecord,
+  MetricHistory,
   MetricsSnapshot,
   NewTenant,
   RetentionSettings,
@@ -453,6 +454,11 @@ export async function bulkArchiveAlerts(alertIds: number[], acting: ActingTenant
 
 export async function fetchMetricHistory(agentId: string, limit = 20, signal?: AbortSignal): Promise<MetricsSnapshot[]> {
   return fetchJson<MetricsSnapshot[]>(`/api/metrics/${encodeURIComponent(agentId)}?limit=${limit}`, false, signal);
+}
+
+/** The history of everything monitored on one host between two times (Unix milliseconds). */
+export async function fetchMetricSeries(agentId: string, since: number, until: number, signal?: AbortSignal): Promise<MetricHistory> {
+  return fetchJson<MetricHistory>(`/api/metrics/${encodeURIComponent(agentId)}/series?since=${since}&until=${until}`, false, signal);
 }
 
 export async function fetchMaintenanceWindows(signal?: AbortSignal): Promise<MaintenanceWindowRecord[]> {

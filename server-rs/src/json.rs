@@ -18,11 +18,12 @@
 
 use serde_json::{Map, Number, Value};
 use thewatcher::collector_config::{
-    AnomalyConfig, CollectorConfig, DiskMonitorConfig, LogMonitorConfig, NetworkInterfaceConfig, NetworkThresholds,
-    PercentThresholds, ProcessWatchConfig,
+    AnomalyConfig, CollectorConfig, DiskMonitorConfig, LogMonitorConfig, LoginMonitorConfig, NetworkInterfaceConfig,
+    NetworkThresholds, PercentThresholds, ProcessWatchConfig,
 };
 use thewatcher::metrics::{
-    CpuMetrics, DiskMetrics, MemoryMetrics, NetworkMetrics, ProcessInfo, SystemMetrics, TemperatureMetrics,
+    CpuMetrics, DiskMetrics, LoginMetrics, LoginSession, MemoryMetrics, NetworkMetrics, ProcessInfo, SystemMetrics,
+    TemperatureMetrics,
 };
 
 /// A malformed document or a value of the wrong type (a `json::exception` in
@@ -333,6 +334,13 @@ json_struct!(LogMonitorConfig {
     source: plain,
     target: plain
 });
+json_struct!(LoginMonitorConfig {
+    enabled: plain,
+    warning_users: plain,
+    degraded_users: plain,
+    critical_users: plain,
+    readings: plain
+});
 json_struct!(CollectorConfig {
     cpu: nested,
     memory: nested,
@@ -348,6 +356,7 @@ json_struct!(CollectorConfig {
     memory_anomaly: nested,
     stale_after_seconds: plain,
     logs: nested,
+    logins: nested,
 });
 
 json_writer!(CpuMetrics {
@@ -417,6 +426,16 @@ json_writer!(NetworkMetrics {
     is_up: plain,
     is_loopback: plain,
 });
+json_writer!(LoginSession {
+    username: plain,
+    terminal: plain,
+    remote_host: plain,
+    login_time_ms: plain
+});
+json_writer!(LoginMetrics {
+    available: plain,
+    sessions: nested
+});
 json_writer!(SystemMetrics {
     cpu: nested,
     memory: nested,
@@ -429,6 +448,7 @@ json_writer!(SystemMetrics {
     hostname: plain,
     platform: plain,
     uptime_seconds: float,
+    logins: nested,
 });
 
 #[cfg(test)]

@@ -223,7 +223,7 @@ the caller's tenant gets the status in the column, one of another tenant gets
 | `POST /api/agents/:id/approve`, `/reject` (scoped) | 401 | 200 (409 not pending) | 200 (409 not pending) | 403 |
 | `GET /api/agents`, `GET /api/metrics` | 401 | 200 | 200 | 200 |
 | `DELETE /api/agents/:id` (scoped) | 401 | 200 | 403 | 403 |
-| `GET /api/metrics/:id`, `/log-matches`, `/history`, `GET /api/uptime/:id` (scoped) | 401 | 200 | 200 | 200 |
+| `GET /api/metrics/:id`, `/series`, `/log-matches`, `/history`, `GET /api/uptime/:id` (scoped) | 401 | 200 | 200 | 200 |
 | `POST /api/agents/:id/` `command`, `set_interval`, `set_process_limit`, `thresholds`, `collector_config`, `maintenance`, `pause`, `resume`, `restart_collectors`, `disconnect`, `get_status`, `description`, `runbook` (scoped) | 401 | 200 | 200 (403 for a log monitor change) | 403 |
 | `GET /api/maintenance-windows`, `GET /api/silences`, `GET /api/indicators` | 401 | 200 | 200 | 200 |
 | `POST /api/maintenance-windows`, `POST /api/silences`, and `DELETE` of either (scoped; `*` allowed) | 401 | 200 | 200 | 403 |

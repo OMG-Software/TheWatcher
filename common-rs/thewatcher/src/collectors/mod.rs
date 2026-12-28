@@ -8,14 +8,18 @@ use crate::metrics::SystemMetrics;
 
 pub mod cpu;
 pub mod disk;
+#[cfg(target_os = "linux")]
+mod libsystemd;
 pub mod log;
+pub mod logins;
 pub mod memory;
 pub mod network;
 pub mod process;
 
 /// One source of metrics.
 pub trait Collector: Send {
-    /// Short name for logs: "cpu", "memory", "disk", "process", "network", "log".
+    /// Short name for logs: "cpu", "memory", "disk", "process", "network",
+    /// "logins", "log".
     fn name(&self) -> &'static str;
 
     /// Writes this collector's readings into `metrics`. An error is logged by

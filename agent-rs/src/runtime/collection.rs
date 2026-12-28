@@ -37,7 +37,7 @@ pub(super) fn run(shared: &Arc<Shared>) {
         for request in shared.collection.take() {
             match request {
                 CollectorRequest::ApplyConfig { process_limit, config } => {
-                    active_config = config;
+                    active_config = *config;
                     collectors.process_mut().set_limit(process_limit);
                     collectors.apply(&active_config);
                 }

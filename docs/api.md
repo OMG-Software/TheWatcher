@@ -191,6 +191,7 @@ and it has no upper bound other than the integer range.
 | `GET /api/alerts`, `GET /api/alerts/unacknowledged` | `offset` | 0 | none (0 or more) |
 | `GET /api/alerts`, `GET /api/alerts/unacknowledged` | `before_created_at` and `before_alert_id` | none | see below |
 | `GET /api/metrics/:id` | `limit` | 100 | 1000 |
+| `GET /api/metrics/:id/series` | `points` | 300 | 1000 |
 | `GET /api/agents/:id/history` | `limit` | 100 | 200 |
 | `GET /api/agents/:id/log-matches` | `limit` | 200 | 1000 |
 | `GET /api/uptime/:id` | `days` | 7 | 90 |
@@ -284,6 +285,30 @@ routes act in the caller's tenant, so a global admin names another tenant with
 | --- | --- | --- | --- |
 | `GET /api/metrics` | viewer | none | Array of `{agent_id, timestamp_ms, metrics}` for the latest sample of each of the tenant's agents. A row that cannot be decoded is logged and skipped. |
 | `GET /api/metrics/:id` | viewer, agent access | `?limit=` | Same shape, newest first, undecodable rows skipped. |
+| `GET /api/metrics/:id/series` | viewer, agent access | `?since=&until=&points=` (`since` and `until` in milliseconds, required) | The metric history as series, below. `400` when `since` is not before `until` or they are more than 366 days apart. |
+
+A series answer is `{agent_id, since, until, bucket_ms, sample_ms,
+collection_interval, samples, first_sample, last_sample, times, series}`. The
+window is cut into at most `points` buckets of `bucket_ms`, and `times` holds
+one time per bucket that has a reading. Each entry of `series` is `{measure,
+item, unit, avg, min, max, summary}`: `avg`, `min` and `max` have one value per
+entry of `times` (`null` without a reading), and `summary` is `{avg, min, max,
+p95, last}` over the whole window. `item` is the mount point, interface or
+process name, and empty for the host's own measures.
+
+| Unit | Measures |
+| --- | --- |
+| `percent` | `cpu`, `memory`, `swap`, `disk` |
+| `load` | `load_1m`, `load_5m`, `load_15m` |
+| `bytes_per_second` | `disk_read`, `disk_write` |
+| `mbps` | `network`, `network_in`, `network_out` |
+| `count` | `network_errors`, `network_drops`, `process`, `logins` |
+
+Load, swap, disk rates, errors and drops are left out when every reading is
+zero. At most 21,000 readings are used, a week of the default 30-second ones.
+A longer window uses one reading per `sample_ms`, spread evenly, so a short
+peak in it can be missed. History goes back only as far as
+`metrics_retention_days`.
 
 ## Alerts
 

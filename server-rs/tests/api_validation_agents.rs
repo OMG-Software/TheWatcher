@@ -67,6 +67,14 @@ fn given_an_admin_and_an_agent_when_a_query_value_is_malformed_then_it_is_a_400_
         "/api/metrics/a1?limit=0",
         "/api/agents/a1/history?limit=x",
         "/api/agents/a1/log-matches?limit=abc",
+        "/api/metrics/a1/series?points=0",
+        "/api/metrics/a1/series?since=yesterday",
+        "/api/metrics/a1/series?since=-1",
+        "/api/metrics/a1/series?since=",
+        "/api/metrics/a1/series?until=9999999999999999",
+        "/api/metrics/a1/series?since=2000&until=1000",
+        "/api/metrics/a1/series?since=1000&until=1000",
+        "/api/metrics/a1/series?since=0&until=31622400001",
         "/api/uptime/a1?days=abc",
         "/api/uptime/a1?days=0",
     ] {
@@ -327,6 +335,77 @@ fn given_a_corrupt_latest_metrics_row_when_the_corrupt_agents_history_is_request
     // THEN the response is 200 with the unreadable row skipped
     assert_eq!(res.status, 200);
     assert_eq!(res.json(), json!([]));
+}
+
+// ── Metric history ───────────────────────────────────────────────────────────
+
+#[test]
+fn given_an_agents_history_when_its_series_are_requested_then_each_monitored_thing_has_points_and_a_summary() {
+    // GIVEN an agent with readings a minute apart, one of them unreadable
+    let fx = admin_with_agent("graphed");
+    for (minute, usage_percent) in [(1, 10.0), (2, 20.0), (3, 60.5)] {
+        let mut metrics = SystemMetrics::default();
+        metrics.cpu.usage_percent = usage_percent;
+        metrics.logins.available = true;
+        fx.store
+            .insert_metrics(&MetricsRow {
+                agent_id: "graphed".to_string(),
+                timestamp_ms: minute * 60_000,
+                metrics_cbor: thewatcher::proto::pack(&metrics),
+            })
+            .unwrap();
+    }
+    fx.store
+        .insert_metrics(&MetricsRow {
+            agent_id: "graphed".to_string(),
+            timestamp_ms: 4 * 60_000,
+            metrics_cbor: vec![0xff, 0x00],
+        })
+        .unwrap();
+
+    // WHEN ten minutes of it are requested in ten points
+    let res = get(&fx, "/api/metrics/graphed/series?since=0&until=600000&points=10");
+
+    // THEN the readable readings are the points
+    assert_eq!(res.status, 200);
+    let body = res.json();
+    assert_eq!(body["agent_id"], "graphed");
+    assert_eq!((&body["since"], &body["until"]), (&json!(0), &json!(600_000)));
+    assert_eq!((&body["bucket_ms"], &body["sample_ms"]), (&json!(60_000), &json!(29)));
+    assert_eq!(body["samples"], 3);
+    assert_eq!(
+        (&body["first_sample"], &body["last_sample"]),
+        (&json!(60_000), &json!(180_000))
+    );
+    assert_eq!(body["times"], json!([60_000, 120_000, 180_000]));
+    let series = body["series"].as_array().unwrap();
+    let measures: Vec<&str> = series.iter().map(|one| one["measure"].as_str().unwrap()).collect();
+    assert_eq!(measures, ["cpu", "memory", "logins"]);
+    assert_eq!(series[0]["unit"], "percent");
+    assert_eq!(series[0]["max"], json!([10.0, 20.0, 60.5]));
+    assert_eq!(
+        series[0]["summary"],
+        json!({ "avg": 30.167, "min": 10.0, "max": 60.5, "p95": 60.5, "last": 60.5 })
+    );
+}
+
+#[test]
+fn given_an_agent_without_readings_when_its_series_are_requested_then_the_last_day_is_empty() {
+    // GIVEN an agent that never reported
+    let fx = admin_with_agent("silent");
+
+    // WHEN its series are requested without a window
+    let res = get(&fx, "/api/metrics/silent/series");
+
+    // THEN the window is the last 24 hours, and holds nothing
+    assert_eq!(res.status, 200);
+    let body = res.json();
+    assert_eq!(
+        body["until"].as_i64().unwrap() - body["since"].as_i64().unwrap(),
+        86_400_000
+    );
+    assert_eq!((&body["samples"], &body["first_sample"]), (&json!(0), &json!(null)));
+    assert_eq!((&body["times"], &body["series"]), (&json!([]), &json!([])));
 }
 
 // ── Deleting an agent leaves nothing behind ──────────────────────────────────

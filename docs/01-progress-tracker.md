@@ -53,7 +53,7 @@ Status: in progress.
   that would otherwise be easy to undo by accident; see [the index](adr/index.md).
 - A Rust implementation of the agent (`agent-rs/`) has full parity with the
   C++ agent (enrollment and key pinning, the CURVE data plane, commands and
-  config updates, the outbox, all six collectors, `--init-config`, the Windows
+  config updates, the outbox, all seven collectors, `--init-config`, the Windows
   service) and is what the Linux packages and the Windows installer ship. The
   C++ agent stays for FreeBSD and other Unix systems (docs/rust-agent.md).
 - The server is rewritten in Rust (`server-rs`, docs/rust-server.md) as a

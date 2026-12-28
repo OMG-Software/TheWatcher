@@ -183,6 +183,22 @@ export function parseViewHash(hash: string): number | null {
   return match ? parseInt(match[1], 10) : null;
 }
 
+/** The URL hash of a host's own page. */
+export function hostHash(agentId: string): string {
+  return `#host-${encodeURIComponent(agentId)}`;
+}
+
+/** Reads the agent id from a `#host-<id>` URL hash, or null when absent or malformed. */
+export function parseHostHash(hash: string): string | null {
+  const encoded = hash.match(/^#host-(.+)$/)?.[1];
+  if (!encoded) return null;
+  try {
+    return decodeURIComponent(encoded);
+  } catch {
+    return null; // a stray % in a hand-typed address
+  }
+}
+
 /**
  * True when the page is served over plain HTTP from a non-local host. The
  * session cookie is `Secure`, so the browser drops it there and every call

@@ -6,8 +6,8 @@ mod proto_common;
 
 use proto_common::*;
 use thewatcher::collector_config::{
-    AnomalyConfig, CollectorConfig, DiskMonitorConfig, LogMonitorConfig, LogSource, NetworkInterfaceConfig,
-    NetworkThresholds, PercentThresholds, ProcessWatchConfig,
+    AnomalyConfig, CollectorConfig, DiskMonitorConfig, LogMonitorConfig, LogSource, LoginMonitorConfig,
+    NetworkInterfaceConfig, NetworkThresholds, PercentThresholds, ProcessWatchConfig,
 };
 use thewatcher::commands::{
     AckMessage, CommandMessage, CommandType, ConfigUpdate, SetIntervalArgs, SetProcessLimitArgs,
@@ -333,6 +333,13 @@ fn collector_config() -> CollectorConfig {
         },
         stale_after_seconds: 600,
         logs: vec![log_cfg()],
+        logins: LoginMonitorConfig {
+            enabled: false,
+            warning_users: 1,
+            degraded_users: 2,
+            critical_users: 3,
+            readings: 4,
+        },
     }
 }
 
@@ -353,7 +360,7 @@ fn given_every_collector_config_struct_with_non_default_values_when_round_trippe
 }
 
 #[test]
-fn given_a_collector_config_when_encoded_then_it_is_the_fourteen_element_libcbor_layout() {
+fn given_a_collector_config_when_encoded_then_it_is_the_fifteen_element_libcbor_layout() {
     // GIVEN the default collector config
     let encoded = pack(&CollectorConfig::default());
 
@@ -374,6 +381,7 @@ fn given_a_collector_config_when_encoded_then_it_is_the_fourteen_element_libcbor
         anomaly,
         uint_wide(0),
         array(&[]),
+        array(&[boolean(true), uint_wide(0), uint_wide(0), uint_wide(1), uint_wide(1)]),
     ]);
 
     // THEN the bytes are identical
@@ -536,7 +544,7 @@ fn given_a_collector_config_with_one_trailing_anomaly_element_when_unpacked_then
 
 #[test]
 fn given_a_collector_config_with_extra_trailing_elements_when_unpacked_then_they_are_ignored() {
-    // GIVEN fourteen known elements plus two unknown ones, one nested
+    // GIVEN fifteen known elements plus two unknown ones, one nested
     let tail = vec![
         array(&[double(2.0), uint(6)]),
         array(&[double(3.0), uint(7)]),
@@ -551,6 +559,7 @@ fn given_a_collector_config_with_extra_trailing_elements_when_unpacked_then_they
             text(""),
             uint(1),
         ])]),
+        array(&[boolean(false), uint(1), uint(2), uint(3), uint(4), text("future")]),
         array(&[uint(1), array(&[uint(2)])]),
         text("future"),
     ];
@@ -562,6 +571,7 @@ fn given_a_collector_config_with_extra_trailing_elements_when_unpacked_then_they
     assert_eq!(decoded.logs.len(), 1);
     assert_eq!(decoded.logs[0].path, "/log");
     assert_eq!(decoded.stale_after_seconds, 90);
+    assert_eq!((decoded.logins.enabled, decoded.logins.critical_users), (false, 3));
 }
 
 #[test]

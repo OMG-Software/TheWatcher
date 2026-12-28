@@ -523,7 +523,7 @@ fn given_a_signed_in_server_when_the_indicators_are_requested_then_the_kinds_the
         .iter()
         .map(|kind| kind["name"].as_str().expect("a name"))
         .collect();
-    for wanted in ["cpu", "memory", "disk", "network", "process", "Heartbeat"] {
+    for wanted in ["cpu", "memory", "disk", "network", "process", "logins", "Heartbeat"] {
         assert!(names.contains(&wanted), "{wanted} is missing from {names:?}");
     }
 }

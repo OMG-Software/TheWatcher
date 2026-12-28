@@ -7,6 +7,24 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- **A light for logged-in users.** Agents report who is logged in, and every
+  host has a Logins light: green when no one is, red when one or more users
+  are. The alert names them, with the terminal and the address they came from
+  (`1 user logged in: alice (pts/0 from 192.0.2.1)`), and a user who logs in
+  while the light is already on raises an alert of their own. The number of
+  users for each status, the readings a login must last, and whether logins
+  are watched at all are set per host in Configure (`collector_config.logins`).
+  An agent from before this release shows a grey light until it is upgraded.
+- **A page for each host, with graphs.** Clicking a host in Monitoring opens a
+  page with a graph of everything measured on it: CPU, load, memory, swap,
+  disks, network interfaces, watched processes, logged-in users, and when it
+  was reporting. The time frame is the last hour to the last 90 days, or any
+  two times up to 366 days apart. Each graph shows the average, 95th
+  percentile, lowest and highest reading and the configured limits, so a limit
+  can be set from what is normal for that host. The arrow beside a host's name
+  still expands its row.
+- `GET /api/metrics/:id/series?since=&until=&points=` answers an agent's
+  metric history as series ready to draw.
 - Tenants. Every user, agent, silence, maintenance window, runbook and view
   belongs to one tenant, and an alert to its agent's tenant. A user sees and
   changes only their own tenant's records; a request that names another
