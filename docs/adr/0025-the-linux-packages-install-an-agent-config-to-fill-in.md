@@ -28,7 +28,7 @@ its built-in default is `127.0.0.1`. Until now "there is no config file" was the
   systemd's `ExecCondition` (the unit is skipped, not failed) and OpenRC's `start_pre`.
 - Running the setup with `THEWATCHER_SERVER` set still works and replaces a config
   that has a placeholder left. If that had been edited it is kept as
-  `TheWatcherAgent.conf.unfinished`.
+  `TheWatcherAgent.conf.unfinished.` and six random characters.
 
 ## Alternatives considered
 

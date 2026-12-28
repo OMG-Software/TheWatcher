@@ -142,7 +142,9 @@ describe('GIVEN a host page opened by its address', () => {
     open(new FakeApi('admin').on(`GET ${SERIES}`, ok(history({ sample_ms }))));
 
     await card('CPU usage');
-    expect(screen.queryAllByText(/at most one reading every 45 seconds is used/)).toHaveLength(said ? 1 : 0);
+    const notices = screen.queryAllByText(/at most one reading every/);
+    expect(notices).toHaveLength(said ? 1 : 0);
+    if (said) expect(notices[0]).toHaveTextContent('at most one reading every 45 seconds is used');
   });
 
   it('WHEN a point stands alone THEN its lowest and highest reading are drawn too', async () => {

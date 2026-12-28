@@ -661,8 +661,15 @@ ENROLLMENT_TOKEN=YOUR_TOKEN
 sudo systemctl start thewatcher-agent
 ```
 
-The service does not start while either placeholder is left; `systemctl status
-thewatcher-agent` and the journal then say what is missing
+On Alpine, which uses OpenRC:
+
+```bash
+sudo rc-service thewatcher-agent start
+```
+
+The service does not start while either placeholder is left. With systemd,
+`systemctl status thewatcher-agent` and the journal then say what is missing; with
+OpenRC the start command itself does
 ([ADR-0025](adr/0025-the-linux-packages-install-an-agent-config-to-fill-in.md)).
 
 To do it in one step, for example from a script, give the values in the environment
@@ -705,7 +712,8 @@ are left alone: open the ports yourself.
 
 **Logs.** On Linux the services log to `/var/log/thewatcher/TheWatcherServer.log` and
 `/var/log/thewatcher-agent/TheWatcherAgent.log` (and to the journal). Packages before
-0.13.0 logged beside the config in `/etc`; an upgrade moves those files. A unit you
+0.13.0 logged beside the config in `/etc`; an upgrade moves those files, and stops a
+running service while it does. A unit you
 replaced, or an `ExecStart` you overrode with `systemctl edit`, keeps logging beside
 the config until you add `--log-dir` to it.
 

@@ -69,12 +69,14 @@ case "$1" in
   start|restart)
     [ -z "${FAIL_START:-}" ] || exit 1
     mkdir -p "$STATE/active"; : > "$STATE/active/$last" ;;
-  disable) rm -f "$STATE/active/$last" ;;
+  stop|disable) rm -f "$STATE/active/$last" ;;
   *) exit 0 ;;
 esac
 """,
     "deb-systemd-invoke": """
 for last; do :; done
+[ -z "${POLICY_DENIES:-}" ] || exit 0
+[ "$1" != stop ] || { rm -f "$STATE/active/$last"; exit 0; }
 [ -z "${FAIL_START:-}" ] || exit 1
 mkdir -p "$STATE/active"; : > "$STATE/active/$last"
 """,
@@ -1421,8 +1423,21 @@ class GivenAnAgentConfigToFillIn(HostCase):
         self.fill_in(token="YOUR_TOKEN")
         self.host.run("agent", "install", THEWATCHER_SERVER="monitor.example", ENROLLMENT_TOKEN="abc123")
         self.assertEqual(self.conf.read_text(encoding="utf-8"), "created by --init-config\n")
-        kept = self.conf.with_name("TheWatcherAgent.conf.unfinished")
+        [kept] = self.conf.parent.glob("TheWatcherAgent.conf.unfinished.*")
         self.assertIn("THEWATCHER_SERVER=monitor.example", kept.read_text(encoding="utf-8"))
+
+    def test_when_an_edited_template_is_set_aside_then_no_earlier_file_or_link_is_in_its_way(self):
+        elsewhere = self.host.root / "elsewhere"
+        elsewhere.mkdir()
+        link = self.conf.with_name("TheWatcherAgent.conf.unfinished")
+        link.symlink_to(elsewhere)
+        for server in ("first.example", "second.example"):
+            self.conf.write_text(f"THEWATCHER_SERVER={server}\nENROLLMENT_TOKEN=YOUR_TOKEN\n", encoding="utf-8")
+            result = self.host.run("agent", "install", THEWATCHER_SERVER="monitor.example", ENROLLMENT_TOKEN="abc123")
+            self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(list(elsewhere.iterdir()), [])
+        kept = sorted(p.read_text(encoding="utf-8") for p in self.conf.parent.glob("TheWatcherAgent.conf.unfinished.*"))
+        self.assertEqual([text.splitlines()[0] for text in kept], ["THEWATCHER_SERVER=first.example", "THEWATCHER_SERVER=second.example"])
 
     def test_when_the_values_are_refused_then_the_template_is_still_there(self):
         before = self.conf.read_text(encoding="utf-8")
@@ -1464,6 +1479,46 @@ class GivenLogsBesideTheConfig(HostCase):
             self.assertNotIn("not found", result.stderr)
             self.assertEqual(stat.S_IMODE(logs.stat().st_mode), 0o750)
             self.assertTrue(any(f"-R {directory}:{directory}" in c and c.endswith(f"var/log/{directory}") for c in self.host.calls_to("chown")))
+
+    def add_running_agent_with_a_log(self):
+        self.host.add_user("thewatcher-agent")
+        self.host.add_config("etc/thewatcher-agent", "TheWatcherAgent.conf", "THEWATCHER_SERVER=chosen.example\n")
+        self.host.mark_active("thewatcher-agent")
+        return self.host.add_config("etc/thewatcher-agent", "TheWatcherAgent.log", "live\n")
+
+    def service_calls(self, command="systemctl"):
+        verbs = tuple(f"{command} {verb} " for verb in ("stop", "start", "restart"))
+        return [call for call in self.host.calls() if call.startswith(verbs)]
+
+    def test_when_the_service_runs_then_it_is_stopped_for_the_move_and_started_once(self):
+        """Its later lines would go to the removed file when /var/log is another filesystem."""
+        old = self.add_running_agent_with_a_log()
+        self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+        self.assertFalse(old.exists())
+        self.assertEqual(self.service_calls(), ["systemctl stop thewatcher-agent", "systemctl start thewatcher-agent"])
+        # With nothing left to move, the next upgrade only restarts it.
+        self.host.call_log.write_text("", encoding="utf-8")
+        self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+        self.assertEqual(self.service_calls(), ["systemctl restart thewatcher-agent"])
+
+    def test_when_a_step_after_the_move_fails_then_the_service_is_started_again(self):
+        self.add_running_agent_with_a_log()
+        self.assertNotEqual(self.host.run("agent", "upgrade", FAIL_HANDOVER="1").returncode, 0)
+        self.assertEqual(self.service_calls(), ["systemctl stop thewatcher-agent", "systemctl start thewatcher-agent"])
+
+    def test_when_the_service_was_stopped_then_the_logs_move_and_it_stays_stopped(self):
+        old = self.add_running_agent_with_a_log()
+        (self.host.state / "active" / "thewatcher-agent").unlink()
+        self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+        self.assertFalse(old.exists())
+        self.assertEqual(self.service_calls(), [])
+
+    def test_when_policy_does_not_let_the_service_stop_then_its_log_is_left_alone(self):
+        old = self.add_running_agent_with_a_log()
+        result = self.host.run("agent", "upgrade", DPKG_MAINTSCRIPT_NAME="postinst", POLICY_DENIES="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(old.read_text(encoding="utf-8"), "live\n")
+        self.assertIn("could not stop thewatcher-agent", result.stdout + result.stderr)
 
     def test_when_the_new_log_exists_or_the_old_one_is_a_link_then_neither_is_moved(self):
         self.host.add_user("thewatcher-agent")

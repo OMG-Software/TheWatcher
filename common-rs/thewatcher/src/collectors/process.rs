@@ -111,6 +111,15 @@ fn active_watches(watches: &[ProcessWatchConfig]) -> impl Iterator<Item = &Proce
     watches.iter().filter(|watch| watch.enabled && !watch.name.is_empty())
 }
 
+/// The names of the active watches when any process was listed at all. None
+/// means the list could not be read, so nothing was looked for.
+pub fn watches_looked_for(discovered: usize, watches: &[ProcessWatchConfig]) -> Vec<String> {
+    if discovered == 0 {
+        return Vec::new();
+    }
+    active_watches(watches).map(|watch| watch.name.clone()).collect()
+}
+
 /// Top `limit` processes by `cpu_percent`, plus every process matching an
 /// enabled watch. A process matching a watch is reported under the watch's
 /// name so the dashboard's exact-name count sees it.
@@ -276,7 +285,7 @@ impl Collector for ProcessCollector {
                 num_threads: p.num_threads,
             })
             .collect();
-        metrics.watched_processes = active_watches(&self.watches).map(|w| w.name.clone()).collect();
+        metrics.watched_processes = watches_looked_for(discovered, &self.watches);
 
         log::trace!(
             "Process collector updated discovered={discovered} reported={} limit={} watches={}",

@@ -88,6 +88,8 @@ root="${THEWATCHER_ROOT:-}"
 binary="${root}/usr/bin/${binary_name}"
 conf_dir="${root}${config_dir}"
 conf="${conf_dir}/${config_name}"
+# Set while the running service is stopped to move its logs (see at_exit).
+stopped=
 # The agent config with placeholders that the package ships (packaging/linux).
 template="${root}/usr/share/thewatcher-agent/TheWatcherAgent.conf"
 # The install marker: a file that exists only while an install is in progress. It is
@@ -171,6 +173,14 @@ service_start() {
     case "${flavour}" in
         systemd) systemctl_invoke start ;;
         openrc) rc-service "${service}" start ;;
+        *) return 1 ;;
+    esac
+}
+
+service_stop() {
+    case "${flavour}" in
+        systemd) systemctl_invoke stop ;;
+        openrc) rc-service "${service}" stop ;;
         *) return 1 ;;
     esac
 }
@@ -279,7 +289,8 @@ config_unfilled() {
 # One that was edited is kept beside it. --init-config leaves an existing file alone,
 # so the template steps aside first, and comes back when the values are refused.
 replace_unfilled_config() {
-    unfilled="${conf}.unfinished"
+    # A new file, so neither one kept earlier nor a link the service user made is in the way.
+    unfilled=$(mktemp "${conf}.unfinished.XXXXXX") || die "could not set the unfinished config aside"
     mv -f "${conf}" "${unfilled}"
     # A subshell, because create_config ends the script when it fails.
     if ! (create_config); then
@@ -290,8 +301,14 @@ replace_unfilled_config() {
     if [ "$(cksum <"${unfilled}")" = "$(cksum <"${template}")" ]; then
         rm -f "${unfilled}"
     else
-        say "kept the unfinished config as ${config_dir}/${config_name}.unfinished"
+        say "kept the unfinished config as ${config_dir}/${unfilled##*/}"
     fi
+}
+
+# True for a log beside the config that has no counterpart in the log directory yet.
+log_to_move() {
+    new_log="${logs}/${1##*/}"
+    [ -f "$1" ] && [ ! -L "$1" ] && [ ! -e "${new_log}" ] && [ ! -L "${new_log}" ]
 }
 
 # The log directory, and in it the logs that packages before 0.13.0 kept beside the
@@ -303,10 +320,19 @@ prepare_logs() {
     chown root:root "${logs}"
     chmod 0750 "${logs}"
     for old_log in "${conf_dir}/${binary_name}.log" "${conf_dir}/${binary_name}.log".*; do
-        new_log="${logs}/${old_log##*/}"
-        if [ -f "${old_log}" ] && [ ! -L "${old_log}" ] && [ ! -e "${new_log}" ] && [ ! -L "${new_log}" ]; then
-            mv "${old_log}" "${new_log}" || warn "could not move ${old_log} to ${log_dir}"
+        log_to_move "${old_log}" || continue
+        # A running service would go on writing to the old file, and those lines would be
+        # lost when /var/log is another filesystem. do_upgrade starts it again.
+        if service_active; then
+            service_stop || true
+            # policy-rc.d can refuse without an error.
+            if service_active; then
+                warn "could not stop ${service}, so its earlier logs stay in ${config_dir}"
+                break
+            fi
+            stopped=1
         fi
+        mv "${old_log}" "${logs}/" || warn "could not move ${old_log} to ${log_dir}"
     done
     # A moved file keeps the SELinux label it had in /etc.
     if command -v restorecon >/dev/null 2>&1; then
@@ -870,6 +896,15 @@ show_initial_password() {
     printf '%s\n' "${rule}"
 }
 
+# However the script ends. A service stopped to move its logs is started again when a
+# later step failed, because a retry would find it stopped and leave it so.
+at_exit() {
+    if [ -n "${stopped}" ]; then
+        service_start || warn "could not start ${service} again; see: $(start_hint)"
+    fi
+    show_initial_password
+}
+
 tell_agent_how_to_finish() {
     say "enabled, but not started: it needs your server's address and an enrollment token."
     echo "  To finish, replace YOUR_SERVER and YOUR_TOKEN in the config, then start the agent:"
@@ -912,6 +947,7 @@ install_steps() {
     if [ ! -e "${conf}" ] || config_unfilled; then
         tell_agent_how_to_finish
     elif init_running; then
+        stopped=
         service_start || warn "could not start ${service}; see: $(start_hint)"
     else
         say "enabled; it starts at the next boot, or now with: $(start_hint)"
@@ -935,7 +971,10 @@ do_upgrade() {
         fw_retry=1
         open_firewall
     fi
-    if service_active; then
+    if [ -n "${stopped}" ]; then
+        stopped=
+        service_start || warn "could not start ${service} again; see: $(start_hint)"
+    elif service_active; then
         service_restart || warn "could not restart ${service} onto the new version; see: $(start_hint)"
     fi
 }
@@ -979,9 +1018,7 @@ if [ "${action}" = configured ]; then
     exit 0
 fi
 
-if [ "${component}" = server ]; then
-    trap show_initial_password EXIT
-fi
+trap at_exit EXIT
 
 case "${action}" in
     install) do_install ;;

@@ -114,9 +114,11 @@ sees the token on the dashboard's Agents page. The agent needs it: the server
 refuses a new agent that sends none
 ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
 
-Without `THEWATCHER_SERVER` the package installs
-`/etc/thewatcher-agent/TheWatcherAgent.conf` with placeholders for the address and
-the token, and the service is enabled but not started: fill them in and start it.
+Without `THEWATCHER_SERVER` the service is enabled but not started. The Linux
+packages then install `/etc/thewatcher-agent/TheWatcherAgent.conf` with placeholders
+for the address and the token: fill them in and start the service. The FreeBSD
+package installs no config: finish with its setup helper, as in
+[Installation](installation.md#installing-a-package).
 
 On Windows, run `thewatcher-agent-windows-x86_64.exe` or
 `thewatcher-server-windows-x86_64.exe` as Administrator. Each creates its
