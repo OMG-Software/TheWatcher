@@ -3,12 +3,12 @@
 
 description="TheWatcher agent"
 command="/usr/bin/TheWatcherAgent"
-command_args="--config /etc/thewatcher-agent/TheWatcherAgent.conf"
+command_args="--config /etc/thewatcher-agent/TheWatcherAgent.conf --log-dir /var/log/thewatcher-agent"
 command_user="thewatcher-agent:thewatcher-agent"
 
-# An agent installed without a server address has no config yet. start_pre
-# refuses to start it until one exists, instead of the agent creating a config
-# that points at 127.0.0.1. It is not required_files: openrc-run checks that for
+# An agent installed without a server address has a config with placeholders.
+# start_pre refuses to start it until they are filled in, and without a config,
+# for which the agent would create one that points at 127.0.0.1. It is not required_files: openrc-run checks that for
 # every command, stop and status included, so a missing config would make
 # `rc-service thewatcher-agent stop` fail before it signalled anything.
 
@@ -19,14 +19,18 @@ command_user="thewatcher-agent:thewatcher-agent"
 command_background=true
 pidfile="/run/${RC_SVCNAME}.pid"
 
-# The agent writes its own log file beside its config, so nothing is captured
-# from stdout.
+# The agent writes its own log file, so nothing is captured from stdout.
 
 start_pre() {
 	if [ ! -r "/etc/thewatcher-agent/TheWatcherAgent.conf" ]; then
 		eerror "/etc/thewatcher-agent/TheWatcherAgent.conf is missing or not readable: set the server address first"
 		return 1
 	fi
+	if ! /usr/lib/thewatcher/service-setup-agent agent configured; then
+		eerror "the agent's config is not filled in yet"
+		return 1
+	fi
+	checkpath --directory --mode 0750 --owner thewatcher-agent:thewatcher-agent /var/log/thewatcher-agent
 }
 
 depend() {

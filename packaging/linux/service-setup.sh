@@ -7,6 +7,7 @@
 # every Linux package (see scripts/release/release_tool.py):
 #
 #   service-setup-<component> server|agent install|upgrade|remove
+#   service-setup-agent agent configured
 #
 #   install   First install: create the service user and directories, create the
 #             config, enable the service, start it, and (server) open the agent
@@ -18,15 +19,18 @@
 #             user (the package never set the service up) or when an install
 #             began and did not finish (see "The install marker" below): the
 #             package manager retries a failed install as an upgrade.
-#   remove    Stop and disable the service. Config, data and the user are kept.
+#   remove    Stop and disable the service. Config, data, logs and the user are kept.
+#   configured  Succeeds unless the agent's config still has a placeholder. The service
+#             definitions ask this before they start the agent; it changes nothing.
 #
 # The agent needs the address of the server, which only the administrator knows:
 #   THEWATCHER_SERVER=<host>   host name or IP address of the TheWatcher server
 #   ENROLLMENT_TOKEN=<token>   the enrollment token of the tenant the agent joins
 #                              (its admins see it on the dashboard's Agents page)
 # are read from the environment, or an existing config is used. Without either,
-# the agent service is enabled but not started, and the message printed says how
-# to finish. Running `install` again with the variables set completes the setup.
+# the agent gets a config with a placeholder for each (ADR-0025), its service is
+# enabled but not started, and the message printed says how to finish: fill in the
+# file, or run `install` again with the variables set.
 #
 # Every step is idempotent: package managers run these scripts on every upgrade.
 # Failing to create the user, directories or config is fatal (the package is
@@ -43,7 +47,7 @@ DATA_PORT=5555
 ENROLLMENT_PORT=5556
 
 usage() {
-    echo "usage: $0 server|agent install|upgrade|remove" >&2
+    echo "usage: $0 server|agent install|upgrade|remove, or agent configured" >&2
     exit 2
 }
 
@@ -59,6 +63,7 @@ case "${component}" in
         config_dir=/etc/thewatcher
         config_name=TheWatcherServer.conf
         data_dir=/var/lib/thewatcher
+        log_dir=/var/log/thewatcher
         ;;
     agent)
         service=thewatcher-agent
@@ -67,11 +72,13 @@ case "${component}" in
         config_dir=/etc/thewatcher-agent
         config_name=TheWatcherAgent.conf
         data_dir=
+        log_dir=/var/log/thewatcher-agent
         ;;
     *) usage ;;
 esac
 case "${action}" in
     install | upgrade | remove) ;;
+    configured) [ "${component}" = agent ] || usage ;;
     *) usage ;;
 esac
 
@@ -81,6 +88,8 @@ root="${THEWATCHER_ROOT:-}"
 binary="${root}/usr/bin/${binary_name}"
 conf_dir="${root}${config_dir}"
 conf="${conf_dir}/${config_name}"
+# The agent config with placeholders that the package ships (packaging/linux).
+template="${root}/usr/share/thewatcher-agent/TheWatcherAgent.conf"
 # The install marker: a file that exists only while an install is in progress. It is
 # written before the first thing an install does and removed after the last step that
 # can stop it, so its presence means the last install did not finish. It is what tells
@@ -224,7 +233,8 @@ ensure_user() {
 # Creates the config with the binary's own --init-config, which writes the
 # CURVE key pair and the secure defaults and never overwrites an existing file.
 # The server always gets one. The agent needs the server's address, so without
-# THEWATCHER_SERVER (and without a config already in place) it gets none.
+# THEWATCHER_SERVER (and without a config already in place) it gets the template,
+# whose placeholders keep the service from starting until they are filled in.
 create_config() {
     if [ "${component}" = server ]; then
         # A password file left from an earlier install is replaced only when --init-config
@@ -242,6 +252,7 @@ create_config() {
         return 0
     fi
     if [ -z "${THEWATCHER_SERVER:-}" ]; then
+        cp "${template}" "${conf}" || die "could not create ${config_dir}/${config_name}"
         return 0
     fi
     if [ -n "${ENROLLMENT_TOKEN:-}" ]; then
@@ -256,6 +267,51 @@ create_config() {
             "the enrollment token of the agent's tenant (its admins see it on the dashboard's Agents page)," \
             "to ${config_dir}/${config_name} and restart the agent"
     fi
+}
+
+# True while the agent's config still has a placeholder of the template.
+config_unfilled() {
+    [ "${component}" = agent ] && [ -r "${conf}" ] &&
+        tr -d ' \t\r' <"${conf}" | grep -Eqx 'THEWATCHER_SERVER=YOUR_SERVER|ENROLLMENT_TOKEN=YOUR_TOKEN'
+}
+
+# Makes the config from THEWATCHER_SERVER in place of a template nobody finished.
+# One that was edited is kept beside it. --init-config leaves an existing file alone,
+# so the template steps aside first, and comes back when the values are refused.
+replace_unfilled_config() {
+    unfilled="${conf}.unfinished"
+    mv -f "${conf}" "${unfilled}"
+    # A subshell, because create_config ends the script when it fails.
+    if ! (create_config); then
+        mv -f "${unfilled}" "${conf}"
+        exit 1
+    fi
+    if cmp -s "${unfilled}" "${template}"; then
+        rm -f "${unfilled}"
+    else
+        say "kept the unfinished config as ${config_dir}/${config_name}.unfinished"
+    fi
+}
+
+# The log directory, and in it the logs that packages before 0.13.0 kept beside the
+# config. A log that is there already is not replaced.
+prepare_logs() {
+    logs="${root}${log_dir}"
+    mkdir -p "${logs}"
+    # Taken back first, like the config directory: see prepare_files.
+    chown root:root "${logs}"
+    chmod 0750 "${logs}"
+    for old_log in "${conf_dir}/${binary_name}.log" "${conf_dir}/${binary_name}.log".*; do
+        new_log="${logs}/${old_log##*/}"
+        if [ -f "${old_log}" ] && [ ! -L "${old_log}" ] && [ ! -e "${new_log}" ] && [ ! -L "${new_log}" ]; then
+            mv "${old_log}" "${new_log}" || warn "could not move ${old_log} to ${log_dir}"
+        fi
+    done
+    # A moved file keeps the SELinux label it had in /etc.
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -R "${logs}" || true
+    fi
+    chown -R "${user}:${user}" "${logs}"
 }
 
 # Directories and config, owned by the service user. The server accepts a config
@@ -279,11 +335,14 @@ prepare_files() {
     else
         if [ ! -e "${conf}" ]; then
             create_config
+        elif [ -n "${THEWATCHER_SERVER:-}" ] && config_unfilled; then
+            replace_unfilled_config
         fi
         if [ -e "${conf}" ]; then
             chmod 0600 "${conf}"
         fi
     fi
+    prepare_logs
     chown -R "${user}:${user}" "${conf_dir}"
     if [ -n "${data_dir}" ]; then
         chown -R "${user}:${user}" "${root}${data_dir}"
@@ -811,13 +870,13 @@ show_initial_password() {
 }
 
 tell_agent_how_to_finish() {
-    say "enabled, but not started: no server address is set."
-    echo "  To finish, run this with your server's address and the enrollment token of the agent's"
-    echo "  tenant (its admins see it on the dashboard's Agents page):"
+    say "enabled, but not started: it needs your server's address and an enrollment token."
+    echo "  To finish, replace YOUR_SERVER and YOUR_TOKEN in the config, then start the agent:"
+    echo "    sudoedit ${config_dir}/${config_name}"
+    echo "    sudo $(start_hint)"
+    echo "  The token is that of the agent's tenant (its admins see it on the dashboard's Agents page)."
+    echo "  Or do both in one command:"
     echo "    sudo THEWATCHER_SERVER=YOUR_SERVER ENROLLMENT_TOKEN=YOUR_TOKEN ${helper_path} agent install"
-    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER and a line"
-    echo "  ENROLLMENT_TOKEN=YOUR_TOKEN, and run:"
-    echo "    $(start_hint)"
 }
 
 begin_install() {
@@ -849,7 +908,7 @@ install_steps() {
         open_firewall
     fi
 
-    if [ ! -e "${conf}" ]; then
+    if [ ! -e "${conf}" ] || config_unfilled; then
         tell_agent_how_to_finish
     elif init_running; then
         service_start || warn "could not start ${service}; see: $(start_hint)"
@@ -892,7 +951,7 @@ do_remove() {
     if [ "${component}" = server ]; then
         close_firewall
     fi
-    # Config, data and the user stay: they hold the CURVE keys and the database. The
+    # Config, data, logs and the user stay: they hold the CURVE keys and the database. The
     # marker of an install that never finished does not: nothing else would remove it.
     rm -f "${marker}" "${fw_pending}"
     rmdir "${state_dir}" 2>/dev/null || true
@@ -901,13 +960,22 @@ do_remove() {
 # An upgrade has nothing to keep when the package never set the service up (no
 # service user) or an earlier install began and did not finish (the marker). Set it up
 # as a new install. A user and a config with no marker were made by a finished install
-# or by an administrator by hand, and that is left alone, including an agent that has
-# no config because it was installed without a server address.
+# or by an administrator by hand, and that is left alone, including an agent whose
+# config is not filled in because it was installed without a server address.
 if [ "${action}" = upgrade ]; then
     if ! service_user_exists || [ -e "${marker}" ]; then
         say "the service has not been fully set up yet; setting it up"
         action=install
     fi
+fi
+
+# Asked by the service definition, as the service user, before each start.
+if [ "${action}" = configured ]; then
+    if config_unfilled; then
+        echo "${service}: replace YOUR_SERVER and YOUR_TOKEN in ${config_dir}/${config_name}, then start the agent" >&2
+        exit 1
+    fi
+    exit 0
 fi
 
 if [ "${component}" = server ]; then

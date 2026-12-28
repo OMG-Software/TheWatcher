@@ -23,6 +23,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 HELPER = REPO_ROOT / "packaging" / "linux" / "service-setup.sh"
+AGENT_TEMPLATE = REPO_ROOT / "packaging" / "linux" / "TheWatcherAgent.conf"
 
 # Needs a POSIX shell. Linux and FreeBSD always have one; on Windows opt in with
 # Git Bash, as for release_tool_test.py.
@@ -55,6 +56,7 @@ for last; do :; done
 mkdir -p "$STATE/groups"; : > "$STATE/groups/$last"
 """,
     "getent": '[ "$1" = group ] && [ -e "$STATE/groups/$2" ]',
+    "restorecon": "exit 0",
     # FAIL_HANDOVER makes only the recursive hand-over to the service user fail.
     "chown": """
 case "$*" in -R*) [ -z "${FAIL_HANDOVER:-}" ] || exit 1 ;; esac
@@ -170,6 +172,9 @@ class FakeHost:
                 (self.root / f"usr/lib/systemd/system/{service}.service").write_text("[Unit]\n", encoding="utf-8")
             elif flavour == "openrc":
                 write_script(self.root / "etc/init.d" / service, "exit 0")
+        template = self.root / "usr/share/thewatcher-agent/TheWatcherAgent.conf"
+        template.parent.mkdir(parents=True)
+        shutil.copy(AGENT_TEMPLATE, template)
         if running:
             run_dir = "run/systemd/system" if flavour == "systemd" else "run/openrc"
             (self.root / run_dir).mkdir(parents=True, exist_ok=True)
@@ -942,9 +947,9 @@ class GivenAnAgentInstalledWithoutAServerAddress(HostCase):
     def test_when_the_agent_has_no_server_address_then_the_message_mentions_the_enrollment_token_for_the_manual_route(self):
         result = self.host.run("agent", "install")
         self.assertEqual(result.returncode, 0, result.stderr)
-        # The manual alternative needs its own line for the token: the helper command above it
-        # already names the variable, so a bare containment check would pass without it.
-        self.assertRegex(result.stdout + result.stderr, r"or create [^\n]*\n[^\n]*ENROLLMENT_TOKEN=YOUR_TOKEN, and run:")
+        # The manual route names the token itself: the helper command below it already names the
+        # variable, so a bare containment check would pass without it.
+        self.assertRegex(result.stdout + result.stderr, r"replace YOUR_SERVER and YOUR_TOKEN in the config[^\n]*\n[^\n]*TheWatcherAgent.conf")
         # Every tenant has a token, and the message says where its admins find it (ADR-0021).
         self.assertIn("the dashboard's Agents page", result.stdout + result.stderr)
 
@@ -1105,7 +1110,7 @@ class GivenAnInstallThatFailedPartWay(HostCase):
         self.assertEqual(len([c for c in self.host.calls() if c == "systemctl enable thewatcher-server"]), enables)
 
     def test_when_an_agent_without_a_server_address_was_installed_and_then_disabled_then_an_upgrade_does_not_enable_it_again(self):
-        """No config is the normal state of that agent, so it cannot be the sign of an unfinished install."""
+        """A config that is not filled in is the normal state of that agent, so it cannot be the sign of an unfinished install."""
         self.host.run("agent", "install")
         self.assertFalse((self.host.root / "var/lib/thewatcher-setup/agent.incomplete").exists())
         enables = len([c for c in self.host.calls() if c == "systemctl enable thewatcher-agent"])
@@ -1363,6 +1368,119 @@ class GivenAnAgentPackageJustInstalled(HostCase):
 
 
 @needs_posix_shell
+class GivenAnAgentConfigToFillIn(HostCase):
+    """An agent installed without a server address gets a config with two placeholders (ADR-0025)."""
+
+    def setUp(self):
+        super().setUp()
+        result = self.host.run("agent", "install")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.conf = self.host.root / "etc/thewatcher-agent/TheWatcherAgent.conf"
+
+    def fill_in(self, server="monitor.example", token="abc123"):
+        text = self.conf.read_text(encoding="utf-8")
+        self.conf.write_text(text.replace("YOUR_SERVER\n", server + "\n").replace("YOUR_TOKEN\n", token + "\n"), encoding="utf-8")
+
+    def test_when_it_is_installed_then_only_the_two_settings_of_a_first_start_are_in_it(self):
+        lines = [line for line in self.conf.read_text(encoding="utf-8").splitlines() if line and not line.startswith("#")]
+        self.assertEqual(lines, ["THEWATCHER_SERVER=YOUR_SERVER", "ENROLLMENT_TOKEN=YOUR_TOKEN"])
+        # It will hold the token and the agent's secret key.
+        self.assertEqual(stat.S_IMODE(self.conf.stat().st_mode), 0o600)
+
+    def test_when_either_placeholder_is_left_then_the_service_may_not_start(self):
+        for server, token in (("YOUR_SERVER", "YOUR_TOKEN"), ("monitor.example", "YOUR_TOKEN"), ("YOUR_SERVER", "abc123")):
+            self.conf.write_text(f"THEWATCHER_SERVER={server}\nENROLLMENT_TOKEN = {token} \n", encoding="utf-8")
+            result = self.host.run("agent", "configured")
+            self.assertEqual(result.returncode, 1, (server, token))
+            self.assertIn("TheWatcherAgent.conf", result.stderr)
+
+    def test_when_it_is_filled_in_then_the_service_may_start_and_the_setup_keeps_the_file(self):
+        self.fill_in()
+        filled = self.conf.read_text(encoding="utf-8")
+        self.assertEqual(self.host.run("agent", "configured").returncode, 0)
+
+        result = self.host.run("agent", "install", THEWATCHER_SERVER="other.example", ENROLLMENT_TOKEN="other")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.conf.read_text(encoding="utf-8"), filled)
+        self.assertTrue(self.host.called("systemctl start thewatcher-agent"), self.host.calls())
+
+    def test_when_the_package_is_upgraded_or_installed_again_then_a_filled_in_config_is_not_touched(self):
+        self.fill_in()
+        filled = self.conf.read_text(encoding="utf-8")
+        for action in ("upgrade", "remove", "install"):
+            self.assertEqual(self.host.run("agent", action).returncode, 0, action)
+            self.assertEqual(self.conf.read_text(encoding="utf-8"), filled, action)
+
+    def test_when_the_setup_is_given_the_values_then_the_untouched_template_is_replaced(self):
+        self.host.run("agent", "install", THEWATCHER_SERVER="monitor.example", ENROLLMENT_TOKEN="abc123")
+        self.assertEqual(self.conf.read_text(encoding="utf-8"), "created by --init-config\n")
+        self.assertEqual([p.name for p in self.conf.parent.iterdir()], ["TheWatcherAgent.conf"])
+
+    def test_when_the_setup_is_given_the_values_then_an_edited_template_is_kept_beside_the_new_config(self):
+        self.fill_in(token="YOUR_TOKEN")
+        self.host.run("agent", "install", THEWATCHER_SERVER="monitor.example", ENROLLMENT_TOKEN="abc123")
+        self.assertEqual(self.conf.read_text(encoding="utf-8"), "created by --init-config\n")
+        kept = self.conf.with_name("TheWatcherAgent.conf.unfinished")
+        self.assertIn("THEWATCHER_SERVER=monitor.example", kept.read_text(encoding="utf-8"))
+
+    def test_when_the_values_are_refused_then_the_template_is_still_there(self):
+        before = self.conf.read_text(encoding="utf-8")
+        result = self.host.run("agent", "install", THEWATCHER_SERVER="bad host", FAIL_INIT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.conf.read_text(encoding="utf-8"), before)
+
+    def test_when_there_is_no_config_at_all_then_the_check_leaves_that_to_the_service_definition(self):
+        self.conf.unlink()
+        self.assertEqual(self.host.run("agent", "configured").returncode, 0)
+
+    def test_when_the_server_is_asked_the_same_then_that_is_a_usage_error(self):
+        self.assertEqual(self.host.run("server", "configured").returncode, 2)
+
+
+@needs_posix_shell
+class GivenLogsBesideTheConfig(HostCase):
+    """Packages before 0.13.0 logged into /etc; the logs belong in /var/log."""
+
+    def test_when_upgraded_then_the_logs_move_to_the_log_directory_and_the_config_stays(self):
+        for component, directory, name in (
+            ("server", "thewatcher", "TheWatcherServer"),
+            ("agent", "thewatcher-agent", "TheWatcherAgent"),
+        ):
+            self.host.add_user(directory)
+            conf = self.host.add_config(f"etc/{directory}", f"{name}.conf", "THEWATCHER_SERVER=chosen.example\n")
+            self.host.add_config(f"etc/{directory}", f"{name}.log", "live\n")
+            self.host.add_config(f"etc/{directory}", f"{name}.log.1", "rotated\n")
+
+            result = self.host.run(component, "upgrade")
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            logs = self.host.root / "var/log" / directory
+            self.assertEqual((logs / f"{name}.log").read_text(encoding="utf-8"), "live\n")
+            self.assertEqual((logs / f"{name}.log.1").read_text(encoding="utf-8"), "rotated\n")
+            self.assertEqual([p.name for p in conf.parent.iterdir()], [conf.name])
+            # A moved file would keep the SELinux label of /etc.
+            self.assertTrue(any(c.startswith("restorecon -R") and c.endswith(f"var/log/{directory}") for c in self.host.calls()), self.host.calls())
+            self.assertNotIn("not found", result.stderr)
+            self.assertEqual(stat.S_IMODE(logs.stat().st_mode), 0o750)
+            self.assertTrue(any(f"-R {directory}:{directory}" in c and c.endswith(f"var/log/{directory}") for c in self.host.calls_to("chown")))
+
+    def test_when_the_new_log_exists_or_the_old_one_is_a_link_then_neither_is_moved(self):
+        self.host.add_user("thewatcher-agent")
+        self.host.add_config("etc/thewatcher-agent", "TheWatcherAgent.conf", "THEWATCHER_SERVER=chosen.example\n")
+        old = self.host.add_config("etc/thewatcher-agent", "TheWatcherAgent.log", "old\n")
+        new = self.host.add_config("var/log/thewatcher-agent", "TheWatcherAgent.log", "new\n")
+        link = old.with_name("TheWatcherAgent.log.1")
+        link.symlink_to(self.host.root / "elsewhere")
+
+        self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+
+        self.assertEqual(new.read_text(encoding="utf-8"), "new\n")
+        self.assertEqual(old.read_text(encoding="utf-8"), "old\n")
+        self.assertTrue(link.is_symlink())
+
+
+@needs_posix_shell
 class GivenAnAgentPackageUpgraded(HostCase):
     def setUp(self):
         super().setUp()
@@ -1521,12 +1639,19 @@ class GivenTheSystemdUnits(unittest.TestCase):
 
     def test_when_a_unit_is_read_then_it_starts_the_installed_binary_with_the_config_the_helper_creates(self):
         for component in ("server", "agent"):
-            expected = "/usr/bin/{} --config {}/{}".format(
+            expected = "/usr/bin/{} --config {}/{} --log-dir {}".format(
                 helper_setting(component, "binary_name"),
                 helper_setting(component, "config_dir"),
                 helper_setting(component, "config_name"),
+                helper_setting(component, "log_dir"),
             )
             self.assertEqual(self.unit(component)["ExecStart"], expected)
+            self.assertEqual("/var/log/" + self.unit(component)["LogsDirectory"], helper_setting(component, "log_dir"))
+
+    def test_when_the_agent_unit_is_read_then_it_asks_the_helper_whether_the_config_is_filled_in(self):
+        self.assertEqual(
+            self.unit("agent")["ExecCondition"], "/bin/sh /usr/lib/thewatcher/service-setup-agent agent configured"
+        )
 
     def test_when_a_unit_is_read_then_it_may_write_only_the_directories_the_component_owns(self):
         server = self.unit("server")["ReadWritePaths"].split()
@@ -1582,7 +1707,11 @@ class GivenTheOpenRCScripts(unittest.TestCase):
             self.assertEqual(self.setting(component, "command"), "/usr/bin/" + helper_setting(component, "binary_name"))
             self.assertEqual(
                 self.setting(component, "command_args"),
-                "--config {}/{}".format(helper_setting(component, "config_dir"), helper_setting(component, "config_name")),
+                "--config {}/{} --log-dir {}".format(
+                    helper_setting(component, "config_dir"),
+                    helper_setting(component, "config_name"),
+                    helper_setting(component, "log_dir"),
+                ),
             )
 
     def test_when_the_server_script_is_read_then_openrc_supervises_and_restarts_the_process(self):

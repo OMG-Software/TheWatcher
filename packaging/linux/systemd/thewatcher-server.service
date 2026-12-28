@@ -8,13 +8,17 @@ After=network-online.target
 Type=simple
 User=thewatcher
 Group=thewatcher
-ExecStart=/usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf
+ExecStart=/usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf --log-dir /var/log/thewatcher
 # The server exits 1 on a startup or fatal runtime failure and 0 on SIGTERM.
 Restart=on-failure
 RestartSec=5
 
-# Hardening: the server writes only its config directory (its log file is
-# beside the config) and its database.
+# Creates /var/log/thewatcher for the service user and lets it write there.
+LogsDirectory=thewatcher
+LogsDirectoryMode=0750
+
+# Hardening: besides its log, the server writes only its config directory and its
+# database.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

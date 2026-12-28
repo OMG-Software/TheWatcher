@@ -114,8 +114,9 @@ sees the token on the dashboard's Agents page. The agent needs it: the server
 refuses a new agent that sends none
 ([ADR-0021](adr/0021-each-tenant-enrolls-agents-with-its-own-token.md)).
 
-Without `THEWATCHER_SERVER` the agent service is enabled but not started, and
-the install prints the command that finishes it.
+Without `THEWATCHER_SERVER` the package installs
+`/etc/thewatcher-agent/TheWatcherAgent.conf` with placeholders for the address and
+the token, and the service is enabled but not started: fill them in and start it.
 
 On Windows, run `thewatcher-agent-windows-x86_64.exe` or
 `thewatcher-server-windows-x86_64.exe` as Administrator. Each creates its
@@ -134,6 +135,7 @@ See [Installation](installation.md#windows-exe-installers).
 | Dashboard bundle (server package) | `/usr/share/thewatcher/dashboard` | none |
 | Service definition | systemd unit `/usr/lib/systemd/system/thewatcher-<component>.service` (deb, rpm, Arch) or OpenRC script `/etc/init.d/thewatcher-<component>` (Alpine) | rc.d script `/usr/local/etc/rc.d/thewatcher_agent` |
 | Setup helper (one copy per package, so both can be installed together) | `/usr/lib/thewatcher/service-setup-<component>` | `/usr/local/libexec/thewatcher/service-setup-<component>` |
+| Agent config to fill in (agent package), copied to `/etc/thewatcher-agent` when there is no config | `/usr/share/thewatcher-agent/TheWatcherAgent.conf` | none |
 | Licence | `/usr/share/doc/thewatcher-<component>/` | `/usr/local/share/doc/thewatcher-<component>/` |
 
 The helper is what the packages' install scripts run (it creates the user and

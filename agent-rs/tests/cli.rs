@@ -99,7 +99,7 @@ fn parse(args: &[&str]) -> Result<Invocation, CliError> {
 
 fn options(args: &[&str]) -> Options {
     match parse(args) {
-        Ok(Invocation::Run(options)) => options,
+        Ok(Invocation::Run(options)) => *options,
         other => panic!("expected options for {args:?}, got {other:?}"),
     }
 }
@@ -113,6 +113,7 @@ Options:
   --insecure        Allow enrollment replies without a server key pin
                     (data plane runs unencrypted; use only on
                     trusted networks)
+  --log-dir <path>  Directory of the log file (default: beside the config)
   --log-level <l>   Log file level: trace, debug, info, notice, warning, error,
                     critical or off (overrides LOG_LEVEL in the config)
   --genkey          Generate a CURVE keypair and print it, then exit
@@ -212,6 +213,7 @@ fn given_an_option_without_its_value_when_parsed_then_it_is_reported_as_unknown(
         "--enrollment-token",
         "--service-name",
         "--log-level",
+        "--log-dir",
         "--config",
         "--server",
         "--enrollment",
@@ -243,6 +245,8 @@ fn given_every_valued_option_when_parsed_then_each_value_lands_in_its_field() {
         "K",
         "--log-level",
         "debug",
+        "--log-dir",
+        "/var/log/agent",
         "--service-name",
         "Lab",
         "--init-config",
@@ -257,6 +261,7 @@ fn given_every_valued_option_when_parsed_then_each_value_lands_in_its_field() {
     assert_eq!(parsed.enrollment.as_deref(), Some("tcp://monitor:5556"));
     assert_eq!(parsed.server_key.as_deref(), Some("K"));
     assert_eq!(parsed.log_level.as_deref(), Some("debug"));
+    assert_eq!(parsed.log_dir.as_deref(), Some("/var/log/agent"));
     assert_eq!(parsed.service_name, "Lab");
     assert!(parsed.init_config);
     assert_eq!(parsed.init_server_host.as_deref(), Some("monitor.example"));

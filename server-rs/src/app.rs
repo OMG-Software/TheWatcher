@@ -135,7 +135,7 @@ fn run_options(options: &Options, stop: &StopSource, signals: Option<SignalGuard
     // The config holds the CURVE secret key and DB_PATH: refuse to start when
     // another user could replace it (or create the directory first). A missing
     // directory is created private. Runs before the log file is opened because
-    // the log lives in the same directory.
+    // the log lives in the same directory unless --log-dir names another.
     if let Err(error) = cli::prepare_config_directory(&config_path) {
         return refuse("", &error);
     }
@@ -152,7 +152,7 @@ fn run_options(options: &Options, stop: &StopSource, signals: Option<SignalGuard
         };
     }
 
-    let log_path = cli::log_path_for_config(&config_path);
+    let log_path = cli::log_path(options, &config_path);
     let logger = logging::install();
     let _finish = logger.finish_on_drop();
     logger.set_console_level(LogLevel::Info);
@@ -370,11 +370,15 @@ fn install_service(options: &Options) -> ExitCode {
         Ok(path) => path,
         Err(error) => return failure(&format!("Cannot find the server executable: {error}")),
     };
-    // The service starts in the system directory: a relative --config is
-    // stored as the absolute path it names here.
+    // The service starts in the system directory: a relative --config or
+    // --log-dir is stored as the absolute path it names here.
     let mut options = options.clone();
     options.config_path = options
         .config_path
+        .as_deref()
+        .map(thewatcher_host::service_definition::absolute_path_argument);
+    options.log_dir = options
+        .log_dir
         .as_deref()
         .map(thewatcher_host::service_definition::absolute_path_argument);
     let definition = cli::service_definition(&options, &executable.to_string_lossy());

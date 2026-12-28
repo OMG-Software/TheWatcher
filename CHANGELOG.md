@@ -25,6 +25,12 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   still expands its row.
 - `GET /api/metrics/:id/series?since=&until=&points=` answers an agent's
   metric history as series ready to draw.
+- **An agent config to fill in.** Installed without a server address, the Linux
+  agent packages now put `/etc/thewatcher-agent/TheWatcherAgent.conf` in place with
+  a placeholder for the two values a first start needs, the server's address and
+  the enrollment token. The service starts once both are filled in
+  ([ADR-0025](docs/adr/0025-the-linux-packages-install-an-agent-config-to-fill-in.md)).
+- `--log-dir <path>` for the server and the agent: the directory of the log file.
 - Tenants. Every user, agent, silence, maintenance window, runbook and view
   belongs to one tenant, and an alert to its agent's tenant. A user sees and
   changes only their own tenant's records; a request that names another
@@ -160,6 +166,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- **The Linux packages log to `/var/log`**, in `/var/log/thewatcher/` and
+  `/var/log/thewatcher-agent/`, instead of beside the config in `/etc`. An upgrade
+  moves the existing log files. A unit whose `ExecStart` you overrode keeps its old
+  place until you add `--log-dir` to it.
 - **A database from an earlier release is refused.** The server starts only
   from an empty database or one 0.13.0 made, and stops with a message that
   says so otherwise, leaving the database untouched. The database now records

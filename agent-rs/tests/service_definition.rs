@@ -53,7 +53,7 @@ fn split_windows_command_line(line: &str) -> Vec<String> {
 
 fn options(args: &[&str]) -> Options {
     match parse_args(args.iter().copied()) {
-        Ok(Invocation::Run(options)) => options,
+        Ok(Invocation::Run(options)) => *options,
         other => panic!("expected options, got {other:?}"),
     }
 }
@@ -169,6 +169,8 @@ fn given_every_forwardable_option_when_the_definition_is_built_then_they_follow_
     // GIVEN every option the install command forwards, given in a different order
     let parsed = options(&[
         "--insecure",
+        "--log-dir",
+        r"D:\Logs",
         "--server-key",
         "KEY",
         "--install-service",
@@ -183,8 +185,8 @@ fn given_every_forwardable_option_when_the_definition_is_built_then_they_follow_
     ]);
     // WHEN the definition is built
     let definition = service_definition(&parsed, EXE);
-    // THEN the arguments are --service, the name, config, log level, server,
-    // enrollment, server key and --insecure
+    // THEN the arguments are --service, the name, config, log level, log
+    // directory, server, enrollment, server key and --insecure
     assert_eq!(
         definition.arguments,
         strings(&[
@@ -195,6 +197,8 @@ fn given_every_forwardable_option_when_the_definition_is_built_then_they_follow_
             r"C:\Data\TheWatcher\",
             "--log-level",
             "debug",
+            "--log-dir",
+            r"D:\Logs",
             "--server",
             "tcp://m:5555",
             "--enrollment",

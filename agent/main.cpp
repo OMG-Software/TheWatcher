@@ -37,6 +37,7 @@ static void print_usage(const char* prog)
               << "  --insecure        Allow enrollment replies without a server key pin\n"
               << "                    (data plane runs unencrypted; use only on\n"
               << "                    trusted networks)\n"
+              << "  --log-dir <path>  Directory of the log file (default: beside the config)\n"
               << "  --log-level <l>   Log file level: trace, debug, info, notice, warning, error,\n"
               << "                    critical or off (overrides LOG_LEVEL in the config)\n"
               << "  --genkey          Generate a CURVE keypair and print it, then exit\n"
@@ -72,6 +73,7 @@ int main(int argc, char* argv[])
     std::string override_enrollment;
     std::string override_server_key;
     std::string cli_log_level;
+    std::string log_dir;
     std::string service_name = "TheWatcherAgent";
     std::string init_server_host;
     std::string init_enrollment_token;
@@ -130,6 +132,10 @@ int main(int argc, char* argv[])
         else if (arg == "--log-level" && i + 1 < argc)
         {
             cli_log_level = argv[++i];
+        }
+        else if (arg == "--log-dir" && i + 1 < argc)
+        {
+            log_dir = argv[++i];
         }
         else if (arg == "--config" && i + 1 < argc)
         {
@@ -202,7 +208,8 @@ int main(int argc, char* argv[])
         }
     }
 
-    auto log_path = log_path_for_config(cfg_path, "TheWatcherAgent.log");
+    auto log_path = log_dir.empty() ? log_path_for_config(cfg_path, "TheWatcherAgent.log")
+                                    : fs::path(log_dir) / "TheWatcherAgent.log";
     auto& logger = thewatcher::logging::SingleLog::GetInstance();
     logger.SetConsoleLogLevel(thewatcher::logging::LogLevel::L_INFO);
     // Defaults until the config is read; --log-level also applies from here on.
@@ -241,6 +248,13 @@ int main(int argc, char* argv[])
         {
             service_args.push_back("--log-level");
             service_args.push_back(cli_log_level);
+        }
+        if (!log_dir.empty())
+        {
+            std::error_code absolute_error;
+            const auto absolute_log_dir = std::filesystem::absolute(log_dir, absolute_error);
+            service_args.push_back("--log-dir");
+            service_args.push_back(absolute_error ? log_dir : absolute_log_dir.string());
         }
         if (!override_server.empty())
         {

@@ -541,6 +541,7 @@ Agent command-line options override loaded config values for that process:
 --enrollment <tcp-endpoint>
 --server-key <40-character-z85-key>
 --insecure
+--log-dir <path>
 --log-level <level>
 --service
 --service-name <name>
@@ -554,7 +555,8 @@ Agent command-line options override loaded config values for that process:
 --help
 ```
 
-`--version` prints the agent version and exits.
+`--version` prints the agent version and exits. `--log-dir` is the directory of the
+log file, which is beside the config without it ([Logging](logging.md#log-locations)).
 
 `--init-config` creates the config and exits; see
 [Creating the first config](#creating-the-first-config). `--server-host` and
@@ -590,6 +592,7 @@ fails enrollment unless the agent runs with `--insecure` / `ALLOW_INSECURE=1`.
 
 ```text
 --config <path>
+--log-dir <path>
 --log-level <level>
 --service
 --service-name <name>
@@ -606,6 +609,8 @@ fails enrollment unless the agent runs with `--insecure` / `ALLOW_INSECURE=1`.
 `--genkey` prints a new CURVE keypair and exits. `--version` prints the server
 version and whether PostgreSQL support was compiled in, then exits. `--log-level`
 sets the log file level for this process and wins over `LOG_LEVEL` in the config.
+`--log-dir` is the directory of the log file, which is beside the config without it
+([Logging](logging.md#log-locations)).
 `--init-config` creates the config and exits; see
 [Creating the first config](#creating-the-first-config). `--db-path` belongs to
 it and is refused without it.

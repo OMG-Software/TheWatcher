@@ -3,16 +3,18 @@ Description=TheWatcher agent
 Documentation=https://github.com/OMG-Software/TheWatcher
 Wants=network-online.target
 After=network-online.target
-# An agent installed without a server address has no config yet. Skip the unit
-# quietly until one exists instead of failing on every boot (the agent would
-# otherwise create a config that points at 127.0.0.1).
+# Skip the unit quietly while there is no config instead of failing on every boot
+# (the agent would otherwise create one that points at 127.0.0.1).
 ConditionPathExists=/etc/thewatcher-agent/TheWatcherAgent.conf
 
 [Service]
 Type=simple
 User=thewatcher-agent
 Group=thewatcher-agent
-ExecStart=/usr/bin/TheWatcherAgent --config /etc/thewatcher-agent/TheWatcherAgent.conf
+# An agent installed without a server address has a config with placeholders. Skip
+# the unit until they are filled in; `systemctl status` and the journal say so.
+ExecCondition=/bin/sh /usr/lib/thewatcher/service-setup-agent agent configured
+ExecStart=/usr/bin/TheWatcherAgent --config /etc/thewatcher-agent/TheWatcherAgent.conf --log-dir /var/log/thewatcher-agent
 Restart=on-failure
 RestartSec=5
 
@@ -24,8 +26,12 @@ RestartSec=5
 #Environment=LOG_ALLOWED_JOURNAL_UNITS=nginx.service,sshd.service
 #SupplementaryGroups=adm systemd-journal
 
-# Hardening: the agent writes only its own config directory (its log file is
-# beside the config; it rewrites the config after enrollment).
+# Creates /var/log/thewatcher-agent for the service user and lets it write there.
+LogsDirectory=thewatcher-agent
+LogsDirectoryMode=0750
+
+# Hardening: besides its log, the agent writes only its own config directory (it
+# rewrites the config after enrollment).
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

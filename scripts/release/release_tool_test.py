@@ -377,6 +377,25 @@ class GivenAnAgentPackageForADistro(unittest.TestCase):
         )
         self.assertNotIn("/usr/lib/systemd/system/thewatcher-server.service", dst)
 
+    def test_when_rendered_then_it_ships_the_config_to_fill_in_outside_etc(self):
+        """In /etc it would be the package's file: rpm renames an edited one away on removal, and
+        the config must outlive the package (ADR-0025)."""
+        dst = {c["dst"]: c for c in self.render()["contents"]}
+        self.assertEqual(
+            dst["/usr/share/thewatcher-agent/TheWatcherAgent.conf"]["src"], "/repo/packaging/linux/TheWatcherAgent.conf"
+        )
+        self.assertFalse([path for path in dst if path.startswith("/etc/thewatcher")])
+
+    def test_when_the_service_definitions_are_read_then_each_logs_to_var_log(self):
+        linux = REPO_ROOT / "packaging" / "linux"
+        for service in ("thewatcher-server", "thewatcher-agent"):
+            directory = {"thewatcher-server": "thewatcher"}.get(service, service)
+            unit = (linux / "systemd" / f"{service}.service").read_text(encoding="utf-8")
+            self.assertRegex(unit, rf"(?m)^ExecStart=.* --log-dir /var/log/{directory}$")
+            self.assertRegex(unit, rf"(?m)^LogsDirectory={directory}$")
+            script = (linux / "openrc" / service).read_text(encoding="utf-8")
+            self.assertRegex(script, rf'(?m)^command_args=".* --log-dir /var/log/{directory}"$')
+
     def test_when_rendered_then_it_has_the_service_helper_and_the_install_scripts(self):
         config = self.render()
         destinations = {c["dst"] for c in config["contents"]}
