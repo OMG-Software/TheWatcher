@@ -58,8 +58,13 @@ mkdir -p "$STATE/groups"; : > "$STATE/groups/$last"
     "getent": '[ "$1" = group ] && [ -e "$STATE/groups/$2" ]',
     "restorecon": "exit 0",
     # FAIL_HANDOVER makes only the recursive hand-over to the service user fail.
+    # FAIL_HANDBACK makes only that of a single directory fail.
     "chown": """
-case "$*" in -R*) [ -z "${FAIL_HANDOVER:-}" ] || exit 1 ;; esac
+case "$*" in
+  -R*) [ -z "${FAIL_HANDOVER:-}" ] || exit 1 ;;
+  root:*) ;;
+  *) [ -z "${FAIL_HANDBACK:-}" ] || exit 1 ;;
+esac
 exit 0
 """,
     "systemctl": """
@@ -73,9 +78,12 @@ case "$1" in
   *) exit 0 ;;
 esac
 """,
+    # Like the real one, it says nothing of note when the policy denies the action, or
+    # when a disabled unit (DISABLED) is not running and so is not started.
     "deb-systemd-invoke": """
 for last; do :; done
 [ -z "${POLICY_DENIES:-}" ] || exit 0
+[ -z "${DISABLED:-}" ] || [ -e "$STATE/active/$last" ] || exit 0
 [ "$1" != stop ] || { rm -f "$STATE/active/$last"; exit 0; }
 [ -z "${FAIL_START:-}" ] || exit 1
 mkdir -p "$STATE/active"; : > "$STATE/active/$last"
@@ -1501,10 +1509,46 @@ class GivenLogsBesideTheConfig(HostCase):
         self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
         self.assertEqual(self.service_calls(), ["systemctl restart thewatcher-agent"])
 
-    def test_when_a_step_after_the_move_fails_then_the_service_is_started_again(self):
-        self.add_running_agent_with_a_log()
+    def test_when_the_setup_fails_then_the_service_was_never_stopped(self):
+        """A retry would find it stopped and leave it so."""
+        old = self.add_running_agent_with_a_log()
         self.assertNotEqual(self.host.run("agent", "upgrade", FAIL_HANDOVER="1").returncode, 0)
+        self.assertEqual(self.service_calls(), [])
+        self.assertTrue(old.exists())
+
+    def test_when_the_config_directory_cannot_be_given_back_then_it_says_so_and_starts_the_service(self):
+        self.add_running_agent_with_a_log()
+        result = self.host.run("agent", "upgrade", FAIL_HANDBACK="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("cannot read its config", result.stderr)
         self.assertEqual(self.service_calls(), ["systemctl stop thewatcher-agent", "systemctl start thewatcher-agent"])
+
+    def test_when_the_logs_move_then_the_service_starts_only_after_its_directories_are_its_own(self):
+        self.add_running_agent_with_a_log()
+        self.host.run("agent", "upgrade")
+        calls = self.host.calls()
+        started = calls.index("systemctl start thewatcher-agent")
+        stopped = calls.index("systemctl stop thewatcher-agent")
+        for directory in ("etc/thewatcher-agent", "var/log/thewatcher-agent"):
+            owners = [(i, c) for i, c in enumerate(calls) if c.startswith("chown ") and c.endswith(directory)]
+            self.assertTrue(any(stopped < i < started and " root:root " in c for i, c in owners), directory)
+            index, last = owners[-1]
+            self.assertLess(index, started)
+            self.assertIn("thewatcher-agent:thewatcher-agent", last)
+
+    def test_when_a_disabled_service_runs_then_a_debian_upgrade_starts_it_again(self):
+        """deb-systemd-invoke does not start a disabled unit, and does not say so."""
+        old = self.add_running_agent_with_a_log()
+        result = self.host.run("agent", "upgrade", DPKG_MAINTSCRIPT_NAME="postinst", DISABLED="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(old.exists())
+        self.assertTrue((self.host.state / "active" / "thewatcher-agent").exists())
+
+    def test_when_the_service_does_not_start_again_then_it_says_so(self):
+        self.add_running_agent_with_a_log()
+        result = self.host.run("agent", "upgrade", FAIL_START="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not start thewatcher-agent again", result.stderr)
 
     def test_when_the_service_was_stopped_then_the_logs_move_and_it_stays_stopped(self):
         old = self.add_running_agent_with_a_log()
@@ -1641,8 +1685,9 @@ class GivenTheHelperScript(unittest.TestCase):
         """Mode first would let the service user, still the owner, make the directory writable
         (0777) in the gap, and the chown would keep that mode."""
         text = HELPER.read_text(encoding="utf-8")
+        self.assertIn('chown root:root "$1" && chmod "$2" "$1"', text[text.index("take_back() {"):])
         prepare = text[text.index("prepare_files() {"):]
-        self.assertLess(prepare.index('chown root:root "${conf_dir}"'), prepare.index('chmod 0700 "${conf_dir}"'))
+        self.assertLess(prepare.index('take_back "${conf_dir}" 0700'), prepare.index("create_config"))
 
     def test_when_it_is_read_then_it_uses_no_bashisms(self):
         text = HELPER.read_text(encoding="utf-8")

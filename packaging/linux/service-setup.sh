@@ -88,8 +88,9 @@ root="${THEWATCHER_ROOT:-}"
 binary="${root}/usr/bin/${binary_name}"
 conf_dir="${root}${config_dir}"
 conf="${conf_dir}/${config_name}"
-# Set while the running service is stopped to move its logs (see at_exit).
-stopped=
+logs="${root}${log_dir}"
+# Set when the running service was stopped to move its logs, and started again.
+moved_and_started=
 # The agent config with placeholders that the package ships (packaging/linux).
 template="${root}/usr/share/thewatcher-agent/TheWatcherAgent.conf"
 # The install marker: a file that exists only while an install is in progress. It is
@@ -182,6 +183,15 @@ service_stop() {
         systemd) systemctl_invoke stop ;;
         openrc) rc-service "${service}" stop ;;
         *) return 1 ;;
+    esac
+}
+
+# Starts a service this script stopped. Not through deb-systemd-invoke, which does not
+# start a disabled unit: the administrator had it running, and the policy let it stop.
+service_resume() {
+    case "${flavour}" in
+        systemd) systemctl start "${service}" ;;
+        *) service_start ;;
     esac
 }
 
@@ -305,40 +315,69 @@ replace_unfilled_config() {
     fi
 }
 
-# True for a log beside the config that has no counterpart in the log directory yet.
-log_to_move() {
-    new_log="${logs}/${1##*/}"
-    [ -f "$1" ] && [ ! -L "$1" ] && [ ! -e "${new_log}" ] && [ ! -L "${new_log}" ]
+# Makes a directory root's again. The service user owns it from an earlier run and could
+# swap a file in it for a symbolic link while root works there. Its mode is set after the
+# owner: the other way round, the owner could still make it writable (0777) in the gap.
+take_back() {
+    chown root:root "$1" && chmod "$2" "$1"
 }
 
-# The log directory, and in it the logs that packages before 0.13.0 kept beside the
-# config. A log that is there already is not replaced.
+# The log directory, owned by the service user.
 prepare_logs() {
-    logs="${root}${log_dir}"
     mkdir -p "${logs}"
-    # Taken back first, like the config directory: see prepare_files.
-    chown root:root "${logs}"
-    chmod 0750 "${logs}"
-    for old_log in "${conf_dir}/${binary_name}.log" "${conf_dir}/${binary_name}.log".*; do
-        log_to_move "${old_log}" || continue
-        # A running service would go on writing to the old file, and those lines would be
-        # lost when /var/log is another filesystem. do_upgrade starts it again.
-        if service_active; then
-            service_stop || true
-            # policy-rc.d can refuse without an error.
-            if service_active; then
-                warn "could not stop ${service}, so its earlier logs stay in ${config_dir}"
-                break
-            fi
-            stopped=1
-        fi
-        mv "${old_log}" "${logs}/" || warn "could not move ${old_log} to ${log_dir}"
-    done
-    # A moved file keeps the SELinux label it had in /etc.
+    take_back "${logs}" 0750
+    hand_over_logs
+}
+
+hand_over_logs() {
+    # A file moved here keeps the SELinux label it had in /etc.
     if command -v restorecon >/dev/null 2>&1; then
         restorecon -R "${logs}" || true
     fi
     chown -R "${user}:${user}" "${logs}"
+}
+
+# The logs that packages before 0.13.0 kept beside the config, one path per line: those
+# with no counterpart in the log directory, because a log that is there is not replaced.
+old_logs() {
+    for old_log in "${conf_dir}/${binary_name}.log" "${conf_dir}/${binary_name}.log".*; do
+        new_log="${logs}/${old_log##*/}"
+        if [ -f "${old_log}" ] && [ ! -L "${old_log}" ] && [ ! -e "${new_log}" ] && [ ! -L "${new_log}" ]; then
+            printf '%s\n' "${old_log}"
+        fi
+    done
+}
+
+# Moves the old logs to the log directory. A running service would go on writing to the
+# old file, and those lines would be lost when /var/log is another filesystem, so it is
+# stopped for the move and started again: sets moved_and_started. Called when everything
+# that can fail the setup is done, and only warns itself, so the service is never left down.
+move_old_logs() {
+    [ -n "$(old_logs)" ] || return 0
+    was_active=
+    if service_active; then
+        was_active=1
+        service_stop || true
+        # policy-rc.d can refuse without an error.
+        if service_active; then
+            warn "could not stop ${service}, so its earlier logs stay in ${config_dir}"
+            return 0
+        fi
+    fi
+    if take_back "${conf_dir}" 0700 && take_back "${logs}" 0750; then
+        old_logs | while IFS= read -r old_log; do
+            mv "${old_log}" "${logs}/" || warn "could not move ${old_log} to ${log_dir}"
+        done
+    else
+        warn "could not move the earlier logs from ${config_dir} to ${log_dir}"
+    fi
+    hand_over_logs || warn "could not give ${log_dir} to ${user}"
+    chown "${user}:${user}" "${conf_dir}" || warn "could not give ${config_dir} to ${user}, so ${service} cannot read its config"
+    if [ -n "${was_active}" ]; then
+        moved_and_started=1
+        service_resume || true
+        service_active || warn "could not start ${service} again; see: $(start_hint)"
+    fi
 }
 
 # Directories and config, owned by the service user. The server accepts a config
@@ -350,13 +389,9 @@ prepare_files() {
         mkdir -p "${root}${data_dir}"
         chmod 0750 "${root}${data_dir}"
     fi
-    # The service user owns this directory from an earlier run, so it could swap the config
-    # for a symbolic link between the check and the chmod below, and root would then change
-    # the mode of whatever the link names. Take the directory back first, and only then set
-    # its mode: the other way round, the owner could still make it writable (0777) in the
-    # gap, and ownership would keep that mode.
-    chown root:root "${conf_dir}"
-    chmod 0700 "${conf_dir}"
+    # Or the service user could swap the config for a symbolic link between the check and the
+    # chmod below, and root would then change the mode of whatever the link names.
+    take_back "${conf_dir}" 0700
     if [ -L "${conf}" ]; then
         warn "${config_dir}/${config_name} is a symbolic link; its mode was not changed. Replace it with a regular file"
     else
@@ -896,15 +931,6 @@ show_initial_password() {
     printf '%s\n' "${rule}"
 }
 
-# However the script ends. A service stopped to move its logs is started again when a
-# later step failed, because a retry would find it stopped and leave it so.
-at_exit() {
-    if [ -n "${stopped}" ]; then
-        service_start || warn "could not start ${service} again; see: $(start_hint)"
-    fi
-    show_initial_password
-}
-
 tell_agent_how_to_finish() {
     say "enabled, but not started: it needs your server's address and an enrollment token."
     echo "  To finish, replace YOUR_SERVER and YOUR_TOKEN in the config, then start the agent:"
@@ -934,6 +960,7 @@ install_steps() {
     ensure_user
     prepare_files
     reload_units
+    move_old_logs
 
     if [ "${flavour}" = none ]; then
         warn "this package has no service definition; the config was created but nothing is enabled or started"
@@ -947,7 +974,6 @@ install_steps() {
     if [ ! -e "${conf}" ] || config_unfilled; then
         tell_agent_how_to_finish
     elif init_running; then
-        stopped=
         service_start || warn "could not start ${service}; see: $(start_hint)"
     else
         say "enabled; it starts at the next boot, or now with: $(start_hint)"
@@ -971,10 +997,8 @@ do_upgrade() {
         fw_retry=1
         open_firewall
     fi
-    if [ -n "${stopped}" ]; then
-        stopped=
-        service_start || warn "could not start ${service} again; see: $(start_hint)"
-    elif service_active; then
+    move_old_logs
+    if [ -z "${moved_and_started}" ] && service_active; then
         service_restart || warn "could not restart ${service} onto the new version; see: $(start_hint)"
     fi
 }
@@ -1018,7 +1042,9 @@ if [ "${action}" = configured ]; then
     exit 0
 fi
 
-trap at_exit EXIT
+if [ "${component}" = server ]; then
+    trap show_initial_password EXIT
+fi
 
 case "${action}" in
     install) do_install ;;
