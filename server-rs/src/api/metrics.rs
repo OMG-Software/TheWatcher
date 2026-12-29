@@ -141,7 +141,8 @@ fn metric_series(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
         "until": until,
         "bucket_ms": plan.bucket_ms,
         "sample_ms": plan.sample_ms,
-        "collection_interval": agent.collection_interval,
+        // An agent told to wait less than a second between readings waits one.
+        "collection_interval": agent.collection_interval.max(1),
         "samples": history.samples,
         "first_sample": history.first_ms,
         "last_sample": history.last_ms,

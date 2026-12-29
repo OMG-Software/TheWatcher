@@ -390,6 +390,25 @@ fn given_an_agents_history_when_its_series_are_requested_then_each_monitored_thi
 }
 
 #[test]
+fn given_a_stored_interval_of_zero_when_series_are_requested_then_they_say_the_second_the_agent_waits() {
+    // GIVEN an agent whose stored collection interval is 0
+    let mut fx = ApiFixture::new();
+    let mut agent = online_agent("hasty");
+    agent.collection_interval = 0;
+    fx.store.upsert_agent(&agent).unwrap();
+    sign_in_default_admin(&mut fx);
+
+    // WHEN an hour of its history is requested
+    let res = get(&fx, "/api/metrics/hasty/series?since=0&until=3600000");
+
+    // THEN the interval is one second, longer than the time per reading used: none are left out
+    assert_eq!(res.status, 200);
+    let body = res.json();
+    assert_eq!(body["collection_interval"], 1);
+    assert!(body["sample_ms"].as_i64().unwrap() <= 1000);
+}
+
+#[test]
 fn given_a_process_looked_for_since_the_second_reading_when_its_series_is_requested_then_the_first_has_none() {
     // GIVEN three readings without nginx, of which the first did not look for it
     let mut fx = ApiFixture::new();

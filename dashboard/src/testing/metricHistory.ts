@@ -3,6 +3,8 @@ import type { MetricHistory, MetricSeries, SeriesMeasure, SeriesUnit } from '../
 /** A series whose every reading is in `values`: no two of them share a point. */
 export function metricSeries(measure: SeriesMeasure, unit: SeriesUnit, values: (number | null)[], item = ''): MetricSeries {
   const readings = values.filter((value) => value !== null);
+  // The server sends a series only once it has a reading, so there is no summary to make up for one without.
+  if (readings.length === 0) throw new Error(`The ${measure} series needs a reading`);
   const summary = {
     avg: readings.reduce((sum, value) => sum + value, 0) / readings.length,
     min: Math.min(...readings),
