@@ -209,7 +209,7 @@ refresh_suse_repos() {
         if $SUDO zypper --non-interactive refresh; then
             return 0
         fi
-        if [ "$delay" -gt 0 ]; then
+        if [[ "$delay" -gt 0 ]]; then
             log_warn "could not refresh every zypper repository; trying again in ${delay} seconds."
             sleep "$delay"
         fi
