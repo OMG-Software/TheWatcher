@@ -1,6 +1,6 @@
 import React from 'react';
 import type { ViewRecord } from '../models';
-import { parseViewHash } from '../uiLogic';
+import { parseHostHash, parseViewHash } from '../uiLogic';
 
 /**
  * Tracks the custom view filtering the monitoring page, mirrored into the URL hash so it is bookmarkable.
@@ -33,7 +33,10 @@ export function useActiveView(views: ViewRecord[], viewsKnown: boolean) {
 
   // Following a #view-N link while the dashboard is already open changes only the hash.
   React.useEffect(() => {
-    const onHashChange = () => setActiveViewId(parseViewHash(window.location.hash));
+    const onHashChange = () => {
+      // Opening a host from a filtered list keeps the filter, for the way back.
+      if (parseHostHash(window.location.hash) === null) setActiveViewId(parseViewHash(window.location.hash));
+    };
     window.addEventListener('hashchange', onHashChange);
     return () => window.removeEventListener('hashchange', onHashChange);
   }, []);

@@ -373,6 +373,34 @@ SCENARIO("A failed open with VM_READ falls back to limited access only when acce
     }
 }
 
+SCENARIO("A snapshot says which watched processes it looked for")
+{
+    GIVEN("a watch on a process that does not run, a disabled one and one without a name")
+    {
+        ProcessCollector collector(1);
+        collector.set_watches({
+            {"no-such-process", 1, true },
+            {"off",             1, false},
+            {"",                1, true }
+        });
+        SystemMetrics metrics;
+
+        WHEN("the collector runs, and again without any watch")
+        {
+            collector.update(metrics);
+            const auto looked_for = metrics.watched_processes;
+            collector.set_watches({});
+            collector.update(metrics);
+
+            THEN("only the enabled watch was looked for, and later none")
+            {
+                REQUIRE(looked_for == std::vector<std::string>{"no-such-process"});
+                REQUIRE(metrics.watched_processes.empty());
+            }
+        }
+    }
+}
+
 #ifdef _WIN32
 
 SCENARIO("On Windows, a process that cannot be opened with VM_READ is still listed (issue #95)")

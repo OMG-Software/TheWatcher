@@ -114,6 +114,32 @@ impl Default for ProcessWatchConfig {
     }
 }
 
+/// When the number of logged-in users raises a status. Evaluated by the
+/// server; the agent reports its logins whatever this says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoginMonitorConfig {
+    pub enabled: bool,
+    /// Users logged in at which each status starts; 0 turns that status off.
+    pub warning_users: i32,
+    pub degraded_users: i32,
+    pub critical_users: i32,
+    /// Consecutive readings before a worse status counts.
+    pub readings: i32,
+}
+
+/// Green with no one logged in, red with one user or more.
+impl Default for LoginMonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            warning_users: 0,
+            degraded_users: 0,
+            critical_users: 1,
+            readings: 1,
+        }
+    }
+}
+
 /// Where a log monitor reads its entries from: the `source` of a
 /// [`LogMonitorConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -207,6 +233,7 @@ pub struct CollectorConfig {
     /// Seconds after which an unchanged reading counts as stale; 0 disables it.
     pub stale_after_seconds: i32,
     pub logs: Vec<LogMonitorConfig>,
+    pub logins: LoginMonitorConfig,
 }
 
 impl Default for CollectorConfig {
@@ -226,6 +253,7 @@ impl Default for CollectorConfig {
             memory_anomaly: AnomalyConfig::default(),
             stale_after_seconds: 0,
             logs: Vec::new(),
+            logins: LoginMonitorConfig::default(),
         }
     }
 }
@@ -418,9 +446,37 @@ impl Wire for LogMonitorConfig {
     }
 }
 
+impl Wire for LoginMonitorConfig {
+    fn encode(&self, out: &mut Vec<u8>) {
+        put_array(out, 5);
+        put_bool(out, self.enabled);
+        put_int(out, self.warning_users);
+        put_int(out, self.degraded_users);
+        put_int(out, self.critical_users);
+        put_int(out, self.readings);
+    }
+
+    fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
+        let mut seq = Seq::open(d, 5, "Invalid LoginMonitorConfig CBOR payload")?;
+        let enabled = seq.field(d, read_bool)?;
+        let warning_users = seq.field(d, read_int)?;
+        let degraded_users = seq.field(d, read_int)?;
+        let critical_users = seq.field(d, read_int)?;
+        let readings = seq.field(d, read_int)?;
+        seq.finish(d)?;
+        Ok(Self {
+            enabled,
+            warning_users,
+            degraded_users,
+            critical_users,
+            readings,
+        })
+    }
+}
+
 impl Wire for CollectorConfig {
     fn encode(&self, out: &mut Vec<u8>) {
-        put_array(out, 14);
+        put_array(out, 15);
         self.cpu.encode(out);
         self.memory.encode(out);
         put_int(out, self.cpu_readings);
@@ -435,11 +491,12 @@ impl Wire for CollectorConfig {
         self.memory_anomaly.encode(out);
         put_int(out, self.stale_after_seconds);
         put_vec(out, &self.logs);
+        self.logins.encode(out);
     }
 
     /// Ten elements are required. The two anomaly configs (elements 11 and 12
-    /// together), the staleness setting (13) and the log monitors (14) were
-    /// appended over time; whatever an older server leaves out keeps its default.
+    /// together), the staleness setting (13), the log monitors (14) and the
+    /// login monitor (15) were appended over time; whatever an older server leaves out keeps its default.
     fn decode(d: &mut Decoder<'_>) -> Result<Self, ProtoError> {
         let mut seq = Seq::open(d, 10, "Invalid CollectorConfig CBOR payload")?;
         let mut c = Self {
@@ -465,6 +522,9 @@ impl Wire for CollectorConfig {
             }
             if let Some(logs) = seq.optional(d, read_vec)? {
                 c.logs = logs;
+            }
+            if let Some(logins) = seq.optional(d, LoginMonitorConfig::decode)? {
+                c.logins = logins;
             }
         }
         seq.finish(d)?;

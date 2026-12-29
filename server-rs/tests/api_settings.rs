@@ -716,15 +716,21 @@ fn given_a_global_admin_acting_in_tenant_b_when_it_saves_settings_then_tenant_b_
     assert_eq!(read.body["reports_enabled"], true);
     assert_eq!(setting(&w.fx, "reports.enabled", "unset"), "unset");
     let text = log.read();
-    let line = text
-        .lines()
-        .find(|line| line.contains("AUDIT event=settings_update"))
-        .expect("an audit line");
+    // Other tests save settings at the same time, and the log has their lines too.
+    let tenant = format!("tenant={}", w.tenant_b);
     assert!(
-        line.contains("reports.enabled") && line.contains("reports.webhook_url"),
-        "{line}"
+        text.lines().any(|line| {
+            [
+                "AUDIT event=settings_update",
+                "reports.enabled",
+                "reports.webhook_url",
+                &tenant,
+            ]
+            .iter()
+            .all(|part| line.contains(part))
+        }),
+        "{text}"
     );
-    assert!(line.contains(&format!("tenant={}", w.tenant_b)), "{line}");
     assert!(!text.contains("reports.example.com/b"), "{text}");
 }
 

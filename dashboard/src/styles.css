@@ -758,7 +758,7 @@ td {
   font-size: 11px;
 }
 
-.management-counts span {
+.management-counts > span {
   padding: 4px 8px;
   border: 1px solid var(--border);
   border-radius: 4px;
@@ -1985,5 +1985,289 @@ label.check-control span {
 @media (max-width: 760px) {
   .group-panels {
     grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* ── Host page: graphs ──────────────────────────────────────────────────── */
+
+a.server-name {
+  text-decoration: none;
+}
+
+a.server-name:hover {
+  text-decoration: underline;
+}
+
+.host-header {
+  margin-top: 14px;
+}
+
+.host-actions,
+.range-presets,
+.range-custom {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.host-actions .text-button,
+.range-picker .text-button {
+  padding: 0 10px;
+}
+
+.range-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-bottom: 14px;
+}
+
+.range-picker .text-button[aria-pressed='true'] {
+  border-color: var(--blue);
+  background: oklch(0.62 0.16 240 / 0.18);
+  color: var(--text);
+}
+
+.range-custom label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+}
+
+.range-custom input {
+  height: 28px;
+  padding: 0 8px;
+}
+
+.host-graphs.is-outdated {
+  opacity: 0.45;
+}
+
+.chart-grid-layout {
+  /* Series colours, checked for contrast and colour blindness on the card's surface.
+     Status colours are kept for statuses. */
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+  --chart-ink: oklch(0.68 0.012 240);
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 520px), 1fr));
+  gap: 12px;
+}
+
+.chart-card {
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg2);
+}
+
+.chart-card-wide {
+  grid-column: 1 / -1;
+}
+
+.chart-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 28px;
+  margin-bottom: 6px;
+}
+
+.chart-header h2 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  font-family: 'Space Grotesk', sans-serif;
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.chart-note {
+  color: var(--chart-ink);
+  font-size: 11px;
+}
+
+.chart-switch {
+  margin-left: auto;
+  padding: 0 10px;
+}
+
+.series-1 { color: var(--series-1); }
+.series-2 { color: var(--series-2); }
+.series-3 { color: var(--series-3); }
+
+.chart-plot {
+  position: relative;
+  touch-action: pan-y;
+}
+
+.chart-plot svg,
+.chart-card svg {
+  display: block;
+}
+
+.chart-tick {
+  fill: var(--chart-ink);
+  font-size: 10px;
+}
+
+.chart-grid { stroke: var(--border); }
+.chart-base { stroke: var(--border2); }
+.chart-crosshair { stroke: var(--chart-ink); }
+
+.chart-limit {
+  stroke: var(--chart-ink);
+  stroke-width: 1.5;
+  stroke-dasharray: 5 4;
+}
+
+.chart-line {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.chart-band {
+  fill: currentColor;
+  opacity: 0.3;
+}
+
+/* The band of a point with no neighbour. */
+.chart-range {
+  stroke: currentColor;
+  stroke-width: 4;
+  opacity: 0.3;
+}
+
+.chart-point { fill: currentColor; }
+
+.chart-marker {
+  stroke: var(--bg2);
+  stroke-width: 2;
+}
+
+.chart-track { fill: var(--bg3); }
+.chart-reporting { fill: var(--series-1); }
+
+.chart-key {
+  display: inline-block;
+  width: 12px;
+  height: 3px;
+  margin-right: 6px;
+  border-radius: 2px;
+  background: currentColor;
+  vertical-align: middle;
+}
+
+.chart-tooltip {
+  position: absolute;
+  z-index: 10;
+  top: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--border2);
+  border-radius: 4px;
+  background: var(--bg3);
+  color: var(--chart-ink);
+  font-size: 11px;
+  line-height: 1.6;
+  pointer-events: none;
+  white-space: nowrap;
+}
+
+.chart-tooltip strong {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.chart-summary,
+.chart-readings table {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-summary-scroll {
+  margin-top: 6px;
+  overflow-x: auto;
+}
+
+.chart-summary th,
+.chart-summary td {
+  white-space: nowrap;
+}
+
+.chart-summary tr,
+.chart-readings tr {
+  border: 0;
+  cursor: default;
+}
+
+.chart-summary tr:hover,
+.chart-readings tr:hover {
+  background: none;
+}
+
+.chart-summary th,
+.chart-summary td,
+.chart-readings th,
+.chart-readings td {
+  height: 22px;
+  min-width: 0;
+  padding: 0 6px;
+  border: 0;
+  background: none;
+  color: var(--chart-ink);
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-align: right;
+  text-transform: none;
+}
+
+.chart-summary td,
+.chart-readings td {
+  color: var(--text);
+}
+
+/* The page's own rules for a table's first two headings do not suit these. */
+.chart-summary thead th:nth-child(2),
+.chart-readings thead th:nth-child(2) {
+  min-width: 0;
+  text-align: right;
+}
+
+.chart-card table th:first-child {
+  min-width: 0;
+  text-align: left;
+}
+
+.chart-readings {
+  overflow: auto;
+  height: 202px;
+}
+
+.chart-readings thead th {
+  position: sticky;
+  top: 0;
+  background: var(--bg2);
+}
+
+/* The Configure dialog's login monitor: a checkbox and four numbers in one row. */
+.field-grid.login-fields {
+  --field-columns: 5;
+}
+
+@media (max-width: 760px) {
+  .field-grid.login-fields {
+    --field-columns: 2;
   }
 }

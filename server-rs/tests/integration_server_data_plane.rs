@@ -104,9 +104,13 @@ impl DataPlaneFixture {
     /// Suspends tenant `tenant_id` through the API, and runs `during` inside
     /// the suspension: after its checks, holding the change lock and the
     /// suspension gate, before the flag is stored. The suspension stays there
-    /// until the server loop is waiting at the gate with what `during` sent,
-    /// which it asserts, so the loop has read it before the flag is stored.
-    fn suspend_with_window(&self, tenant_id: i64, during: impl FnOnce()) {
+    /// until the server loop is waiting at the gate, which it asserts.
+    ///
+    /// The loop also comes to the gate once a second for its offline scan, and
+    /// then it has not taken a command that `during` queued. Such a command is
+    /// removed here and the result is false: the caller resumes the tenant and
+    /// tries again. It is true when no command was left in the queue.
+    fn suspend_with_window(&self, tenant_id: i64, during: impl FnOnce()) -> bool {
         // The hook tells the test it is in the window, then waits until the test has seen the loop reach the gate.
         let (entered_tx, entered_rx) = mpsc::channel();
         let (acted_tx, acted_rx) = mpsc::channel();
@@ -120,24 +124,24 @@ impl DataPlaneFixture {
             }
         })));
         let client = &self.0.client;
-        thread::scope(|scope| {
+        let taken = thread::scope(|scope| {
             let suspension = scope.spawn(|| post_ok(client, &format!("/api/tenants/{tenant_id}/suspend")));
             entered_rx
                 .recv_timeout(WAIT)
                 .expect("the suspension reaches its window");
             during();
             let reached = eventually(|| api.suspension_gate_waiters() == 1, WAIT, POLL);
+            let taken = api.drain_commands().is_empty();
             let _ = acted_tx.send(());
             assert!(
                 suspension.join().expect("the suspension returns"),
                 "the tenant is suspended"
             );
-            assert!(
-                reached,
-                "the server loop waits at the suspension gate with what was sent"
-            );
+            assert!(reached, "the server loop waits at the suspension gate");
+            taken
         });
         api.set_change_window_test_hook(None);
+        taken
     }
 
     /// As [`ServerFixture::metric_rows`], read in tenant `tenant_id`.
@@ -259,6 +263,23 @@ fn given_an_approved_agent_when_it_sends_a_config_request_frame_then_it_receives
     assert_eq!(reply.frame_type, FrameType::ConfigUpdate as u8);
     assert_eq!(reply.agent_id, "dp-agent");
     assert!(proto::unpack::<ConfigUpdate>(&reply.payload).is_ok());
+}
+
+#[test]
+fn given_a_stored_interval_agents_refuse_when_the_config_is_requested_then_it_has_the_default_interval() {
+    for stored in [0, 3601] {
+        // GIVEN an approved agent whose stored collection interval is out of range
+        let (fx, peer) = connected_agent();
+        fx.store().set_agent_collection_interval("dp-agent", stored).unwrap();
+
+        // WHEN the agent asks for its configuration
+        peer.send("dp-agent", FrameType::ConfigRequest, Vec::new());
+        let reply = peer.receive(Duration::from_secs(3)).expect("a reply");
+
+        // THEN it gets one it accepts, instead of one it refuses as a whole
+        let update = proto::unpack::<ConfigUpdate>(&reply.payload).unwrap();
+        assert_eq!(update.interval_seconds, 30, "stored {stored}");
+    }
 }
 
 #[test]
@@ -858,9 +879,19 @@ fn given_a_command_queued_for_an_agent_while_its_tenant_is_being_suspended_when_
 
     // WHEN a command admitted while the tenant was active is queued, and the server loop takes it, while the
     // suspension is under way but not yet stored
-    fx.suspend_with_window(tenant, || {
-        api.enqueue_command("dp-remote", command("admitted-before-suspension"));
+    let taken = (0..5).any(|_| {
+        let taken = fx.suspend_with_window(tenant, || {
+            api.enqueue_command("dp-remote", command("admitted-before-suspension"));
+        });
+        if !taken {
+            fx.set_suspended(tenant, false);
+        }
+        taken
     });
+    assert!(
+        taken,
+        "the server loop takes the command while the suspension is under way"
+    );
 
     // THEN it is not sent on the route the server still knew, and the route is dropped
     assert!(fx.wait_for_route_dropped("dp-remote"));

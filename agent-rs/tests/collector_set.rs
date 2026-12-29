@@ -31,8 +31,8 @@ fn given_a_collector_set_when_visited_then_every_collector_is_seen_in_collection
     let mut names = Vec::new();
     set.for_each(|collector| names.push(collector.name()));
 
-    // THEN all six collectors appear, in the order the agent collects them
-    assert_eq!(names, ["cpu", "memory", "disk", "process", "network", "log"]);
+    // THEN all seven collectors appear, in the order the agent collects them
+    assert_eq!(names, ["cpu", "memory", "disk", "process", "network", "logins", "log"]);
 }
 
 #[test]

@@ -7,6 +7,8 @@ import type {
   CollectorConfig,
   DashboardAgent,
   HealthColor,
+  LoginMetrics,
+  LoginMonitorConfig,
   MetricsSnapshot,
   NetworkMetrics,
   NetworkThresholds,
@@ -54,6 +56,15 @@ export const DEFAULT_NETWORK_THRESHOLDS: NetworkThresholds = {
   critical_mbps: 300,
 };
 
+/** Green while no one is logged in, red from the first user on. */
+export const DEFAULT_LOGIN_MONITOR: LoginMonitorConfig = {
+  enabled: true,
+  warning_users: 0,
+  degraded_users: 0,
+  critical_users: 1,
+  readings: 1,
+};
+
 export const DEFAULT_COLLECTOR_CONFIG: CollectorConfig = {
   cpu: DEFAULT_PERCENT_THRESHOLDS,
   memory: DEFAULT_PERCENT_THRESHOLDS,
@@ -69,6 +80,7 @@ export const DEFAULT_COLLECTOR_CONFIG: CollectorConfig = {
   memory_anomaly: DEFAULT_ANOMALY_CONFIG,
   stale_after_seconds: 0,
   logs: [],
+  logins: DEFAULT_LOGIN_MONITOR,
 };
 
 export function collectorConfigWithDefaults(config?: CollectorConfig): CollectorConfig {
@@ -84,6 +96,7 @@ export function collectorConfigWithDefaults(config?: CollectorConfig): Collector
     memory_anomaly: { ...DEFAULT_ANOMALY_CONFIG, ...(config?.memory_anomaly ?? {}) },
     stale_after_seconds: config?.stale_after_seconds ?? 0,
     logs: config?.logs ?? [],
+    logins: { ...DEFAULT_LOGIN_MONITOR, ...(config?.logins ?? {}) },
   };
 }
 
@@ -191,8 +204,45 @@ function networkMbps(network: NetworkMetrics): number {
   return ((network.bytes_recv_per_sec + network.bytes_sent_per_sec) * 8) / 1_000_000;
 }
 
+/** The accounts logged in, each once, sorted: one person with several terminals is one user. */
+export function loggedInUsers(logins: LoginMetrics): string[] {
+  return [...new Set(logins.sessions.map((session) => session.username))].sort((a, b) => a.localeCompare(b));
+}
+
+/** Users one status detail names before it says how many more there are. */
+const MAX_USERS_NAMED = 5;
+
+/** "alice (pts/0 from 10.0.0.5), bob (tty2)". */
+function whoIsLoggedIn(logins: LoginMetrics): string {
+  const users = loggedInUsers(logins);
+  const named = users.slice(0, MAX_USERS_NAMED).map((user) => {
+    const places = logins.sessions
+      .filter((session) => session.username === user)
+      .map((session) => [session.terminal, session.remote_host && `from ${session.remote_host}`].filter(Boolean).join(' '))
+      .filter(Boolean);
+    return places.length === 0 ? user : `${user} (${places.join(', ')})`;
+  });
+  const more = users.length - named.length;
+  return named.join(', ') + (more > 0 ? ` and ${more} more` : '');
+}
+
+function loginsComponent(agent: AgentRecord, config: LoginMonitorConfig, logins?: LoginMetrics): ComponentHealth {
+  const component = { key: 'logins', label: 'Logins' } as const;
+  if (!config.enabled) return { ...component, color: 'grey', value: 'off', detail: 'Logins are not monitored' };
+  if (!logins?.available) return { ...component, color: 'grey', value: 'unknown', detail: 'The agent does not report who is logged in' };
+  const count = loggedInUsers(logins).length;
+  const color = serverStatus(agent, 'logins');
+  const detail = count === 0 ? 'No one is logged in' : whoIsLoggedIn(logins);
+  return {
+    ...component,
+    color,
+    value: count === 0 ? 'none' : count === 1 ? '1 user' : `${count} users`,
+    detail: color === 'grey' ? `${detail} (${NOT_EVALUATED.toLowerCase()})` : detail,
+  };
+}
+
 function maintenanceComponents(): ComponentHealth[] {
-  return ['cpu', 'memory', 'disk', 'network', 'processes', 'heartbeat'].map((key) => ({
+  return ['cpu', 'memory', 'disk', 'network', 'processes', 'logins', 'heartbeat'].map((key) => ({
     key: key as ComponentHealth['key'],
     label:
       key === 'processes'
@@ -232,6 +282,7 @@ function noDataComponents(agent: AgentRecord): ComponentHealth[] {
     { key: 'disk', label: 'Disk', color: 'grey', value: 'no data', detail: 'Awaiting metrics' },
     { key: 'network', label: 'Network', color: 'grey', value: 'no data', detail: 'Awaiting metrics' },
     { key: 'processes', label: 'Proc', color: 'grey', value: 'no data', detail: 'Awaiting metrics' },
+    { key: 'logins', label: 'Logins', color: 'grey', value: 'no data', detail: 'Awaiting metrics' },
     heartbeatComponent(agent),
   ];
 }
@@ -243,9 +294,16 @@ const SERVER_STATUSES: readonly HealthColor[] = ['green', 'grey', 'yellow', 'amb
  * the configured number of consecutive readings, so this is the status to show, not the latest
  * sample classified here. Grey when the server has not reported the indicator yet.
  */
-function serverStatus(agent: AgentRecord, indicator: string): HealthColor {
+function serverStatus(agent: Pick<AgentRecord, 'indicator_status'>, indicator: string): HealthColor {
   const status = agent.indicator_status?.[indicator] as HealthColor | undefined;
   return status && SERVER_STATUSES.includes(status) ? status : 'grey';
+}
+
+/** The status of one indicator on a host's own page: as its row shows it, blue in maintenance and grey while offline. */
+export function indicatorColor(agent: Pick<DashboardAgent, 'maintenance' | 'connected' | 'indicatorStatus'>, indicator: string): HealthColor {
+  if (agent.maintenance) return 'blue';
+  if (!agent.connected) return 'grey';
+  return serverStatus({ indicator_status: agent.indicatorStatus }, indicator);
 }
 
 const NOT_EVALUATED = 'Awaiting server evaluation';
@@ -347,6 +405,7 @@ function metricComponents(agent: AgentRecord, metrics?: SystemMetrics): Componen
             : 'No watched processes',
       percent: metrics.top_processes.length === 0 ? undefined : topCpu,
     },
+    loginsComponent(agent, config.logins ?? DEFAULT_LOGIN_MONITOR, metrics.logins),
     heartbeatComponent(agent),
   ];
 }
@@ -406,6 +465,7 @@ export function toDashboardAgents(
         alertColor: unacked.has(agent.agent_id) ? 'red' : 'green',
         components,
         metrics,
+        indicatorStatus: agent.indicator_status,
         // An interface address the agent reported wins; otherwise the address the server saw.
         ipAddress: primaryIpAddress(metrics) || agent.ip_address || '',
         description: agent.description ?? '',

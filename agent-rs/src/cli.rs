@@ -28,7 +28,7 @@ pub enum Invocation {
     Genkey,
     /// Everything else: the options for `--init-config`, the service
     /// commands or a normal run.
-    Run(Options),
+    Run(Box<Options>),
 }
 
 /// The options of a normal invocation. An option given an empty value counts
@@ -45,6 +45,8 @@ pub struct Options {
     /// `--log-level`: overrides `LOG_LEVEL` in the config. Validated by the
     /// caller, after `--init-config` has had its turn, as the C++ agent does.
     pub log_level: Option<String>,
+    /// `--log-dir`: where the log file goes; beside the config when absent.
+    pub log_dir: Option<String>,
     pub service_name: String,
     pub init_config: bool,
     /// `--server-host`, for `--init-config` only.
@@ -67,6 +69,7 @@ impl Default for Options {
             enrollment: None,
             server_key: None,
             log_level: None,
+            log_dir: None,
             service_name: DEFAULT_SERVICE_NAME.to_string(),
             init_config: false,
             init_server_host: None,
@@ -196,6 +199,7 @@ where
             "--uninstall-service" => options.uninstall_service = true,
             "--service-name" => options.service_name = value_of(&mut args, arg)?,
             "--log-level" => options.log_level = non_empty(value_of(&mut args, arg)?),
+            "--log-dir" => options.log_dir = non_empty(value_of(&mut args, arg)?),
             "--config" => options.config_path = non_empty(value_of(&mut args, arg)?),
             "--server" => options.server = non_empty(value_of(&mut args, arg)?),
             "--enrollment" => options.enrollment = non_empty(value_of(&mut args, arg)?),
@@ -215,7 +219,7 @@ where
     if options.init_config && options.init_server_host.is_none() {
         return Err(CliError::InitConfigNeedsServerHost);
     }
-    Ok(Invocation::Run(options))
+    Ok(Invocation::Run(Box::new(options)))
 }
 
 /// The `--help` text. `program` is how the process was invoked (`argv[0]`).
@@ -230,6 +234,7 @@ Options:\n\
 \x20 --insecure        Allow enrollment replies without a server key pin\n\
 \x20                   (data plane runs unencrypted; use only on\n\
 \x20                   trusted networks)\n\
+\x20 --log-dir <path>  Directory of the log file (default: beside the config)\n\
 \x20 --log-level <l>   Log file level: trace, debug, info, notice, warning, error,\n\
 \x20                   critical or off (overrides LOG_LEVEL in the config)\n\
 \x20 --genkey          Generate a CURVE keypair and print it, then exit\n\

@@ -227,6 +227,7 @@ Payload shape:
     "processes": [
       { "name": "TheWatcherAgent.exe", "expected_count": 1, "enabled": true }
     ],
+    "logins": { "enabled": true, "warning_users": 0, "degraded_users": 0, "critical_users": 1, "readings": 1 },
     "logs": [
       { "source": "file", "path": "/var/log/app.log", "target": "", "pattern": "ERROR", "indicator_name": "app", "severity": "red", "enabled": true },
       { "source": "journal", "path": "", "target": "nginx.service", "pattern": "^\\[err\\]", "indicator_name": "nginx", "severity": "amber", "enabled": true },
@@ -250,6 +251,7 @@ Collector fields:
 | `disks` | empty | Per fixed-disk configuration. An empty list means monitor all reported fixed disks with default thresholds. Entries are matched by `mount_point` and displayed as `mount point (device)`. |
 | `networks` | empty | Per-interface configuration. An empty list means monitor all reported non-loopback interfaces. On Windows, reported interfaces are limited to IP Helper adapters that match `ipconfig` output; lower-layer filter, bridge, tunnel, and scheduler devices are ignored. Thresholds are combined receive plus transmit megabits per second. |
 | `processes` | empty | Exact executable names and expected instance counts. Fewer running instances than `expected_count` escalates process health and the alert message names the missing process. |
+| `logins` | on, critical at 1 user | The logged-in users monitor. `warning_users`, `degraded_users` and `critical_users` are the number of different users logged in at once that raises each status (0-10000); `0` turns that status off, and those that are on must rise in that order. `readings` is how many readings in a row a login must last before it counts (1-1000). `enabled: false` turns the light grey and raises no alert; the agent still reports who is logged in. |
 | `logs` | empty | Log monitors; only an admin of the agent's tenant may change them. `source` is `file` (the default when absent), `journal` or `eventlog`. A file monitor names its file in `path` and leaves `target` empty; a journal or Event Log monitor names its systemd unit or channel in `target` and leaves `path` empty (`400` otherwise). Each has a `pattern` (1-256 characters, see [Agent Config](#agent-config)), an `indicator_name` (1-64 characters, and not the name of a built-in indicator such as `cpu`, `disk:/` or `Heartbeat`, whose alerts it would be mistaken for), a `severity` (`yellow`, `amber` or `red`) and `enabled`. The agent reads only what its local allowlists name ([Agent Config](#agent-config)). |
 
 `heartbeat_interval` is the per-agent heartbeat cadence in seconds. It is
@@ -539,6 +541,7 @@ Agent command-line options override loaded config values for that process:
 --enrollment <tcp-endpoint>
 --server-key <40-character-z85-key>
 --insecure
+--log-dir <path>
 --log-level <level>
 --service
 --service-name <name>
@@ -552,7 +555,8 @@ Agent command-line options override loaded config values for that process:
 --help
 ```
 
-`--version` prints the agent version and exits.
+`--version` prints the agent version and exits. `--log-dir` is the directory of the
+log file, which is beside the config without it ([Logging](logging.md#log-locations)).
 
 `--init-config` creates the config and exits; see
 [Creating the first config](#creating-the-first-config). `--server-host` and
@@ -588,6 +592,7 @@ fails enrollment unless the agent runs with `--insecure` / `ALLOW_INSECURE=1`.
 
 ```text
 --config <path>
+--log-dir <path>
 --log-level <level>
 --service
 --service-name <name>
@@ -604,6 +609,8 @@ fails enrollment unless the agent runs with `--insecure` / `ALLOW_INSECURE=1`.
 `--genkey` prints a new CURVE keypair and exits. `--version` prints the server
 version and whether PostgreSQL support was compiled in, then exits. `--log-level`
 sets the log file level for this process and wins over `LOG_LEVEL` in the config.
+`--log-dir` is the directory of the log file, which is beside the config without it
+([Logging](logging.md#log-locations)).
 `--init-config` creates the config and exits; see
 [Creating the first config](#creating-the-first-config). `--db-path` belongs to
 it and is refused without it.

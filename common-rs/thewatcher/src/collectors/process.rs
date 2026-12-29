@@ -107,6 +107,19 @@ pub fn open_process_should_retry_limited(last_error: u32) -> bool {
     last_error == ERROR_ACCESS_DENIED
 }
 
+fn active_watches(watches: &[ProcessWatchConfig]) -> impl Iterator<Item = &ProcessWatchConfig> {
+    watches.iter().filter(|watch| watch.enabled && !watch.name.is_empty())
+}
+
+/// The names of the active watches when any process was listed at all. None
+/// means the list could not be read, so nothing was looked for.
+pub fn watches_looked_for(discovered: usize, watches: &[ProcessWatchConfig]) -> Vec<String> {
+    if discovered == 0 {
+        return Vec::new();
+    }
+    active_watches(watches).map(|watch| watch.name.clone()).collect()
+}
+
 /// Top `limit` processes by `cpu_percent`, plus every process matching an
 /// enabled watch. A process matching a watch is reported under the watch's
 /// name so the dashboard's exact-name count sees it.
@@ -118,7 +131,7 @@ pub fn select_reported_processes(
 ) -> Vec<ProcRecord> {
     // Watched processes are reported under the watch's name (first watch wins).
     let mut watched_pids = HashSet::new();
-    for watch in watches.iter().filter(|w| w.enabled && !w.name.is_empty()) {
+    for watch in active_watches(watches) {
         for proc in &mut all {
             if watched_pids.contains(&proc.pid)
                 || !process_matches_watch(&watch.name, &proc.name, &proc.exe_name, case_insensitive)
@@ -236,6 +249,7 @@ impl Collector for ProcessCollector {
             Err(error) => {
                 // Stale processes would be worse than none.
                 metrics.top_processes.clear();
+                metrics.watched_processes.clear();
                 return Err(error);
             }
         };
@@ -271,6 +285,7 @@ impl Collector for ProcessCollector {
                 num_threads: p.num_threads,
             })
             .collect();
+        metrics.watched_processes = watches_looked_for(discovered, &self.watches);
 
         log::trace!(
             "Process collector updated discovered={discovered} reported={} limit={} watches={}",
@@ -281,6 +296,9 @@ impl Collector for ProcessCollector {
         Ok(())
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(super) use platform::uid_to_name;
 
 // ── Linux ────────────────────────────────────────────────────────────────────
 
@@ -313,7 +331,8 @@ mod platform {
         u64::try_from(size).ok().filter(|&s| s > 0).unwrap_or(4096)
     }
 
-    fn uid_to_name(uid: u32) -> String {
+    /// The account name of `uid`, or the number when it has none.
+    pub fn uid_to_name(uid: u32) -> String {
         let mut buffer = vec![0 as libc::c_char; 4096];
         let mut entry = MaybeUninit::<libc::passwd>::uninit();
         let mut result: *mut libc::passwd = std::ptr::null_mut();

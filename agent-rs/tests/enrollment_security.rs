@@ -15,7 +15,6 @@ use support::*;
 use thewatcher::config::AgentConfig;
 use thewatcher::crypto::{generate_curve_keypair, server_public_key_fingerprint};
 use thewatcher::proto::{EnrollResponse, pack};
-use thewatcher::stop::StopSource;
 use thewatcher_agent::enrollment::{EnrollOutcome, EnrollTimings, enroll};
 
 /// One enrollment attempt, returning the error text or an empty string.
@@ -24,7 +23,7 @@ fn enroll_error(config: &mut AgentConfig) -> String {
         poll_interval: Duration::ZERO,
         recv_timeout: Duration::from_millis(500),
     };
-    match enroll(config, &zmq::Context::new(), &StopSource::new().token(), &timings) {
+    match enroll(config, &zmq::Context::new(), &stop_after_30_s(), &timings) {
         Ok(EnrollOutcome::Approved) => String::new(),
         Ok(EnrollOutcome::Stopped) => "stopped".to_string(),
         Err(error) => error.to_string(),

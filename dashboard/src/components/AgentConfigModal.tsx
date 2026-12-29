@@ -7,11 +7,11 @@ import { ActionError } from './ActionError';
 import { ActionButton } from './ActionButton';
 import { AgentIdentity } from './AgentIdentity';
 import { ColumnHeading, MBPS_COLUMNS, MetricRow, MetricTable, PERCENT_COLUMNS } from './ConfigTable';
-import { NumberField } from './Field';
+import { CheckField, NumberField } from './Field';
 import { Modal } from './Modal';
 import { ActionFailureContext, type RunAction } from '../hooks/useRunAction';
-import type { AgentCollectorConfigUpdate, CollectorConfig, DashboardAgent, DiskMonitorConfig, LogMonitorConfig, LogSource, NetworkInterfaceConfig, ProcessWatchConfig } from '../models';
-import { DEFAULT_ANOMALY_CONFIG, DEFAULT_PERCENT_THRESHOLDS } from '../status';
+import type { AgentCollectorConfigUpdate, CollectorConfig, DashboardAgent, DiskMonitorConfig, LogMonitorConfig, LogSource, LoginMonitorConfig, NetworkInterfaceConfig, ProcessWatchConfig } from '../models';
+import { DEFAULT_ANOMALY_CONFIG, DEFAULT_LOGIN_MONITOR, DEFAULT_PERCENT_THRESHOLDS } from '../status';
 
 export function AgentConfigModal({
   agent: agentProp,
@@ -75,6 +75,11 @@ export function AgentConfigModal({
       ...config,
       logs: (config.logs ?? []).map((log, currentIndex) => (currentIndex === index ? update(log) : log)),
     }));
+  };
+
+  const logins = draft.collector_config.logins ?? DEFAULT_LOGIN_MONITOR;
+  const updateLogins = (change: Partial<LoginMonitorConfig>) => {
+    updateConfig((config) => ({ ...config, logins: { ...(config.logins ?? DEFAULT_LOGIN_MONITOR), ...change } }));
   };
 
   // Closing is blocked while saving (the failure would have nowhere to show) and drops the old failure.
@@ -257,6 +262,17 @@ export function AgentConfigModal({
             ) : (
               <div className="empty-config">No process watches configured.</div>
             )}
+          </section>
+
+          <section className="wide-section">
+            <h2>Logged-in Users</h2>
+            <div className="field-grid login-fields">
+              <CheckField caption="Monitor" checked={logins.enabled} help="Shows a light for people logged in to this host, and raises an alert that names them." label="Watch logins" onChange={(enabled) => updateLogins({ enabled })} />
+              <NumberField help="Users logged in at once that raise warning status. Zero turns this status off." label="Warn at (users)" max={10000} min={0} value={logins.warning_users} onChange={(value) => updateLogins({ warning_users: value })} />
+              <NumberField help="Users logged in at once that raise degraded status. Zero turns this status off." label="Degrade at (users)" max={10000} min={0} value={logins.degraded_users} onChange={(value) => updateLogins({ degraded_users: value })} />
+              <NumberField help="Users logged in at once that raise critical status. Zero turns this status off." label="Critical at (users)" max={10000} min={0} value={logins.critical_users} onChange={(value) => updateLogins({ critical_users: value })} />
+              <NumberField help="Consecutive samples a login must last before it counts." label="Login readings" max={1000} min={1} value={logins.readings} onChange={(value) => updateLogins({ readings: value })} />
+            </div>
           </section>
 
           <section className="wide-section">

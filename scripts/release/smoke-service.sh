@@ -49,7 +49,7 @@ done
 # Not every package manager passes the environment on to the install scripts.
 # Running the helper again finishes the setup, which is also what the message
 # printed for an agent without a server address tells an administrator to do.
-if [ ! -f "${agent_conf}" ]; then
+if ! "${agent_helper}" agent configured; then
     printf 'smoke-service: the install did not see THEWATCHER_SERVER; finishing the agent setup with the helper\n'
     "${agent_helper}" agent install
 fi
@@ -67,6 +67,8 @@ expect_owner_and_mode /etc/thewatcher/initial-admin-password.txt "thewatcher 600
 expect_owner_and_mode /var/lib/thewatcher "thewatcher 750"
 expect_owner_and_mode /etc/thewatcher-agent "thewatcher-agent 700"
 expect_owner_and_mode "${agent_conf}" "thewatcher-agent 600"
+expect_owner_and_mode /var/log/thewatcher "thewatcher 750"
+expect_owner_and_mode /var/log/thewatcher-agent "thewatcher-agent 750"
 
 grep -q '^API_HOST=127.0.0.1$' "${server_conf}" || fail "the server API is not limited to loopback"
 # Each tenant's enrollment token is in the database, not the config (ADR-0021).
@@ -161,14 +163,14 @@ wait_for_listen() {
 # 50 seconds: up to 20 for the port to open, about 10 to prepare the agent, and the
 # agent's own 20-second budget, so a slow start does not stop the server before the agent
 # reaches it.
-start_as thewatcher 50 /tmp/smoke-server.out /usr/bin/TheWatcherServer --config "${server_conf}"
+start_as thewatcher 50 /tmp/smoke-server.out /usr/bin/TheWatcherServer --config "${server_conf}" --log-dir /var/log/thewatcher
 server_job=$!
 if ! wait_for_listen 5556 20; then
     # Stop it first: its output is only complete once it has exited.
     kill "${server_job}" 2>/dev/null || true
     wait "${server_job}" || true
     cat /tmp/smoke-server.out >&2
-    cat /etc/thewatcher/TheWatcherServer.log >&2 2>/dev/null || true
+    cat /var/log/thewatcher/TheWatcherServer.log >&2 2>/dev/null || true
     fail "the server did not listen on the enrollment port as thewatcher with the generated config"
 fi
 
@@ -191,7 +193,7 @@ rm -f "${agent_config_copy}"
 
 # 20 seconds, not 10: starting the agent and the enrollment exchange both fit in one
 # window, and a slow runner must not kill it before it prints "Enrollment pending".
-start_as thewatcher-agent 20 /tmp/smoke-agent.out /usr/bin/TheWatcherAgent --config "${agent_conf}"
+start_as thewatcher-agent 20 /tmp/smoke-agent.out /usr/bin/TheWatcherAgent --config "${agent_conf}" --log-dir /var/log/thewatcher-agent
 agent_job=$!
 wait "${agent_job}" || true
 kill "${server_job}" 2>/dev/null || true
@@ -208,6 +210,10 @@ if ! grep -q 'Enrollment pending' /tmp/smoke-agent.out; then
     cat /tmp/smoke-agent.out >&2
     fail "the agent was not told its enrollment is pending approval"
 fi
+
+for log in /var/log/thewatcher/TheWatcherServer.log /var/log/thewatcher-agent/TheWatcherAgent.log; do
+    [ -s "${log}" ] || fail "${log} was not written"
+done
 
 # An upgrade must leave the config alone: it holds the CURVE secret key, and a
 # new one would force every agent to enroll again.

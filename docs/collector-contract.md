@@ -41,6 +41,7 @@ deliberate differences are listed in
 | Disk | `disk_collector.hpp/.cpp` | `metrics.disks` |
 | Process | `process_collector.hpp/.cpp` | `metrics.top_processes` |
 | Network | `network_collector.hpp/.cpp` | `metrics.networks` |
+| Logins | `login_collector.hpp/.cpp` | `metrics.logins` |
 
 Temperature collection is intentionally not built. The `metrics.temperatures`
 field remains in `SystemMetrics` so older agents and stored rows can still be
@@ -131,7 +132,8 @@ The current runtime settings are:
 - `process_limit`: number of top processes captured by `ProcessCollector`.
   Valid range is 1 to 1000.
 - `collector_config`: per-agent collector thresholds, enabled fixed disks,
-  enabled network interfaces, process watches, and consecutive-reading counts.
+  enabled network interfaces, process watches, the logged-in users monitor, and
+  consecutive-reading counts.
 
 The server persists these settings and returns them to the agent in
 `CONFIG_UPDATE` after the agent sends `CONFIG_REQUEST`. Collection interval is
@@ -175,7 +177,9 @@ to 15 characters, so for names that long the executable basename from
 `/proc/<pid>/exe` is used, falling back to `argv[0]` of `/proc/<pid>/cmdline`
 when the link is unreadable. Windows compares names case-insensitively.
 FreeBSD `ki_comm` is cut to 19 characters and has no fallback. A matched
-process is reported under the watch's configured name. Process readers on
+process is reported under the watch's configured name. `metrics.watched_processes`
+names the watches a snapshot looked for: only for those does a process missing
+from `metrics.top_processes` mean that it was not running. Process readers on
 FreeBSD, OpenBSD and NetBSD use `sysctl(KERN_PROC)`; OpenBSD does not report
 thread counts (always 1); DragonFly BSD reports no processes.
 
@@ -184,6 +188,29 @@ the rights `GetProcessMemoryInfo` documents. When that is denied (protected
 processes such as `System`, and other users' processes) it is reopened with
 `PROCESS_QUERY_LIMITED_INFORMATION` only: the process is still listed with its
 name and CPU, and `memory_rss_bytes` and `memory_vms_bytes` are 0.
+
+## Login Collector Semantics
+
+`metrics.logins` holds `available` and `sessions`, one `{username, terminal,
+remote_host, login_time_ms}` per login session. `available` is false when the
+agent cannot tell who is logged in; the server then shows a grey light, and
+never takes it for "no one is logged in". An agent that predates the field is
+treated the same way.
+
+Only people count. Login and lock screens, background sessions (cron) and
+sessions that are closing are left out. A locked session, or a disconnected
+Remote Desktop session, is still logged in and is reported.
+
+| Platform | Source |
+| --- | --- |
+| Linux, Rust agent | systemd-logind through libsystemd; `utmp` when logind cannot be asked |
+| Linux, FreeBSD, NetBSD and DragonFly, C++ agent | `utmpx` |
+| OpenBSD | `utmp` |
+| Windows | Remote Desktop Services API (`WTSEnumerateSessions`), which includes the console |
+
+The server counts users, not sessions: one person with three terminals is one
+user. Metrics are samples, so a login that starts and ends between two
+collections is not seen.
 
 ## Adding A Collector
 

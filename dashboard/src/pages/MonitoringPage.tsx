@@ -7,7 +7,7 @@ import { StatusHistoryModal } from '../components/StatusHistoryModal';
 import { usePolling } from '../hooks/usePolling';
 import type { DashboardAgent } from '../models';
 import { hostStatusLabel, isUptimeAlarm } from '../status';
-import { colorLabel } from '../uiLogic';
+import { colorLabel, hostHash } from '../uiLogic';
 
 /** An expanded row refreshes its history on this interval, like the rest of the dashboard. */
 const DETAIL_POLL_MS = 5000;
@@ -20,15 +20,17 @@ const DETAIL_POLL_MS = 5000;
  */
 export const MAX_LIVE_DETAIL_ROWS = 3;
 
-const COMPONENT_LABELS = ['CPU', 'Memory', 'Disk', 'Network', 'Proc', 'Heartbeat'];
+const COMPONENT_LABELS = ['CPU', 'Memory', 'Disk', 'Network', 'Proc', 'Logins', 'Heartbeat'];
 
 export function MonitoringPage({
   agents,
   expanded,
+  onOpenHost,
   setExpanded,
 }: {
   agents: DashboardAgent[];
   expanded: Set<string>;
+  onOpenHost: (agentId: string) => void;
   setExpanded: React.Dispatch<React.SetStateAction<Set<string>>>;
 }) {
   const [historyAgent, setHistoryAgent] = React.useState<{ id: string; name: string } | null>(null);
@@ -70,10 +72,17 @@ export function MonitoringPage({
                   const open = expanded.has(agent.id);
                   return (
                     <React.Fragment key={agent.id}>
-                      {/* The row is clickable for mouse users; the toggle button is the keyboard and screen reader control. */}
-                      <tr className={open ? 'expanded' : ''} onClick={() => toggle(agent.id)}>
+                      {/* A click anywhere on the row opens the host's page; the name is the link for the keyboard, screen readers and a new tab. */}
+                      <tr
+                        className={open ? 'expanded' : ''}
+                        onClick={(event) => {
+                          // The link does its own work, a new tab included.
+                          if (!(event.target as Element).closest('a')) onOpenHost(agent.id);
+                        }}
+                      >
                         <td>
                           <AgentIdentity
+                            href={hostHash(agent.id)}
                             id={agent.id}
                             name={agent.name}
                             prefix={
@@ -83,7 +92,7 @@ export function MonitoringPage({
                                 aria-label={`${open ? 'Collapse' : 'Expand'} ${agent.name}`}
                                 className="row-toggle"
                                 onClick={(event) => {
-                                  event.stopPropagation(); // the row's own click would toggle a second time
+                                  event.stopPropagation(); // the row's own click opens the host's page
                                   toggle(agent.id);
                                 }}
                                 type="button"
@@ -99,7 +108,7 @@ export function MonitoringPage({
                         <td className="dot-cell"><StatusDot color={agent.alertColor} label={agent.alertColor === 'green' ? 'No alerts' : 'Alerts'} /></td>
                         {agent.components.map((component) => (
                           <td className="dot-cell" key={component.key}>
-                            {/* Focusable and named in words, so the status does not depend on colour or hover. It must not toggle the row it sits in. */}
+                            {/* Focusable and named in words, so the status does not depend on colour or hover. It must not act as a click on the row it sits in. */}
                             <button aria-label={`${component.label}: ${colorLabel(component.color)}, ${component.value}. ${component.detail}`} className="dot-wrap dot-button" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()} type="button">
                               <span aria-hidden="true" className={`dot ${component.color}`} />
                               <span aria-hidden="true" className="tooltip">

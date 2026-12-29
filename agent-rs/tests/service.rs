@@ -101,7 +101,7 @@ fn given_other_controls_when_handled_then_the_stop_is_not_requested() {
 fn given_a_definition_when_mapped_to_the_service_api_then_every_field_is_carried_over() {
     // GIVEN the definition for an install with a config path
     let parsed = match parse_args(["--install-service", "--config", r"C:\ProgramData\TheWatcher\a.conf"]) {
-        Ok(Invocation::Run(options)) => options,
+        Ok(Invocation::Run(options)) => *options,
         other => panic!("{other:?}"),
     };
     let definition = service_definition(&parsed, r"C:\Program Files\TheWatcher\agent\TheWatcherAgent.exe");

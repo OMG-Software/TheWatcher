@@ -26,7 +26,7 @@ afterEach(() => {
 
 describe('GIVEN agent history and log matches loading independently', () => {
   const expandRow = async () => {
-    fireEvent.click(await screen.findByText('web-01'));
+    fireEvent.click(await screen.findByRole('button', { name: 'Expand web-01' }));
   };
   const logRow = { match_id: 1, agent_id: 'agent-1', indicator_name: 'syslog', severity: 'red', path: '/var/log/syslog', matched_line: 'disk failure', created_at: 1000 };
 

@@ -31,7 +31,7 @@ use crate::store::{UNSET_DATABASE, open_existing_store};
 /// The service name used when `--service-name` is not given.
 pub const DEFAULT_SERVICE_NAME: &str = "TheWatcherServer";
 
-/// The log file, which lives beside the config.
+/// The log file, which lives beside the config unless `--log-dir` is given.
 pub const LOG_FILE_NAME: &str = "TheWatcherServer.log";
 
 /// The display name shown in `services.msc`.
@@ -78,6 +78,8 @@ pub struct Options {
     /// caller (see [`effective_log_settings`]), after `--init-config` has had
     /// its turn, as the C++ server does.
     pub log_level: Option<String>,
+    /// `--log-dir`: where the log file goes; beside the config when absent.
+    pub log_dir: Option<String>,
     pub service_name: String,
     pub init_config: bool,
     /// `--db-path`, for `--init-config` only.
@@ -91,6 +93,7 @@ impl Default for Options {
         Self {
             config_path: None,
             log_level: None,
+            log_dir: None,
             service_name: DEFAULT_SERVICE_NAME.to_string(),
             init_config: false,
             init_db_path: None,
@@ -236,6 +239,7 @@ where
             "--print-enrollment-token" => print_enrollment_token = true,
             "--service-name" => options.service_name = value_of(&mut args, arg)?,
             "--log-level" => options.log_level = non_empty(value_of(&mut args, arg)?),
+            "--log-dir" => options.log_dir = non_empty(value_of(&mut args, arg)?),
             "--config" => options.config_path = non_empty(value_of(&mut args, arg)?),
             _ => return Err(CliError::UnknownArgument(arg.to_string())),
         }
@@ -266,6 +270,7 @@ pub fn usage(program: &str) -> String {
         "Usage: {program} [options]\n\
 Options:\n\
 \x20 --config <path>   Config file path (default: platform-specific)\n\
+\x20 --log-dir <path>  Directory of the log file (default: beside the config)\n\
 \x20 --log-level <l>   Log file level: trace, debug, info, notice, warning, error,\n\
 \x20                   critical or off (overrides LOG_LEVEL in the config)\n\
 \x20 --genkey          Print a new CURVE keypair and exit\n\
@@ -331,10 +336,10 @@ pub fn config_directory(config_path: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
-/// The log file for a config path: `TheWatcherServer.log` in the config's
+/// The log file: `TheWatcherServer.log` in `--log-dir`, else in the config's
 /// directory (the current directory for a bare file name).
-pub fn log_path_for_config(config_path: &Path) -> PathBuf {
-    thewatcher::logging::log_path_for_config(config_path, LOG_FILE_NAME)
+pub fn log_path(options: &Options, config_path: &Path) -> PathBuf {
+    thewatcher::logging::log_path(options.log_dir.as_deref(), config_path, LOG_FILE_NAME)
 }
 
 /// The config holds the CURVE secret key and DB_PATH: refuse to start when
@@ -466,7 +471,7 @@ pub fn effective_log_settings(base: LogSettings, cli_log_level: Option<&str>) ->
 
 /// What `--install-service` registers with the Windows Service Control
 /// Manager. `executable_path` is the running executable. The options that the
-/// service must keep using (`--config` and `--log-level`) are forwarded, so
+/// service must keep using (`--config`, `--log-level` and `--log-dir`) are forwarded, so
 /// they apply on every start.
 ///
 /// Recovery is not part of the definition: the C++ server registers no failure
@@ -485,6 +490,10 @@ pub fn service_definition(options: &Options, executable_path: &str) -> ServiceDe
     if let Some(level) = &options.log_level {
         arguments.push("--log-level".to_string());
         arguments.push(level.clone());
+    }
+    if let Some(directory) = &options.log_dir {
+        arguments.push("--log-dir".to_string());
+        arguments.push(directory.clone());
     }
     ServiceDefinition {
         name: options.service_name.clone(),
@@ -727,7 +736,7 @@ mod tests {
     #[test]
     fn given_a_value_option_that_is_last_when_parsed_then_it_is_an_unknown_argument() {
         // GIVEN each value option with no value after it
-        for option in ["--config", "--db-path", "--service-name", "--log-level"] {
+        for option in ["--config", "--db-path", "--service-name", "--log-level", "--log-dir"] {
             // WHEN parsed
             let result = parse(&[option]);
 
@@ -739,11 +748,12 @@ mod tests {
     #[test]
     fn given_empty_values_when_parsed_then_config_log_level_and_db_path_count_as_not_given() {
         // GIVEN empty values
-        let options = run_options(&["--config", "", "--log-level", ""]);
+        let options = run_options(&["--config", "", "--log-level", "", "--log-dir", ""]);
 
         // THEN they are not given
         assert_eq!(options.config_path, None);
         assert_eq!(options.log_level, None);
+        assert_eq!(options.log_dir, None);
         // AND an empty --db-path is not a --db-path without --init-config
         assert!(matches!(parse(&["--db-path", ""]), Ok(Invocation::Run(_))));
     }
@@ -900,6 +910,7 @@ mod tests {
         let expected = "Usage: TheWatcherServer [options]\n\
 Options:\n  \
 --config <path>   Config file path (default: platform-specific)\n  \
+--log-dir <path>  Directory of the log file (default: beside the config)\n  \
 --log-level <l>   Log file level: trace, debug, info, notice, warning, error,\n                    \
 critical or off (overrides LOG_LEVEL in the config)\n  \
 --genkey          Print a new CURVE keypair and exit\n  \
@@ -1034,13 +1045,18 @@ on the dashboard's Agents page.\n  \
     }
 
     #[test]
-    fn given_a_config_path_when_the_log_path_is_built_then_it_is_beside_the_config() {
-        // GIVEN a config path with a directory
+    fn given_a_config_path_when_the_log_path_is_built_then_it_is_beside_the_config_or_in_the_log_dir() {
+        // GIVEN a config path with a directory, without and with --log-dir
+        let config = Path::new("conf-dir/TheWatcherServer.conf");
         // WHEN the log path is built
-        // THEN the log file is TheWatcherServer.log in the same directory
+        // THEN the log file is TheWatcherServer.log in the same directory, or in the one named
         assert_eq!(
-            log_path_for_config(Path::new("conf-dir/TheWatcherServer.conf")),
+            log_path(&run_options(&[]), config),
             Path::new("conf-dir").join("TheWatcherServer.log")
+        );
+        assert_eq!(
+            log_path(&run_options(&["--log-dir", "logs"]), config),
+            Path::new("logs").join("TheWatcherServer.log")
         );
     }
 
@@ -1227,12 +1243,14 @@ on the dashboard's Agents page.\n  \
             "D:/conf/server.conf",
             "--log-level",
             "debug",
+            "--log-dir",
+            "D:/logs",
         ]);
 
         // WHEN the service definition is built
         let definition = service_definition(&options, "/usr/bin/TheWatcherServer");
 
-        // THEN the arguments are --service, --service-name, --config, --log-level in that order
+        // THEN the arguments are --service, --service-name, --config, --log-level, --log-dir in that order
         assert_eq!(definition.name, "Mon");
         assert_eq!(
             definition.arguments,
@@ -1243,7 +1261,9 @@ on the dashboard's Agents page.\n  \
                 "--config",
                 "D:/conf/server.conf",
                 "--log-level",
-                "debug"
+                "debug",
+                "--log-dir",
+                "D:/logs"
             ]
         );
     }

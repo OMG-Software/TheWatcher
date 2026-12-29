@@ -1910,6 +1910,33 @@ impl Backend for PostgresStore {
         collect(&res, row_to_metrics)
     }
 
+    fn sample_metrics(
+        &mut self,
+        agent_id: &str,
+        since_ms: i64,
+        until_ms: i64,
+        step_ms: i64,
+    ) -> StoreResult<Vec<MetricsRow>> {
+        if step_ms <= 0 {
+            return Ok(Vec::new());
+        }
+        let res = self.conn.exec_params(
+            "sample_metrics",
+            "WITH RECURSIVE picked(ts) AS (\
+             SELECT MIN(timestamp_ms) FROM metrics \
+             WHERE agent_id=$1 AND timestamp_ms>=$2 AND timestamp_ms<=$3 \
+             UNION ALL \
+             SELECT (SELECT MIN(timestamp_ms) FROM metrics \
+             WHERE agent_id=$1 AND timestamp_ms>=(picked.ts/$4+1)*$4 AND timestamp_ms<=$3) \
+             FROM picked WHERE picked.ts IS NOT NULL) \
+             SELECT m.agent_id,m.timestamp_ms,m.metrics_cbor FROM picked \
+             JOIN metrics m ON m.id=(SELECT MAX(id) FROM metrics WHERE agent_id=$1 AND timestamp_ms=picked.ts) \
+             ORDER BY m.timestamp_ms ASC;",
+            params![agent_id, since_ms, until_ms, step_ms],
+        )?;
+        collect(&res, row_to_metrics)
+    }
+
     fn latest_metrics(&mut self) -> StoreResult<Vec<MetricsRow>> {
         let res = self.conn.exec(
             "latest_metrics",

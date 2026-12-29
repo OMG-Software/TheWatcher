@@ -13,6 +13,7 @@ use thewatcher::commands::{AckMessage, CommandMessage, CommandType, ConfigUpdate
 use thewatcher::config::AgentConfig;
 use thewatcher::crypto::{self, CurveKeyPair, generate_curve_keypair};
 use thewatcher::proto::{EnrollRequest, EnrollResponse, Frame, FrameType, decode_frame, encode_frame, pack, unpack};
+use thewatcher::stop::{StopSource, StopToken};
 
 /// A loopback endpoint where no ZeroMQ peer answers. A TCP listener holds the
 /// port for as long as this lives, so no other test or process can bind it in
@@ -64,6 +65,18 @@ pub fn raw_key(z85: &str) -> [u8; 32] {
     crypto::z85_decode(z85).expect("generated keys are valid z85")
 }
 
+/// A stop for tests that expect none. The agent asks until it is approved, so
+/// a test whose reply gets lost fails after a while instead of never ending.
+pub fn stop_after_30_s() -> StopToken {
+    let source = StopSource::new();
+    let token = source.token();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(30));
+        source.request_stop();
+    });
+    token
+}
+
 /// An agent config enrolling at `enrollment_address` with fresh agent keys.
 pub fn agent_config(agent_id: &str, enrollment_address: &str) -> AgentConfig {
     let keys = generate_curve_keypair().expect("agent keys");
@@ -108,7 +121,9 @@ fn decode_request(bytes: &[u8]) -> EnrollRequest {
 
 fn rep_socket(ctx: &zmq::Context) -> (zmq::Socket, String) {
     let rep = ctx.socket(zmq::REP).expect("rep");
-    rep.set_linger(0).expect("linger");
+    // Not 0: the scripted servers close the socket right after their last reply, and
+    // ZeroMQ would drop it if it had not left yet. The agent would then ask for ever.
+    rep.set_linger(5000).expect("linger");
     rep.set_rcvtimeo(3000).expect("receive timeout");
     rep.bind("tcp://127.0.0.1:*").expect("bind");
     let endpoint = rep

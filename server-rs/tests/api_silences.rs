@@ -385,17 +385,17 @@ fn given_an_admin_when_a_silence_end_is_fractional_then_it_is_400() {
 // ── Indicators ───────────────────────────────────────────────────────────────
 
 #[test]
-fn given_a_viewer_when_the_indicator_kinds_are_listed_then_the_six_kinds_come_back_with_label_and_qualifier() {
+fn given_a_viewer_when_the_indicator_kinds_are_listed_then_the_seven_kinds_come_back_with_label_and_qualifier() {
     // GIVEN a tenant viewer
     let w = AccessWorld::new();
 
     // WHEN the indicator kinds are listed
     let res = w.fx.request("GET", "/api/indicators", "a_viewer", None);
 
-    // THEN the six kinds come back with their label and qualifier
+    // THEN the seven kinds come back with their label and qualifier
     assert_eq!(res.status, 200);
     let kinds = res.body.as_array().unwrap();
-    assert_eq!(kinds.len(), 6);
+    assert_eq!(kinds.len(), 7);
     assert_eq!(kinds[0], json!({ "name": "cpu", "label": "CPU", "qualifier": "" }));
     assert_eq!(
         kinds[2],

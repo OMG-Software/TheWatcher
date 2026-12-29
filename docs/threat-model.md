@@ -8,7 +8,8 @@ working document for audit, design review, and regression testing.
 - Server CURVE secret key and approved agent public keys.
 - Agent CURVE secret keys and pinned server public-key fingerprints.
 - Dashboard session cookies and user password hashes.
-- Monitoring data, alert history, maintenance state, runbooks, views, and
+- Monitoring data (which names the users logged in to each host and the
+  addresses they came from), alert history, maintenance state, runbooks, views, and
   each tenant's users and group memberships.
 - The separation between tenants: one tenant's users must not read or change
   another tenant's records.
@@ -190,6 +191,18 @@ working document for audit, design review, and regression testing.
   own tenant, and it is visible to its owner or, when public, to its tenant;
   never to another tenant. The full level-by-route policy and its test matrix
   are in [authorization.md](authorization.md).
+- Metrics hold the user name, terminal, source address and login time of every
+  login session on a host. Every user of the tenant, viewers included, can read
+  them, and the logged-in users alert puts the names and addresses in the alert
+  history and in the tenant's webhook messages. The status history holds the
+  same text. Metrics are deleted after `metrics_retention_days`. Alerts are
+  deleted after `alerts_retention_days`, but an open one is kept until it is
+  acknowledged or deleted. Status history is deleted after
+  `status_history_retention_days`, except the newest row of each indicator, so
+  the last text of the Logins light stays while the host exists. The pending
+  status keeps the names of who is logged in now, until they log out. Turning
+  the monitor off for a host stops its light and alerts, but its agent still
+  reports the sessions.
 - A `*` silence or maintenance window, and a generic runbook, apply only to
   agents of the tenant that created them, so one tenant cannot silence or
   annotate another tenant's alerts. The status engine and `is_silenced`

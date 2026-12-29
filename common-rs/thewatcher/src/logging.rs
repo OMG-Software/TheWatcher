@@ -62,6 +62,15 @@ pub fn log_path_for_config(config_path: &Path, filename: &str) -> PathBuf {
     }
 }
 
+/// The log file in `log_dir` (`--log-dir`) when given, else beside the config
+/// file ([`log_path_for_config`]).
+pub fn log_path(log_dir: Option<&str>, config_path: &Path, filename: &str) -> PathBuf {
+    match log_dir {
+        Some(directory) => Path::new(directory).join(filename),
+        None => log_path_for_config(config_path, filename),
+    }
+}
+
 /// The `log` crate filter that lets exactly the records at or above `level`
 /// through. Notice has no `log` level, so it shares warning's.
 pub fn level_filter(level: LogLevel) -> LevelFilter {
@@ -640,6 +649,14 @@ mod tests {
         // GIVEN a config path with a directory and one without
         // WHEN the log path is derived
         // THEN the first uses its directory and the second the current directory
+        let chosen = log_path(
+            Some("logs"),
+            Path::new("conf/TheWatcherAgent.conf"),
+            "TheWatcherAgent.log",
+        );
+        assert_eq!(chosen, Path::new("logs").join("TheWatcherAgent.log"));
+        let not_chosen = log_path(None, Path::new("conf/TheWatcherAgent.conf"), "TheWatcherAgent.log");
+        assert_eq!(not_chosen, Path::new("conf").join("TheWatcherAgent.log"));
         let beside = log_path_for_config(Path::new("conf/TheWatcherAgent.conf"), "TheWatcherAgent.log");
         assert_eq!(beside, Path::new("conf").join("TheWatcherAgent.log"));
         let bare = log_path_for_config(Path::new("TheWatcherAgent.conf"), "TheWatcherAgent.log");

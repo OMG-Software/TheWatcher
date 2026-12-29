@@ -62,6 +62,33 @@ store_scenarios! {
         assert_eq!(rows[2].timestamp_ms, 3000);
     }
 
+    given_rows_with_gaps_and_ties_when_sampled_then_the_first_row_of_every_step_is_returned_oldest_first(store) {
+        // GIVEN rows with a gap from 25 to 71, two at 40, and another agent's row
+        add_agent(store, "sampled");
+        add_agent(store, "other");
+        for (ts, marker) in [(9, 1), (10, 2), (19, 3), (20, 4), (25, 5), (40, 6), (40, 7), (71, 8), (80, 9), (99, 10)] {
+            add_metric(store, "sampled", ts, marker);
+        }
+        add_metric(store, "other", 30, 99);
+        let sample = |since, until, step| -> Vec<(i64, u8)> {
+            let rows = store.sample_metrics("sampled", since, until, step).unwrap();
+            assert!(rows.iter().all(|row| row.agent_id == "sampled"));
+            rows.iter().map(|row| (row.timestamp_ms, row.metrics_cbor[0])).collect()
+        };
+
+        // WHEN sampled every 10 ms, every ms, and with steps that select little or nothing
+        // THEN each step gives its first row, the later insert winning the tie
+        assert_eq!(sample(10, 80, 10), [(10, 2), (20, 4), (40, 7), (71, 8), (80, 9)]);
+        // AND the window's own ends count: a step cut by the start gives its first row inside
+        assert_eq!(sample(12, 70, 10), [(19, 3), (20, 4), (40, 7)]);
+        assert_eq!(sample(9, 25, 1), [(9, 1), (10, 2), (19, 3), (20, 4), (25, 5)]);
+        assert_eq!(sample(0, 1000, 1000), [(9, 1)]);
+        assert!(sample(41, 70, 10).is_empty());
+        assert!(sample(80, 10, 10).is_empty());
+        assert!(sample(0, 1000, 0).is_empty());
+        assert!(sample(0, 1000, -1).is_empty());
+    }
+
     given_3000_rows_when_the_window_is_read_with_a_zero_or_negative_limit_then_nothing_is_returned(store) {
         // GIVEN an agent with 3000 metric rows at timestamps 1..3000
         agent_with_3000_rows(store);

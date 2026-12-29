@@ -271,6 +271,12 @@ differs is a bug.
   first update, like any new process. The C++ agent keys its samples by pid
   alone and reports the difference between the two processes.
 
+### Logged-in users
+
+On Linux the Rust agent asks systemd-logind first and reads `utmp` when it
+cannot; the C++ agent reads only `utmpx`, so on a distribution that no longer
+keeps that file it reports that it cannot tell.
+
 ### Config
 
 If `TheWatcherAgent.conf` has only one half of the agent's CURVE key pair, the
