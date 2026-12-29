@@ -6,6 +6,7 @@ use thewatcher::collectors::Collector;
 use thewatcher::collectors::cpu::CpuCollector;
 use thewatcher::collectors::disk::DiskCollector;
 use thewatcher::collectors::log::{LogAllowlist, LogCollector};
+use thewatcher::collectors::logins::LoginCollector;
 use thewatcher::collectors::memory::MemoryCollector;
 use thewatcher::collectors::network::NetworkCollector;
 use thewatcher::collectors::process::ProcessCollector;
@@ -19,6 +20,7 @@ pub struct CollectorSet {
     disk: DiskCollector,
     process: ProcessCollector,
     network: NetworkCollector,
+    logins: LoginCollector,
     log: LogCollector,
 }
 
@@ -34,6 +36,7 @@ impl CollectorSet {
             disk: DiskCollector::new(),
             process: ProcessCollector::new(process_limit),
             network: NetworkCollector::new(),
+            logins: LoginCollector::new(),
             log,
         }
     }
@@ -59,6 +62,7 @@ impl CollectorSet {
         visit(&mut self.disk);
         visit(&mut self.process);
         visit(&mut self.network);
+        visit(&mut self.logins);
         visit(&mut self.log);
     }
 }

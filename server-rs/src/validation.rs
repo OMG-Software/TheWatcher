@@ -54,6 +54,8 @@ pub mod limits {
     pub const MAX_READINGS: i32 = 1000;
     /// `expected_count` of a watched process.
     pub const MAX_EXPECTED_PROCESSES: i32 = 10000;
+    /// The user limits of the login monitor.
+    pub const MAX_LOGIN_USERS: i32 = 10000;
 
     /// Unix epoch milliseconds are accepted up to the year 2100: this rejects
     /// values that are obviously seconds-by-mistake overflows or garbage.
@@ -66,6 +68,11 @@ pub mod limits {
     pub const MAX_METRICS_LIMIT: i32 = 1000;
     pub const MAX_HISTORY_LIMIT: i32 = 200;
     pub const MAX_LOG_MATCH_LIMIT: i32 = 1000;
+    /// Points per series of a metric history, and the longest window it may
+    /// cover: a day more than the longest metrics retention.
+    pub const DEFAULT_SERIES_POINTS: i32 = 300;
+    pub const MAX_SERIES_POINTS: i32 = 1000;
+    pub const MAX_SERIES_WINDOW_MS: i64 = 366 * 86_400_000;
     pub const MAX_UPTIME_DAYS: i32 = 90;
 }
 

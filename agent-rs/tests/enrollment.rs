@@ -32,11 +32,11 @@ fn given_a_server_that_approves_at_once_when_enrolling_then_the_key_and_fingerpr
     let ctx = zmq::Context::new();
 
     // WHEN the agent enrolls
-    let outcome = enroll(&mut config, &ctx, &StopSource::new().token(), &timings(500));
+    let outcome = enroll(&mut config, &ctx, &stop_after_30_s(), &timings(500));
     server.join();
 
     // THEN it is approved and the server key and its fingerprint are stored
-    assert!(matches!(outcome, Ok(EnrollOutcome::Approved)));
+    assert!(matches!(outcome, Ok(EnrollOutcome::Approved)), "{outcome:?}");
     assert_eq!(config.server_public_key, server_keys.public_key_z85);
     assert_eq!(
         config.server_public_key_fingerprint,
@@ -55,10 +55,11 @@ fn given_an_enrollment_token_when_enrolling_then_the_request_carries_the_agents_
     let ctx = zmq::Context::new();
 
     // WHEN the agent enrolls
-    enroll(&mut config, &ctx, &StopSource::new().token(), &timings(500)).expect("enrollment succeeds");
+    let outcome = enroll(&mut config, &ctx, &stop_after_30_s(), &timings(500));
     server.join();
 
-    // THEN the server saw the agent id, public key, this host's name and platform, and the token
+    // THEN it is approved, and the server saw the agent id, public key, this host's name and platform, and the token
+    assert!(matches!(outcome, Ok(EnrollOutcome::Approved)), "{outcome:?}");
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].agent_id, "enroll-test-request");
@@ -82,7 +83,7 @@ fn given_a_server_that_rejects_when_enrolling_then_enrollment_fails_with_its_mes
     let ctx = zmq::Context::new();
 
     // WHEN the agent enrolls
-    let outcome = enroll(&mut config, &ctx, &StopSource::new().token(), &timings(500));
+    let outcome = enroll(&mut config, &ctx, &stop_after_30_s(), &timings(500));
 
     // THEN it gives up instead of polling, and learns no key
     let error = outcome.expect_err("a rejection is an error");
@@ -104,7 +105,7 @@ fn given_a_pinned_server_key_when_the_approval_carries_another_then_enrollment_f
     let ctx = zmq::Context::new();
 
     // WHEN enrollment receives an approval for a different server key
-    let outcome = enroll(&mut config, &ctx, &StopSource::new().token(), &timings(500));
+    let outcome = enroll(&mut config, &ctx, &stop_after_30_s(), &timings(500));
 
     // THEN the configured key pin fires, before the fingerprint comparison
     assert_eq!(
@@ -168,9 +169,10 @@ fn given_a_reply_that_is_not_a_frame_when_enrolling_then_it_asks_again_until_the
     let ctx = zmq::Context::new();
 
     // WHEN the agent enrolls
-    enroll(&mut config, &ctx, &StopSource::new().token(), &timings(2000)).expect("enrollment succeeds");
+    let outcome = enroll(&mut config, &ctx, &stop_after_30_s(), &timings(2000));
 
     // THEN it kept asking until the genuine approval (issue #160)
+    assert!(matches!(outcome, Ok(EnrollOutcome::Approved)), "{outcome:?}");
     assert_eq!(server.requests(), 3);
     assert_eq!(config.server_public_key, server_keys.public_key_z85);
 }
@@ -189,9 +191,10 @@ fn given_a_frame_with_an_undecodable_payload_when_enrolling_then_the_second_requ
     let ctx = zmq::Context::new();
 
     // WHEN the agent enrolls
-    enroll(&mut config, &ctx, &StopSource::new().token(), &timings(2000)).expect("enrollment succeeds");
+    let outcome = enroll(&mut config, &ctx, &stop_after_30_s(), &timings(2000));
 
     // THEN the second request is answered and enrollment succeeds (issue #160)
+    assert!(matches!(outcome, Ok(EnrollOutcome::Approved)), "{outcome:?}");
     assert_eq!(server.requests(), 2);
     assert_eq!(config.server_public_key, server_keys.public_key_z85);
 }
@@ -211,9 +214,10 @@ fn given_a_server_that_answers_pending_twice_when_enrolling_then_it_enrolls_on_t
     let ctx = zmq::Context::new();
 
     // WHEN the agent enrolls
-    enroll(&mut config, &ctx, &StopSource::new().token(), &timings(2000)).expect("enrollment succeeds");
+    let outcome = enroll(&mut config, &ctx, &stop_after_30_s(), &timings(2000));
 
     // THEN it asked three times and learned the key (issue #86)
+    assert!(matches!(outcome, Ok(EnrollOutcome::Approved)), "{outcome:?}");
     assert_eq!(server.requests(), 3);
     assert_eq!(config.server_public_key, server_keys.public_key_z85);
 }
@@ -288,7 +292,7 @@ fn given_a_server_that_ignores_the_first_request_when_the_second_is_approved_the
     // THEN enrollment completes, and the retry came from a socket with a different identity
     assert!(first.is_some() && second.is_some());
     assert!(identities_differ);
-    assert!(matches!(outcome, Ok(EnrollOutcome::Approved)));
+    assert!(matches!(outcome, Ok(EnrollOutcome::Approved)), "{outcome:?}");
     assert_eq!(config.server_public_key, server_keys.public_key_z85);
 }
 

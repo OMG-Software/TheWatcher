@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import type { UserLevel } from './models';
 import { FakeApi, agentRecord, fail, ok } from './testing/fakeApi';
+import { metricHistory } from './testing/metricHistory';
 
 const view = (viewId: number, name: string, owner = 'someone-else', isPublic = false) => ({
   view_id: viewId,
@@ -303,6 +304,25 @@ describe('GIVEN a bookmarked view while the views list cannot load', () => {
     expect(await screen.findByText(/views are down/)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
     expect(screen.queryByText(/Loading…/)).toBeNull();
+    expect(window.location.hash).toBe('#view-5');
+  });
+});
+
+describe('GIVEN a host page opened from a saved view', () => {
+  it('WHEN the user goes back to all hosts THEN the view still filters the list', async () => {
+    window.location.hash = '#view-5';
+    const api = apiFor('viewer')
+      .on('GET /api/agents', ok([agentRecord('agent-1', 'web-01'), agentRecord('agent-2', 'db-01')]))
+      .on('GET /api/views', ok([{ view_id: 5, name: 'Web', owner_id: 2, is_public: false, agent_ids: ['agent-1'], created_at: 1 }]))
+      .on('GET /api/metrics/agent-1/series', ok(metricHistory([])));
+    await openDashboard(api);
+    fireEvent.click((await screen.findByRole('link', { name: 'web-01' })).closest('tr') as HTMLElement);
+    expect(await screen.findByRole('heading', { level: 1, name: 'web-01' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'All hosts' }));
+
+    expect(await screen.findByRole('link', { name: 'web-01' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'db-01' })).toBeNull();
     expect(window.location.hash).toBe('#view-5');
   });
 });

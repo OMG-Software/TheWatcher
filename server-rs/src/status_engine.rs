@@ -6,17 +6,20 @@
 //! methods take `&mut self`. A store error stops the call and is returned; the
 //! C++ let the exception reach the caller, which logged it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
+use serde_json::{Value, json};
 use thewatcher::collector_config::{
-    AnomalyConfig, CollectorConfig, DiskMonitorConfig, NetworkInterfaceConfig, NetworkThresholds, PercentThresholds,
+    AnomalyConfig, CollectorConfig, DiskMonitorConfig, LoginMonitorConfig, NetworkInterfaceConfig, NetworkThresholds,
+    PercentThresholds,
 };
-use thewatcher::metrics::{DiskMetrics, NetworkMetrics, SystemMetrics};
+use thewatcher::metrics::{DiskMetrics, LoginMetrics, NetworkMetrics, SystemMetrics};
 use thewatcher::proto;
 
 use crate::alert_pipeline::{AlertPipeline, AlertRequest};
 use crate::indicators;
+use crate::logins;
 use crate::store::{
     AgentRecord, METRICS_WINDOW_LIMIT, MaintenanceWindowRecord, StatusHistoryRow, Store, StoreError, StoreResult,
 };
@@ -77,7 +80,7 @@ pub fn is_worse_status(previous: IndicatorStatus, current: IndicatorStatus) -> b
 /// Received plus sent, in megabits per second. Added as `f64`, so two rates
 /// whose sum does not fit in a `u64` give the huge rate they are instead of
 /// wrapping to a small one (the C++ wrapped).
-fn network_mbps(network: &NetworkMetrics) -> f64 {
+pub(crate) fn network_mbps(network: &NetworkMetrics) -> f64 {
     (network.bytes_recv_per_sec as f64 + network.bytes_sent_per_sec as f64) * 8.0 / 1_000_000.0
 }
 
@@ -154,6 +157,20 @@ fn is_loopback_or_pseudo_interface(network: &NetworkMetrics) -> bool {
 /// ignored unless the operator configures it by name.
 fn should_monitor_default_network(network: &NetworkMetrics) -> bool {
     network.is_up && !is_loopback_or_pseudo_interface(network)
+}
+
+/// Whether the configuration watches the disk: every disk, until it names some.
+pub(crate) fn is_disk_monitored(config: &CollectorConfig, disk: &DiskMetrics) -> bool {
+    disk_config_for(config, disk).map_or(config.disks.is_empty(), |item| item.enabled)
+}
+
+/// Whether the configuration watches the interface: every connected real one,
+/// until it names some.
+pub(crate) fn is_network_monitored(config: &CollectorConfig, network: &NetworkMetrics) -> bool {
+    network_config_for(config, network).map_or(
+        config.networks.is_empty() && should_monitor_default_network(network),
+        |item| item.enabled,
+    )
 }
 
 fn classify_percent(value: f64, thresholds: &PercentThresholds) -> IndicatorStatus {
@@ -240,6 +257,51 @@ struct Reading<'a> {
     unit: &'a str,
 }
 
+/// What the engine knows of one user logged in to a host.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct KnownLogin {
+    /// Consecutive readings the user was logged in for, up to the announcement.
+    readings: i32,
+    /// The login lasted as long as the monitor asks, and any alert that called
+    /// for is stored. It holds until the user is gone, also when the monitor
+    /// is changed to ask for more readings.
+    announced: bool,
+}
+
+impl KnownLogin {
+    fn counts(self, required_readings: i32) -> bool {
+        self.announced || self.readings >= required_readings
+    }
+}
+
+/// user -> their login.
+type KnownLogins = BTreeMap<String, KnownLogin>;
+
+fn known_logins_to_json(known: &KnownLogins) -> String {
+    let users = known.iter().map(|(user, login)| {
+        let state = json!({ "readings": login.readings, "announced": login.announced });
+        (user.clone(), state)
+    });
+    Value::Object(users.collect()).to_string()
+}
+
+/// `None` for text that [`known_logins_to_json`] did not write.
+fn known_logins_from_json(text: &str) -> Option<KnownLogins> {
+    let Ok(Value::Object(users)) = serde_json::from_str(text) else {
+        return None;
+    };
+    users
+        .into_iter()
+        .map(|(user, state)| {
+            let login = KnownLogin {
+                readings: i32::try_from(state["readings"].as_i64()?).ok()?,
+                announced: state["announced"].as_bool()?,
+            };
+            Some((user, login))
+        })
+        .collect()
+}
+
 /// What one [`StatusEngine::reconcile_maintenance`] pass did.
 #[derive(Debug, Default)]
 pub struct MaintenancePass {
@@ -258,6 +320,9 @@ pub struct StatusEngine {
     /// dropped cheaply when it is deleted or leaves maintenance.
     baseline_cache: HashMap<String, HashMap<String, BaselineCacheEntry>>,
     staleness_cache: HashMap<String, HashMap<String, StalenessEntry>>,
+    /// agent_id -> what the store holds for it. See
+    /// [`save_known_logins`](Self::save_known_logins).
+    known_logins: HashMap<String, KnownLogins>,
 }
 
 impl StatusEngine {
@@ -275,6 +340,7 @@ impl StatusEngine {
             maintenance_marked: HashSet::new(),
             baseline_cache: HashMap::new(),
             staleness_cache: HashMap::new(),
+            known_logins: HashMap::new(),
         }
     }
 
@@ -321,14 +387,11 @@ impl StatusEngine {
         )?;
 
         for disk in &metrics.disks {
-            let disk_config = disk_config_for(&config, disk);
-            if disk_config.is_some_and(|item| !item.enabled) {
-                continue;
-            }
-            if !config.disks.is_empty() && disk_config.is_none() {
+            if !is_disk_monitored(&config, disk) {
                 continue;
             }
 
+            let disk_config = disk_config_for(&config, disk);
             let thresholds = disk_config.map(|item| item.thresholds.clone()).unwrap_or_default();
             let no_anomaly = AnomalyConfig::default();
             let anomaly = disk_config.map_or(&no_anomaly, |item| &item.anomaly);
@@ -352,17 +415,11 @@ impl StatusEngine {
         }
 
         for network in &metrics.networks {
-            let network_config = network_config_for(&config, network);
-            if network_config.is_some_and(|item| !item.enabled) {
-                continue;
-            }
-            if !config.networks.is_empty() && network_config.is_none() {
-                continue;
-            }
-            if config.networks.is_empty() && !should_monitor_default_network(network) {
+            if !is_network_monitored(&config, network) {
                 continue;
             }
 
+            let network_config = network_config_for(&config, network);
             let thresholds = network_config.map(|item| item.thresholds.clone()).unwrap_or_default();
             let no_anomaly = AnomalyConfig::default();
             let anomaly = network_config.map_or(&no_anomaly, |item| &item.anomaly);
@@ -422,6 +479,144 @@ impl StatusEngine {
             let message = format!("process {} expected={} found={seen}", watch.name, watch.expected_count);
             self.record_transition(agent_id, &indicator, next, &message, timestamp_ms)?;
         }
+
+        self.evaluate_logins(agent_id, &metrics.logins, &config.logins, timestamp_ms)
+    }
+
+    /// The logged-in users indicator, and its alerts. A login counts once it
+    /// lasted `config.readings` readings, each user's by itself, so the status
+    /// needs no confirmation of its own. A worsening alerts like any other and
+    /// names everyone who counts. Another user logging in while the light is
+    /// already on changes no status, so that raises an alert of its own,
+    /// naming them.
+    fn evaluate_logins(
+        &mut self,
+        agent_id: &str,
+        logins: &LoginMetrics,
+        config: &LoginMonitorConfig,
+        timestamp_ms: i64,
+    ) -> StoreResult<()> {
+        if !config.enabled {
+            // Turned on again it starts afresh, whoever is logged in by then.
+            return self.save_known_logins(agent_id, KnownLogins::new());
+        }
+        if !logins.available {
+            self.save_known_logins(agent_id, KnownLogins::new())?;
+            // An agent that never reported logins has no such indicator.
+            if self
+                .store
+                .latest_status_for_indicator(agent_id, indicators::LOGINS)?
+                .is_some()
+            {
+                let message = "the agent cannot tell who is logged in";
+                self.record_transition(
+                    agent_id,
+                    indicators::LOGINS,
+                    IndicatorStatus::Grey,
+                    message,
+                    timestamp_ms,
+                )?;
+            }
+            return Ok(());
+        }
+
+        // Stored before anything is raised: when storing an alert fails, its
+        // users are still not announced, and the next reading raises it, also
+        // after a restart.
+        let before = self.known_logins(agent_id)?;
+        let mut known = KnownLogins::new();
+        for user in logins.users() {
+            let mut login = before.get(user).copied().unwrap_or_default();
+            if !login.announced {
+                login.readings = login.readings.saturating_add(1);
+            }
+            known.insert(user.to_string(), login);
+        }
+        self.save_known_logins(agent_id, known.clone())?;
+        let confirmed = LoginMetrics {
+            available: true,
+            sessions: logins
+                .sessions
+                .iter()
+                .filter(|session| {
+                    known
+                        .get(&session.username)
+                        .is_some_and(|login| login.counts(config.readings))
+                })
+                .cloned()
+                .collect(),
+        };
+        let users = confirmed.users();
+        let new_users: Vec<&str> = users
+            .iter()
+            .copied()
+            .filter(|user| known.get(*user).is_some_and(|login| !login.announced))
+            .collect();
+
+        let previous = self
+            .store
+            .latest_status_for_indicator(agent_id, indicators::LOGINS)?
+            .map_or(IndicatorStatus::Grey, |row| status_from_string(&row.new_status));
+        let next = logins::classify(users.len(), config);
+        // A light that is off can still have logins to count: they are named too.
+        let message = logins::describe(if next == IndicatorStatus::Green {
+            logins
+        } else {
+            &confirmed
+        });
+        self.record_transition(agent_id, indicators::LOGINS, next, &message, timestamp_ms)?;
+
+        if next != IndicatorStatus::Green && !is_worse_status(previous, next) && !new_users.is_empty() {
+            let status = status_to_string(next).to_string();
+            self.pipeline.raise(&AlertRequest {
+                agent_id: agent_id.to_string(),
+                indicator: indicators::LOGINS.to_string(),
+                old_status: status.clone(),
+                new_status: status,
+                message: logins::describe_new(&confirmed, &new_users),
+                created_at: timestamp_ms,
+                deduplicate: false,
+                single_open_heartbeat: false,
+            })?;
+        }
+        for login in known.values_mut() {
+            login.announced = login.counts(config.readings);
+        }
+        self.save_known_logins(agent_id, known)
+    }
+
+    /// Who was logged in to the host at its last reading, from the store the
+    /// first time.
+    fn known_logins(&mut self, agent_id: &str) -> StoreResult<KnownLogins> {
+        if let Some(known) = self.known_logins.get(agent_id) {
+            return Ok(known.clone());
+        }
+        let row = self.store.get_pending_status(agent_id, indicators::LOGINS)?;
+        let known = row.map_or_else(KnownLogins::new, |row| {
+            known_logins_from_json(&row.target_status).unwrap_or_else(|| {
+                log::warn!("Stored logins cannot be read; counting them afresh agent_id={agent_id}");
+                KnownLogins::new()
+            })
+        });
+        self.known_logins.insert(agent_id.to_string(), known.clone());
+        Ok(known)
+    }
+
+    /// Keeps `known` for the next reading, in the store too, so that a restart
+    /// neither repeats an alert nor loses one that could not be stored. It is
+    /// the logins indicator's pending status, as JSON. Written only when it
+    /// changes, which is when someone comes, is counted or goes.
+    fn save_known_logins(&mut self, agent_id: &str, known: KnownLogins) -> StoreResult<()> {
+        if self.known_logins(agent_id)? == known {
+            return Ok(());
+        }
+        if known.is_empty() {
+            self.store.clear_pending_status(agent_id, indicators::LOGINS)?;
+        } else {
+            let state = known_logins_to_json(&known);
+            self.store.set_pending_status(agent_id, indicators::LOGINS, &state, 0)?;
+        }
+        self.known_logins.insert(agent_id.to_string(), known);
         Ok(())
     }
 
@@ -498,10 +693,11 @@ impl StatusEngine {
         }
     }
 
-    /// Drops the stale-value clocks and baselines of one agent.
+    /// Drops the stale-value clocks, baselines and known logins of one agent.
     fn forget_agent_state(&mut self, agent_id: &str) {
         self.baseline_cache.remove(agent_id);
         self.staleness_cache.remove(agent_id);
+        self.known_logins.remove(agent_id);
     }
 
     /// Number of agents with cached state (for tests and diagnostics).
@@ -563,6 +759,7 @@ impl StatusEngine {
         self.maintenance_marked.retain(|id| known.contains(id.as_str()));
         self.baseline_cache.retain(|id, _| known.contains(id.as_str()));
         self.staleness_cache.retain(|id, _| known.contains(id.as_str()));
+        self.known_logins.retain(|id, _| known.contains(id.as_str()));
 
         for agent in agents {
             let agent_id = agent.agent_id.clone();

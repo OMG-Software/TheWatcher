@@ -78,6 +78,7 @@ if host_machine.system() == 'windows'
     'advapi32.lib',
     'pdh.lib',
     'psapi.lib',
+    'wtsapi32.lib',
   ])
 endif
 

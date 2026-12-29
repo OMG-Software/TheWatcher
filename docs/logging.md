@@ -9,7 +9,17 @@ either.
 
 ## Log Locations
 
-Foreground and service modes write logs beside the active config file:
+The Linux packages log to `/var/log`:
+
+```text
+/var/log/thewatcher/TheWatcherServer.log
+/var/log/thewatcher-agent/TheWatcherAgent.log
+```
+
+Their service definitions choose that with `--log-dir <path>`, which names the
+directory of the log file. It must exist and be writable by the service user.
+Without the option, in the foreground and as a Windows or FreeBSD service, logs go
+beside the active config file:
 
 ```text
 server config: <config-directory>\TheWatcherServer.conf

@@ -201,7 +201,24 @@ install_packages_arch() {
     fi
 }
 
+# Fetches the repository lists, again when that fails. zypper does not retry a download
+# that timed out: `zypper install` skips that repository and then finds no packages.
+# Not fatal, because the repository that fails may be one that is not needed here.
+refresh_suse_repos() {
+    for delay in 10 30 60 0; do
+        if $SUDO zypper --non-interactive refresh; then
+            return 0
+        fi
+        if [[ "$delay" -gt 0 ]]; then
+            log_warn "could not refresh every zypper repository; trying again in ${delay} seconds."
+            sleep "$delay"
+        fi
+    done
+    log_warn "could not refresh every zypper repository; continuing with the others."
+}
+
 install_packages_suse() {
+    refresh_suse_repos
     # findutils: the openSUSE image has no `find`, which libtool needs to build
     # libsodium.a for the Rust agent (see install_packages_rhel).
     $SUDO zypper --non-interactive install -y \

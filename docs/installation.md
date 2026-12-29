@@ -611,8 +611,9 @@ every monitored host; the packages are separate and independent.
 | | Server package | Agent package |
 | --- | --- | --- |
 | Service user | `thewatcher` | `thewatcher-agent` |
-| Config | `TheWatcherServer.conf`, created with a CURVE key pair and `API_HOST=127.0.0.1`; `DB_PATH` in the data directory | `TheWatcherAgent.conf`, created from the server address and the enrollment token you give it |
+| Config | `TheWatcherServer.conf`, created with a CURVE key pair and `API_HOST=127.0.0.1`; `DB_PATH` in the data directory | `TheWatcherAgent.conf`, created from the server address and the enrollment token you give it, or (Linux) with a placeholder for each |
 | Config directory (mode 0700) | `/etc/thewatcher` (Linux only) | Linux `/etc/thewatcher-agent`, FreeBSD `/usr/local/etc/thewatcher-agent` |
+| Log directory (mode 0750) | `/var/log/thewatcher` (Linux only) | Linux `/var/log/thewatcher-agent`, FreeBSD beside the config |
 | Database | `/var/lib/thewatcher` (Linux only) | none |
 | Service | systemd unit `thewatcher-server` (deb, rpm, Arch), OpenRC `thewatcher-server` (Alpine); there is no FreeBSD server package | the same, named `thewatcher-agent` (rc.d `thewatcher_agent`) |
 | Firewall (Linux) | Opens TCP 5555 and 5556 when `ufw` or `firewalld` is running | none |
@@ -643,8 +644,36 @@ password and prints no banner
 ([ADR-0016](adr/0016-the-first-admin-password-is-generated-and-shown-at-install.md)).
 
 **Tell the agent where the server is.** An installer cannot know the server's
-address, so the agent package takes it from the environment, or from a config you
-wrote before installing:
+address. On Linux the agent package installs a config with a placeholder for the two
+values the agent needs for its first start, enables the service and leaves it stopped.
+Fill them in and start it:
+
+```bash
+sudoedit /etc/thewatcher-agent/TheWatcherAgent.conf
+```
+
+```text
+THEWATCHER_SERVER=YOUR_SERVER
+ENROLLMENT_TOKEN=YOUR_TOKEN
+```
+
+```bash
+sudo systemctl start thewatcher-agent
+```
+
+On Alpine, which uses OpenRC:
+
+```bash
+sudo rc-service thewatcher-agent start
+```
+
+The service does not start while either placeholder is left. With systemd,
+`systemctl status thewatcher-agent` and the journal then say what is missing; with
+OpenRC the start command itself does
+([ADR-0025](adr/0025-the-linux-packages-install-an-agent-config-to-fill-in.md)).
+
+To do it in one step, for example from a script, give the values in the environment
+of the install, or write the config before installing:
 
 ```bash
 # Linux (an assignment on the command line passes the variable on). Replace the
@@ -656,11 +685,10 @@ sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-tena
 enrollment token of the tenant the agent joins (an admin sees it on the
 dashboard's Agents page; on the server host, once the server has started,
 `sudo -u thewatcher TheWatcherServer --print-enrollment-token --config /etc/thewatcher/TheWatcherServer.conf`
-prints the global tenant's). Without
-an address the service is enabled but not started, and the install prints how to
-finish. Some package managers do not pass the environment to install scripts. The
+prints the global tenant's). Some package managers do not pass the environment to install scripts. The
 setup is safe to repeat, so finish it by running the helper the packages
-install, with the same variables:
+install, with the same variables (it replaces a config whose placeholders are not
+filled in, and no other):
 
 ```bash
 sudo THEWATCHER_SERVER=monitor.example.internal ENROLLMENT_TOKEN='paste-the-tenant-token-here' /usr/lib/thewatcher/service-setup-agent agent install
@@ -681,6 +709,15 @@ it used. That is the minimum for agents to connect, but it is wider than most
 networks need: narrow the rule to the network your agents are on. The HTTP API port (8080) is never opened; the API listens on
 loopback and is published through a reverse proxy. Hosts with another firewall
 are left alone: open the ports yourself.
+
+**Logs.** On Linux the services log to `/var/log/thewatcher/TheWatcherServer.log` and
+`/var/log/thewatcher-agent/TheWatcherAgent.log` (and to the journal). Packages before
+0.13.0 logged beside the config in `/etc`; an upgrade moves those files, and stops a
+running service while it does (if it cannot start it again, the next upgrade
+tries once more). A log that cannot be moved, for example because `/var/log` is full,
+stays in `/etc` with `.earlier` (or `.earlier.2` and so on) added to its name, and the
+next upgrade tries again. A unit you replaced, or an `ExecStart` you overrode with
+`systemctl edit`, keeps logging beside the config until you add `--log-dir` to it.
 
 **Upgrades.** Install the newer package. An existing config is never changed
 and a firewall rule you removed or narrowed is not added back. What happens to
@@ -708,8 +745,8 @@ first and removes it last, and the package manager retries a failed install as a
 upgrade, so an upgrade that finds no service user, or that marker, sets the service
 up as for a first install and keeps whatever it finds. A service user and a config
 without the marker (a finished install, or a setup you made by hand) are left alone,
-including an agent that has no config because it was installed without a server
-address. The marker is in a directory only root can write, not in the config
+including an agent whose config is not filled in because it was installed without a
+server address. The marker is in a directory only root can write, not in the config
 directory: the service user owns that one, and a file it could replace with a symlink
 would make the upgrade, which runs as root, truncate the file the link names. If you
 see the marker, an install did not finish: run the package's setup helper again (see
@@ -718,8 +755,8 @@ above).
 **Removing a package** stops and disables the service and, for the server, takes
 back the ufw or firewalld rules for TCP 5555 and 5556 that the install added (a
 rule you narrowed or replaced is a different rule and stays, and a rule already
-gone is not an error). The config, the database and the service user stay,
-because they hold the CURVE keys and your data. Installing the package again sets the service up again on RPM, Arch and Alpine
+gone is not an error). The config, the database, the logs and the service user
+stay, because they hold the CURVE keys and your data. Installing the package again sets the service up again on RPM, Arch and Alpine
 (the package manager reports a new install, so the install steps run) and on
 FreeBSD (its `rc.conf` choice is kept). On Debian and Ubuntu, `apt remove` leaves
 dpkg's record of the removed version, so the next install counts as an upgrade and

@@ -1,6 +1,7 @@
 import type { AgentCollectorConfigUpdate, DashboardAgent, DiskMonitorConfig, NetworkInterfaceConfig } from './models';
 import {
   DEFAULT_ANOMALY_CONFIG,
+  DEFAULT_LOGIN_MONITOR,
   DEFAULT_NETWORK_THRESHOLDS,
   DEFAULT_PERCENT_THRESHOLDS,
   collectorConfigWithDefaults,
@@ -64,6 +65,7 @@ export function buildCollectorDraft(agent: DashboardAgent): AgentCollectorConfig
       ],
       processes: config.processes.map((process) => ({ ...process })),
       logs: (config.logs ?? []).map((log) => ({ ...log })),
+      logins: { ...DEFAULT_LOGIN_MONITOR, ...(config.logins ?? {}) },
     },
   };
 }

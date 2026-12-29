@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use thewatcher::collector_config::ProcessWatchConfig;
 use thewatcher::collectors::process::{
     CpuSample, ProcRecord, argv0_basename, cpu_percent_of_one_core, cpu_percent_since, executable_basename,
-    open_process_should_retry_limited, process_matches_watch, select_reported_processes,
+    open_process_should_retry_limited, process_matches_watch, select_reported_processes, watches_looked_for,
 };
 
 fn proc(pid: u32, name: &str, cpu: f64, exe_name: &str) -> ProcRecord {
@@ -351,4 +351,15 @@ fn given_open_process_errors_when_deciding_the_fallback_then_only_access_denied_
     assert!(open_process_should_retry_limited(ERROR_ACCESS_DENIED));
     assert!(!open_process_should_retry_limited(ERROR_INVALID_PARAMETER));
     assert!(!open_process_should_retry_limited(0));
+}
+
+#[test]
+fn given_a_process_list_that_came_back_empty_when_the_watches_are_named_then_none_was_looked_for() {
+    // GIVEN an enabled watch, a disabled one and one without a name
+    let watches = [watch("nginx", true), watch("off", false), watch("", true)];
+
+    // WHEN processes were listed, and when none was, which no running system has
+    // THEN only the enabled watch counts, and only in the first case
+    assert_eq!(watches_looked_for(1, &watches), ["nginx"]);
+    assert!(watches_looked_for(0, &watches).is_empty());
 }

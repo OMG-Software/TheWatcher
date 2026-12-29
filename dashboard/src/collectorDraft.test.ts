@@ -25,6 +25,7 @@ describe('GIVEN an agent opened in the configure modal', () => {
     expect(draft.runbook_markdown).toBe('## CPU');
     expect(draft.collector_config.cpu.warning_percent).toBe(80);
     expect(draft.collector_config.disks).toEqual([]);
+    expect(draft.collector_config.logins).toEqual({ enabled: true, warning_users: 0, degraded_users: 0, critical_users: 1, readings: 1 });
   });
 
   it('WHEN the agent reports disks and interfaces that are not configured THEN they are offered enabled, except loopback', () => {

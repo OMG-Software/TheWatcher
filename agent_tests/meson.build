@@ -102,6 +102,14 @@ cpu_collector_test = executable(
 )
 test('cpu_collector', cpu_collector_test)
 
+login_collector_test = executable(
+  'login_collector_test',
+  ['login_collector_test.cpp'],
+  include_directories: root_inc,
+  dependencies: [collectors_dep, common_dep, catch2_dep, platform_deps],
+)
+test('login_collector', login_collector_test)
+
 memory_collector_test = executable(
   'memory_collector_test',
   ['memory_collector_test.cpp'],

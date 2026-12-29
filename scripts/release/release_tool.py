@@ -362,6 +362,16 @@ def render_nfpm_config(
         depends += distro["server_depends"]
         contents.append({"src": str(dashboard_dir), "dst": "/usr/share/thewatcher/dashboard", "type": "tree"})
 
+    if component == "agent":
+        # The setup helper copies it to /etc when the install is given no server address (ADR-0025).
+        contents.append(
+            {
+                "src": _join(packaging_dir, "TheWatcherAgent.conf"),
+                "dst": "/usr/share/thewatcher-agent/TheWatcherAgent.conf",
+                "file_info": {"mode": 0o644},
+            }
+        )
+
     config = {
         "name": f"thewatcher-{component}",
         "arch": ARCHES[arch]["nfpm"],

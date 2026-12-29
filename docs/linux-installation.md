@@ -22,9 +22,9 @@ C++ agent; see [Installation](installation.md#linux-and-bsd).
 > does the same **when it is told the server's address** (`THEWATCHER_SERVER`, and
 > `ENROLLMENT_TOKEN`, the enrollment token of the tenant the agent joins, in the
 > environment of the install).
-> Without an address it creates the user and the unit and enables the service, but
-> writes no config and does not start it: do step 3.2 to write the config, then
-> start it. After a package install, skip the rest of the manual steps (2.1 to 2.4,
+> Without an address it enables the service but does not start it, and installs
+> `/etc/thewatcher-agent/TheWatcherAgent.conf` with a placeholder for each of the
+> two: replace them, then `sudo systemctl start thewatcher-agent`. After a package install, skip the rest of the manual steps (2.1 to 2.4,
 > 3.1 and 3.3) and use this guide to check the result, edit the config, approve
 > agents and troubleshoot. The manual steps are for a build from source, or to finish
 > a reinstall after `apt remove` on Debian or Ubuntu, which needs
@@ -94,16 +94,15 @@ so give the directory to the service user and keep it `0700`.
 ```bash
 sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin thewatcher
 
-# Config, log and key material: private to the service user
+# Config and key material: private to the service user
 sudo install -d -m 0700 -o thewatcher -g thewatcher /etc/thewatcher
 
 # SQLite database
 sudo install -d -m 0750 -o thewatcher -g thewatcher /var/lib/thewatcher
 ```
 
-The server writes its log file next to the config file
-(`/etc/thewatcher/TheWatcherServer.log`). That is why the config directory must
-be writable by the service user.
+The unit below makes the log directory, `/var/log/thewatcher`. Without `--log-dir`
+the server writes its log file next to the config file.
 
 ### 2.2 Generate the config with a first run
 
@@ -158,12 +157,14 @@ After=network-online.target
 Type=simple
 User=thewatcher
 Group=thewatcher
-ExecStart=/usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf
+ExecStart=/usr/bin/TheWatcherServer --config /etc/thewatcher/TheWatcherServer.conf --log-dir /var/log/thewatcher
+LogsDirectory=thewatcher
+LogsDirectoryMode=0750
 # The server exits 1 on a startup or fatal runtime failure, 0 on SIGTERM.
 Restart=on-failure
 RestartSec=5
 
-# Hardening: the server needs to write only its config directory and database.
+# Hardening: besides its log, the server writes only its config directory and database.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -310,7 +311,9 @@ After=network-online.target
 Type=simple
 User=thewatcher-agent
 Group=thewatcher-agent
-ExecStart=/usr/bin/TheWatcherAgent --config /etc/thewatcher-agent/TheWatcherAgent.conf
+ExecStart=/usr/bin/TheWatcherAgent --config /etc/thewatcher-agent/TheWatcherAgent.conf --log-dir /var/log/thewatcher-agent
+LogsDirectory=thewatcher-agent
+LogsDirectoryMode=0750
 Restart=on-failure
 RestartSec=5
 
@@ -321,7 +324,7 @@ RestartSec=5
 #Environment=LOG_ALLOWED_JOURNAL_UNITS=nginx.service,sshd.service
 #SupplementaryGroups=adm systemd-journal
 
-# Hardening: the agent only writes its own config directory.
+# Hardening: besides its log, the agent writes only its own config directory.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -357,7 +360,7 @@ The agent enrolls and then keeps retrying until an operator approves it.
 | Status | `systemctl status thewatcher-server` / `thewatcher-agent` |
 | Restart after a config change | `sudo systemctl restart thewatcher-server` |
 | Follow the log | `sudo journalctl -fu thewatcher-server` |
-| Log file | `/etc/thewatcher/TheWatcherServer.log`, `/etc/thewatcher-agent/TheWatcherAgent.log` |
+| Log file | `/var/log/thewatcher/TheWatcherServer.log`, `/var/log/thewatcher-agent/TheWatcherAgent.log` |
 | Raise log detail | `LOG_LEVEL=debug` in the config, then restart |
 
 **Upgrade.** Install the newer package over the old one and restart the

@@ -21,7 +21,7 @@ use crate::clock::unix_millis;
 pub(super) enum CollectorRequest {
     ApplyConfig {
         process_limit: i32,
-        config: CollectorConfig,
+        config: Box<CollectorConfig>,
     },
     SetProcessLimit(i32),
     Restart {

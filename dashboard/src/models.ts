@@ -1,6 +1,6 @@
 export type HealthColor = 'green' | 'yellow' | 'amber' | 'red' | 'grey' | 'blue';
 
-export type ComponentKey = 'cpu' | 'memory' | 'disk' | 'network' | 'processes' | 'heartbeat';
+export type ComponentKey = 'cpu' | 'memory' | 'disk' | 'network' | 'processes' | 'logins' | 'heartbeat';
 /** A user's level in their tenant: the highest of the groups they belong to. */
 export type UserLevel = 'viewer' | 'operator' | 'admin';
 
@@ -28,7 +28,7 @@ export interface AgentRecord {
   config_revision?: string;
   thresholds?: AgentThresholds;
   collector_config?: CollectorConfig;
-  /** The status engine's latest status per indicator (`cpu`, `memory`, `disk:<mount>`, `network:<iface>`, `process:<name>`). Absent on servers that predate it. */
+  /** The status engine's latest status per indicator (`cpu`, `memory`, `disk:<mount>`, `network:<iface>`, `process:<name>`, `logins`). Absent on servers that predate it. */
   indicator_status?: Record<string, string>;
 }
 
@@ -121,6 +121,15 @@ export interface LogMonitorConfig {
   target?: string;
 }
 
+/** Users logged in at which each status starts; 0 turns that status off. */
+export interface LoginMonitorConfig {
+  enabled: boolean;
+  warning_users: number;
+  degraded_users: number;
+  critical_users: number;
+  readings: number;
+}
+
 export interface LogMatchRecord {
   match_id: number;
   agent_id: string;
@@ -146,6 +155,8 @@ export interface CollectorConfig {
   memory_anomaly?: AnomalyConfig;
   stale_after_seconds?: number;
   logs?: LogMonitorConfig[];
+  /** Absent on servers that predate the login monitor. */
+  logins?: LoginMonitorConfig;
 }
 
 export interface AgentCollectorConfigUpdate {
@@ -369,6 +380,21 @@ export interface NetworkMetrics {
   is_loopback?: boolean;
 }
 
+export interface LoginSession {
+  /** `DOMAIN\\user` on Windows. */
+  username: string;
+  terminal: string;
+  /** Empty for a local login. */
+  remote_host: string;
+  login_time_ms: number;
+}
+
+export interface LoginMetrics {
+  /** False when the agent cannot tell who is logged in; no sessions then does not mean no one. */
+  available: boolean;
+  sessions: LoginSession[];
+}
+
 export interface SystemMetrics {
   cpu: CpuMetrics;
   memory: MemoryMetrics;
@@ -381,6 +407,59 @@ export interface SystemMetrics {
   hostname: string;
   platform: string;
   uptime_seconds: number;
+  /** Absent on servers that predate the login monitor. */
+  logins?: LoginMetrics;
+}
+
+/** What a history series measures (`GET /api/metrics/:id/series`). */
+export type SeriesMeasure =
+  | 'cpu'
+  | 'load_1m'
+  | 'load_5m'
+  | 'load_15m'
+  | 'memory'
+  | 'swap'
+  | 'disk'
+  | 'disk_read'
+  | 'disk_write'
+  | 'network'
+  | 'network_in'
+  | 'network_out'
+  | 'network_errors'
+  | 'network_drops'
+  | 'process'
+  | 'logins';
+
+export type SeriesUnit = 'percent' | 'load' | 'bytes_per_second' | 'mbps' | 'count';
+
+export interface MetricSeries {
+  measure: SeriesMeasure;
+  /** The mount point, interface or process; empty for the host's own. */
+  item: string;
+  unit: SeriesUnit;
+  /** One value per entry of `MetricHistory.times`; null where there was no reading. */
+  avg: (number | null)[];
+  min: (number | null)[];
+  max: (number | null)[];
+  summary: { avg: number; min: number; max: number; p95: number; last: number };
+}
+
+/** Everything monitored on one host over a window, reduced to a few hundred points per series. */
+export interface MetricHistory {
+  agent_id: string;
+  since: number;
+  until: number;
+  /** The width of one point. */
+  bucket_ms: number;
+  /** One reading is used per this many milliseconds: more than the collection interval when the window is long. */
+  sample_ms: number;
+  /** Seconds between the agent's readings. */
+  collection_interval: number;
+  samples: number;
+  first_sample: number | null;
+  last_sample: number | null;
+  times: number[];
+  series: MetricSeries[];
 }
 
 export interface MetricsSnapshot {
@@ -422,6 +501,8 @@ export interface DashboardAgent {
   alertColor: HealthColor;
   components: ComponentHealth[];
   metrics?: SystemMetrics;
+  /** The server's status per indicator, as `AgentRecord.indicator_status`. */
+  indicatorStatus?: Record<string, string>;
   ipAddress: string;
   description: string;
   runbookMarkdown: string;

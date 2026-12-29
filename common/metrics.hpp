@@ -94,6 +94,22 @@ struct NetworkMetrics
     bool is_loopback = false;
 };
 
+struct LoginSession
+{
+    std::string username;       // DOMAIN\\user on Windows
+    std::string terminal;       // "tty2", "pts/0"; may be empty
+    std::string remote_host;    // empty for a local login
+    uint64_t login_time_ms = 0; // Unix milliseconds; 0 when unknown
+};
+
+struct LoginMetrics
+{
+    // False when the agent cannot tell who is logged in: no sessions then
+    // means "unknown", not "no one".
+    bool available = false;
+    std::vector<LoginSession> sessions;
+};
+
 struct SystemMetrics
 {
     CpuMetrics cpu;
@@ -107,6 +123,12 @@ struct SystemMetrics
     std::string hostname;
     std::string platform;
     double uptime_seconds = 0.0;
+    // Appended wire field 12; absent from older agents (decodes as not available).
+    LoginMetrics logins;
+    // The watched processes this snapshot looked for, by the watch's name. Only
+    // these are known not to run when top_processes has none of them.
+    // Appended wire field 13; absent from older agents (decodes as none).
+    std::vector<std::string> watched_processes;
 };
 
 } // namespace thewatcher
@@ -503,9 +525,66 @@ inline std::vector<T> read_vector(cbor_item_t* item)
 }
 
 template <>
+inline CborPtr to_cbor(const thewatcher::LoginSession& s)
+{
+    auto root = adopt(cbor_new_definite_array(4));
+
+    push(root.get(), make_string(s.username));
+    push(root.get(), make_string(s.terminal));
+    push(root.get(), make_string(s.remote_host));
+    push(root.get(), make_uint64(s.login_time_ms));
+
+    return root;
+}
+
+template <>
+inline thewatcher::LoginSession from_cbor<thewatcher::LoginSession>(cbor_item_t* item)
+{
+    if (!cbor_isa_array(item) || cbor_array_size(item) < 4)
+    {
+        throw std::runtime_error("Invalid LoginSession CBOR payload");
+    }
+
+    thewatcher::LoginSession s;
+    s.username = read_string(array_get(item, 0));
+    s.terminal = read_string(array_get(item, 1));
+    s.remote_host = read_string(array_get(item, 2));
+    s.login_time_ms = read_uint64(array_get(item, 3));
+
+    return s;
+}
+
+template <>
+inline CborPtr to_cbor(const thewatcher::LoginMetrics& m)
+{
+    auto root = adopt(cbor_new_definite_array(2));
+
+    push(root.get(), make_bool(m.available));
+    auto sessions = to_cbor_vector(m.sessions);
+    push(root.get(), sessions.release());
+
+    return root;
+}
+
+template <>
+inline thewatcher::LoginMetrics from_cbor<thewatcher::LoginMetrics>(cbor_item_t* item)
+{
+    if (!cbor_isa_array(item) || cbor_array_size(item) < 2)
+    {
+        throw std::runtime_error("Invalid LoginMetrics CBOR payload");
+    }
+
+    thewatcher::LoginMetrics m;
+    m.available = read_bool(array_get(item, 0));
+    m.sessions = read_vector<thewatcher::LoginSession>(array_get(item, 1));
+
+    return m;
+}
+
+template <>
 inline CborPtr to_cbor(const thewatcher::SystemMetrics& m)
 {
-    auto root = adopt(cbor_new_definite_array(11));
+    auto root = adopt(cbor_new_definite_array(13));
 
     auto cpu = to_cbor(m.cpu);
     auto memory = to_cbor(m.memory);
@@ -525,6 +604,12 @@ inline CborPtr to_cbor(const thewatcher::SystemMetrics& m)
     push(root.get(), make_string(m.hostname));
     push(root.get(), make_string(m.platform));
     push(root.get(), make_double(m.uptime_seconds));
+    auto logins = to_cbor(m.logins);
+    push(root.get(), logins.release());
+    auto watched_processes = adopt(cbor_new_definite_array(m.watched_processes.size()));
+    for (const auto& name : m.watched_processes)
+        push(watched_processes.get(), make_string(name));
+    push(root.get(), watched_processes.release());
 
     return root;
 }
@@ -549,6 +634,18 @@ inline thewatcher::SystemMetrics from_cbor<thewatcher::SystemMetrics>(cbor_item_
     m.hostname = read_string(array_get(item, 8));
     m.platform = read_string(array_get(item, 9));
     m.uptime_seconds = read_double(array_get(item, 10));
+    // Elements 11 (logins) and 12 (watched_processes) are absent from agents
+    // that predate them.
+    if (cbor_array_size(item) >= 12)
+        m.logins = from_cbor<thewatcher::LoginMetrics>(array_get(item, 11));
+    if (cbor_array_size(item) >= 13)
+    {
+        cbor_item_t* names = array_get(item, 12);
+        if (!cbor_isa_array(names))
+            throw std::runtime_error("Expected CBOR array");
+        for (size_t i = 0; i < cbor_array_size(names); ++i)
+            m.watched_processes.push_back(read_string(array_get(names, i)));
+    }
 
     return m;
 }

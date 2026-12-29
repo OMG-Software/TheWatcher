@@ -24,7 +24,7 @@ pub const DESCRIPTION: &str = "TheWatcher monitoring agent";
 
 /// The definition `--install-service` registers for these options.
 /// `executable_path` is the running executable. The options that the service
-/// must keep using (config, log level and the process-only overrides of issue
+/// must keep using (config, log level, log directory and the process-only overrides of issue
 /// #150, and `--insecure`) are forwarded, so they apply on every start.
 pub fn service_definition(options: &Options, executable_path: &str) -> ServiceDefinition {
     let mut arguments = vec![
@@ -35,6 +35,7 @@ pub fn service_definition(options: &Options, executable_path: &str) -> ServiceDe
     let forwarded = [
         ("--config", &options.config_path),
         ("--log-level", &options.log_level),
+        ("--log-dir", &options.log_dir),
         ("--server", &options.server),
         ("--enrollment", &options.enrollment),
         ("--server-key", &options.server_key),

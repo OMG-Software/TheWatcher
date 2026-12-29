@@ -69,6 +69,16 @@ struct LogMonitorConfig
     bool enabled = true;
 };
 
+// Users logged in at which each status starts; 0 turns that status off.
+struct LoginMonitorConfig
+{
+    bool enabled = true;
+    int warning_users = 0;
+    int degraded_users = 0;
+    int critical_users = 1;
+    int readings = 1;
+};
+
 struct CollectorConfig
 {
     PercentThresholds cpu;
@@ -85,6 +95,7 @@ struct CollectorConfig
     AnomalyConfig memory_anomaly;
     int stale_after_seconds = 0; // 0 = disabled
     std::vector<LogMonitorConfig> logs;
+    LoginMonitorConfig logins;
 };
 
 inline CollectorConfig default_collector_config()
@@ -100,9 +111,12 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(DiskMonitorConfig, mount_point, 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(NetworkInterfaceConfig, interface_name, enabled, thresholds, anomaly)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ProcessWatchConfig, name, expected_count, enabled)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(LogMonitorConfig, path, pattern, indicator_name, severity, enabled)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(LoginMonitorConfig, enabled, warning_users, degraded_users,
+                                                critical_users, readings)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(CollectorConfig, cpu, memory, cpu_readings, memory_readings,
                                                 disk_readings, network_readings, process_readings, disks, networks,
-                                                processes, cpu_anomaly, memory_anomaly, stale_after_seconds, logs)
+                                                processes, cpu_anomaly, memory_anomaly, stale_after_seconds, logs,
+                                                logins)
 
 } // namespace thewatcher
 
@@ -396,9 +410,35 @@ inline std::vector<T> config_read_vector(cbor_item_t* item)
 }
 
 template <>
+inline CborPtr to_cbor(const thewatcher::LoginMonitorConfig& c)
+{
+    auto root = adopt(cbor_new_definite_array(5));
+    push(root.get(), make_bool(c.enabled));
+    push(root.get(), config_make_int(c.warning_users));
+    push(root.get(), config_make_int(c.degraded_users));
+    push(root.get(), config_make_int(c.critical_users));
+    push(root.get(), config_make_int(c.readings));
+    return root;
+}
+
+template <>
+inline thewatcher::LoginMonitorConfig from_cbor<thewatcher::LoginMonitorConfig>(cbor_item_t* item)
+{
+    if (!cbor_isa_array(item) || cbor_array_size(item) < 5)
+        throw std::runtime_error("Invalid LoginMonitorConfig CBOR payload");
+    thewatcher::LoginMonitorConfig c;
+    c.enabled = read_bool(array_get(item, 0));
+    c.warning_users = config_read_int(array_get(item, 1));
+    c.degraded_users = config_read_int(array_get(item, 2));
+    c.critical_users = config_read_int(array_get(item, 3));
+    c.readings = config_read_int(array_get(item, 4));
+    return c;
+}
+
+template <>
 inline CborPtr to_cbor(const thewatcher::CollectorConfig& c)
 {
-    auto root = adopt(cbor_new_definite_array(14));
+    auto root = adopt(cbor_new_definite_array(15));
 
     auto cpu = to_cbor(c.cpu);
     auto memory = to_cbor(c.memory);
@@ -408,6 +448,7 @@ inline CborPtr to_cbor(const thewatcher::CollectorConfig& c)
     auto cpu_anomaly = to_cbor(c.cpu_anomaly);
     auto memory_anomaly = to_cbor(c.memory_anomaly);
     auto logs = config_to_cbor_vector(c.logs);
+    auto logins = to_cbor(c.logins);
 
     push(root.get(), cpu.release());
     push(root.get(), memory.release());
@@ -423,6 +464,7 @@ inline CborPtr to_cbor(const thewatcher::CollectorConfig& c)
     push(root.get(), memory_anomaly.release());
     push(root.get(), config_make_int(c.stale_after_seconds));
     push(root.get(), logs.release());
+    push(root.get(), logins.release());
 
     return root;
 }
@@ -455,6 +497,8 @@ inline thewatcher::CollectorConfig from_cbor<thewatcher::CollectorConfig>(cbor_i
         c.stale_after_seconds = config_read_int(array_get(item, 12));
     if (cbor_array_size(item) >= 14)
         c.logs = config_read_vector<thewatcher::LogMonitorConfig>(array_get(item, 13));
+    if (cbor_array_size(item) >= 15)
+        c.logins = from_cbor<thewatcher::LoginMonitorConfig>(array_get(item, 14));
 
     return c;
 }

@@ -692,6 +692,7 @@ table below is a summary of the main endpoints.
 | `DELETE /api/alerts/:id` | Soft-delete an alert. |
 | `GET /api/metrics` | Latest metrics row per agent. |
 | `GET /api/metrics/:id?limit=N` | Metric history for one agent. |
+| `GET /api/metrics/:id/series?since=&until=&points=` | One agent's metric history as series for graphs. |
 | `POST /api/agents/:id/set_interval` | Persist and queue interval update. |
 | `POST /api/agents/:id/set_process_limit` | Persist and queue process limit update. |
 | `POST /api/agents/:id/thresholds` | Persist CPU, memory, disk, and network thresholds for one agent. |

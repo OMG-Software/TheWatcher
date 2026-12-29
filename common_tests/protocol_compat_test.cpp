@@ -352,10 +352,10 @@ SCENARIO("SystemMetrics from a newer release with an extra trailing field still 
         SystemMetrics metrics;
         metrics.hostname = "host-1";
         auto bytes = pack(metrics);
-        // The outer array header is a single byte 0x8B (11 elements); bump it
-        // to 12 and append a text element, exactly what a future agent would do.
-        REQUIRE(bytes.front() == 0x8B);
-        bytes.front() = 0x8C;
+        // The outer array header is a single byte 0x8D (13 elements); bump it
+        // to 14 and append a text element, exactly what a future agent would do.
+        REQUIRE(bytes.front() == 0x8D);
+        bytes.front() = 0x8E;
         text(bytes, "future");
 
         WHEN("it is unpacked")
@@ -365,6 +365,52 @@ SCENARIO("SystemMetrics from a newer release with an extra trailing field still 
             THEN("the known fields are preserved")
             {
                 REQUIRE(decoded.hostname == "host-1");
+            }
+        }
+    }
+}
+
+SCENARIO("SystemMetrics from an agent that predates logins reports them as not available")
+{
+    GIVEN("a packed SystemMetrics without its last two elements")
+    {
+        SystemMetrics metrics;
+        metrics.hostname = "host-1";
+        auto bytes = pack(metrics);
+        REQUIRE(bytes.front() == 0x8D);
+        bytes.front() = 0x8B;
+        // The empty logins element is [false, []], three bytes, and the empty
+        // watched_processes [], one.
+        bytes.resize(bytes.size() - 4);
+
+        WHEN("it is unpacked")
+        {
+            const auto decoded = unpack<SystemMetrics>(bytes);
+
+            THEN("the rest is kept and who is logged in is unknown")
+            {
+                REQUIRE(decoded.hostname == "host-1");
+                REQUIRE_FALSE(decoded.logins.available);
+                REQUIRE(decoded.logins.sessions.empty());
+            }
+        }
+    }
+}
+
+SCENARIO("The watched processes of a snapshot survive the wire")
+{
+    GIVEN("a SystemMetrics that looked for two processes")
+    {
+        SystemMetrics metrics;
+        metrics.watched_processes = {"nginx", "sshd"};
+
+        WHEN("it is packed and unpacked")
+        {
+            const auto decoded = unpack<SystemMetrics>(pack(metrics));
+
+            THEN("both names are there")
+            {
+                REQUIRE(decoded.watched_processes == metrics.watched_processes);
             }
         }
     }

@@ -333,7 +333,7 @@ impl Server {
             return Ok(());
         };
         let config = ConfigUpdate {
-            interval_seconds: agent.collection_interval,
+            interval_seconds: agent.valid_collection_interval(),
             process_limit: agent.process_limit,
             collector_config: agent.collector_config,
             heartbeat_interval_seconds: agent.heartbeat_interval,

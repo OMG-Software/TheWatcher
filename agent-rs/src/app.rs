@@ -111,7 +111,7 @@ fn run_options(options: &Options, stop: StopSource, signals: Option<SignalGuard>
         return init_config(options, &config_path);
     }
 
-    let log_path = logging::log_path_for_config(&config_path, LOG_FILE_NAME);
+    let log_path = logging::log_path(options.log_dir.as_deref(), &config_path, LOG_FILE_NAME);
     let logger = logging::install();
     let _finish = logger.finish_on_drop();
     logger.set_console_level(LogLevel::Info);
@@ -301,11 +301,15 @@ fn install_service(options: &Options) -> ExitCode {
         Ok(path) => path,
         Err(error) => return failure(&format!("Cannot find the agent executable: {error}")),
     };
-    // The service starts in the system directory: a relative --config is
-    // stored as the absolute path it names here.
+    // The service starts in the system directory: a relative --config or
+    // --log-dir is stored as the absolute path it names here.
     let mut options = options.clone();
     options.config_path = options
         .config_path
+        .as_deref()
+        .map(crate::service_definition::absolute_path_argument);
+    options.log_dir = options
+        .log_dir
         .as_deref()
         .map(crate::service_definition::absolute_path_argument);
     let definition = service_definition(&options, &executable.to_string_lossy());

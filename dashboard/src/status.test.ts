@@ -18,7 +18,7 @@ import {
   toDisplayAlerts,
   worstColor,
 } from './status';
-import type { AgentRecord, AlertRecord, CollectorConfig, DashboardAgent, MetricsSnapshot } from './models';
+import type { LoginSession, AgentRecord, AlertRecord, CollectorConfig, DashboardAgent, MetricsSnapshot } from './models';
 
 function agent(overrides: Partial<AgentRecord> = {}): AgentRecord {
   return {
@@ -586,5 +586,50 @@ describe('GIVEN toDashboardAgents with metric components', () => {
     const agentWithDesc = baseAgent({ description: 'Primary web server' });
     const [dashAgent] = toDashboardAgents([agentWithDesc], []);
     expect(dashAgent.description).toBe('Primary web server');
+  });
+});
+
+describe('GIVEN an agent that reports who is logged in', () => {
+  const session = (username: string, terminal: string, remote_host = ''): LoginSession => ({ username, terminal, remote_host, login_time_ms: 0 });
+  const loginLight = (sessions: LoginSession[], record: Partial<AgentRecord> = {}, available = true) => {
+    const metrics = {
+      agent_id: 'agent-1',
+      timestamp_ms: 1000,
+      metrics: {
+        cpu: { usage_percent: 5, num_logical_cores: 8, load_avg_1m: 0 },
+        memory: { total_bytes: 1000, used_bytes: 200, usage_percent: 20 },
+        disks: [],
+        temperatures: [],
+        top_processes: [],
+        networks: [],
+        os_name: 'Linux',
+        os_version: '6',
+        hostname: 'host-1',
+        platform: 'linux',
+        uptime_seconds: 60,
+        logins: { available, sessions },
+      },
+    } as MetricsSnapshot;
+    return toDashboardAgents([agent(record)], [metrics])[0].components.find((component) => component.key === 'logins');
+  };
+
+  it('WHEN no one is logged in THEN the light is the server status and says so', () => {
+    expect(loginLight([], { indicator_status: { logins: 'green' } })).toMatchObject({ color: 'green', value: 'none', detail: 'No one is logged in' });
+  });
+
+  it('WHEN two people have three terminals THEN the light counts people and names them with where they are', () => {
+    const sessions = [session('bob', 'tty2'), session('alice', 'pts/0', '192.0.2.7'), session('alice', 'pts/1', '192.0.2.7')];
+
+    expect(loginLight(sessions, { indicator_status: { logins: 'red' } })).toMatchObject({
+      color: 'red',
+      value: '2 users',
+      detail: 'alice (pts/0 from 192.0.2.7, pts/1 from 192.0.2.7), bob (tty2)',
+    });
+  });
+
+  it('WHEN the agent cannot tell, or logins are not monitored THEN the light is grey', () => {
+    expect(loginLight([], { indicator_status: { logins: 'grey' } }, false)).toMatchObject({ color: 'grey', value: 'unknown' });
+    const off = { ...DEFAULT_COLLECTOR_CONFIG, logins: { enabled: false, warning_users: 0, degraded_users: 0, critical_users: 1, readings: 1 } };
+    expect(loginLight([session('bob', 'tty2')], { collector_config: off })).toMatchObject({ color: 'grey', value: 'off' });
   });
 });

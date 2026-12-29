@@ -3,7 +3,7 @@
 
 description="TheWatcher server"
 command="/usr/bin/TheWatcherServer"
-command_args="--config /etc/thewatcher/TheWatcherServer.conf"
+command_args="--config /etc/thewatcher/TheWatcherServer.conf --log-dir /var/log/thewatcher"
 command_user="thewatcher:thewatcher"
 
 # supervise-daemon runs the server in the foreground itself and starts it again
@@ -12,8 +12,11 @@ supervisor="supervise-daemon"
 respawn_delay=5
 respawn_max=0
 
-# The server writes its own log file beside its config, so nothing is captured
-# from stdout.
+# The server writes its own log file, so nothing is captured from stdout.
+
+start_pre() {
+	checkpath --directory --mode 0750 --owner thewatcher:thewatcher /var/log/thewatcher
+}
 
 depend() {
 	need net

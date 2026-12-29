@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 use thewatcher::collector_config::{
-    CollectorConfig, LogMonitorConfig, LogSource, NetworkThresholds, PercentThresholds,
+    CollectorConfig, LogMonitorConfig, LogSource, LoginMonitorConfig, NetworkThresholds, PercentThresholds,
 };
 use thewatcher::log_target::check_log_target;
 
@@ -59,6 +59,28 @@ pub fn validate_network_thresholds(thresholds: &NetworkThresholds, label: &str) 
     )
 }
 
+/// The login monitor's user limits: 0 turns a status off, and those that are
+/// on must be ordered warning < degraded < critical.
+fn validate_login_monitor(logins: &LoginMonitorConfig) -> Result<(), ApiError> {
+    let user_limits = [logins.warning_users, logins.degraded_users, logins.critical_users];
+    if user_limits
+        .iter()
+        .any(|limit| !(0..=limits::MAX_LOGIN_USERS).contains(limit))
+    {
+        return Err(invalid(format!(
+            "logins user limits must be between 0 and {}",
+            limits::MAX_LOGIN_USERS
+        )));
+    }
+    let on: Vec<i32> = user_limits.into_iter().filter(|limit| *limit > 0).collect();
+    if !on.is_sorted_by(|a, b| a < b) {
+        return Err(invalid(
+            "logins user limits must be ordered warning < degraded < critical".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Rejects an invalid collector config with a 400. Checks thresholds, reading
 /// counts and required names. SEC-10: log monitors need a known source; a
 /// file monitor a path (<= 4096 chars) and no target, a journal or Event Log
@@ -80,6 +102,7 @@ pub fn validate_collector_config(config: &CollectorConfig, stored_logs: &[LogMon
         config.disk_readings,
         config.network_readings,
         config.process_readings,
+        config.logins.readings,
     ] {
         if readings <= 0 || readings > limits::MAX_READINGS {
             return Err(invalid(format!(
@@ -88,6 +111,7 @@ pub fn validate_collector_config(config: &CollectorConfig, stored_logs: &[LogMon
             )));
         }
     }
+    validate_login_monitor(&config.logins)?;
     let count = |field: &str, len: usize| {
         validation::require_valid(validation::check_count(field, len, limits::MAX_COLLECTOR_ENTRIES))
     };
@@ -194,7 +218,7 @@ pub fn validate_collector_config(config: &CollectorConfig, stored_logs: &[LogMon
         }
         if crate::indicators::is_built_in(&log.indicator_name) {
             return Err(invalid(
-                "log indicator_name must not be a built-in indicator (cpu, memory, disk, network, process, Heartbeat)"
+                "log indicator_name must not be a built-in indicator (cpu, memory, disk, network, process, logins, Heartbeat)"
                     .to_string(),
             ));
         }
@@ -264,6 +288,40 @@ pub const WEBHOOK_SETTINGS: [(&str, &str); 2] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn given_login_monitors_when_validated_then_limits_that_are_on_must_rise_and_stay_in_range() {
+        // GIVEN login monitors with these warning, degraded and critical limits
+        let with = |warning_users, degraded_users, critical_users, readings| CollectorConfig {
+            logins: LoginMonitorConfig {
+                warning_users,
+                degraded_users,
+                critical_users,
+                readings,
+                ..LoginMonitorConfig::default()
+            },
+            ..CollectorConfig::default()
+        };
+
+        // WHEN each is validated
+        // THEN limits of 0 are left out of the order, and the rest is checked
+        for (warning, degraded, critical) in [(0, 0, 1), (0, 0, 0), (1, 0, 2), (1, 2, 3), (3, 0, 0)] {
+            assert_eq!(
+                validate_collector_config(&with(warning, degraded, critical, 1), &[]),
+                Ok(())
+            );
+        }
+        for config in [
+            with(2, 0, 1, 1),
+            with(1, 1, 2, 1),
+            with(-1, 0, 1, 1),
+            with(0, 0, limits::MAX_LOGIN_USERS + 1, 1),
+            with(0, 0, 1, 0),
+            with(0, 0, 1, limits::MAX_READINGS + 1),
+        ] {
+            assert!(validate_collector_config(&config, &[]).is_err(), "{:?}", config.logins);
+        }
+    }
 
     #[test]
     fn given_unordered_thresholds_when_validated_then_the_message_names_the_indicator() {

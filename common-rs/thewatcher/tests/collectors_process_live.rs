@@ -261,3 +261,30 @@ fn given_a_linux_child_when_listed_then_its_comm_and_state_come_from_proc() {
     assert_eq!(found.name, "sleep");
     assert_eq!(found.status, "S", "the child never reached the sleeping state");
 }
+
+#[test]
+fn given_enabled_and_disabled_watches_when_updated_then_the_snapshot_says_what_it_looked_for() {
+    // GIVEN a watch on a process that does not run, a disabled one and one without a name
+    let watch = |name: &str, enabled| ProcessWatchConfig {
+        name: name.to_string(),
+        expected_count: 1,
+        enabled,
+    };
+    let mut collector = ProcessCollector::new(1);
+    collector.set_watches(vec![
+        watch("no-such-process", true),
+        watch("off", false),
+        watch("", true),
+    ]);
+    let mut metrics = SystemMetrics::default();
+
+    // WHEN it updates, and again without any watch
+    collector.update(&mut metrics).expect("the process table can be read");
+    let looked_for = metrics.watched_processes.clone();
+    collector.set_watches(Vec::new());
+    collector.update(&mut metrics).expect("the process table can be read");
+
+    // THEN only the enabled watch was looked for, and later none
+    assert_eq!(looked_for, ["no-such-process"]);
+    assert!(metrics.watched_processes.is_empty());
+}

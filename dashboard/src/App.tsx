@@ -10,6 +10,7 @@ import { NavTab } from './components/NavTab';
 import { SummaryCard } from './components/SummaryCard';
 import { createdTenant, TenantCreatedDialog, type CreatedTenant } from './components/TenantCreatedDialog';
 import { CONTROL_PANEL, SignOutError, TenantListError, TenantPicker, TopBar, type Chrome } from './components/TopBar';
+import { useActiveHost } from './hooks/useActiveHost';
 import { useActiveView } from './hooks/useActiveView';
 import { useDashboardData } from './hooks/useDashboardData';
 import { usePolling } from './hooks/usePolling';
@@ -19,6 +20,7 @@ import { AgentsPage } from './pages/AgentsPage';
 import { AlertsPage } from './pages/AlertsPage';
 import { ControlPanelPage } from './pages/ControlPanelPage';
 import { GroupsPage } from './pages/GroupsPage';
+import { HostPage } from './pages/HostPage';
 import { LoginPage } from './pages/LoginPage';
 import { MaintenancePage } from './pages/MaintenancePage';
 import { MonitoringPage } from './pages/MonitoringPage';
@@ -42,6 +44,7 @@ import {
   sessionInTenant,
 } from './permissions';
 import { summaryCounts, toDisplayAlerts } from './status';
+import { DEFAULT_RANGE, type TimeRange } from './timeRange';
 import { NAV_ITEMS, levelLabel, colorLabel, type DashboardView, type NavItem } from './uiLogic';
 
 /** A new tenant's first admin password, waiting for its dialog, and the user who created the tenant. */
@@ -145,7 +148,7 @@ const TENANT_POLL_MS = 15000;
 
 const HOME: Place = { kind: 'tenant', tenantId: null, view: 'monitoring' };
 
-/** A view filter (#view-N) belongs to the tenant it was opened in, so it goes when the tenant does. */
+/** A view filter (#view-N) or an open host (#host-ID) belongs to the tenant it was opened in, so it goes when the tenant does. */
 function dropViewHash() {
   if (window.location.hash) window.history.replaceState(null, '', window.location.pathname + window.location.search);
 }
@@ -261,6 +264,9 @@ function Dashboard({
   const view = NAV_ITEMS.some((item) => item.view === chosenView && !navItemAllowed(item, session)) ? 'monitoring' : chosenView;
   const [expanded, setExpanded] = React.useState<Set<string>>(new Set());
   const [configAgentId, setConfigAgentId] = React.useState<string | null>(null);
+  const { hostId, openHost, closeHost } = useActiveHost();
+  // Kept here, so the next host opens on the same time frame.
+  const [range, setRange] = React.useState<TimeRange>(DEFAULT_RANGE);
 
   const { agents, agentsLoad, pending, groups, alerts, allAlerts, users, maintenanceWindows, silences, customViews, sectionErrors, loadedAt, error, loading, refresh } = useDashboardData();
   const { isBusy, runAction, clearFailure, context: failureState } = useRunAction(refresh);
@@ -273,10 +279,13 @@ function Dashboard({
   const configAgent = agents.find((agent) => agent.id === configAgentId) ?? null;
   // Until the first load succeeds there is nothing real to show, so the pages
   // are replaced by "loading" or "load failed". Settings loads for itself.
-  const unloaded = loadedAt === null && view !== 'settings';
+  const unloaded = loadedAt === null && (hostId !== null || view !== 'settings');
+  // An open host covers the page it was opened from.
+  const page = hostId === null ? view : null;
   const count = (n: number) => (loadedAt ? n : '—');
   const changeView = (next: DashboardView) => {
     clearFailure();
+    closeHost(activeViewId);
     setView(next);
   };
   const retry = () => void refresh();
@@ -290,7 +299,7 @@ function Dashboard({
             {NAV_ITEMS.map((item) => {
               if (!navItemAllowed(item, session)) return null;
               const label = item.view === 'views' ? `Views${customViews.length > 0 ? ` (${customViews.length})` : ''}` : item.label;
-              return <NavTab key={item.view} view={view} target={item.view} setView={changeView} label={label} />;
+              return <NavTab key={item.view} view={page ?? 'monitoring'} target={item.view} setView={changeView} label={label} />;
             })}
           </nav>
         }
@@ -325,7 +334,20 @@ function Dashboard({
       {unloaded && error ? <LoadFailed what="dashboard data" message={error} onRetry={retry} /> : null}
       {unloaded && !error && loading ? <div className="banner">Loading dashboard data...</div> : null}
 
-      {!unloaded && view === 'monitoring' ? (
+      {!unloaded && hostId !== null ? (
+        <HostPage
+          // Not the bare id: the Configure dialog beside it is keyed by that.
+          key={`host-${hostId}`}
+          agent={agents.find((agent) => agent.id === hostId) ?? null}
+          canConfigure={(agent) => operator && canManageAgent(agent)}
+          hostId={hostId}
+          onBack={() => changeView('monitoring')}
+          onConfigure={setConfigAgentId}
+          range={range}
+          setRange={setRange}
+        />
+      ) : null}
+      {!unloaded && page === 'monitoring' ? (
         <>
           {sectionErrors.alerts ? <LoadFailed what="alerts" message={sectionErrors.alerts} onRetry={retry} /> : null}
           {alerts.length > 0 ? (
@@ -367,12 +389,13 @@ function Dashboard({
           <MonitoringPage
             agents={activeView ? agents.filter((a) => activeView.agent_ids.includes(a.id)) : agents}
             expanded={expanded}
+            onOpenHost={openHost}
             setExpanded={setExpanded}
           />
           ) : <div className="banner">Loading view...</div>}
         </>
       ) : null}
-      {!unloaded && view === 'views' ? (
+      {!unloaded && page === 'views' ? (
         <>
           {sectionErrors.views ? <LoadFailed what="views" message={sectionErrors.views} onRetry={retry} /> : null}
           <ViewsPage
@@ -387,7 +410,7 @@ function Dashboard({
           />
         </>
       ) : null}
-      {!unloaded && view === 'agents' ? (
+      {!unloaded && page === 'agents' ? (
         <>
           {sectionErrors.pending ? <LoadFailed what="pending enrollments" message={sectionErrors.pending} onRetry={retry} /> : null}
           <AgentsPage
@@ -416,33 +439,33 @@ function Dashboard({
           runAction={runAction}
         />
       ) : null}
-      {!unloaded && view === 'alerts' ? (
+      {!unloaded && page === 'alerts' ? (
         <>
           {sectionErrors.allAlerts ? <LoadFailed what="alerts" message={sectionErrors.allAlerts} onRetry={retry} /> : null}
           <AlertsPage agents={agents} alerts={toDisplayAlerts(allAlerts, agents)} isBusy={isBusy} operator={operator} runAction={runAction} />
         </>
       ) : null}
-      {!unloaded && view === 'maintenance' ? (
+      {!unloaded && page === 'maintenance' ? (
         <>
           {sectionErrors.maintenanceWindows ? <LoadFailed what="maintenance windows" message={sectionErrors.maintenanceWindows} onRetry={retry} /> : null}
           <MaintenancePage agents={agents} isBusy={isBusy} loadFailed={Boolean(sectionErrors.maintenanceWindows)} operator={operator} runAction={runAction} windows={maintenanceWindows} />
         </>
       ) : null}
-      {!unloaded && view === 'silences' ? (
+      {!unloaded && page === 'silences' ? (
         <>
           {sectionErrors.silences ? <LoadFailed what="silence rules" message={sectionErrors.silences} onRetry={retry} /> : null}
           <SilencesPage agents={agents} isBusy={isBusy} loadFailed={Boolean(sectionErrors.silences)} operator={operator} runAction={runAction} silences={silences} />
         </>
       ) : null}
-      {!unloaded && view === 'runbooks' ? <RunbooksPage agents={agents} canWriteGeneric={canWriteGenericRunbooks(session.level)} isBusy={isBusy} runAction={runAction} /> : null}
-      {!unloaded && view === 'users' ? (
+      {!unloaded && page === 'runbooks' ? <RunbooksPage agents={agents} canWriteGeneric={canWriteGenericRunbooks(session.level)} isBusy={isBusy} runAction={runAction} /> : null}
+      {!unloaded && page === 'users' ? (
         <>
           {sectionErrors.users ? <LoadFailed what="users" message={sectionErrors.users} onRetry={retry} /> : null}
           {sectionErrors.groups ? <LoadFailed what="groups" message={sectionErrors.groups} onRetry={retry} /> : null}
           <UsersPage isBusy={isBusy} groups={groups} runAction={runAction} session={session} users={users} />
         </>
       ) : null}
-      {!unloaded && view === 'groups' ? (
+      {!unloaded && page === 'groups' ? (
         <>
           {sectionErrors.users ? <LoadFailed what="users" message={sectionErrors.users} onRetry={retry} /> : null}
           {sectionErrors.groups ? <LoadFailed what="groups" message={sectionErrors.groups} onRetry={retry} /> : null}
@@ -451,7 +474,7 @@ function Dashboard({
           )}
         </>
       ) : null}
-      {view === 'settings' ? <SettingsPage canEditWebhooks={canEditWebhooks(session)} runAction={runAction} tenantName={workingIn} /> : null}
+      {page === 'settings' ? <SettingsPage canEditWebhooks={canEditWebhooks(session)} runAction={runAction} tenantName={workingIn} /> : null}
       <AppFooter />
     </ActionFailureContext.Provider>
   );

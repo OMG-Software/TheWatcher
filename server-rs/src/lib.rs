@@ -20,6 +20,8 @@ pub mod indicators;
 pub mod initial_password;
 pub mod json;
 pub mod json_syntax;
+pub mod logins;
+pub mod metric_series;
 pub mod notification_worker;
 pub mod offline_alerts;
 pub mod peer_address;

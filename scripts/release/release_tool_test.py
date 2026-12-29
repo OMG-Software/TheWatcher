@@ -377,6 +377,25 @@ class GivenAnAgentPackageForADistro(unittest.TestCase):
         )
         self.assertNotIn("/usr/lib/systemd/system/thewatcher-server.service", dst)
 
+    def test_when_rendered_then_it_ships_the_config_to_fill_in_outside_etc(self):
+        """In /etc it would be the package's file: rpm renames an edited one away on removal, and
+        the config must outlive the package (ADR-0025)."""
+        dst = {c["dst"]: c for c in self.render()["contents"]}
+        self.assertEqual(
+            dst["/usr/share/thewatcher-agent/TheWatcherAgent.conf"]["src"], "/repo/packaging/linux/TheWatcherAgent.conf"
+        )
+        self.assertFalse([path for path in dst if path.startswith("/etc/thewatcher")])
+
+    def test_when_the_service_definitions_are_read_then_each_logs_to_var_log(self):
+        linux = REPO_ROOT / "packaging" / "linux"
+        for service in ("thewatcher-server", "thewatcher-agent"):
+            directory = {"thewatcher-server": "thewatcher"}.get(service, service)
+            unit = (linux / "systemd" / f"{service}.service").read_text(encoding="utf-8")
+            self.assertRegex(unit, rf"(?m)^ExecStart=.* --log-dir /var/log/{directory}$")
+            self.assertRegex(unit, rf"(?m)^LogsDirectory={directory}$")
+            script = (linux / "openrc" / service).read_text(encoding="utf-8")
+            self.assertRegex(script, rf'(?m)^command_args=".* --log-dir /var/log/{directory}"$')
+
     def test_when_rendered_then_it_has_the_service_helper_and_the_install_scripts(self):
         config = self.render()
         destinations = {c["dst"] for c in config["contents"]}
@@ -2010,6 +2029,51 @@ install_packages_rhel
         requested = self.packages_requested(curl_installed=True)
         for package in ("gcc-c++", "cmake", "ninja-build", "python3-pip", "libpq-devel"):
             self.assertIn(package, requested)
+
+
+@unittest.skipUnless(shutil.which("bash"), "needs bash (FreeBSD does not ship it)")
+@unittest.skipIf(
+    sys.platform == "win32" and not os.environ.get("RELEASE_TOOL_SHELL_TESTS"),
+    "needs bash; set RELEASE_TOOL_SHELL_TESTS=1 to run with Git Bash",
+)
+class GivenTheSusePackageInstaller(unittest.TestCase):
+    """install_packages_suse from the real setup script, run with a stub `zypper`
+    whose first refreshes fail, as they do when a mirror times out."""
+
+    def zypper_commands(self, failed_refreshes):
+        functions = "".join(
+            GivenTheLinuxSetupScript.function_body(name) + "\n}\n"
+            for name in ("refresh_suse_repos", "install_packages_suse")
+        )
+        harness = f"""
+set -euo pipefail
+SKIP_NODE=1; SUDO=""; failures={failed_refreshes}
+log_warn() {{ :; }}
+sleep() {{ :; }}
+zypper() {{
+    echo "$2"
+    if [ "$2" = refresh ] && [ "$failures" -gt 0 ]; then failures=$((failures - 1)); return 4; fi
+}}
+{functions}
+install_packages_suse
+"""
+        # On stdin and as bytes, see GivenTheRhelPackageInstaller.
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash, "no bash on PATH")
+        result = subprocess.run([bash], input=harness.encode("utf-8"), capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        return result.stdout.decode("utf-8").split()
+
+    def test_when_the_repositories_refresh_then_it_is_done_once_before_installing(self):
+        commands = self.zypper_commands(failed_refreshes=0)
+        self.assertEqual(commands[:2], ["refresh", "install"])
+        self.assertEqual(commands.count("refresh"), 1)
+
+    def test_when_a_refresh_times_out_then_it_is_tried_again_before_installing(self):
+        self.assertEqual(self.zypper_commands(failed_refreshes=2)[:4], ["refresh"] * 3 + ["install"])
+
+    def test_when_a_repository_never_refreshes_then_the_install_is_still_tried(self):
+        self.assertEqual(self.zypper_commands(failed_refreshes=99)[:5], ["refresh"] * 4 + ["install"])
 
 
 class GivenTheWindowsInstallerScript(unittest.TestCase):

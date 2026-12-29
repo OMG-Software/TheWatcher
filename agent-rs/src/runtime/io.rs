@@ -264,7 +264,7 @@ impl Io {
         );
         self.shared.collection.post(CollectorRequest::ApplyConfig {
             process_limit: update.process_limit,
-            config: update.collector_config,
+            config: Box::new(update.collector_config),
         });
         self.shared.heartbeat.wake();
     }

@@ -7,6 +7,7 @@
 # every Linux package (see scripts/release/release_tool.py):
 #
 #   service-setup-<component> server|agent install|upgrade|remove
+#   service-setup-agent agent configured
 #
 #   install   First install: create the service user and directories, create the
 #             config, enable the service, start it, and (server) open the agent
@@ -18,15 +19,18 @@
 #             user (the package never set the service up) or when an install
 #             began and did not finish (see "The install marker" below): the
 #             package manager retries a failed install as an upgrade.
-#   remove    Stop and disable the service. Config, data and the user are kept.
+#   remove    Stop and disable the service. Config, data, logs and the user are kept.
+#   configured  Succeeds unless the agent's config still has a placeholder. The service
+#             definitions ask this before they start the agent; it changes nothing.
 #
 # The agent needs the address of the server, which only the administrator knows:
 #   THEWATCHER_SERVER=<host>   host name or IP address of the TheWatcher server
 #   ENROLLMENT_TOKEN=<token>   the enrollment token of the tenant the agent joins
 #                              (its admins see it on the dashboard's Agents page)
 # are read from the environment, or an existing config is used. Without either,
-# the agent service is enabled but not started, and the message printed says how
-# to finish. Running `install` again with the variables set completes the setup.
+# the agent gets a config with a placeholder for each (ADR-0025), its service is
+# enabled but not started, and the message printed says how to finish: fill in the
+# file, or run `install` again with the variables set.
 #
 # Every step is idempotent: package managers run these scripts on every upgrade.
 # Failing to create the user, directories or config is fatal (the package is
@@ -43,7 +47,7 @@ DATA_PORT=5555
 ENROLLMENT_PORT=5556
 
 usage() {
-    echo "usage: $0 server|agent install|upgrade|remove" >&2
+    echo "usage: $0 server|agent install|upgrade|remove, or agent configured" >&2
     exit 2
 }
 
@@ -59,6 +63,7 @@ case "${component}" in
         config_dir=/etc/thewatcher
         config_name=TheWatcherServer.conf
         data_dir=/var/lib/thewatcher
+        log_dir=/var/log/thewatcher
         ;;
     agent)
         service=thewatcher-agent
@@ -67,11 +72,13 @@ case "${component}" in
         config_dir=/etc/thewatcher-agent
         config_name=TheWatcherAgent.conf
         data_dir=
+        log_dir=/var/log/thewatcher-agent
         ;;
     *) usage ;;
 esac
 case "${action}" in
     install | upgrade | remove) ;;
+    configured) [ "${component}" = agent ] || usage ;;
     *) usage ;;
 esac
 
@@ -81,6 +88,9 @@ root="${THEWATCHER_ROOT:-}"
 binary="${root}/usr/bin/${binary_name}"
 conf_dir="${root}${config_dir}"
 conf="${conf_dir}/${config_name}"
+logs="${root}${log_dir}"
+# The agent config with placeholders that the package ships (packaging/linux).
+template="${root}/usr/share/thewatcher-agent/TheWatcherAgent.conf"
 # The install marker: a file that exists only while an install is in progress. It is
 # written before the first thing an install does and removed after the last step that
 # can stop it, so its presence means the last install did not finish. It is what tells
@@ -94,6 +104,12 @@ conf="${conf_dir}/${config_name}"
 # and the next upgrade (running as root) would then truncate whatever the link names.
 state_dir="${root}/var/lib/thewatcher-setup"
 marker="${state_dir}/${component}.incomplete"
+# There from before the service is stopped to move its logs until it runs again. Without
+# it, an upgrade after one that was cut short would take the service for one the
+# administrator stopped.
+restart_marker="${state_dir}/${component}.restart"
+# Set when the config directory could not be given back to the service user after the move.
+config_left_root=
 # The built-in admin's first password (ADR-0016). --init-config writes a new one beside a
 # new server config, unless the database exists. When this run wrote one, it is shown last
 # (see show_initial_password).
@@ -166,6 +182,23 @@ service_start() {
     esac
 }
 
+service_stop() {
+    case "${flavour}" in
+        systemd) systemctl_invoke stop ;;
+        openrc) rc-service "${service}" stop ;;
+        *) return 1 ;;
+    esac
+}
+
+# Starts a service this script stopped. Not through deb-systemd-invoke, which does not
+# start a disabled unit: the administrator had it running, and the policy let it stop.
+service_resume() {
+    case "${flavour}" in
+        systemd) systemctl start "${service}" ;;
+        *) service_start ;;
+    esac
+}
+
 service_restart() {
     case "${flavour}" in
         systemd) systemctl_invoke restart ;;
@@ -224,7 +257,8 @@ ensure_user() {
 # Creates the config with the binary's own --init-config, which writes the
 # CURVE key pair and the secure defaults and never overwrites an existing file.
 # The server always gets one. The agent needs the server's address, so without
-# THEWATCHER_SERVER (and without a config already in place) it gets none.
+# THEWATCHER_SERVER (and without a config already in place) it gets the template,
+# whose placeholders keep the service from starting until they are filled in.
 create_config() {
     if [ "${component}" = server ]; then
         # A password file left from an earlier install is replaced only when --init-config
@@ -242,6 +276,7 @@ create_config() {
         return 0
     fi
     if [ -z "${THEWATCHER_SERVER:-}" ]; then
+        cp "${template}" "${conf}" || die "could not create ${config_dir}/${config_name}"
         return 0
     fi
     if [ -n "${ENROLLMENT_TOKEN:-}" ]; then
@@ -258,6 +293,150 @@ create_config() {
     fi
 }
 
+# True while the agent's config still has a placeholder of the template.
+config_unfilled() {
+    [ "${component}" = agent ] && [ -r "${conf}" ] &&
+        tr -d ' \t\r' <"${conf}" | grep -Eqx 'THEWATCHER_SERVER=YOUR_SERVER|ENROLLMENT_TOKEN=YOUR_TOKEN'
+}
+
+# Makes the config from THEWATCHER_SERVER in place of a template nobody finished.
+# One that was edited is kept beside it. --init-config leaves an existing file alone,
+# so the template steps aside first, and comes back when the values are refused.
+replace_unfilled_config() {
+    # A new file, so neither one kept earlier nor a link the service user made is in the way.
+    unfilled=$(mktemp "${conf}.unfinished.XXXXXX") || die "could not set the unfinished config aside"
+    mv -f "${conf}" "${unfilled}"
+    # A subshell, because create_config ends the script when it fails.
+    if ! (create_config); then
+        mv -f "${unfilled}" "${conf}"
+        exit 1
+    fi
+    # cksum, because cmp is missing from minimal systems. Without a sum it is kept.
+    saved_sum=$(cksum <"${unfilled}") || saved_sum=
+    template_sum=$(cksum <"${template}") || template_sum=
+    if [ -n "${saved_sum}" ] && [ "${saved_sum}" = "${template_sum}" ]; then
+        rm -f "${unfilled}"
+    else
+        say "kept the unfinished config as ${config_dir}/${unfilled##*/}"
+    fi
+}
+
+# Makes a directory root's again. The service user owns it from an earlier run and could
+# swap a file in it for a symbolic link while root works there. Its mode is set after the
+# owner: the other way round, the owner could still make it writable (0777) in the gap.
+take_back() {
+    chown root:root "$1" && chmod "$2" "$1"
+}
+
+# The log directory, owned by the service user.
+prepare_logs() {
+    mkdir -p "${logs}"
+    take_back "${logs}" 0750
+    hand_over_logs
+}
+
+hand_over_logs() {
+    # A file moved here keeps the SELinux label it had in /etc.
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon -R "${logs}" || true
+    fi
+    chown -R "${user}:${user}" "${logs}"
+}
+
+# True for a dangling link too.
+name_taken() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+# Runs a command with the path of each log that packages before 0.13.0 kept beside the
+# config, until one fails. Only those with no counterpart in the log directory, because a
+# log that is there is not replaced. The paths are never printed and read back: the service
+# user chooses the names, and one with a line break would become the name of another file.
+each_old_log() {
+    for old_log in "${conf_dir}/${binary_name}.log" "${conf_dir}/${binary_name}.log".*; do
+        new_log="${logs}/${old_log##*/}"
+        if [ -f "${old_log}" ] && [ ! -L "${old_log}" ] && ! name_taken "${new_log}"; then
+            "$@" "${old_log}" || return 1
+        fi
+    done
+}
+
+move_old_log() {
+    mv "$1" "${logs}/" && return 0
+    # An mv that was killed after its work was done: the log has moved.
+    [ -e "$1" ] || return 0
+    # Between filesystems a failed move can leave part of the copy. There was no such file
+    # before the move.
+    rm -f "${logs}/${1##*/}"
+    # The service soon starts a new log with this name, and the next upgrade does not
+    # replace that one. So this log gets a name of its own, which the service never uses.
+    kept="$1"
+    case "$1" in
+        *.earlier | *.earlier.[0-9]*) ;;
+        *)
+            free="$1.earlier"
+            number=1
+            while name_taken "${free}" || name_taken "${logs}/${free##*/}"; do
+                number=$((number + 1))
+                free="$1.earlier.${number}"
+            done
+            if mv "$1" "${free}"; then
+                kept="${free}"
+            fi
+            ;;
+    esac
+    warn "could not move $1 to ${log_dir}, so it stays as ${kept}; the next upgrade tries again"
+}
+
+# Moves the old logs to the log directory. A running service would go on writing to the
+# old file, and those lines would be lost when /var/log is another filesystem, so it is
+# stopped for the move; the caller starts it again (see stopped_for_move). Called when
+# everything that can fail the setup is done, and only warns itself.
+move_old_logs() {
+    # "false" fails for the first log there is.
+    if each_old_log false; then
+        return 0
+    fi
+    if service_active; then
+        if ! { mkdir -p "${state_dir}" && chmod 0755 "${state_dir}" && touch "${restart_marker}"; }; then
+            warn "could not write ${restart_marker}, so the earlier logs of ${service} stay in ${config_dir}"
+            return 0
+        fi
+        service_stop || true
+        # policy-rc.d can refuse without an error.
+        if service_active; then
+            rm -f "${restart_marker}"
+            warn "could not stop ${service}, so its earlier logs stay in ${config_dir}"
+            return 0
+        fi
+    fi
+    if take_back "${conf_dir}" 0700 && take_back "${logs}" 0750; then
+        each_old_log move_old_log
+    else
+        warn "could not move the earlier logs from ${config_dir} to ${log_dir}"
+    fi
+    hand_over_logs || warn "could not give ${log_dir} to ${user}"
+    if ! chown "${user}:${user}" "${conf_dir}"; then
+        config_left_root=1
+        warn "could not give ${config_dir} to ${user}, so ${service} cannot read its config"
+    fi
+}
+
+# True when the service is down because this or an earlier run stopped it to move its logs.
+stopped_for_move() {
+    [ -e "${restart_marker}" ] && ! service_active
+}
+
+resume_service() {
+    service_resume || true
+    if service_active; then
+        # A service that cannot read its config can look active for a moment and then end.
+        [ -n "${config_left_root}" ] || rm -f "${restart_marker}"
+    else
+        warn "could not start ${service} again, the next upgrade retries it; see: $(start_hint)"
+    fi
+}
+
 # Directories and config, owned by the service user. The server accepts a config
 # directory owned by root or by the user it runs as, so while --init-config
 # runs as root the directory is root's; it is handed over afterwards.
@@ -267,23 +446,22 @@ prepare_files() {
         mkdir -p "${root}${data_dir}"
         chmod 0750 "${root}${data_dir}"
     fi
-    # The service user owns this directory from an earlier run, so it could swap the config
-    # for a symbolic link between the check and the chmod below, and root would then change
-    # the mode of whatever the link names. Take the directory back first, and only then set
-    # its mode: the other way round, the owner could still make it writable (0777) in the
-    # gap, and ownership would keep that mode.
-    chown root:root "${conf_dir}"
-    chmod 0700 "${conf_dir}"
+    # Or the service user could swap the config for a symbolic link between the check and the
+    # chmod below, and root would then change the mode of whatever the link names.
+    take_back "${conf_dir}" 0700
     if [ -L "${conf}" ]; then
         warn "${config_dir}/${config_name} is a symbolic link; its mode was not changed. Replace it with a regular file"
     else
         if [ ! -e "${conf}" ]; then
             create_config
+        elif [ -n "${THEWATCHER_SERVER:-}" ] && config_unfilled; then
+            replace_unfilled_config
         fi
         if [ -e "${conf}" ]; then
             chmod 0600 "${conf}"
         fi
     fi
+    prepare_logs
     chown -R "${user}:${user}" "${conf_dir}"
     if [ -n "${data_dir}" ]; then
         chown -R "${user}:${user}" "${root}${data_dir}"
@@ -811,13 +989,13 @@ show_initial_password() {
 }
 
 tell_agent_how_to_finish() {
-    say "enabled, but not started: no server address is set."
-    echo "  To finish, run this with your server's address and the enrollment token of the agent's"
-    echo "  tenant (its admins see it on the dashboard's Agents page):"
+    say "enabled, but not started: it needs your server's address and an enrollment token."
+    echo "  To finish, replace YOUR_SERVER and YOUR_TOKEN in the config, then start the agent:"
+    echo "    sudoedit ${config_dir}/${config_name}"
+    echo "    sudo $(start_hint)"
+    echo "  The token is that of the agent's tenant (its admins see it on the dashboard's Agents page)."
+    echo "  Or do both in one command:"
     echo "    sudo THEWATCHER_SERVER=YOUR_SERVER ENROLLMENT_TOKEN=YOUR_TOKEN ${helper_path} agent install"
-    echo "  or create ${config_dir}/${config_name} with a line THEWATCHER_SERVER=YOUR_SERVER and a line"
-    echo "  ENROLLMENT_TOKEN=YOUR_TOKEN, and run:"
-    echo "    $(start_hint)"
 }
 
 begin_install() {
@@ -839,6 +1017,10 @@ install_steps() {
     ensure_user
     prepare_files
     reload_units
+    move_old_logs
+    if stopped_for_move; then
+        resume_service
+    fi
 
     if [ "${flavour}" = none ]; then
         warn "this package has no service definition; the config was created but nothing is enabled or started"
@@ -849,7 +1031,7 @@ install_steps() {
         open_firewall
     fi
 
-    if [ ! -e "${conf}" ]; then
+    if [ ! -e "${conf}" ] || config_unfilled; then
         tell_agent_how_to_finish
     elif init_running; then
         service_start || warn "could not start ${service}; see: $(start_hint)"
@@ -875,7 +1057,11 @@ do_upgrade() {
         fw_retry=1
         open_firewall
     fi
-    if service_active; then
+    move_old_logs
+    if stopped_for_move; then
+        resume_service
+    elif service_active; then
+        rm -f "${restart_marker}"
         service_restart || warn "could not restart ${service} onto the new version; see: $(start_hint)"
     fi
 }
@@ -892,22 +1078,31 @@ do_remove() {
     if [ "${component}" = server ]; then
         close_firewall
     fi
-    # Config, data and the user stay: they hold the CURVE keys and the database. The
+    # Config, data, logs and the user stay: they hold the CURVE keys and the database. The
     # marker of an install that never finished does not: nothing else would remove it.
-    rm -f "${marker}" "${fw_pending}"
+    rm -f "${marker}" "${restart_marker}" "${fw_pending}"
     rmdir "${state_dir}" 2>/dev/null || true
 }
 
 # An upgrade has nothing to keep when the package never set the service up (no
 # service user) or an earlier install began and did not finish (the marker). Set it up
 # as a new install. A user and a config with no marker were made by a finished install
-# or by an administrator by hand, and that is left alone, including an agent that has
-# no config because it was installed without a server address.
+# or by an administrator by hand, and that is left alone, including an agent whose
+# config is not filled in because it was installed without a server address.
 if [ "${action}" = upgrade ]; then
     if ! service_user_exists || [ -e "${marker}" ]; then
         say "the service has not been fully set up yet; setting it up"
         action=install
     fi
+fi
+
+# Asked by the service definition, as the service user, before each start.
+if [ "${action}" = configured ]; then
+    if config_unfilled; then
+        echo "${service}: replace YOUR_SERVER and YOUR_TOKEN in ${config_dir}/${config_name}, then start the agent" >&2
+        exit 1
+    fi
+    exit 0
 fi
 
 if [ "${component}" = server ]; then

@@ -19,6 +19,7 @@ const kinds = [
   { name: 'disk', label: 'Disk (every mount point)', qualifier: 'mount point' },
   { name: 'network', label: 'Network (every interface)', qualifier: 'interface' },
   { name: 'process', label: 'Watched processes', qualifier: 'process' },
+  { name: 'logins', label: 'Logged-in users', qualifier: '' },
   { name: 'Heartbeat', label: 'Agent offline (heartbeat)', qualifier: '' },
 ];
 
@@ -83,7 +84,7 @@ describe('GIVEN the Silences page', () => {
   it('WHEN the server lists indicator kinds THEN the picker offers exactly those and "*", not the old plural names', async () => {
     await openSilences(new FakeApi('admin').on('GET /api/indicators', ok(kinds)));
 
-    await waitFor(() => expect(indicatorOptions()).toEqual(['*', 'cpu', 'memory', 'disk', 'network', 'process', 'Heartbeat']));
+    await waitFor(() => expect(indicatorOptions()).toEqual(['*', 'cpu', 'memory', 'disk', 'network', 'process', 'logins', 'Heartbeat']));
   });
 
   it('WHEN a per-mount kind is chosen with a mount point THEN the silence is created for the specific indicator', async () => {

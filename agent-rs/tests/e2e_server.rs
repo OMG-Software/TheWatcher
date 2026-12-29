@@ -14,6 +14,7 @@ use std::fs::{self, File};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -71,10 +72,14 @@ struct ScratchDir(PathBuf);
 
 impl ScratchDir {
     fn new() -> Self {
-        let unique = std::time::SystemTime::now()
+        // The clock alone is not enough: tests of one process start together, and
+        // on Windows, where it moves in steps of 100 ns, two of them got one directory.
+        static CREATED: AtomicU32 = AtomicU32::new(0);
+        let number = CREATED.fetch_add(1, Ordering::Relaxed);
+        let started = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_nanos());
-        Self(scratch_root().join(format!("thewatcher-e2e-{}-{unique}", std::process::id())))
+        Self(scratch_root().join(format!("thewatcher-e2e-{}-{started}-{number}", std::process::id())))
     }
 
     fn path(&self) -> &Path {

@@ -266,7 +266,7 @@ appears until the agent has connected once.
 Columns:
 
 ```text
-Server | Uptime | Status | Alerts | CPU | Memory | Disk | Network | Proc | Heartbeat
+Server | Uptime | Status | Alerts | CPU | Memory | Disk | Network | Proc | Logins | Heartbeat
 ```
 
 The top counters are:
@@ -277,7 +277,7 @@ Healthy | Warning | Degraded | Critical | Maintenance | Offline
 
 Component dots show the status the server's status engine last recorded for
 each indicator (`cpu`, `memory`, `disk:<mount>`, `network:<interface>`,
-`process:<name>`), delivered as `indicator_status` on `GET /api/agents`. The
+`process:<name>`, `logins`), delivered as `indicator_status` on `GET /api/agents`. The
 dashboard does not classify the latest sample itself, so a dot turns red only
 when alerting has confirmed it (after the configured consecutive readings). The
 value and detail text still come from the latest metrics sample. Which disks,
@@ -291,6 +291,13 @@ turns all component dots blue and the host status blue. An offline host is grey
 and labelled Offline in the row, matching the Offline counter. A connected host
 with no evaluated indicator at all is grey ("No Data") and counts as Warning.
 Against a server that does not send `indicator_status`, component dots are grey.
+
+Logins is green when no one is logged in and, by default, red when anyone is;
+its detail names who, from where. It is grey when logins are not monitored on
+the host or its agent cannot tell.
+
+Clicking a row, or its server name (a link, so it opens in a new tab too), opens
+the host's page. The arrow before the name expands the row in place.
 
 Each component dot is keyboard focusable and carries its status in words (for
 example "CPU: Critical, 96%"), which also opens as a tooltip on focus. Rows
@@ -511,6 +518,36 @@ the read finds someone else signed in (another tab signed in and this one has
 not heard yet), it is handled as that change of session: the workspace goes
 down and starts over for whoever is signed in now.
 
+### Host
+
+A host's page (`#host-<agent id>`, so it can be bookmarked) graphs everything
+measured on the host: CPU, load average, memory, swap, space used and activity
+of each disk, traffic and errors of each interface, copies of each watched
+process, logged-in users, and the times it was reporting. Log watches have no
+measurement, so they have no graph. Only what is monitored now is drawn, with
+at most 64 disks, interfaces and processes each. A disk or interface shows its
+whole history; a process has a gap where the agent did not look for it (before
+the watch reached it, or while it was off), because agents report other
+processes only while they are among the busiest.
+
+One time frame applies to every graph: the last 1, 6 or 24 hours, 7, 30 or 90
+days, or Custom, between two times up to 366 days apart. A frame that runs up to
+now is read again every 15 seconds to 5 minutes, less often the longer it is.
+The choice is kept while going from host to host, until the page is reloaded.
+
+A line is the average of the readings behind each point, and the shaded band
+their lowest and highest. A line breaks where the host sent nothing. The dashed
+lines are the limits set in Configure; a limit far above the readings is left
+off the graph so that it does not flatten them. Under each graph are the
+average, the value 95% of readings stay below, the lowest, the highest and the
+latest reading: what is normal for this host, to set its limits from. Pointing
+at a graph, or focusing it and using the arrow keys, Home and End, reads one
+point, and Table shows them all as numbers.
+
+The page says so when readings are missing at the start of the time frame
+(metrics are kept for `metrics_retention_days`), and when the frame is so long
+that not every reading is used.
+
 ### Views
 
 The Views page lists the views the current user can see, their own and their
@@ -536,9 +573,9 @@ expiry and creator; operators can delete a silence.
 
 The Indicator picker is filled from `GET /api/indicators`, the list of indicator
 kinds the server raises alerts on (`cpu`, `memory`, `disk`, `network`,
-`process`, `Heartbeat`), so it cannot drift from real alerts. Real alert
+`process`, `logins`, `Heartbeat`), so it cannot drift from real alerts. Real alert
 indicators are `cpu`, `memory`, `disk:<mount point>`, `network:<interface>`,
-`process:<name>` and `Heartbeat`. A silence on a kind (`disk`) covers every
+`process:<name>`, `logins` and `Heartbeat`. A silence on a kind (`disk`) covers every
 indicator of that kind (`disk:/`, `disk:/data`); the optional mount point,
 interface or process field narrows it to one (`disk:/data`). Rules saved by older
 dashboards under `heartbeat` or `processes` still match.
@@ -570,7 +607,7 @@ The legacy global `runbooks` table is kept as the store for these links: it
 already holds the indicator/status/URL data the issue asks for, existing rows
 keep working unchanged, and per-agent rows use its `agent_id` column.
 The kind step applies only to the built-in kinds (`cpu`, `memory`, `disk`,
-`network`, `process`, `Heartbeat`): a custom log indicator `Auth` does not match
+`network`, `process`, `logins`, `Heartbeat`): a custom log indicator `Auth` does not match
 `Auth:Failure`. A stored URL that fails validation is skipped and the next match
 is used. Offline (`Heartbeat`) and log-match alerts get their link the same way.
 URLs are parsed, not just prefix-checked: the scheme must be `http` or `https`
@@ -708,6 +745,7 @@ one query). |
 | `GET /api/pending-enrollments` | The tenant's pending enrollment records (with `ip_address`); shown to operators and admins. |
 | `GET /api/enrollment-token`, `POST /api/enrollment-token` | The tenant's enrollment token and `created_at` (admins), and regenerating it; shown in the Enrollment token panel. |
 | `GET /api/metrics` | Latest metrics snapshot per agent. |
+| `GET /api/metrics/:id/series` | One agent's metric history for the host page's graphs (`since`, `until`). |
 | `GET /api/groups` | List the tenant's three groups (names for the Users page, and the Groups tab). |
 | `POST /api/groups/:id/members`, `DELETE /api/groups/:id/members/:user_id` | Put a user in a group or take them out of one (`addGroupMember`, `removeGroupMember` in `api.ts`): the Groups tab, one user per click. |
 | `GET /api/users` | List the tenant's users with their level and group ids. |

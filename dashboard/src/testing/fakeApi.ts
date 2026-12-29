@@ -25,9 +25,13 @@ type Handler = FakeReply | ((call: FakeCall) => FakeReply | Promise<FakeReply>);
  * A fake REST server for UI tests. Routes are keyed "METHOD /path"; anything
  * not listed answers 200 with an empty list. `calls` records every request.
  */
-/** Drops the alert lists' paging parameters (limit, before_*): a route is keyed without them, whatever the page. */
+/**
+ * Drops what a route is keyed without: the alert lists' paging parameters (limit, before_*), whatever the page, and
+ * the window of a metric history, which follows the clock.
+ */
 function withoutPaging(url: string): string {
   const [path, query] = url.split('?');
+  if (/^\/api\/metrics\/[^/]+\/series$/.test(path)) return path;
   if (!query || !path.startsWith('/api/alerts')) return url;
   const kept = query.split('&').filter((part) => !/^(limit|before_created_at|before_alert_id)=/.test(part));
   return kept.length > 0 ? `${path}?${kept.join('&')}` : path;

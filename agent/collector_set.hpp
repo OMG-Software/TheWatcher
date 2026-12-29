@@ -5,6 +5,7 @@
 #include "collectors/cpu_collector.hpp"
 #include "collectors/disk_collector.hpp"
 #include "collectors/log_collector.hpp"
+#include "collectors/login_collector.hpp"
 #include "collectors/memory_collector.hpp"
 #include "collectors/network_collector.hpp"
 #include "collectors/process_collector.hpp"
@@ -53,8 +54,8 @@ public:
     template <typename Fn>
     void for_each(Fn&& fn)
     {
-        for (Collector& c :
-             std::initializer_list<std::reference_wrapper<Collector>>{cpu_, memory_, disk_, process_, network_, log_})
+        for (Collector& c : std::initializer_list<std::reference_wrapper<Collector>>{cpu_, memory_, disk_, process_,
+                                                                                     network_, logins_, log_})
             fn(c);
     }
 
@@ -64,6 +65,7 @@ private:
     DiskCollector disk_;
     ProcessCollector process_;
     NetworkCollector network_;
+    LoginCollector logins_;
     LogCollector log_;
 };
 

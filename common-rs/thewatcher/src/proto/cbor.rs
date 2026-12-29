@@ -244,6 +244,13 @@ pub fn put_vec<T: Wire>(out: &mut Vec<u8>, values: &[T]) {
     }
 }
 
+pub fn put_string_vec(out: &mut Vec<u8>, values: &[String]) {
+    put_array(out, values.len());
+    for value in values {
+        put_string(out, value);
+    }
+}
+
 pub fn put_double_vec(out: &mut Vec<u8>, values: &[f64]) {
     put_array(out, values.len());
     for &value in values {
@@ -569,6 +576,16 @@ impl Seq {
         }
         Ok(())
     }
+}
+
+/// Reads an array of text strings.
+pub fn read_string_vec(d: &mut Decoder<'_>) -> Result<Vec<String>, ProtoError> {
+    let mut seq = Seq::open(d, 0, "Expected CBOR array")?;
+    let mut out = Vec::new();
+    while let Some(value) = seq.optional(d, read_string)? {
+        out.push(value);
+    }
+    Ok(out)
 }
 
 /// Reads an array of `Wire` values (`read_vector` in the C++).
