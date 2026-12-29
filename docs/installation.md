@@ -715,9 +715,9 @@ are left alone: open the ports yourself.
 0.13.0 logged beside the config in `/etc`; an upgrade moves those files, and stops a
 running service while it does (if it cannot start it again, the next upgrade
 tries once more). A log that cannot be moved, for example because `/var/log` is full,
-stays in `/etc` with `.earlier` added to its name, and the next upgrade tries again. A
-unit you replaced, or an `ExecStart` you overrode with `systemctl edit`, keeps logging beside
-the config until you add `--log-dir` to it.
+stays in `/etc` with `.earlier` (or `.earlier.2` and so on) added to its name, and the
+next upgrade tries again. A unit you replaced, or an `ExecStart` you overrode with
+`systemctl edit`, keeps logging beside the config until you add `--log-dir` to it.
 
 **Upgrades.** Install the newer package. An existing config is never changed
 and a firewall rule you removed or narrowed is not added back. What happens to

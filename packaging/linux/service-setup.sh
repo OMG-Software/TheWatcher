@@ -343,6 +343,11 @@ hand_over_logs() {
     chown -R "${user}:${user}" "${logs}"
 }
 
+# True for a dangling link too.
+name_taken() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
 # Runs a command with the path of each log that packages before 0.13.0 kept beside the
 # config, until one fails. Only those with no counterpart in the log directory, because a
 # log that is there is not replaced. The paths are never printed and read back: the service
@@ -350,7 +355,7 @@ hand_over_logs() {
 each_old_log() {
     for old_log in "${conf_dir}/${binary_name}.log" "${conf_dir}/${binary_name}.log".*; do
         new_log="${logs}/${old_log##*/}"
-        if [ -f "${old_log}" ] && [ ! -L "${old_log}" ] && [ ! -e "${new_log}" ] && [ ! -L "${new_log}" ]; then
+        if [ -f "${old_log}" ] && [ ! -L "${old_log}" ] && ! name_taken "${new_log}"; then
             "$@" "${old_log}" || return 1
         fi
     done
@@ -367,10 +372,16 @@ move_old_log() {
     # replace that one. So this log gets a name of its own, which the service never uses.
     kept="$1"
     case "$1" in
-        *.earlier) ;;
+        *.earlier | *.earlier.[0-9]*) ;;
         *)
-            if [ ! -e "$1.earlier" ] && [ ! -e "${logs}/${1##*/}.earlier" ] && mv "$1" "$1.earlier"; then
-                kept="$1.earlier"
+            free="$1.earlier"
+            number=1
+            while name_taken "${free}" || name_taken "${logs}/${free##*/}"; do
+                number=$((number + 1))
+                free="$1.earlier.${number}"
+            done
+            if mv "$1" "${free}"; then
+                kept="${free}"
             fi
             ;;
     esac

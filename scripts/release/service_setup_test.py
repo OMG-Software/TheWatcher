@@ -1584,6 +1584,31 @@ class GivenLogsBesideTheConfig(HostCase):
         self.assertEqual((logs / f"{old.name}.earlier").read_text(encoding="utf-8"), "live\n")
         self.assertEqual([p.name for p in old.parent.iterdir()], ["TheWatcherAgent.conf"])
 
+    def test_when_earlier_logs_have_the_name_then_one_that_cannot_be_moved_gets_a_free_one(self):
+        old = self.add_running_agent_with_a_log()
+        logs = self.host.root / "var/log/thewatcher-agent"
+        # One that was moved before, and one that could not be moved yet.
+        self.host.add_config("var/log/thewatcher-agent", f"{old.name}.earlier", "first\n")
+        self.host.add_config("etc/thewatcher-agent", f"{old.name}.earlier.2", "second\n")
+        stub = self.stub_failing_move(":")
+        # Again under the names they have by then.
+        for _ in range(2):
+            self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+        (logs / old.name).write_text("new\n", encoding="utf-8")
+
+        stub.unlink()
+        self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+        self.assertEqual(
+            {p.name: p.read_text(encoding="utf-8") for p in logs.iterdir()},
+            {
+                old.name: "new\n",
+                f"{old.name}.earlier": "first\n",
+                f"{old.name}.earlier.2": "second\n",
+                f"{old.name}.earlier.3": "live\n",
+            },
+        )
+        self.assertEqual([p.name for p in old.parent.iterdir()], ["TheWatcherAgent.conf"])
+
     def test_when_a_move_is_killed_after_its_work_is_done_then_the_log_is_kept(self):
         old = self.add_running_agent_with_a_log()
         self.stub_failing_move('/bin/mv "$@"')
