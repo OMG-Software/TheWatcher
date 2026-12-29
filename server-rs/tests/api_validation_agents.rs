@@ -390,7 +390,7 @@ fn given_an_agents_history_when_its_series_are_requested_then_each_monitored_thi
 }
 
 #[test]
-fn given_a_stored_interval_of_zero_when_series_are_requested_then_they_say_the_second_the_agent_waits() {
+fn given_a_stored_interval_of_zero_when_series_are_requested_then_they_say_the_default_sent_to_the_agent() {
     // GIVEN an agent whose stored collection interval is 0
     let mut fx = ApiFixture::new();
     let mut agent = online_agent("hasty");
@@ -401,11 +401,11 @@ fn given_a_stored_interval_of_zero_when_series_are_requested_then_they_say_the_s
     // WHEN an hour of its history is requested
     let res = get(&fx, "/api/metrics/hasty/series?since=0&until=3600000");
 
-    // THEN the interval is one second, longer than the time per reading used: none are left out
+    // THEN the interval is the default, longer than the time per reading used: none are left out
     assert_eq!(res.status, 200);
     let body = res.json();
-    assert_eq!(body["collection_interval"], 1);
-    assert!(body["sample_ms"].as_i64().unwrap() <= 1000);
+    assert_eq!(body["collection_interval"], 30);
+    assert!(body["sample_ms"].as_i64().unwrap() <= 30_000);
 }
 
 #[test]

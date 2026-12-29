@@ -22,6 +22,7 @@
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 
 use thewatcher::collector_config::CollectorConfig;
+use thewatcher::limits::{COLLECTION_INTERVAL_RANGE, in_range};
 
 use crate::access::{GLOBAL_TENANT_ID, Level};
 use crate::dsn_redaction::redact_dsn;
@@ -208,6 +209,19 @@ pub struct AgentRecord {
     pub collector_config: CollectorConfig,
     pub description: String,
     pub runbook_markdown: String,
+}
+
+impl AgentRecord {
+    /// The collection interval for the agent to keep. Agents refuse a whole
+    /// configuration over an interval out of range, so the default stands in
+    /// for one; the API does not store such an interval.
+    pub fn valid_collection_interval(&self) -> i32 {
+        if in_range(i64::from(self.collection_interval), COLLECTION_INTERVAL_RANGE) {
+            self.collection_interval
+        } else {
+            Self::default().collection_interval
+        }
+    }
 }
 
 impl Default for AgentRecord {

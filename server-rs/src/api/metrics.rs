@@ -119,7 +119,8 @@ fn metric_series(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
         return Err(ApiError::not_found("agent not found"));
     };
 
-    let plan = Plan::new(since, until, points, agent.collection_interval);
+    let collection_interval = agent.valid_collection_interval();
+    let plan = Plan::new(since, until, points, collection_interval);
     let mut builder = HistoryBuilder::new(&agent.collector_config, plan);
     for (from, to) in plan.reads() {
         for row in api.store().sample_metrics(id, from, to, plan.sample_ms)? {
@@ -141,8 +142,7 @@ fn metric_series(api: &Api, req: &Request, res: &mut Response) -> HandlerResult 
         "until": until,
         "bucket_ms": plan.bucket_ms,
         "sample_ms": plan.sample_ms,
-        // An agent told to wait less than a second between readings waits one.
-        "collection_interval": agent.collection_interval.max(1),
+        "collection_interval": collection_interval,
         "samples": history.samples,
         "first_sample": history.first_ms,
         "last_sample": history.last_ms,
@@ -164,12 +164,7 @@ fn uptime(api: &Api, req: &Request, res: &mut Response) -> HandlerResult {
     let since = now - i64::from(days) * 86_400 * 1000;
     let actual = api.store().count_metrics_in_window(id, since, now)?;
     let window_ms = now - since.max(agent.first_seen);
-    // A stored interval of 0 would divide by zero; fall back to the 30 s default.
-    let interval_ms = i64::from(if agent.collection_interval > 0 {
-        agent.collection_interval
-    } else {
-        30
-    }) * 1000;
+    let interval_ms = i64::from(agent.valid_collection_interval()) * 1000;
     let expected = if window_ms > 0 { window_ms / interval_ms } else { 0 };
     let percent = if expected > 0 {
         ((actual as f64 / expected as f64) * 100.0).min(100.0)

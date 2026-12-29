@@ -266,6 +266,23 @@ fn given_an_approved_agent_when_it_sends_a_config_request_frame_then_it_receives
 }
 
 #[test]
+fn given_a_stored_interval_agents_refuse_when_the_config_is_requested_then_it_has_the_default_interval() {
+    for stored in [0, 3601] {
+        // GIVEN an approved agent whose stored collection interval is out of range
+        let (fx, peer) = connected_agent();
+        fx.store().set_agent_collection_interval("dp-agent", stored).unwrap();
+
+        // WHEN the agent asks for its configuration
+        peer.send("dp-agent", FrameType::ConfigRequest, Vec::new());
+        let reply = peer.receive(Duration::from_secs(3)).expect("a reply");
+
+        // THEN it gets one it accepts, instead of one it refuses as a whole
+        let update = proto::unpack::<ConfigUpdate>(&reply.payload).unwrap();
+        assert_eq!(update.interval_seconds, 30, "stored {stored}");
+    }
+}
+
+#[test]
 fn given_an_approved_agent_when_it_sends_a_log_match_frame_then_the_match_is_stored() {
     // GIVEN a CURVE server with an approved agent connected through a stub peer
     let (fx, peer) = connected_agent();
