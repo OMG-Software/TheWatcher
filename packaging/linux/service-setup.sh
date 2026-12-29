@@ -108,6 +108,8 @@ marker="${state_dir}/${component}.incomplete"
 # it, an upgrade after one that was cut short would take the service for one the
 # administrator stopped.
 restart_marker="${state_dir}/${component}.restart"
+# Set when the config directory could not be given back to the service user after the move.
+config_left_root=
 # The built-in admin's first password (ADR-0016). --init-config writes a new one beside a
 # new server config, unless the database exists. When this run wrote one, it is shown last
 # (see show_initial_password).
@@ -309,8 +311,10 @@ replace_unfilled_config() {
         mv -f "${unfilled}" "${conf}"
         exit 1
     fi
-    # cksum, because cmp is missing from minimal systems.
-    if [ "$(cksum <"${unfilled}")" = "$(cksum <"${template}")" ]; then
+    # cksum, because cmp is missing from minimal systems. Without a sum it is kept.
+    saved_sum=$(cksum <"${unfilled}") || saved_sum=
+    template_sum=$(cksum <"${template}") || template_sum=
+    if [ -n "${saved_sum}" ] && [ "${saved_sum}" = "${template_sum}" ]; then
         rm -f "${unfilled}"
     else
         say "kept the unfinished config as ${config_dir}/${unfilled##*/}"
@@ -339,15 +343,25 @@ hand_over_logs() {
     chown -R "${user}:${user}" "${logs}"
 }
 
-# The logs that packages before 0.13.0 kept beside the config, one path per line: those
-# with no counterpart in the log directory, because a log that is there is not replaced.
-old_logs() {
+# Runs a command with the path of each log that packages before 0.13.0 kept beside the
+# config, until one fails. Only those with no counterpart in the log directory, because a
+# log that is there is not replaced. The paths are never printed and read back: the service
+# user chooses the names, and one with a line break would become the name of another file.
+each_old_log() {
     for old_log in "${conf_dir}/${binary_name}.log" "${conf_dir}/${binary_name}.log".*; do
         new_log="${logs}/${old_log##*/}"
         if [ -f "${old_log}" ] && [ ! -L "${old_log}" ] && [ ! -e "${new_log}" ] && [ ! -L "${new_log}" ]; then
-            printf '%s\n' "${old_log}"
+            "$@" "${old_log}" || return 1
         fi
     done
+}
+
+move_old_log() {
+    mv "$1" "${logs}/" && return 0
+    # Between filesystems a failed move can leave part of the copy, and the next upgrade
+    # would take that for a log not to replace. There was no such file before the move.
+    rm -f "${logs}/${1##*/}"
+    warn "could not move $1 to ${log_dir}"
 }
 
 # Moves the old logs to the log directory. A running service would go on writing to the
@@ -355,7 +369,10 @@ old_logs() {
 # stopped for the move; the caller starts it again (see stopped_for_move). Called when
 # everything that can fail the setup is done, and only warns itself.
 move_old_logs() {
-    [ -n "$(old_logs)" ] || return 0
+    # "false" fails for the first log there is.
+    if each_old_log false; then
+        return 0
+    fi
     if service_active; then
         if ! { mkdir -p "${state_dir}" && chmod 0755 "${state_dir}" && touch "${restart_marker}"; }; then
             warn "could not write ${restart_marker}, so the earlier logs of ${service} stay in ${config_dir}"
@@ -370,14 +387,15 @@ move_old_logs() {
         fi
     fi
     if take_back "${conf_dir}" 0700 && take_back "${logs}" 0750; then
-        old_logs | while IFS= read -r old_log; do
-            mv "${old_log}" "${logs}/" || warn "could not move ${old_log} to ${log_dir}"
-        done
+        each_old_log move_old_log
     else
         warn "could not move the earlier logs from ${config_dir} to ${log_dir}"
     fi
     hand_over_logs || warn "could not give ${log_dir} to ${user}"
-    chown "${user}:${user}" "${conf_dir}" || warn "could not give ${config_dir} to ${user}, so ${service} cannot read its config"
+    if ! chown "${user}:${user}" "${conf_dir}"; then
+        config_left_root=1
+        warn "could not give ${config_dir} to ${user}, so ${service} cannot read its config"
+    fi
 }
 
 # True when the service is down because this or an earlier run stopped it to move its logs.
@@ -388,7 +406,8 @@ stopped_for_move() {
 resume_service() {
     service_resume || true
     if service_active; then
-        rm -f "${restart_marker}"
+        # A service that cannot read its config can look active for a moment and then end.
+        [ -n "${config_left_root}" ] || rm -f "${restart_marker}"
     else
         warn "could not start ${service} again, the next upgrade retries it; see: $(start_hint)"
     fi

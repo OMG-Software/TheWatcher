@@ -213,7 +213,7 @@ class FakeHost:
         path.write_text(text, encoding="utf-8")
         return path
 
-    def run(self, component, action, **env):
+    def run(self, component, action, cwd=None, **env):
         environment = dict(os.environ)
         # The caller's own settings must not leak into the helper.
         for name in ("THEWATCHER_SERVER", "ENROLLMENT_TOKEN"):
@@ -230,7 +230,7 @@ class FakeHost:
         environment.update(env)
         return subprocess.run(
             ["sh", str(HELPER), component, action],
-            capture_output=True, text=True, env=environment, timeout=60, check=False,
+            capture_output=True, text=True, env=environment, cwd=cwd, timeout=60, check=False,
         )
 
     def calls(self):
@@ -1434,6 +1434,14 @@ class GivenAnAgentConfigToFillIn(HostCase):
         [kept] = self.conf.parent.glob("TheWatcherAgent.conf.unfinished.*")
         self.assertIn("THEWATCHER_SERVER=monitor.example", kept.read_text(encoding="utf-8"))
 
+    def test_when_the_configs_cannot_be_compared_then_the_edited_template_is_kept(self):
+        self.fill_in(token="YOUR_TOKEN")
+        write_script(self.host.stubs / "cksum", "exit 127")
+        result = self.host.run("agent", "install", THEWATCHER_SERVER="monitor.example", ENROLLMENT_TOKEN="abc123")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        [kept] = self.conf.parent.glob("TheWatcherAgent.conf.unfinished.*")
+        self.assertIn("THEWATCHER_SERVER=monitor.example", kept.read_text(encoding="utf-8"))
+
     def test_when_an_edited_template_is_set_aside_then_no_earlier_file_or_link_is_in_its_way(self):
         elsewhere = self.host.root / "elsewhere"
         elsewhere.mkdir()
@@ -1522,6 +1530,46 @@ class GivenLogsBesideTheConfig(HostCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("cannot read its config", result.stderr)
         self.assertEqual(self.service_calls(), ["systemctl stop thewatcher-agent", "systemctl start thewatcher-agent"])
+
+    def test_when_the_service_ends_soon_after_because_it_cannot_read_its_config_then_the_next_upgrade_starts_it(self):
+        self.add_running_agent_with_a_log()
+        active = self.host.state / "active" / "thewatcher-agent"
+        self.assertEqual(self.host.run("agent", "upgrade", FAIL_HANDBACK="1").returncode, 0)
+        # It looked active when the setup checked, and then it ended.
+        active.unlink()
+        self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+        self.assertTrue(active.exists())
+        self.assertEqual(list((self.host.root / "var/lib/thewatcher-setup").iterdir()), [])
+
+    def test_when_a_log_name_has_a_line_break_then_no_other_file_is_touched(self):
+        """The service user chooses the names, and root moves the files."""
+        self.add_running_agent_with_a_log()
+        elsewhere = self.host.dir / "elsewhere"
+        elsewhere.mkdir()
+        (elsewhere / "entry").write_text("not a log\n", encoding="utf-8")
+        name = "TheWatcherAgent.log.\nentry"
+        self.host.add_config("etc/thewatcher-agent", name, "odd\n")
+        result = self.host.run("agent", "upgrade", cwd=elsewhere)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((elsewhere / "entry").read_text(encoding="utf-8"), "not a log\n")
+        logs = self.host.root / "var/log/thewatcher-agent"
+        self.assertEqual(sorted(p.name for p in logs.iterdir()), ["TheWatcherAgent.log", name])
+
+    def test_when_a_move_fails_part_way_then_the_partial_copy_goes_and_the_next_upgrade_retries(self):
+        """Between filesystems mv copies, and a full disk ends it with part of the file."""
+        old = self.add_running_agent_with_a_log()
+        moved = self.host.root / "var/log/thewatcher-agent/TheWatcherAgent.log"
+        stub = self.host.stubs / "mv"
+        write_script(stub, 'for last; do :; done\nprintf li > "$last/$(basename "$1")"\nexit 1')
+        result = self.host.run("agent", "upgrade")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("could not move", result.stderr)
+        self.assertEqual(old.read_text(encoding="utf-8"), "live\n")
+        self.assertFalse(moved.exists())
+
+        stub.unlink()
+        self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+        self.assertEqual(moved.read_text(encoding="utf-8"), "live\n")
 
     def test_when_the_logs_move_then_the_service_starts_only_after_its_directories_are_its_own(self):
         self.add_running_agent_with_a_log()

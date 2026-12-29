@@ -55,10 +55,11 @@ fn given_an_enrollment_token_when_enrolling_then_the_request_carries_the_agents_
     let ctx = zmq::Context::new();
 
     // WHEN the agent enrolls
-    enroll(&mut config, &ctx, &stop_after_30_s(), &timings(500)).expect("enrollment succeeds");
+    let outcome = enroll(&mut config, &ctx, &stop_after_30_s(), &timings(500));
     server.join();
 
-    // THEN the server saw the agent id, public key, this host's name and platform, and the token
+    // THEN it is approved, and the server saw the agent id, public key, this host's name and platform, and the token
+    assert!(matches!(outcome, Ok(EnrollOutcome::Approved)), "{outcome:?}");
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
     assert_eq!(requests[0].agent_id, "enroll-test-request");
