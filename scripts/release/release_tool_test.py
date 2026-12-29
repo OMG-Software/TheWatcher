@@ -2031,6 +2031,51 @@ install_packages_rhel
             self.assertIn(package, requested)
 
 
+@unittest.skipUnless(shutil.which("bash"), "needs bash (FreeBSD does not ship it)")
+@unittest.skipIf(
+    sys.platform == "win32" and not os.environ.get("RELEASE_TOOL_SHELL_TESTS"),
+    "needs bash; set RELEASE_TOOL_SHELL_TESTS=1 to run with Git Bash",
+)
+class GivenTheSusePackageInstaller(unittest.TestCase):
+    """install_packages_suse from the real setup script, run with a stub `zypper`
+    whose first refreshes fail, as they do when a mirror times out."""
+
+    def zypper_commands(self, failed_refreshes):
+        functions = "".join(
+            GivenTheLinuxSetupScript.function_body(name) + "\n}\n"
+            for name in ("refresh_suse_repos", "install_packages_suse")
+        )
+        harness = f"""
+set -euo pipefail
+SKIP_NODE=1; SUDO=""; failures={failed_refreshes}
+log_warn() {{ :; }}
+sleep() {{ :; }}
+zypper() {{
+    echo "$2"
+    if [ "$2" = refresh ] && [ "$failures" -gt 0 ]; then failures=$((failures - 1)); return 4; fi
+}}
+{functions}
+install_packages_suse
+"""
+        # On stdin and as bytes, see GivenTheRhelPackageInstaller.
+        bash = shutil.which("bash")
+        self.assertIsNotNone(bash, "no bash on PATH")
+        result = subprocess.run([bash], input=harness.encode("utf-8"), capture_output=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        return result.stdout.decode("utf-8").split()
+
+    def test_when_the_repositories_refresh_then_it_is_done_once_before_installing(self):
+        commands = self.zypper_commands(failed_refreshes=0)
+        self.assertEqual(commands[:2], ["refresh", "install"])
+        self.assertEqual(commands.count("refresh"), 1)
+
+    def test_when_a_refresh_times_out_then_it_is_tried_again_before_installing(self):
+        self.assertEqual(self.zypper_commands(failed_refreshes=2)[:4], ["refresh"] * 3 + ["install"])
+
+    def test_when_a_repository_never_refreshes_then_the_install_is_still_tried(self):
+        self.assertEqual(self.zypper_commands(failed_refreshes=99)[:5], ["refresh"] * 4 + ["install"])
+
+
 class GivenTheWindowsInstallerScript(unittest.TestCase):
     """TheWatcher.iss builds one installer per component, chosen by the
     THEWATCHER_COMPONENT environment variable, so server and agent are always
