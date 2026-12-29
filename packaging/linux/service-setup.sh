@@ -358,10 +358,23 @@ each_old_log() {
 
 move_old_log() {
     mv "$1" "${logs}/" && return 0
-    # Between filesystems a failed move can leave part of the copy, and the next upgrade
-    # would take that for a log not to replace. There was no such file before the move.
+    # An mv that was killed after its work was done: the log has moved.
+    [ -e "$1" ] || return 0
+    # Between filesystems a failed move can leave part of the copy. There was no such file
+    # before the move.
     rm -f "${logs}/${1##*/}"
-    warn "could not move $1 to ${log_dir}"
+    # The service soon starts a new log with this name, and the next upgrade does not
+    # replace that one. So this log gets a name of its own, which the service never uses.
+    kept="$1"
+    case "$1" in
+        *.earlier) ;;
+        *)
+            if [ ! -e "$1.earlier" ] && [ ! -e "${logs}/${1##*/}.earlier" ] && mv "$1" "$1.earlier"; then
+                kept="$1.earlier"
+            fi
+            ;;
+    esac
+    warn "could not move $1 to ${log_dir}, so it stays as ${kept}; the next upgrade tries again"
 }
 
 # Moves the old logs to the log directory. A running service would go on writing to the

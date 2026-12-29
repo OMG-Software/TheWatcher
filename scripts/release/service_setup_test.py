@@ -1555,20 +1555,42 @@ class GivenLogsBesideTheConfig(HostCase):
         logs = self.host.root / "var/log/thewatcher-agent"
         self.assertEqual(sorted(p.name for p in logs.iterdir()), ["TheWatcherAgent.log", name])
 
+    def stub_failing_move(self, body):
+        """An mv that runs body when it moves to a directory, and else renames as usual."""
+        stub = self.host.stubs / "mv"
+        write_script(stub, f'for last; do :; done\ncase "$last" in */) {body}; exit 1 ;; esac\nexec /bin/mv "$@"')
+        return stub
+
     def test_when_a_move_fails_part_way_then_the_partial_copy_goes_and_the_next_upgrade_retries(self):
         """Between filesystems mv copies, and a full disk ends it with part of the file."""
         old = self.add_running_agent_with_a_log()
-        moved = self.host.root / "var/log/thewatcher-agent/TheWatcherAgent.log"
-        stub = self.host.stubs / "mv"
-        write_script(stub, 'for last; do :; done\nprintf li > "$last/$(basename "$1")"\nexit 1')
-        result = self.host.run("agent", "upgrade")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("could not move", result.stderr)
-        self.assertEqual(old.read_text(encoding="utf-8"), "live\n")
-        self.assertFalse(moved.exists())
+        logs = self.host.root / "var/log/thewatcher-agent"
+        stub = self.stub_failing_move('printf li > "$last/$(basename "$1")"')
+        # The second failure keeps the name that the first one gave.
+        for _ in range(2):
+            result = self.host.run("agent", "upgrade")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("could not move", result.stderr)
+            self.assertEqual(list(logs.iterdir()), [])
+            self.assertEqual(
+                sorted(p.name for p in old.parent.iterdir()), ["TheWatcherAgent.conf", "TheWatcherAgent.log.earlier"]
+            )
+        # The service has started since, and with it a new log.
+        (logs / old.name).write_text("new\n", encoding="utf-8")
 
         stub.unlink()
         self.assertEqual(self.host.run("agent", "upgrade").returncode, 0)
+        self.assertEqual((logs / old.name).read_text(encoding="utf-8"), "new\n")
+        self.assertEqual((logs / f"{old.name}.earlier").read_text(encoding="utf-8"), "live\n")
+        self.assertEqual([p.name for p in old.parent.iterdir()], ["TheWatcherAgent.conf"])
+
+    def test_when_a_move_is_killed_after_its_work_is_done_then_the_log_is_kept(self):
+        old = self.add_running_agent_with_a_log()
+        self.stub_failing_move('/bin/mv "$@"')
+        result = self.host.run("agent", "upgrade")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("could not move", result.stderr)
+        moved = self.host.root / "var/log/thewatcher-agent" / old.name
         self.assertEqual(moved.read_text(encoding="utf-8"), "live\n")
 
     def test_when_the_logs_move_then_the_service_starts_only_after_its_directories_are_its_own(self):
